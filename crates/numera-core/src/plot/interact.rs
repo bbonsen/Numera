@@ -57,6 +57,8 @@ pub(crate) fn view_marker(s: &mut String, az: f64, el: f64, path: &str, top: f64
 pub struct ViewState {
     pub xlim: Option<(f64, f64)>,
     pub ylim: Option<(f64, f64)>,
+    /// The right y axis after `yyaxis` (then `ylim` is the left one's).
+    pub y2lim: Option<(f64, f64)>,
     pub view: Option<(f64, f64)>,
     pub panels: Vec<ViewState>,
 }
@@ -81,6 +83,9 @@ pub struct Pick {
     /// Index of the series in the panel.
     pub series: usize,
     pub color: String,
+    /// A point on the right y axis (`yyaxis`): its height in values of the left axis, which
+    /// the app maps to the screen.
+    pub at_y: Option<f64>,
 }
 
 impl Figure {
@@ -93,9 +98,11 @@ impl Figure {
 
     /// Limits and views as drawn now, to restore later with [`Figure::restore_view`].
     pub fn view_state(&self) -> ViewState {
+        let (ylim, y2lim) = self.side_ylims();
         ViewState {
             xlim: self.xlim,
-            ylim: self.ylim,
+            ylim,
+            y2lim,
             view: self.layers.iter().find_map(|l| if let Layer::Surface(s) = l { Some((s.az, s.el)) } else { None }),
             panels: self.panels.iter().map(Figure::view_state).collect(),
         }
@@ -104,7 +111,7 @@ impl Figure {
     /// Put back the limits and views of a [`ViewState`] (the reset button).
     pub fn restore_view(&mut self, v: &ViewState) {
         self.xlim = v.xlim;
-        self.ylim = v.ylim;
+        self.set_side_ylims(v.ylim, v.y2lim);
         if let Some((az, el)) = v.view {
             self.set_surface_view(az, el);
         }
@@ -151,7 +158,7 @@ impl Figure {
         if !target.panels.is_empty() || target.math.is_some() || target.polar {
             return false;
         }
-        let orig_y = orig.ylim;
+        let (orig_y, orig_y2) = (orig.ylim, orig.y2lim);
         // siblings in a stacked figure (not subplot cells, which are independent)
         let parent_path = idx[..idx.len().saturating_sub(1)].iter().map(|k| k.to_string()).collect::<Vec<_>>().join(".");
         let stacked = !idx.is_empty() && self.panel(&parent_path).is_some_and(|p| p.grid_layout.is_none() && p.panels.len() > 1);
@@ -173,7 +180,22 @@ impl Figure {
                 Some(g) => (g.projection.lat(a), g.projection.lat(b)),
                 None => (a, b),
             };
-            p.ylim = ylim.map(unproject).or(orig_y);
+            let ylim = ylim.map(unproject);
+            if p.yy.is_some() {
+                // the right axis zooms and pans with the left one: the same part of its range
+                let right = match (ylim, p.side_ranges()) {
+                    (Some((lo, hi)), Some((l, r))) => {
+                        let rlog = p.side_ylog(true);
+                        let (llog, ty) = (p.side_ylog(false), |v: f64, log: bool| if log { v.log10() } else { v });
+                        let back = |v: f64| if rlog { 10f64.powf(v) } else { v };
+                        Some((back(super::yy::to_right(ty(lo, llog), l, r)), back(super::yy::to_right(ty(hi, llog), l, r))))
+                    }
+                    _ => orig_y2,
+                };
+                p.set_side_ylims(ylim.or(orig_y), right);
+            } else {
+                p.ylim = ylim.or(orig_y);
+            }
         }
         true
     }
@@ -192,6 +214,29 @@ impl Figure {
     /// are ignored.
     pub fn pick(&self, path: &str, x: f64, y: f64, xspan: f64, yspan: f64, max: f64) -> Option<Pick> {
         let p = self.panel(path)?;
+        if let (Some((left, right)), Some((l, r))) = (p.side_views(), p.side_ranges()) {
+            // two y axes: (x, y) and the span are in values of the left one
+            let ty = |v: f64| if left.ylog { v.log10() } else { v };
+            let yr = super::yy::to_right(ty(y), l, r);
+            let yr = if right.ylog { 10f64.powf(yr) } else { yr };
+            let a = left.pick_scored(x, y, xspan, yspan, max);
+            let b = right.pick_scored(x, yr, xspan, yspan * (r.1 - r.0) / (l.1 - l.0), max).map(|(d, mut pk)| {
+                pk.series += left.series.len();
+                let ya = super::yy::to_right(if right.ylog { pk.y.log10() } else { pk.y }, r, l);
+                pk.at_y = Some(if left.ylog { 10f64.powf(ya) } else { ya });
+                (d, pk)
+            });
+            return match (a, b) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a.1 } else { b.1 }),
+                (a, b) => a.or(b).map(|v| v.1),
+            };
+        }
+        p.pick_scored(x, y, xspan, yspan, max).map(|v| v.1)
+    }
+
+    /// [`Figure::pick`] in one panel, with the distance of the point found.
+    fn pick_scored(&self, x: f64, y: f64, xspan: f64, yspan: f64, max: f64) -> Option<(f64, Pick)> {
+        let p = self;
         // a map is picked in map units, as drawn
         let projected;
         let p = if p.geo.is_some() {
@@ -211,7 +256,7 @@ impl Figure {
             let line = matches!(ser.kind, PlotKind::Line | PlotKind::Area | PlotKind::Stairs);
             let consider = |best: &mut Option<(f64, Pick)>, px: f64, py: f64, d: f64| {
                 if d.is_finite() && d <= max && best.as_ref().is_none_or(|b| d < b.0) {
-                    *best = Some((d, Pick { x: px, y: py, label: ser.label.clone(), series: i, color: p.series_color(i) }));
+                    *best = Some((d, Pick { x: px, y: py, label: ser.label.as_deref().map(crate::tex::plain_text), series: i, color: p.series_color(i), at_y: None }));
                 }
             };
             for (k, (&px, &py)) in ser.x.iter().zip(&ser.y).enumerate() {
@@ -233,9 +278,9 @@ impl Figure {
         }
         const SNAP: f64 = 0.03;
         match (sample, between) {
-            (Some(s), _) if s.0 <= SNAP => Some(s.1),
-            (Some(s), Some(b)) => Some(if s.0 <= b.0 { s.1 } else { b.1 }),
-            (s, b) => s.or(b).map(|x| x.1),
+            (Some(s), _) if s.0 <= SNAP => Some(s),
+            (Some(s), Some(b)) => Some(if s.0 <= b.0 { s } else { b }),
+            (s, b) => s.or(b),
         }
     }
 }

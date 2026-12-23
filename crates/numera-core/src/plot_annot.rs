@@ -198,7 +198,8 @@ fn text(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
             "verticalalignment" => base.valign = align_of(val, "VerticalAlignment")?,
             "rotation" => base.rotation = val.as_scalar()?,
             "fontweight" => base.bold = str_of(val, "FontWeight")?.eq_ignore_ascii_case("bold"),
-            "interpreter" | "fontname" | "units" | "clipping" | "handlevisibility" | "edgecolor" | "backgroundcolor" | "margin" => {}
+            "interpreter" => base.text = crate::plot_cmds::marked(String::new(), Some(crate::plot_cmds::interpreter_of_value(val)?)),
+            "fontname" | "units" | "clipping" | "handlevisibility" | "edgecolor" | "backgroundcolor" | "margin" => {}
             _ => {
                 return Err(Error::msg(format!("text has no option \"{key}\""))
                     .hint("options: Color, FontSize, FontWeight, HorizontalAlignment, VerticalAlignment, Rotation"))
@@ -207,7 +208,8 @@ fn text(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
         k += 2;
     }
     for (i, t) in texts.into_iter().enumerate() {
-        f.notes.push(Note { x: xs[i], y: ys[i], z: zs.as_ref().map(|z| z[i]), text: t, ..base.clone() });
+        let text = format!("{}{t}", base.text);
+        f.notes.push(Note { x: xs[i], y: ys[i], z: zs.as_ref().map(|z| z[i]), text, ..base.clone() });
     }
     Ok(vec![])
 }
@@ -261,6 +263,7 @@ fn annotation(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
         }
     };
     let mut an = Annotation::new(kind, at);
+    let mut mode = None;
     while k < a.len() {
         let key = str_of(&a[k], "an option name")?.to_lowercase();
         let val = a.get(k + 1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?;
@@ -285,7 +288,8 @@ fn annotation(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
                     return Err(Error::msg(format!("annotation positions are in figure units (\"normalized\"), not \"{u}\"")));
                 }
             }
-            "headstyle" | "head1style" | "head2style" | "fitboxtotext" | "interpreter" | "fontname" | "margin" | "handlevisibility" => {}
+            "interpreter" => mode = Some(crate::plot_cmds::interpreter_of_value(val)?),
+            "headstyle" | "head1style" | "head2style" | "fitboxtotext" | "fontname" | "margin" | "handlevisibility" => {}
             _ => {
                 return Err(Error::msg(format!("annotation has no option \"{key}\"")).hint(
                     "options: Color, LineWidth, LineStyle, String, FontSize, FontWeight, TextColor, FaceColor, FaceAlpha, EdgeColor, HorizontalAlignment, VerticalAlignment, HeadLength, HeadWidth",
@@ -294,6 +298,7 @@ fn annotation(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
         }
         k += 2;
     }
+    an.text = an.text.into_iter().map(|t| crate::plot_cmds::marked(t, mode)).collect();
     target(it)?;
     it.current_figure()?.annotations.push(an);
     Ok(vec![])
@@ -332,11 +337,13 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register("subtitle", "subtitle(\"text\") — a second, smaller line under the title of the current plot", |it, a, _| {
         let s = str_of(a.first().ok_or_else(|| Error::msg("missing the text"))?, "the subtitle")?;
+        let s = crate::plot_cmds::marked(s, crate::plot_cmds::interpreter_in(&a[1..])?);
         it.current_axes()?.subtitle = Some(s);
         Ok(vec![])
     });
     it.register("sgtitle", "sgtitle(\"text\") — a title over all the subplots of the current figure (title() titles one subplot)", |it, a, _| {
         let s = str_of(a.first().ok_or_else(|| Error::msg("missing the text"))?, "the title")?;
+        let s = crate::plot_cmds::marked(s, crate::plot_cmds::interpreter_in(&a[1..])?);
         it.current_figure()?.title = Some(s);
         Ok(vec![])
     });

@@ -55,7 +55,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "pkg" => return Some(None),
         // image colour scales and files, maps (imaging.rs, geo_cmds.rs, numera-data)
         "imfinfo" | "readgeojson" | "geobasemap" => 1,
-        "geolimits" | "colorbar" => 2,
+        "geolimits" => 2,
+        "colorbar" => 4,
         "georasterinfo" => 1,
         "geotiffwrite" => 3,
         "fill" | "patch" | "addCustomBasemap" => return Some(None),
@@ -108,12 +109,13 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         | "angle" | "isreal" | "iscomplex" | "fieldnames" | "isstruct" | "struct2cell" | "iscell" | "iscellstr" | "num2cell" | "cell2mat" | "rethrow" |
         "string" | "isstring" | "upper" | "lower" | "strtrim" | "strlength" | "str2double" | "which" | "milliseconds" | "seconds" | "minutes" | "hours" |
         "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "tzoffset" | "timezones" | "datenum" | "exceltime" | "isdatetime" |
-        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "zlabel" | "xlim" | "ylim" | "zlim" | "clim" | "caxis" | "hold" | "subtitle" | "sgtitle" |
+        "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "xlim" | "ylim" | "zlim" | "clim" | "caxis" | "hold" |
         "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "harmonic" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
         "hankelsv" | "hinfnorm" | "colormap" | "theme" | "im2double" | "rgb2gray" | "imread" | "viridis" | "plasma" | "inferno" | "magma" | "cividis" | "gray" | "hot" | "cool" | "jet" | "robstab" | "wcgain" | "frdata" => 1,
         "findop" | "trim" => 2,
+        "yyaxis" | "xticks" | "yticks" => 1,
         // sparse matrices and iterative solvers (phase 8)
         "full" | "issparse" | "nnz" | "nzmax" | "nonzeros" | "spones" | "delsq" => 1,
         "speye" | "spfun" | "numgrid" | "ilu" | "sprandsym" => 2,
@@ -202,7 +204,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
-        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "tetramesh" | "pdeplot3D" | "xline" | "yline" | "xregion" | "yregion" | "text" | "annotation" | "triangulation" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
+        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "tetramesh" | "pdeplot3D" | "xline" | "yline" | "xregion" | "yregion" | "text" | "annotation" | "title" | "xlabel" | "ylabel" | "zlabel" | "subtitle" | "sgtitle" | "plotyy" | "xticklabels" | "yticklabels" | "triangulation" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
         "compose" | "textscan" => return Some(None),

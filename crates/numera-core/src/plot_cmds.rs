@@ -114,6 +114,16 @@ impl Interpreter {
         }
         let live = self.figure_is_live();
         let hold = self.plot_state.hold;
+        // after yyaxis, plots go to the active side of the figure (in its place without hold)
+        if live && self.plot_state.subplot.is_none() && self.figures.last().is_some_and(|f| f.yy.is_some() && f.can_merge(&fig)) {
+            let target = self.figures.last_mut().expect("live figure");
+            if !hold {
+                target.clear_side();
+            }
+            target.merge(fig);
+            self.plot_state.live = self.figures.len();
+            return;
+        }
         if let Some((m, n, _)) = self.plot_state.subplot {
             let reuse = live && self.figures.last().is_some_and(|f| f.grid_layout == Some((m, n)));
             if !reuse {
@@ -155,11 +165,21 @@ impl Interpreter {
             }
             let cell = &mut target.panels[k - 1];
             fig.size = None;
-            if hold && !cell.is_blank() && cell.can_merge(&fig) {
+            if cell.yy.is_some() && cell.can_merge(&fig) {
+                if !hold {
+                    cell.clear_side();
+                }
+                cell.merge(fig);
+            } else if hold && !cell.is_blank() && cell.can_merge(&fig) {
                 cell.merge(fig);
             } else {
                 *cell = fig;
             }
+        } else if target.yy.is_some() && target.can_merge(&fig) {
+            if !hold {
+                target.clear_side();
+            }
+            target.merge(fig);
         } else if hold && !untouched(target) && target.can_merge(&fig) {
             target.merge(fig);
         } else {
@@ -532,6 +552,29 @@ fn style_all(fig: &mut Figure, f: impl Fn(&mut Style)) {
     }
 }
 
+/// The `"Interpreter"` (`tex`, `latex` or `none`) among name/value options, if given.
+pub(crate) fn interpreter_in(opts: &[Value]) -> Result<Option<crate::tex::Interp>> {
+    for k in 0..opts.len().saturating_sub(1) {
+        if opts[k].text().is_some_and(|t| t.eq_ignore_ascii_case("interpreter")) {
+            return interpreter_of_value(&opts[k + 1]).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn interpreter_of_value(v: &Value) -> Result<crate::tex::Interp> {
+    let s = str_of(v, "the interpreter")?;
+    crate::tex::Interp::parse(&s).ok_or_else(|| Error::msg(format!("the interpreter is \"tex\", \"latex\" or \"none\", not \"{s}\"")))
+}
+
+/// Plot text marked with its interpreter (unmarked text is read as TeX).
+pub(crate) fn marked(s: String, mode: Option<crate::tex::Interp>) -> String {
+    match mode {
+        Some(m) => crate::tex::with_interpreter(&s, m),
+        None => s,
+    }
+}
+
 /// Options every plot accepts. Returns false for an unknown key.
 pub(crate) fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
     match key {
@@ -771,14 +814,19 @@ fn expand_table(a: Vec<Value>) -> Result<Expanded> {
     Ok(Expanded { args, names, xcats, text })
 }
 
+/// A name from the data (a table column, a category) as plot text: shown as typed, not as TeX.
+pub(crate) fn as_typed(s: &str) -> String {
+    crate::tex::with_interpreter(s, crate::tex::Interp::None)
+}
+
 /// Default axis labels from table column names: x and y for two columns, y for one.
 fn label_from_names(fig: &mut Figure, names: &[String], one_is_x: bool) {
     match names {
-        [a] if one_is_x => fig.xlabel = Some(a.clone()),
-        [a] => fig.ylabel = Some(a.clone()),
+        [a] if one_is_x => fig.xlabel = Some(as_typed(a)),
+        [a] => fig.ylabel = Some(as_typed(a)),
         [a, b, ..] => {
-            fig.xlabel = Some(a.clone());
-            fig.ylabel = Some(b.clone());
+            fig.xlabel = Some(as_typed(a));
+            fig.ylabel = Some(as_typed(b));
         }
         _ => {}
     }
@@ -1030,7 +1078,7 @@ pub(crate) fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
     let a = ex.args;
     let mut fig = Figure { grid: true, ..Default::default() };
     label_from_names(&mut fig, &ex.names, false);
-    fig.xticklabels = ex.xcats;
+    fig.xticklabels = ex.xcats.into_iter().map(|(p, n)| (p, as_typed(&n))).collect();
     if ex.text.iter().skip(1).any(Option::is_some) {
         return Err(Error::msg(format!("column `{}` holds text and cannot be plotted as y values", ex.names[1])).hint("count text values with groupsummary(T, \"col\") and plot GroupCount"));
     }
@@ -1299,10 +1347,10 @@ fn boxplot(a: Vec<Value>, violin: bool) -> Result<Figure> {
         _ => return Err(Error::msg("give boxplot(X), boxplot(x, groups) or boxplot(T, \"col\", \"groupcol\")")),
     };
     match ex.names.as_slice() {
-        [y] => fig.ylabel = Some(y.clone()),
+        [y] => fig.ylabel = Some(as_typed(y)),
         [y, g, ..] => {
-            fig.ylabel = Some(y.clone());
-            fig.xlabel = Some(g.clone());
+            fig.ylabel = Some(as_typed(y));
+            fig.xlabel = Some(as_typed(g));
         }
         _ => {}
     }
@@ -1325,7 +1373,7 @@ fn boxplot(a: Vec<Value>, violin: bool) -> Result<Figure> {
     if names.is_empty() && groups.len() > 1 {
         names = (1..=groups.len()).map(|k| k.to_string()).collect();
     }
-    fig.xticklabels = names.into_iter().enumerate().map(|(i, n)| (i as f64 + 1.0, n)).collect();
+    fig.xticklabels = names.into_iter().enumerate().map(|(i, n)| (i as f64 + 1.0, as_typed(&n))).collect();
     fig.layers.push(Layer::Boxes(Boxes { groups, violin, bandwidth }));
     Ok(fig)
 }
@@ -1417,8 +1465,8 @@ fn heatmap(a: Vec<Value>) -> Result<Figure> {
                 let (i, j) = (xl.iter().position(|s| s == a).unwrap_or(0), yl.iter().position(|s| s == b).unwrap_or(0));
                 z.set(j, i, z.get(j, i) + 1.0);
             }
-            fig.xlabel = Some(xc.clone());
-            fig.ylabel = Some(yc.clone());
+            fig.xlabel = Some(as_typed(xc));
+            fig.ylabel = Some(as_typed(yc));
             fig.title = Some("count".into());
             (z, 3)
         }
@@ -1455,8 +1503,8 @@ fn heatmap(a: Vec<Value>) -> Result<Figure> {
         annotate,
         colorbar: true,
     }));
-    fig.xticklabels = xl.into_iter().enumerate().map(|(i, s)| (i as f64 + 1.0, s)).collect();
-    fig.yticklabels = yl.into_iter().enumerate().map(|(i, s)| (i as f64 + 1.0, s)).collect();
+    fig.xticklabels = xl.into_iter().enumerate().map(|(i, s)| (i as f64 + 1.0, as_typed(&s))).collect();
+    fig.yticklabels = yl.into_iter().enumerate().map(|(i, s)| (i as f64 + 1.0, as_typed(&s))).collect();
     apply_options(&mut fig, &a[rest.min(a.len())..], no_extra)?;
     Ok(fig)
 }
@@ -2776,13 +2824,14 @@ pub fn register(it: &mut Interpreter) {
         },
     );
     for (name, help) in [
-        ("title", "title(\"text\") — title of the current plot ($…$ for math)"),
-        ("xlabel", "xlabel(\"text\") — x-axis label of the current plot"),
-        ("ylabel", "ylabel(\"text\") — y-axis label of the current plot"),
-        ("zlabel", "zlabel(\"text\") — z-axis label of the current 3-D plot (surf, mesh, plot3, scatter3)"),
+        ("title", "title(\"text\") — title of the current plot. Text in plots is read as TeX: x^2, v_{max}, \\alpha, \\bf, \\color{red};\n  $…$ is typeset as LaTeX math. title(\"text\", \"Interpreter\", \"none\") shows it as typed (\"latex\": only $…$)"),
+        ("xlabel", "xlabel(\"text\") — x-axis label of the current plot (TeX: t_1, v^2, \\mu; \"Interpreter\", \"none\" for text as typed)"),
+        ("ylabel", "ylabel(\"text\") — y-axis label of the current plot (of the active side after yyaxis); TeX as in title"),
+        ("zlabel", "zlabel(\"text\") — z-axis label of the current 3-D plot (surf, mesh, plot3, scatter3); TeX as in title"),
     ] {
         it.register(name, help, move |it, a, _| {
             let s = str_of(a.first().ok_or_else(|| Error::msg("missing the text"))?, "the text")?;
+            let s = marked(s, interpreter_in(&a[1..])?);
             let f = it.current_axes()?;
             match name {
                 "title" => f.title = Some(s),
@@ -2797,10 +2846,12 @@ pub fn register(it: &mut Interpreter) {
         "legend",
         "legend(\"a\", \"b\") or legend(\"a, b\") (one string: split at its commas) — label the series of the current plot; legend(..., \"location\", \"northwest\"); legend off",
         |it, a, _| {
+            let mode = interpreter_in(&a)?;
             let f = it.current_axes()?;
             let mut names = Vec::new();
             // one string "a, b" holds several labels; with several strings each is one label, as in MATLAB
             let loc_at = a.iter().position(|v| v.text().is_some_and(|t| t.eq_ignore_ascii_case("location"))).unwrap_or(a.len());
+            let loc_at = loc_at.min(a.iter().position(|v| v.text().is_some_and(|t| t.eq_ignore_ascii_case("interpreter"))).unwrap_or(a.len()));
             let one_string = loc_at == 1 && matches!(a.first(), Some(Value::Str(_)));
             let mut i = 0;
             while i < a.len() {
@@ -2810,6 +2861,10 @@ pub fn register(it: &mut Interpreter) {
                     continue;
                 }
                 let s = str_of(&a[i], "a legend entry")?;
+                if s.eq_ignore_ascii_case("interpreter") && i + 1 < a.len() {
+                    i += 2;
+                    continue;
+                }
                 if s.eq_ignore_ascii_case("location") {
                     let loc = str_of(a.get(i + 1).ok_or_else(|| Error::msg("\"location\" needs a value"))?, "the location")?;
                     f.legend_loc = LegendLoc::parse(&loc).ok_or_else(|| Error::msg(format!("unknown legend location \"{loc}\"")).hint("use northeast, northwest, southeast, southwest, outside or none"))?;
@@ -2831,6 +2886,15 @@ pub fn register(it: &mut Interpreter) {
                 }
                 i += 1;
             }
+            if names.is_empty() && mode.is_some() {
+                // legend("Interpreter", "none"): the labels there are
+                for ser in &mut f.series {
+                    if let Some(l) = &mut ser.label {
+                        *l = marked(std::mem::take(l), mode);
+                    }
+                }
+            }
+            let names: Vec<String> = names.into_iter().map(|n| marked(n, mode)).collect();
             if !names.is_empty() {
                 set_legend(f, &names);
                 if f.legend_loc == LegendLoc::Hidden {
@@ -2840,6 +2904,117 @@ pub fn register(it: &mut Interpreter) {
             none()
         },
     );
+    it.register(
+        "yyaxis",
+        "yyaxis left / yyaxis right — two y axes: later plots, ylabel, ylim, yticks and axis go to that side of the current plot.\n  Each side has its own limits, label, ticks and colour, and its lines take the side's colour; the legend lists both.\n  The first yyaxis puts the plots already there on the left. A plot without hold on replaces that side's plots only",
+        |it, a, _| {
+            let side = match a.first() {
+                Some(v) => str_of(v, "the side")?.to_lowercase(),
+                None => return Err(Error::msg("give yyaxis left or yyaxis right")),
+            };
+            let right = match side.as_str() {
+                "left" => false,
+                "right" => true,
+                s => return Err(Error::msg(format!("yyaxis takes left or right, not \"{s}\""))),
+            };
+            if it.figures.iter().all(|f| f.math.is_some()) && !it.reopen_shown() {
+                it.push_figure(Figure::default());
+            }
+            it.current_axes()?.yyaxis(right);
+            it.plot_state.live = it.figures.len();
+            none()
+        },
+    );
+    it.register(
+        "plotyy",
+        "plotyy(x1, y1, x2, y2) — y1 against x1 on the left y axis and y2 against x2 on the right one (older code; see yyaxis).\n  plotyy(x1, y1, x2, y2, \"semilogy\") or another plot function name for both, or two names for the left and right",
+        |it, a, nargout| {
+            if a.len() < 4 {
+                return Err(Error::msg("give plotyy(x1, y1, x2, y2)"));
+            }
+            let fun = |v: Option<&Value>| -> Result<String> { v.map(|v| str_of(v, "the plot function")).transpose().map(|f| f.unwrap_or_else(|| "plot".into())) };
+            let f1 = fun(a.get(4))?;
+            let f2 = match a.get(5) {
+                Some(v) => fun(Some(v))?,
+                None => f1.clone(),
+            };
+            let make = |x: &Value, y: &Value, f: &str| -> Result<Figure> {
+                let (kind, xlog, ylog) = match f.to_lowercase().as_str() {
+                    "plot" => (PlotKind::Line, false, false),
+                    "semilogy" => (PlotKind::Line, false, true),
+                    "semilogx" => (PlotKind::Line, true, false),
+                    "loglog" => (PlotKind::Line, true, true),
+                    "stairs" => (PlotKind::Stairs, false, false),
+                    "stem" => (PlotKind::Stem, false, false),
+                    "bar" => (PlotKind::Bar, false, false),
+                    "area" => (PlotKind::Area, false, false),
+                    "scatter" => (PlotKind::Scatter, false, false),
+                    other => return Err(Error::msg(format!("plotyy draws with plot, semilogy, semilogx, loglog, stairs, stem, bar, area or scatter, not \"{other}\""))),
+                };
+                Ok(Figure { xlog, ylog, ..xy_figure(vec![x.clone(), y.clone()], kind)? })
+            };
+            let left = make(&a[0], &a[1], &f1)?;
+            let right = make(&a[2], &a[3], &f2)?;
+            let mut fig = left;
+            fig.yyaxis(true);
+            fig.merge(right);
+            fig.yyaxis(false);
+            it.check_hold_units(&fig)?;
+            it.push_figure(fig);
+            Ok(if nargout > 0 { vec![Value::Num(crate::Matrix::scalar(it.current_figure_number().unwrap_or(0) as f64))] } else { vec![] })
+        },
+    );
+    for (name, is_x, labels) in [("xticks", true, false), ("yticks", false, false), ("xticklabels", true, true), ("yticklabels", false, true)] {
+        let help = match (is_x, labels) {
+            (true, false) => "xticks([t1 t2 …]) — ticks of the x axis of the current plot at these values; xticks([]) for none, xticks(\"auto\") goes back;\n  t = xticks gives them. xticklabels([\"a\", \"b\"]) names them",
+            (false, false) => "yticks([t1 t2 …]) — ticks of the y axis (of the active side after yyaxis); yticks([]) for none, yticks(\"auto\") goes back",
+            (true, true) => "xticklabels([\"a\", \"b\", …]) — text for the x ticks of the current plot (TeX as in title; \"Interpreter\", \"none\" shows it as typed);\n  xticklabels(\"auto\") goes back to numbers",
+            (false, true) => "yticklabels([\"a\", \"b\", …]) — text for the y ticks (of the active side after yyaxis); yticklabels(\"auto\") goes back",
+        };
+        it.register(name, help, move |it, a, nargout| {
+            let f = it.current_axes()?;
+            let Some(v) = a.first() else {
+                if nargout == 0 && !labels {
+                    return Err(Error::msg(format!("give {name}([t1 t2 …]) or {name}(\"auto\")")));
+                }
+                let t = f.tick_values(is_x);
+                return Ok(vec![if labels {
+                    Value::Strs(std::rc::Rc::new(crate::strings::StrArray { rows: 1, cols: t.len(), data: t.iter().map(|p| crate::tex::plain_text(&p.1)).collect() }))
+                } else {
+                    Value::Num(crate::Matrix::row_vec(t.iter().map(|p| p.0).collect()))
+                }]);
+            };
+            let auto = v.text().is_some_and(|t| t.eq_ignore_ascii_case("auto"));
+            let ticks: Vec<(f64, String)> = if auto {
+                Vec::new()
+            } else if labels {
+                let mode = interpreter_in(&a[1..])?;
+                let names = crate::strings::to_strings(v)?.2;
+                let at: Vec<f64> = f.tick_values(is_x).into_iter().map(|p| p.0).collect();
+                // labels go on the ticks shown now, or on 1, 2, … where there are more
+                names.into_iter().enumerate().map(|(i, n)| (at.get(i).copied().unwrap_or(i as f64 + 1.0), marked(n, mode))).collect()
+            } else {
+                let unit = if is_x { &f.xunit } else { &f.yunit };
+                let m = in_axis_unit(v, unit, if is_x { "x" } else { "y" })?.to_matrix()?;
+                if m.data.is_empty() {
+                    vec![(f64::NAN, String::new())]
+                } else {
+                    let mut t = m.data.clone();
+                    t.sort_by(f64::total_cmp);
+                    // the labels there were stay with their ticks
+                    let old: Vec<(f64, String)> = if is_x { f.xticklabels.clone() } else { f.yticklabels.clone() };
+                    let named = !old.is_empty() && old.iter().any(|(p, l)| p.is_finite() && *l != crate::plot::fmt_tick(*p));
+                    t.into_iter().enumerate().map(|(i, p)| (p, if named { old.get(i).map_or_else(|| crate::plot::fmt_tick(p), |o| o.1.clone()) } else { crate::plot::fmt_tick(p) })).collect()
+                }
+            };
+            if is_x {
+                f.xticklabels = ticks;
+            } else {
+                f.yticklabels = ticks;
+            }
+            none()
+        });
+    }
     it.register(
         "theme",
         "theme(\"dark\") / theme(\"light\") — axes, text and background of the current figure, on screen and in files;\n  theme(\"auto\") follows the app again (files are then light); theme() gives the current one",
@@ -2948,8 +3123,13 @@ pub fn register(it: &mut Interpreter) {
         if a.first().and_then(Value::text).is_some_and(|s| s.eq_ignore_ascii_case("label")) {
             let Some(l) = a.get(1) else { return Err(Error::msg("give colorbar(\"Label\", \"text\")")) };
             let l = str_of(l, "the colorbar label")?;
-            it.current_axes()?.clabel = Some(l);
+            let mode = interpreter_in(&a[2..])?;
+            it.current_axes()?.clabel = Some(marked(l, mode));
             a.drain(..2);
+            if mode.is_some() {
+                let k = a.iter().position(|v| v.text().is_some_and(|t| t.eq_ignore_ascii_case("interpreter"))).unwrap_or(0);
+                a.drain(k..k + 2);
+            }
         }
         let on = match a.first() {
             None => true,

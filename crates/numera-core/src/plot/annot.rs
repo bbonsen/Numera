@@ -183,7 +183,8 @@ pub(crate) fn draw_note(n: &Note, px: f64, py: f64, halo: bool, s: &mut String) 
     let col = n.color.as_deref().unwrap_or("nm:ink");
     let extra = format!("{}{}", if n.bold { r#" font-weight="600""# } else { "" }, if halo { r#" stroke="nm:bg" stroke-width="3" paint-order="stroke""# } else { "" });
     let rot = if n.rotation != 0.0 { format!(" rotate({:.1})", -n.rotation) } else { String::new() };
-    let lines: Vec<&str> = n.text.split('\n').collect();
+    let (mode, text) = crate::tex::interpreter_of(&n.text);
+    let lines: Vec<String> = text.split('\n').map(|l| crate::tex::with_interpreter(l, mode)).collect();
     for (k, line) in lines.iter().enumerate() {
         let shift = dy + (k as f64 - (lines.len() - 1) as f64 * if n.valign == Align::Middle { 0.5 } else if n.valign == Align::Start { 1.0 } else { 0.0 }) * n.size * 1.25;
         s.push_str(&svg_label(line, &format!("translate({px:.1} {py:.1}){rot} translate(0 {shift:.1})"), n.size, anchor, col, &extra));

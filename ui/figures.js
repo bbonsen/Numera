@@ -544,7 +544,8 @@ const Figures = (() => {
       try {
         const p = await call("figure_pick", { id, path: ax.path, x: dataX(ax, X), y: dataY(ax, Y), xspan: ax.x1 - ax.x0, yspan: ax.y1 - ax.y0 });
         if (p && !drag && host.matches(":hover")) {
-          const at = toClient(ax, axisX(ax, p.x), axisY(ax, p.y));
+          // a point on a right y axis (yyaxis) comes with its height on the left one
+          const at = toClient(ax, axisX(ax, p.x), axisY(ax, p.at_y ?? p.y));
           showTip(`${p.label ? p.label + ":  " : ""}${readout(ax, p.x, p.y)}`, at.cx, at.cy, p.color);
           tip.classList.remove("free");
         }

@@ -708,7 +708,8 @@ impl Env {
 
 #[derive(Clone, Debug)]
 enum Item {
-    Text { x: f64, y: f64, s: String, size: f64, style: Style, w: f64 },
+    /// `look` is set for TeX text runs (bold, italic or coloured plain text).
+    Text { x: f64, y: f64, s: String, size: f64, style: Style, w: f64, look: Option<Box<Look>> },
     /// Filled rectangle; `y` is the bottom edge.
     Rule { x: f64, y: f64, w: f64, h: f64 },
     Line { pts: Vec<(f64, f64)>, width: f64 },
@@ -809,7 +810,7 @@ fn text_box(s: &str, size: f64, style: Style) -> Bx {
         w,
         a: a * size,
         d: d * size,
-        items: vec![Item::Text { x: 0.0, y: 0.0, s: s.to_string(), size, style, w }],
+        items: vec![Item::Text { x: 0.0, y: 0.0, s: s.to_string(), size, style, w, look: None }],
     }
 }
 
@@ -1188,7 +1189,7 @@ fn delim_shape(c: char, x: f64, w: f64, lo: f64, hi: f64, t: f64, is_left: bool)
             let size = h * 0.85;
             let b = text_box(&other.to_string(), size, Style::Upright);
             match b.items.into_iter().next() {
-                Some(Item::Text { s, size, style, w: tw, .. }) => vec![Item::Text { x, y: mid - 0.3 * size, s, size, style, w: tw }],
+                Some(Item::Text { s, size, style, w: tw, .. }) => vec![Item::Text { x, y: mid - 0.3 * size, s, size, style, w: tw, look: None }],
                 _ => vec![],
             }
         }
@@ -1217,6 +1218,383 @@ fn layout_mixed(src: &str, env: Env) -> Bx {
     out
 }
 
+// ============================================================ TeX text (MATLAB's default interpreter)
+
+/// How plot text is read, as MATLAB's `"Interpreter"` option: `tex` (the default) typesets
+/// `x^2`, `v_{max}`, `\alpha`, `\bf` and friends, and `$…$` as math; `latex` only `$…$`;
+/// `none` shows the text as typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interp {
+    Tex,
+    Latex,
+    None,
+}
+
+/// Invisible marks at the start of stored plot text that name its interpreter (no mark: TeX).
+const NONE_MARK: char = '\u{E000}';
+const LATEX_MARK: char = '\u{E001}';
+
+impl Interp {
+    pub fn parse(s: &str) -> Option<Interp> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tex" => Some(Interp::Tex),
+            "latex" => Some(Interp::Latex),
+            "none" => Some(Interp::None),
+            _ => None,
+        }
+    }
+}
+
+/// Plot text as stored, with the mark of its interpreter (any earlier mark is replaced).
+pub fn with_interpreter(text: &str, mode: Interp) -> String {
+    let t = interpreter_of(text).1;
+    match mode {
+        Interp::Tex => t.to_string(),
+        Interp::Latex => format!("{LATEX_MARK}{t}"),
+        Interp::None => format!("{NONE_MARK}{t}"),
+    }
+}
+
+/// The interpreter of stored plot text, and the text without its mark.
+pub fn interpreter_of(text: &str) -> (Interp, &str) {
+    if let Some(t) = text.strip_prefix(NONE_MARK) {
+        (Interp::None, t)
+    } else if let Some(t) = text.strip_prefix(LATEX_MARK) {
+        (Interp::Latex, t)
+    } else {
+        (Interp::Tex, text)
+    }
+}
+
+/// Plot text as one line of plain characters, for readouts and widths: TeX symbols become
+/// their characters, scripts and braces go, `$…$` math stays as written.
+pub fn plain_text(text: &str) -> String {
+    let (mode, t) = interpreter_of(text);
+    match mode {
+        Interp::None => t.to_string(),
+        Interp::Latex => t.replace("\\$", "$"),
+        Interp::Tex => split_dollars(t)
+            .into_iter()
+            .map(|(m, part)| if m { format!("${part}$") } else if is_tex(&part) { tex_runs(&part, 1.0).into_iter().map(|r| r.s).collect() } else { part })
+            .collect(),
+    }
+}
+
+/// Roughly how many characters wide plot text is when drawn (for margins and legend widths).
+pub fn visible_len(text: &str) -> usize {
+    let (mode, t) = interpreter_of(text);
+    match mode {
+        Interp::None => t.chars().count(),
+        _ => split_dollars(t)
+            .into_iter()
+            .map(|(m, part)| {
+                if m {
+                    part.chars().filter(|c| !"\\{}^_".contains(*c)).count()
+                } else if mode == Interp::Tex && is_tex(&part) {
+                    tex_runs(&part, 1.0).iter().map(|r| (r.s.chars().count() as f64 * r.size).ceil() as usize).sum()
+                } else {
+                    part.chars().count()
+                }
+            })
+            .sum(),
+    }
+}
+
+/// Is `name` a TeX command of plot text (`theta`, `bf`, `color`, …)?
+pub fn is_command(name: &str) -> bool {
+    matches!(name, "bf" | "it" | "sl" | "rm" | "fontname" | "fontsize" | "color")
+        || tex_symbol(name).is_some()
+        || greek(name).is_some()
+        || symbol(name).is_some()
+        || big_operator(name).is_some()
+}
+
+/// Is stored plot text drawn as it is written (no marks, TeX or math)?
+pub fn is_plain(text: &str) -> bool {
+    !text.starts_with([NONE_MARK, LATEX_MARK]) && !is_tex(text) && !has_math(text)
+}
+
+/// Does text need the TeX reader (scripts, braces or a backslash)?
+fn is_tex(s: &str) -> bool {
+    s.replace("\\$", "").contains(['^', '_', '\\', '{', '}'])
+}
+
+/// Bold, italic and colour of a TeX text run.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Look {
+    bold: bool,
+    italic: bool,
+    fill: Option<String>,
+}
+
+impl Look {
+    fn attrs(&self) -> String {
+        let mut a = String::new();
+        if self.bold {
+            a.push_str(r#" font-weight="bold""#);
+        }
+        if self.italic {
+            a.push_str(r#" font-style="italic""#);
+        }
+        if let Some(c) = &self.fill {
+            let _ = write!(a, r#" fill="{c}""#);
+        }
+        a
+    }
+}
+
+/// A piece of TeX text in one look: `size` in pixels (or relative to 1 for [`plain_text`]),
+/// `rise` of its baseline in pixels (superscripts up, subscripts down).
+#[derive(Clone, Debug)]
+struct Run {
+    s: String,
+    size: f64,
+    rise: f64,
+    look: Look,
+}
+
+#[derive(Clone)]
+struct TexState {
+    size: f64,
+    rise: f64,
+    look: Look,
+}
+
+/// MATLAB's TeX symbols that LaTeX math names differently or lacks.
+fn tex_symbol(name: &str) -> Option<&'static str> {
+    const TABLE: &[(&str, &str)] = &[
+        ("degree", "°"), ("copyright", "©"), ("surd", "√"), ("wp", "℘"), ("oslash", "⊘"),
+        ("o", "ø"), ("0", "∅"), ("clubsuit", "♣"), ("diamondsuit", "♦"), ("heartsuit", "♥"),
+        ("spadesuit", "♠"), ("lceil", "⌈"), ("rceil", "⌉"), ("lfloor", "⌊"), ("rfloor", "⌋"),
+        ("langle", "⟨"), ("rangle", "⟩"), ("mid", "|"), ("int", "∫"), ("sum", "∑"), ("prod", "∏"),
+        ("sqrt", "√"), ("cdot", "·"), ("bullet", "•"), ("ldots", "…"), ("prime", "′"),
+    ];
+    TABLE.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+}
+
+/// A TeX `\color` argument: a name, `#rrggbb`, or `[rgb]{r g b}` with parts from 0 to 1.
+fn tex_color(name: &str, rgb: bool) -> Option<String> {
+    if rgb {
+        let v: Vec<f64> = name.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect();
+        if v.len() != 3 {
+            return None;
+        }
+        let b = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return Some(format!("#{:02x}{:02x}{:02x}", b(v[0]), b(v[1]), b(v[2])));
+    }
+    crate::plot::parse_color(name)
+}
+
+/// TeX text as runs of one look each.
+fn tex_runs(src: &str, size: f64) -> Vec<Run> {
+    let c: Vec<char> = src.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    tex_list(&c, &mut i, TexState { size, rise: 0.0, look: Look::default() }, &mut out, false);
+    out
+}
+
+fn push_text(out: &mut Vec<Run>, st: &TexState, s: &str) {
+    if let Some(last) = out.last_mut() {
+        if last.size == st.size && last.rise == st.rise && last.look == st.look {
+            last.s.push_str(s);
+            return;
+        }
+    }
+    out.push(Run { s: s.to_string(), size: st.size, rise: st.rise, look: st.look.clone() });
+}
+
+/// A `{…}` argument right after a command (`\fontsize{14}`), or None.
+fn brace_arg(c: &[char], i: &mut usize) -> Option<String> {
+    let mut j = *i;
+    while c.get(j) == Some(&' ') {
+        j += 1;
+    }
+    if c.get(j) != Some(&'{') {
+        return None;
+    }
+    let end = c[j..].iter().position(|&ch| ch == '}')? + j;
+    *i = end + 1;
+    Some(c[j + 1..end].iter().collect())
+}
+
+/// Reads TeX text up to the end, or to the `}` that closes this group.
+fn tex_list(c: &[char], i: &mut usize, mut st: TexState, out: &mut Vec<Run>, group: bool) {
+    while *i < c.len() {
+        let ch = c[*i];
+        match ch {
+            '}' if group => {
+                *i += 1;
+                return;
+            }
+            '{' => {
+                *i += 1;
+                tex_list(c, i, st.clone(), out, true);
+            }
+            '^' | '_' if *i + 1 < c.len() => {
+                *i += 1;
+                let up = ch == '^';
+                let sub = TexState { size: st.size * 0.72, rise: st.rise + if up { 0.42 } else { -0.2 } * st.size, look: st.look.clone() };
+                tex_atom(c, i, sub, out);
+            }
+            '\\' => tex_command(c, i, &mut st, out),
+            _ => {
+                push_text(out, &st, &ch.to_string());
+                *i += 1;
+            }
+        }
+    }
+}
+
+/// One script argument: a group, a command or one character.
+fn tex_atom(c: &[char], i: &mut usize, st: TexState, out: &mut Vec<Run>) {
+    match c.get(*i) {
+        Some('{') => {
+            *i += 1;
+            tex_list(c, i, st, out, true);
+        }
+        Some('\\') => {
+            let mut st = st;
+            tex_command(c, i, &mut st, out);
+        }
+        Some(&ch) => {
+            push_text(out, &st, &ch.to_string());
+            *i += 1;
+        }
+        None => {}
+    }
+}
+
+/// A command at `c[*i] == '\\'`: a symbol, a change of look, or an escaped character.
+fn tex_command(c: &[char], i: &mut usize, st: &mut TexState, out: &mut Vec<Run>) {
+    let start = *i;
+    *i += 1;
+    let Some(&first) = c.get(*i) else {
+        push_text(out, st, "\\");
+        return;
+    };
+    if !first.is_ascii_alphabetic() && !first.is_ascii_digit() {
+        // \_ \^ \{ \} \\ \$: the character itself
+        push_text(out, st, &first.to_string());
+        *i += 1;
+        return;
+    }
+    let mut name = String::new();
+    if first.is_ascii_digit() {
+        name.push(first);
+        *i += 1;
+    } else {
+        while let Some(&ch) = c.get(*i).filter(|ch| ch.is_ascii_alphabetic()) {
+            name.push(ch);
+            *i += 1;
+        }
+    }
+    let eat_space = |i: &mut usize| {
+        if c.get(*i) == Some(&' ') {
+            *i += 1;
+        }
+    };
+    match name.as_str() {
+        "bf" => st.look.bold = true,
+        "it" | "sl" => st.look.italic = true,
+        "rm" => (st.look.bold, st.look.italic) = (false, false),
+        "fontname" => {
+            brace_arg(c, i);
+            return;
+        }
+        "fontsize" => {
+            if let Some(n) = brace_arg(c, i).and_then(|a| a.trim().parse::<f64>().ok()).filter(|n| *n > 0.0) {
+                st.size = n.min(200.0) * 1.1;
+            }
+            return;
+        }
+        "color" => {
+            let rgb = c.get(*i) == Some(&'[');
+            if rgb {
+                if let Some(end) = c[*i..].iter().position(|&ch| ch == ']') {
+                    *i += end + 1;
+                }
+            }
+            if let Some(col) = brace_arg(c, i).and_then(|a| tex_color(&a, rgb)) {
+                st.look.fill = Some(col);
+            }
+            return;
+        }
+        _ => {
+            let lookup = |n: &str| tex_symbol(n).or_else(|| greek(n).map(|g| g.0)).or_else(|| symbol(n).map(|g| g.0)).or_else(|| big_operator(n).map(|g| g.0));
+            // as MATLAB: the longest name it knows, the rest is text (`^\circC` is °C)
+            let found = (1..=name.len()).rev().find_map(|k| lookup(&name[..k]).map(|s| (k, s)));
+            match found {
+                Some((k, s)) => {
+                    push_text(out, st, s);
+                    *i = start + 1 + k;
+                }
+                // unknown: shown as written
+                None => push_text(out, st, &c[start..*i].iter().collect::<String>()),
+            }
+            return;
+        }
+    }
+    eat_space(i);
+}
+
+/// TeX runs as `<tspan>`s inside one `<text>` of font size `base`.
+fn tex_tspans(runs: &[Run], base: f64) -> String {
+    let mut s = String::new();
+    let mut rise = 0.0;
+    for r in runs {
+        s.push_str("<tspan");
+        let dy = rise - r.rise;
+        if dy.abs() > 1e-9 {
+            let _ = write!(s, r#" dy="{dy:.2}""#);
+        }
+        rise = r.rise;
+        if (r.size - base).abs() > 1e-9 {
+            let _ = write!(s, r#" font-size="{:.2}""#, r.size);
+        }
+        s.push_str(&r.look.attrs());
+        let _ = write!(s, ">{}</tspan>", esc(&r.s));
+    }
+    s
+}
+
+/// TeX text with `$…$` math spans, as one box.
+fn layout_mixed_tex(src: &str, env: Env) -> Bx {
+    let mut out = Bx::default();
+    for (math, part) in split_dollars(src) {
+        if math {
+            out.append(hlist(&parse_math(&part), env));
+            continue;
+        }
+        for r in tex_runs(&part, env.size) {
+            // spaces at the ends of a run are advances: SVG drops them from a <text>
+            let space = glyph_w(' ', Style::Plain) * r.size;
+            let body = r.s.trim();
+            if r.s.starts_with(char::is_whitespace) {
+                out.w += space;
+            }
+            if body.is_empty() {
+                continue;
+            }
+            let mut b = text_box(body, r.size, Style::Plain);
+            if r.look != Look::default() {
+                for it in &mut b.items {
+                    if let Item::Text { look, .. } = it {
+                        *look = Some(Box::new(r.look.clone()));
+                    }
+                }
+            }
+            let (w, x) = (b.w, out.w);
+            out.place(b, x, r.rise);
+            out.w += w;
+            if r.s.ends_with(char::is_whitespace) {
+                out.w += space;
+            }
+        }
+    }
+    out
+}
+
 // ============================================================ SVG output
 
 fn esc(s: &str) -> String {
@@ -1229,13 +1607,16 @@ fn render(b: &Bx, ox: f64, color: &str) -> String {
     let mut shapes = String::new();
     for it in &b.items {
         match it {
-            Item::Text { x, y, s, size, style, w } => {
+            Item::Text { x, y, s, size, style, w, look } => {
                 let out = if *style == Style::Plain { &mut plain } else { &mut math };
                 let _ = write!(out, r#"<text x="{:.2}" y="{:.2}" font-size="{:.2}""#, x + ox, -y, size);
                 match style {
                     Style::Italic => out.push_str(r#" font-style="italic""#),
                     Style::Bold => out.push_str(r#" font-weight="bold""#),
                     _ => {}
+                }
+                if let Some(l) = look {
+                    out.push_str(&l.attrs());
                 }
                 if s.chars().count() > 1 {
                     let _ = write!(out, r#" textLength="{w:.2}" lengthAdjust="spacing""#);
@@ -1267,22 +1648,28 @@ fn render(b: &Bx, ox: f64, color: &str) -> String {
 }
 
 /// An SVG label. `transform` places its origin (the anchor point on the baseline);
-/// `attrs` are extra attributes such as ` font-weight="600"`. Plain text becomes one
-/// `<text>` element; text with `$…$` math is typeset into a group.
+/// `attrs` are extra attributes such as ` font-weight="600"`. The text is read as its
+/// interpreter says ([`Interp`], TeX unless marked otherwise): plain text becomes one
+/// `<text>` element, TeX scripts and symbols `<tspan>`s in it, and text with `$…$` math
+/// is typeset into a group.
 pub fn svg_label(text: &str, transform: &str, size: f64, anchor: Anchor, color: &str, attrs: &str) -> String {
-    if !has_math(text) {
-        let a = match anchor {
-            Anchor::Start => "start",
-            Anchor::Middle => "middle",
-            Anchor::End => "end",
+    let (mode, text) = interpreter_of(text);
+    let a = match anchor {
+        Anchor::Start => "start",
+        Anchor::Middle => "middle",
+        Anchor::End => "end",
+    };
+    let element = |body: String| format!(r#"<text transform="{transform}" text-anchor="{a}" font-size="{size}" fill="{color}"{attrs}>{body}</text>"#);
+    let math = mode != Interp::None && has_math(text);
+    if !math {
+        return match mode {
+            Interp::Tex if is_tex(text) => element(tex_tspans(&tex_runs(text, size), size)),
+            Interp::None => element(esc(text)),
+            _ => element(esc(&text.replace("\\$", "$"))),
         };
-        let plain = text.replace("\\$", "$");
-        return format!(
-            r#"<text transform="{transform}" text-anchor="{a}" font-size="{size}" fill="{color}"{attrs}>{}</text>"#,
-            esc(&plain)
-        );
     }
-    let b = layout_mixed(text, Env { size, level: 0, display: false });
+    let env = Env { size, level: 0, display: false };
+    let b = if mode == Interp::Tex { layout_mixed_tex(text, env) } else { layout_mixed(text, env) };
     let ox = match anchor {
         Anchor::Start => 0.0,
         Anchor::Middle => -b.w / 2.0,
