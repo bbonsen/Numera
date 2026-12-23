@@ -53,12 +53,12 @@ stepinfo(T)
 % set point; LQR weighs the integral state directly and settles much sooner.
 [Ct, wc, pm] = pidtune(G, "PIDF", 4);
 Tt = feedback(Ct * G, 1);
-[os, tr, ts] = stepinfo(T);
-[os_t, tr_t, ts_t] = stepinfo(Tt);
+S = stepinfo(T);
+St = stepinfo(Tt);
 printf("               PID from LQR   pidtune\n");
-printf("overshoot      %8.1f %%   %8.1f %%\n", os, os_t);
-printf("rise time      %8.2f s    %8.2f s\n", tr, tr_t);
-printf("settling time  %8.2f s    %8.2f s\n", ts, ts_t);
+printf("overshoot      %8.1f %%   %8.1f %%\n", S.Overshoot, St.Overshoot);
+printf("rise time      %8.2f s    %8.2f s\n", S.RiseTime, St.RiseTime);
+printf("settling time  %8.2f s    %8.2f s\n", S.SettlingTime, St.SettlingTime);
 
 t = linspace(0, 6, 600);
 y = step(T, t);

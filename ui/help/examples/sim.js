@@ -124,13 +124,33 @@ Gd = c2d(G, 0.05, opts)</pre>
 <pre class="ex" data-fn="d2c">Gd = c2d(tf(1, [1 1]), 0.1);
 d2c(Gd)</pre>
 <pre class="out">ans(s) = 1 / (s + 1)</pre>
-<pre class="ex" data-fn="stepinfo">stepinfo(tf(1, [1 0.6 1]))</pre>
-<pre class="out">  Overshoot:     37.232 %
-  Rise time:     1.3 s
-  Settling time: 11.25 s
-  Peak:          1.3723
-  Peak time:     3.3 s
-  Final value:   1</pre>
+<pre class="ex" data-fn="stepinfo">G = tf(1, [1 0.6 1]);
+S = stepinfo(G)
+% settled within 5 % instead of 2 %, rise from 5 % to 95 %
+S5 = stepinfo(G, "SettlingTimeThreshold", 0.05, "RiseTimeLimits", [0.05 0.95]);
+[S5.SettlingTime S5.RiseTime]</pre>
+<pre class="out">S =
+  struct with fields:
+         RiseTime: 1.3214
+    TransientTime: 11.2301
+     SettlingTime: 11.2301
+      SettlingMin: 0.8614
+      SettlingMax: 1.3723
+        Overshoot: 37.2324
+       Undershoot: 0
+             Peak: 1.3723
+         PeakTime: 3.2933
+ans =
+
+   10.1371    1.5501</pre>
+<pre class="ex" data-fn="stepinfo">% a measured response, from 0 to its final value 1
+t = 0:0.01:10;
+y = 1 - exp(-t) .* cos(2*t);
+S = stepinfo(y, t, 1);
+[S.RiseTime S.SettlingTime S.Overshoot]</pre>
+<pre class="out">ans =
+
+    0.5962    3.5445   23.4442</pre>
 <pre class="ex" data-fn="lqr">A = [0 1; 0 0]; B = [0; 1];
 [K, S, e] = lqr(A, B, eye(2), 1)</pre>
 <pre class="out">K =

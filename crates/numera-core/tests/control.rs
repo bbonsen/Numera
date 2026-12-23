@@ -100,18 +100,56 @@ fn second_order_step_overshoot() {
     let wn: f64 = 2.0;
     let it = run(
         "G = tf(4, [1 2 4]); [y, t] = step(G, 0:0.001:8); pk = max(y); yend = y(end); \
-         [os, tr, ts, peak, tp, yf] = stepinfo(G);",
+         S = stepinfo(G); os = S.Overshoot; ts = S.SettlingTime; tp = S.PeakTime; yf = S.SettlingMax; pkS = S.Peak;",
     );
     let os_exact = (-std::f64::consts::PI * z / (1.0 - z * z).sqrt()).exp();
     let tp_exact = std::f64::consts::PI / (wn * (1.0 - z * z).sqrt());
     close(&[scalar(&it, "pk")], &[1.0 + os_exact], 1e-6);
     close(&[scalar(&it, "yend")], &[1.0], 1e-3);
     close(&[scalar(&it, "os")], &[100.0 * os_exact], 1e-3);
-    assert!((scalar(&it, "tp") - tp_exact).abs() < 0.02);
-    close(&[scalar(&it, "yf")], &[1.0], 1e-12);
+    assert!((scalar(&it, "tp") - tp_exact).abs() < 1e-4);
+    close(&[scalar(&it, "yf"), scalar(&it, "pkS")], &[1.0 + os_exact, 1.0 + os_exact], 1e-6);
     // 2 % settling time is about 4 / (ζ ωn) = 4 s
     let ts = scalar(&it, "ts");
     assert!((3.0..4.5).contains(&ts), "settling time {ts}");
+}
+
+#[test]
+fn stepinfo_returns_matlab_s_struct() {
+    // a first-order lag: rise (10 % to 90 %) ln 9, 2 % settling ln 50, no overshoot
+    let it = run(
+        "S = stepinfo(tf(1, [1 1])); names = isequal(fieldnames(S)', {'RiseTime', 'TransientTime', 'SettlingTime', 'SettlingMin', 'SettlingMax', 'Overshoot', 'Undershoot', 'Peak', 'PeakTime'}); \
+         tr = S.RiseTime; ts = S.SettlingTime; tt = S.TransientTime; os = S.Overshoot; us = S.Undershoot; smin = S.SettlingMin; \
+         S5 = stepinfo(tf(1, [1 1]), \"SettlingTimeThreshold\", 0.05, \"RiseTimeLimits\", [0.05 0.95]); ts5 = S5.SettlingTime; tr5 = S5.RiseTime; \
+         N = stepinfo(tf([-1 1], [1 2 1])); un = N.Undershoot; \
+         M = stepinfo([tf(1, [1 1]) tf(2, [1 3]); tf(4, [1 2 4]) tf(1, [1 1])]); msize = size(M); mos = M(2, 1).Overshoot; \
+         U = stepinfo(tf(1, [1 -1])); upk = U.Peak; urt = U.RiseTime; \
+         t = 0:0.001:10; D = stepinfo(2 + (1 - exp(-t)), t, 3, 2); dtr = D.RiseTime; dos = D.Overshoot; \
+         Y = stepinfo([1 - exp(-t); 1 - exp(-2*t)]', t, 1); ysize = size(Y); y2 = Y(2).RiseTime; \
+         Z = stepinfo(c2d(tf(1, [1 1]), 0.1)); zst = Z.SettlingTime;",
+    );
+    assert_eq!(scalar(&it, "names"), 1.0, "the fields in MATLAB's order");
+    close(&[scalar(&it, "tr"), scalar(&it, "ts"), scalar(&it, "tt")], &[9f64.ln(), 50f64.ln(), 50f64.ln()], 1e-4);
+    close(&[scalar(&it, "os"), scalar(&it, "us")], &[0.0, 0.0], 1e-9);
+    // the smallest sample once it has reached 90 %
+    close(&[scalar(&it, "smin")], &[0.9], 1e-3);
+    close(&[scalar(&it, "ts5"), scalar(&it, "tr5")], &[20f64.ln(), 19f64.ln()], 1e-4);
+    // (1 - s)/(s + 1)²: y = 1 - (1 + 2t) e^-t dips to 1 - 2/√e at t = 0.5
+    close(&[scalar(&it, "un")], &[100.0 * (2.0 / 0.5f64.exp() - 1.0)], 1e-4);
+    // one struct per output and input; (2, 1) is ζ = 0.5
+    assert_eq!(num(&it, "msize"), [2.0, 2.0]);
+    close(&[scalar(&it, "mos")], &[100.0 * (-std::f64::consts::PI * 0.5 / 0.75f64.sqrt()).exp()], 1e-4);
+    assert!(scalar(&it, "upk").is_infinite() && scalar(&it, "urt").is_nan());
+    // data from 2 to 3, and one struct per column
+    close(&[scalar(&it, "dtr"), scalar(&it, "dos")], &[9f64.ln(), 0.0], 1e-4);
+    assert_eq!(num(&it, "ysize"), [2.0, 1.0]);
+    close(&[scalar(&it, "y2")], &[9f64.ln() / 2.0], 1e-3);
+    // a discrete system settles at a sample: e^(-0.1 k) ≤ 0.02 from k = 40 (k ≥ 10 ln 50 = 39.1)
+    close(&[scalar(&it, "zst")], &[4.0], 1e-9);
+    let mut it = Interpreter::new();
+    assert!(it.eval("[a, b] = stepinfo(tf(1, [1 1]))").unwrap_err().message.contains("one struct"));
+    assert!(it.eval("stepinfo(tf(1, [1 1]), \"SettlingTime\", 0.1)").unwrap_err().message.contains("unknown option"));
+    assert!(it.eval("stepinfo(tf(1, [1 1]), \"RiseTimeLimits\", [0.9 0.1])").unwrap_err().message.contains("RiseTimeLimits"));
 }
 
 #[test]

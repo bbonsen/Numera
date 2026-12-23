@@ -45,7 +45,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "ode45" | "ode23" | "ode113" | "ode23s" | "ode15s" => 4,
         "ode15i" => 5,
         "decic" => 7,
-        "odeset" | "c2dOptions" => return Some(None),
+        "odeset" | "c2dOptions" | "stepinfo" => return Some(None),
         // search path and packages (search_path.rs): pkg checks its own words
         "userpath" => 0,
         "genpath" | "savepath" | "doc" => 1,
@@ -100,7 +100,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "tzoffset" | "timezones" | "datenum" | "exceltime" | "isdatetime" |
         "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "title" | "xlabel" | "ylabel" | "zlabel" | "xlim" | "ylim" | "zlim" | "clim" | "caxis" | "hold" |
         "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "double" | "sym2poly" | "isAlways" | "assumptions" |
-        "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "stepinfo" | "margin" | "piddata" | "pidstddata" |
+        "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
         "hankelsv" | "hinfnorm" | "colormap" | "theme" | "im2double" | "rgb2gray" | "imread" | "viridis" | "plasma" | "inferno" | "magma" | "cividis" | "gray" | "hot" | "cool" | "jet" | "robstab" | "wcgain" | "frdata" => 1,
         "findop" | "trim" => 2,
