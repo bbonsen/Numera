@@ -13,11 +13,13 @@
 //! A file may hold several models (also in packages): the last one that is not partial is
 //! read, or the one named. `extends` of a model in the same file copies its declarations and
 //! equations, with modifiers (`extends Base(R0 = 5, R1(R = 2))`); `extends Modelica.Icons.…`
-//! is ignored. Real variables of the model itself with equations solved for one unknown
-//! (`der(x) = -x / tau + sensor.v;`, `y = 2 * x;`, `source.v = …;`) become a script block and
-//! one integrator per state (see [`equations_block`]). Anything else — other classes, arrays,
-//! conditional components, `when`, `if`, `algorithm`, implicit equations — is refused with its
-//! line.
+//! is ignored. Real variables of the model itself with equations linear in one unknown
+//! (`der(x) = -x / tau + sensor.v;`, `C*der(v) = i;`, `y = 2 * x;`, `0 = y - x;`,
+//! `source.v = …;`) become a script block and one integrator per state (see
+//! [`equations_block`]). Arrays (with `for` loops and ranges in `connect`), records and
+//! `when … reinit` are read as described in docs/PHYSICAL-MODELLING.md; anything else — other
+//! classes, conditional components, `if`, `algorithm`, systems of equations — is refused with
+//! its line.
 
 use serde_json::{json, Map, Value as J};
 
@@ -34,6 +36,9 @@ struct Mapping {
     outputs: &'static [&'static str],
     /// Physical ports whose names differ: (Modelica, Numera).
     ports: &'static [(&'static str, &'static str)],
+    /// Parameters of the Numera block set whatever the model says (JSON values), e.g. a
+    /// sum's signs.
+    fixed: &'static [(&'static str, &'static str)],
 }
 
 const fn m(
@@ -43,7 +48,20 @@ const fn m(
     inputs: &'static [&'static str],
     outputs: &'static [&'static str],
 ) -> Mapping {
-    Mapping { msl, numera, params, inputs, outputs, ports: &[] }
+    Mapping { msl, numera, params, inputs, outputs, ports: &[], fixed: &[] }
+}
+
+/// A mapping with renamed ports and fixed parameters. A Numera parameter named `1/x` takes
+/// the reciprocal of the Modelica value (`Conductor(G)` → `Resistor(R = 1/G)`).
+const fn mx(
+    msl: &'static str,
+    numera: &'static str,
+    params: &'static [(&'static str, &'static str)],
+    signals: (&'static [&'static str], &'static [&'static str]),
+    ports: &'static [(&'static str, &'static str)],
+    fixed: &'static [(&'static str, &'static str)],
+) -> Mapping {
+    Mapping { msl, numera, params, inputs: signals.0, outputs: signals.1, ports, fixed }
 }
 
 const LIBRARY: &[Mapping] = &[
@@ -63,6 +81,8 @@ const LIBRARY: &[Mapping] = &[
     m("Electrical.Analog.Basic.VariableResistor", "VariableResistor", &[], &["R"], &[]),
     m("Electrical.Analog.Ideal.IdealOpAmp3Pin", "IdealOpAmp", &[], &[], &[]),
     m("Electrical.Analog.Ideal.IdealTransformer", "IdealTransformer", &[("n", "n")], &[], &[]),
+    mx("Electrical.Analog.Basic.Conductor", "Resistor", &[("G", "1/R")], (&[], &[]), &[], &[]),
+    mx("Electrical.Analog.Basic.HeatingResistor", "HeatingResistor", &[("R_ref", "R"), ("T_ref", "T_ref"), ("alpha", "alpha")], (&[], &[]), &[("heatPort", "heat")], &[]),
     // translational
     m("Mechanics.Translational.Components.Fixed", "Fixed", &[("s0", "s0")], &[], &[]),
     m("Mechanics.Translational.Components.Mass", "Mass", &[("m", "m"), ("s.start", "s0"), ("v.start", "v0")], &[], &[]),
@@ -81,6 +101,8 @@ const LIBRARY: &[Mapping] = &[
     m("Mechanics.Rotational.Components.Spring", "TorsionSpring", &[("c", "c"), ("phi_rel0", "phi_rel0")], &[], &[]),
     m("Mechanics.Rotational.Components.Damper", "RotationalDamper", &[("d", "d")], &[], &[]),
     m("Mechanics.Rotational.Components.IdealGear", "IdealGear", &[("ratio", "ratio")], &[], &[]),
+    // phi = ratio * s: a pinion of radius 1 / ratio
+    mx("Mechanics.Rotational.Components.IdealGearR2T", "RackPinion", &[("ratio", "1/r")], (&[], &[]), &[("flangeR", "flange_a"), ("flangeT", "flange_b")], &[]),
     m("Mechanics.Rotational.Sources.Torque", "Torque", &[], &["tau"], &[]),
     m("Mechanics.Rotational.Sources.Speed", "AngularSpeedSource", &[("phi.start", "phi0"), ("w.start", "w0"), ("f_crit", "f_crit")], &["w_ref"], &[]),
     m("Mechanics.Rotational.Sensors.AngleSensor", "AngleSensor", &[], &[], &["phi"]),
@@ -93,12 +115,22 @@ const LIBRARY: &[Mapping] = &[
     m("Thermal.HeatTransfer.Sources.PrescribedTemperature", "PrescribedTemperature", &[], &["T"], &[]),
     m("Thermal.HeatTransfer.Sources.PrescribedHeatFlow", "Heater", &[], &["Q_flow"], &[]),
     m("Thermal.HeatTransfer.Sensors.TemperatureSensor", "TemperatureSensor", &[], &[], &["T"]),
+    m("Thermal.HeatTransfer.Sensors.HeatFlowSensor", "HeatFlowSensor", &[], &[], &["Q_flow"]),
+    mx("Thermal.HeatTransfer.Components.ThermalResistor", "ThermalConductor", &[("R", "1/G")], (&[], &[]), &[], &[]),
+    // Q = Gr sigma (Ta^4 - Tb^4): Gr is Numera's eps A
+    mx("Thermal.HeatTransfer.Components.BodyRadiation", "Radiation", &[("Gr", "A")], (&[], &[]), &[], &[("eps", "1")]),
     // signals
     m("Blocks.Sources.Constant", "constant", &[("k", "value")], &[], &["y"]),
     m("Blocks.Sources.Step", "step", &[("startTime", "time")], &[], &["y"]),
     m("Blocks.Sources.Sine", "sine", &[("amplitude", "amplitude"), ("f", "frequency"), ("phase", "phase"), ("offset", "bias")], &[], &["y"]),
     m("Blocks.Sources.Ramp", "ramp", &[], &[], &["y"]),
     m("Blocks.Math.Gain", "gain", &[("k", "k")], &["u"], &["y"]),
+    mx("Blocks.Math.Add", "sum", &[], (&["u1", "u2"], &["y"]), &[], &[("signs", "\"++\"")]),
+    mx("Blocks.Math.Feedback", "sum", &[], (&["u1", "u2"], &["y"]), &[], &[("signs", "\"+-\"")]),
+    m("Blocks.Math.Product", "product", &[], &["u1", "u2"], &["y"]),
+    m("Blocks.Nonlinear.Limiter", "saturation", &[("uMax", "upper"), ("uMin", "lower")], &["u"], &["y"]),
+    // k / (T s + 1), from rest
+    m("Blocks.Continuous.FirstOrder", "transfer_fn", &[("k", "k"), ("T", "T")], &["u"], &["y"]),
     m("Blocks.Continuous.Integrator", "integrator", &[("y_start", "x0")], &["u"], &["y"]),
 ];
 
@@ -523,6 +555,8 @@ enum Equation {
 struct Class {
     name: String,
     partial: bool,
+    /// a `record`: its fields become variables and parameters `r_x` of the model using it
+    record: bool,
     /// (base class, modifier tokens, line)
     extends: Vec<(String, Vec<Tok>, usize)>,
     items: Vec<Item>,
@@ -578,11 +612,17 @@ fn parse_classes(lx: &mut Lexer, classes: &mut Vec<Class>, imports: &mut Vec<(St
                 lx.sym(';')?;
             }
             end_of(lx, &name)?;
-        } else if lx.is_name("model") || (lx.is_name("partial") && matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(n), _)) if n == "model")) {
+        } else if lx.is_name("model") || lx.is_name("record") || (lx.is_name("partial") && matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(n), _)) if n == "model" || n == "record")) {
             let partial = lx.is_name("partial");
-            lx.pos += 1 + partial as usize;
+            lx.pos += partial as usize;
+            let record = lx.is_name("record");
+            lx.pos += 1;
             let mut c = parse_class(lx, imports)?;
             c.partial = partial;
+            c.record = record;
+            if record && !c.eqs.is_empty() {
+                return Err(format!("`record {}` has equations; a record holds only declarations", c.name));
+            }
             if !package.is_empty() {
                 c.name = format!("{package}.{}", c.name);
             }
@@ -594,8 +634,8 @@ fn parse_classes(lx: &mut Lexer, classes: &mut Vec<Class>, imports: &mut Vec<(St
                 return Ok(());
             }
             let w = w.clone();
-            if ["connector", "block", "function", "record", "type", "class", "operator"].contains(&w.as_str()) {
-                return lx.err(format!("`{w}` classes are not in the subset that Numera imports (only models)"));
+            if ["connector", "block", "function", "type", "class", "operator"].contains(&w.as_str()) {
+                return lx.err(format!("`{w}` classes are not in the subset that Numera imports (only models and records)"));
             }
             return lx.err(format!("expected `model`, not `{w}`"));
         } else {
@@ -780,6 +820,21 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
                 let start = ms.into_iter().find(|(p, _)| p == "start").map(|(_, v)| v);
                 c.items.push(Item::Var { id, start, line });
             } else {
+                // `parameter Data d = Data(R = 1)`: the record's constructor, as modifiers
+                let mut mods = mods;
+                if let Some(v) = val {
+                    match v.as_slice() {
+                        [Tok::Name(n), Tok::Sym('('), inner @ .., Tok::Sym(')')] if *n == class || n.rsplit('.').next() == class.rsplit('.').next() => {
+                            let mut m = inner.to_vec();
+                            if !mods.is_empty() && !m.is_empty() {
+                                m.push(Tok::Sym(','));
+                            }
+                            m.extend(mods);
+                            mods = m;
+                        }
+                        _ => return Err(format!("line {line}: `{id} = {}`: a component or record is given by modifiers (`{id}(…)`) or its record constructor (`{class}(…)`)", text(&v))),
+                    }
+                }
                 c.items.push(Item::Comp { class: class.clone(), id, mods, ann, line });
             }
             if lx.is_sym(',') {
@@ -903,6 +958,49 @@ fn collapse(toks: &[Tok], consts: &dyn Fn(&str) -> Option<f64>) -> Vec<Tok> {
         i += 1;
     }
     out
+}
+
+/// The elements of a reference with ranges in its indices (`R[1:3].p` → `R[1].p`, `R[2].p`,
+/// `R[3].p`); itself when it has none; `None` for a range that is not constant.
+fn ranges(toks: &[Tok], consts: &dyn Fn(&str) -> Option<f64>) -> Option<Vec<Vec<Tok>>> {
+    let mut depth = 0;
+    let mut open = None;
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Sym('[') => {
+                depth += 1;
+                open = Some(i);
+            }
+            Tok::Sym(']') => depth -= 1,
+            Tok::Sym(':') if depth > 0 => {
+                let st = open?;
+                let end = st + toks[st..].iter().position(|t| *t == Tok::Sym(']'))?;
+                let inner = &toks[st + 1..end];
+                let num = |t: &[Tok]| -> Option<i64> {
+                    let t: Option<Vec<Tok>> = t.iter().map(|x| match x {
+                        Tok::Name(p) => consts(p).map(|v| Tok::Num(v, v.to_string())),
+                        x => Some(x.clone()),
+                    }).collect();
+                    const_int(&t?)
+                };
+                let k = inner.iter().position(|t| *t == Tok::Sym(':'))?;
+                let (from, to) = (num(&inner[..k])?, num(&inner[k + 1..])?);
+                if to - from > 10_000 {
+                    return None;
+                }
+                let mut out = Vec::new();
+                for v in from..=to {
+                    let mut el = toks[..=st].to_vec();
+                    el.push(Tok::Num(v as f64, v.to_string()));
+                    el.extend_from_slice(&toks[end..]);
+                    out.extend(ranges(&el, consts)?);
+                }
+                return Some(out);
+            }
+            _ => {}
+        }
+    }
+    Some(vec![toks.to_vec()])
 }
 
 /// An equation section (or a `for` loop's body), up to `end`, `equation`, `initial equation`
@@ -1041,14 +1139,7 @@ fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String>
         }
         if lx.is_name("connect") {
             lx.pos += 1;
-            let g = collapse(&lx.group()?, &|n| const_of(c, n));
-            if g.contains(&Tok::Sym('[')) {
-                return Err(format!("line {line}: `connect({})`: an index must be a number or a `for` loop's variable", text(&g)));
-            }
-            let ends: Vec<String> = text(&g).split(',').map(unbracket).collect();
-            if ends.len() != 2 {
-                return Err(format!("line {line}: connect needs two connectors"));
-            }
+            let g = lx.group()?;
             if initial {
                 return Err(format!("line {line}: `connect` in an initial equation"));
             }
@@ -1057,7 +1148,31 @@ fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String>
                 lx.group()?;
             }
             lx.sym(';')?;
-            c.eqs.push(Equation::Connect(ends[0].clone(), ends[1].clone(), line));
+            // the two ends, each with its ranges unrolled (`R[1:n-1].n`)
+            let (a, next) = until_comma(&g, 0);
+            let b = g.get(next + 1..).map(<[Tok]>::to_vec).unwrap_or_default();
+            if a.is_empty() || b.is_empty() || b.contains(&Tok::Sym(',')) && until_comma(&b, 0).1 < b.len() {
+                return Err(format!("line {line}: connect needs two connectors"));
+            }
+            let mut sides = Vec::new();
+            for side in [a, b] {
+                let els = ranges(&side, &|n| const_of(c, n)).ok_or_else(|| format!("line {line}: `connect({})`: a range is `a:b` with numbers or parameters of the model", text(&g)))?;
+                let mut names = Vec::new();
+                for el in els {
+                    let el = collapse(&el, &|n| const_of(c, n));
+                    if el.contains(&Tok::Sym('[')) {
+                        return Err(format!("line {line}: `connect({})`: an index must be a number, a range `1:n` or a `for` loop's variable", text(&g)));
+                    }
+                    names.push(unbracket(&text(&el)));
+                }
+                sides.push(names);
+            }
+            if sides[0].len() != sides[1].len() {
+                return Err(format!("line {line}: `connect({})`: the two sides have {} and {} elements", text(&g), sides[0].len(), sides[1].len()));
+            }
+            for (x, y) in sides[0].iter().zip(&sides[1]) {
+                c.eqs.push(Equation::Connect(x.clone(), y.clone(), line));
+            }
             continue;
         }
         // lhs = rhs;
@@ -1100,10 +1215,13 @@ fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String>
 /// modifiers of its components (appended, so that a later one wins). `what` names the place
 /// for the messages.
 fn apply_mods(c: &mut Class, ms: Vec<(String, Vec<Tok>)>, line: usize, what: &str) -> Result<(), String> {
+    let ids: Vec<String> = c.items.iter().map(|i| i.id().to_string()).collect();
     for (path, v) in ms {
         if v.is_empty() {
             continue;
         }
+        // into a flattened record or submodel: `d.R` → `d_R`
+        let path = resolve(&path, &ids);
         let (head, rest) = path.split_once('.').map_or((path.as_str(), None), |(h, r)| (h, Some(r)));
         let Some(item) = c.items.iter_mut().find(|i| i.id() == head) else {
             return Err(format!("line {line}: {what}: `{}` has no `{head}`", c.name));
@@ -1141,14 +1259,6 @@ fn prefix_toks(toks: &[Tok], p: &str, own: &[String]) -> Vec<Tok> {
     toks.iter().map(|t| if let Tok::Name(n) = t { Tok::Name(prefixed(n, p, own)) } else { t.clone() }).collect()
 }
 
-/// A reference into a model used as a component, `sub.R1.p` or `sub.p`, as flattened:
-/// `sub_R1.p`, `sub_p` (when `sub` is one of `subs`).
-fn into_sub(n: &str, subs: &[String]) -> String {
-    match n.split_once('.') {
-        Some((h, r)) if subs.iter().any(|s| s == h) => format!("{h}_{r}"),
-        _ => n.to_string(),
-    }
-}
 
 /// The position in an annotation (its origin, or the middle of its extent).
 fn position(ann: &[Tok]) -> Option<(f64, f64)> {
@@ -1253,7 +1363,33 @@ fn flatten(name: &str, classes: &[Class], imports: &[(String, String)], depth: u
         subs.push(id.clone());
     }
     out.items = items;
-    // the model's own equations name the insides of its submodels as flattened
+    // the model's own names of the insides of its submodels and records, as flattened
+    // (`d.R` → `d_R`, `sub.d.R` → `sub_d_R`, `sub.R1.p` → `sub_R1.p`)
+    let ids: Vec<String> = out.items.iter().map(|i| i.id().to_string()).collect();
+    let deep = |n: &str| -> String {
+        match n.split_once('.') {
+            Some((h, _)) if subs.iter().any(|s| s == h) => resolve(n, &ids),
+            _ => n.to_string(),
+        }
+    };
+    let deep_toks = |t: &mut Vec<Tok>| {
+        for t in t.iter_mut() {
+            if let Tok::Name(n) = t {
+                *n = deep(n);
+            }
+        }
+    };
+    if !subs.is_empty() {
+        for it in &mut out.items {
+            match it {
+                Item::Param { val, .. } => deep_toks(val),
+                Item::Var { start: Some(s), .. } => deep_toks(s),
+                Item::Comp { mods, .. } => deep_toks(mods),
+                _ => {}
+            }
+        }
+    }
+    let into_sub = |n: &str, _: &[String]| deep(n);
     if !subs.is_empty() {
         let n = out.eqs.len();
         for e in &mut out.eqs[..n] {
@@ -1308,7 +1444,66 @@ fn flatten(name: &str, classes: &[Class], imports: &[(String, String)], depth: u
         }
         apply_mods(&mut out, vec![(path, rhs.clone())], *line, "initial equation")?;
     }
+    // `connect(R.n, C.p)` of arrays of components or connectors: element by element
+    let mut eqs = Vec::new();
+    for e in std::mem::take(&mut out.eqs) {
+        let Equation::Connect(a, b, line) = &e else {
+            eqs.push(e);
+            continue;
+        };
+        let (ea, eb) = (array_end(a, &out.items), array_end(b, &out.items));
+        if ea.len() != eb.len() {
+            return Err(format!("line {line}: `connect({a}, {b})`: `{a}` has {} elements and `{b}` {}", ea.len(), eb.len()));
+        }
+        for (x, y) in ea.into_iter().zip(eb) {
+            eqs.push(Equation::Connect(x, y, *line));
+        }
+    }
+    out.eqs = eqs;
     Ok(out)
+}
+
+/// A dotted name inside flattened submodels and records: joined by `_` as far as the parts
+/// name declarations (`sub.d.R` → `sub_d_R`, `sub.R1.p` → `sub_R1.p`).
+fn resolve(n: &str, ids: &[String]) -> String {
+    let mut parts = n.split('.');
+    let mut cur = parts.next().unwrap_or_default().to_string();
+    let rest: Vec<&str> = parts.collect();
+    let mut k = 0;
+    while k < rest.len() {
+        let next = format!("{cur}_{}", rest[k]);
+        if ids.iter().any(|i| *i == next || i.starts_with(&format!("{next}_"))) {
+            cur = next;
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    std::iter::once(cur).chain(rest[k..].iter().map(|s| s.to_string())).collect::<Vec<_>>().join(".")
+}
+
+/// The ends a `connect` end stands for: itself, or the elements of an array of components or
+/// connectors (`R.p` → `R_1.p`, `R_2.p`; `p` → `p_1`, `p_2`; `sub.p` → `sub_1_p`, …).
+fn array_end(e: &str, items: &[Item]) -> Vec<String> {
+    let is = |id: &str, comp: bool| items.iter().any(|i| i.id() == id && (matches!(i, Item::Comp { .. }) == comp));
+    let (h, rest) = e.split_once('.').map_or((e, None), |(h, r)| (h, Some(r)));
+    if is(e, false) || (rest.is_some() && is(h, true)) {
+        return vec![e.to_string()];
+    }
+    let mut out = Vec::new();
+    for k in 1.. {
+        let el = match rest {
+            None if is(&format!("{h}_{k}"), false) => format!("{h}_{k}"),
+            Some(r) if is(&format!("{h}_{k}"), true) => format!("{h}_{k}.{r}"),
+            Some(r) if is(&format!("{h}_{k}_{r}"), false) => format!("{h}_{k}_{r}"),
+            _ => break,
+        };
+        out.push(el);
+    }
+    if out.is_empty() {
+        out.push(e.to_string());
+    }
+    out
 }
 
 fn find_class<'a>(name: &str, classes: &'a [Class]) -> Option<&'a Class> {
@@ -1319,7 +1514,7 @@ fn find_class<'a>(name: &str, classes: &'a [Class]) -> Option<&'a Class> {
 pub fn models(src: &str) -> Result<Vec<String>, String> {
     let mut lx = Lexer { toks: lex(src)?, pos: 0 };
     let (classes, _) = parse_file(&mut lx)?;
-    Ok(classes.iter().filter(|c| !c.partial).map(|c| c.name.clone()).collect())
+    Ok(classes.iter().filter(|c| !c.partial && !c.record).map(|c| c.name.clone()).collect())
 }
 
 /// Import the Modelica model in `src` as the JSON of a Numera model: the last model of the
@@ -1385,8 +1580,11 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
     let (own, own_imports) = parse_file(&mut lx)?;
     let main = match name {
         Some(n) => find_class(n, &own).or_else(|| find_class(n, &classes)).ok_or_else(|| format!("there is no model `{n}` in the file"))?.name.clone(),
-        None => own.iter().rev().find(|c| !c.partial).ok_or("the file has no model (that is not partial)")?.name.clone(),
+        None => own.iter().rev().find(|c| !c.partial && !c.record).ok_or("the file has no model (that is not partial)")?.name.clone(),
     };
+    if find_class(&main, &classes).or_else(|| find_class(&main, &own)).is_some_and(|c| c.record) {
+        return Err(format!("`{main}` is a record, not a model"));
+    }
     // the file's own models come last, so that they are found first
     classes.extend(own);
     imports.extend(own_imports);
@@ -1440,7 +1638,17 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
                 ("ramp", "height" | "duration" | "offset" | "startTime") => {
                     return Err(format!("line {line}: `{id}`: a ramp is imported only with its defaults; set {path} in Numera"));
                 }
+                ("transfer_fn", "y_start" | "initType") => {
+                    return Err(format!("line {line}: `{id}`: a first-order block is imported starting from rest; set {path} in Numera"));
+                }
                 _ => match map.params.iter().find(|(m, _)| *m == path) {
+                    Some((_, n)) if n.starts_with("1/") => {
+                        let inv = match value(&v) {
+                            J::Number(x) if x.as_f64().is_some_and(|x| x != 0.0) => json!(1.0 / x.as_f64().unwrap()),
+                            x => J::String(format!("1 / ({})", js(&x))),
+                        };
+                        b.insert(n[2..].into(), inv);
+                    }
                     Some((_, n)) => {
                         b.insert((*n).into(), value(&v));
                     }
@@ -1449,6 +1657,18 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
                     None => return Err(format!("line {line}: `{id}`: the modifier `{path}` has no counterpart in Numera's {}", map.numera)),
                 },
             }
+        }
+        for (k, v) in map.fixed {
+            b.insert((*k).into(), serde_json::from_str(v).unwrap_or(J::Null));
+        }
+        if map.numera == "transfer_fn" {
+            // FirstOrder: k / (T s + 1), with MSL's defaults k = 1, T = 1
+            let (k, t) = (b.remove("k").unwrap_or(json!(1.0)), b.remove("T").unwrap_or(json!(1.0)));
+            if !(k.is_number() && t.is_number()) {
+                return Err(format!("line {line}: `{id}`: a first-order block's k and T must be numbers here"));
+            }
+            b.insert("num".into(), json!([k]));
+            b.insert("den".into(), json!([t, 1.0]));
         }
         if map.numera == "step" {
             let after = match (&height, &offset) {
@@ -1689,23 +1909,100 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
         comps.iter().position(|x| x.id == c).map(|k| (k, p))
     }
 
-    let mut solved: Vec<(Lhs, &Vec<Tok>, usize)> = Vec::new();
+    let mut solved: Vec<(Lhs, Vec<Tok>, usize)> = Vec::new();
+    // equations not solved for their left side, parsed: solved below for their unknown
+    let mut implicit: Vec<(Ex, Ex, &Vec<Tok>, usize)> = Vec::new();
+    let has_der = |t: &[Tok]| t.iter().any(|t| matches!(t, Tok::Name(d) if d == "der"));
+    let is_const = |n: &str| params.iter().any(|p| p == n) || matches!(n, "pi" | "Modelica.Constants.pi" | "Constants.pi");
     for (lhs, rhs, line) in eqs {
         let l = match lhs.as_slice() {
-            [Tok::Name(d), Tok::Sym('('), Tok::Name(x), Tok::Sym(')')] if d == "der" && is_var(x) => Lhs::Der(x.clone()),
-            [Tok::Name(x)] if is_var(x) => Lhs::Alg(x.clone()),
-            [Tok::Name(n)] if comp_port(comps, n).is_some_and(|(k, p)| comps[k].map.inputs.contains(&p)) => {
+            [Tok::Name(d), Tok::Sym('('), Tok::Name(x), Tok::Sym(')')] if d == "der" && is_var(x) && !has_der(rhs) => Lhs::Der(x.clone()),
+            [Tok::Name(x)] if is_var(x) && !has_der(rhs) => Lhs::Alg(x.clone()),
+            [Tok::Name(n)] if !has_der(rhs) && comp_port(comps, n).is_some_and(|(k, p)| comps[k].map.inputs.contains(&p)) => {
                 let (k, p) = comp_port(comps, n).unwrap();
                 Lhs::Input(k, comps[k].map.inputs.iter().position(|i| *i == p).unwrap())
             }
             _ => {
-                return Err(format!(
-                    "line {line}: `{} = …`: only equations solved for one unknown are in the subset — `der(x) = …`, `x = …` for a variable `x` of the model, or `component.u = …` for a signal input",
-                    text(lhs)
-                ))
+                let (Some(l), Some(r)) = (parse_ex(lhs), parse_ex(rhs)) else {
+                    return Err(format!(
+                        "line {line}: `{} = {}`: only equations linear in one unknown are in the subset — `der(x) = …`, `C*der(v) = i`, `x = …` or `0 = x - 2*y` for variables of the model, or `component.u = …` for a signal input",
+                        text(lhs),
+                        text(rhs)
+                    ));
+                };
+                let (l, r) = (der_of_expressions(l, &is_var, &is_const), der_of_expressions(r, &is_var, &is_const));
+                let (l, r) = (l.map_err(|e| format!("line {line}: {e}"))?, r.map_err(|e| format!("line {line}: {e}"))?);
+                implicit.push((l, r, lhs, *line));
+                continue;
             }
         };
-        solved.push((l, rhs, *line));
+        solved.push((l, rhs.clone(), *line));
+    }
+    // an equation with one derivative `der(x)` is solved for it (`m*der(v) = f`, `v = der(s)`)
+    let mut algebraic = Vec::new();
+    for (l, r, lhs, line) in implicit {
+        let mut ders = Vec::new();
+        for e in [&l, &r] {
+            collect_ders(e, &mut ders);
+        }
+        ders.retain(|x| is_var(x));
+        ders.sort();
+        ders.dedup();
+        match ders.as_slice() {
+            [] => algebraic.push((l, r, lhs, line)),
+            [x] => {
+                let x = x.clone();
+                let u = Ex::Call("der".into(), vec![Ex::Name(x.clone())]);
+                let e = solve_for(&l, &r, &|e| *e == u).map_err(|why| format!("line {line}: `{} = …` cannot be solved for `der({x})`: {why}", text(lhs)))?;
+                let mut toks = Vec::new();
+                e.toks(&mut toks);
+                solved.push((Lhs::Der(x), toks, line));
+            }
+            _ => return Err(format!("line {line}: `{} = …` has the derivatives of {}: one per equation is in the subset", text(lhs), ders.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(" and "))),
+        }
+    }
+    // the others for their one variable that is neither a state nor given by another equation
+    let mut left = algebraic;
+    while !left.is_empty() {
+        let known: Vec<String> = solved.iter().filter_map(|(l, _, _)| match l {
+            Lhs::Der(x) | Lhs::Alg(x) => Some(x.clone()),
+            Lhs::Input(..) => None,
+        }).collect();
+        let before = left.len();
+        let mut rest = Vec::new();
+        for (l, r, lhs, line) in left {
+            let mut names = Vec::new();
+            l.names(&mut names);
+            r.names(&mut names);
+            names.retain(|n| is_var(n) && !known.contains(n));
+            names.sort();
+            names.dedup();
+            match names.as_slice() {
+                [] => {
+                    let mut any = Vec::new();
+                    l.names(&mut any);
+                    r.names(&mut any);
+                    return Err(if any.iter().any(|n| is_var(n)) {
+                        format!("line {line}: `{} = …` has no unknown left: each of its variables already has its equation", text(lhs))
+                    } else {
+                        format!("line {line}: `{} = …`: only equations in one unknown variable of the model are in the subset (or `component.u = …` for a signal input)", text(lhs))
+                    });
+                }
+                [x] => {
+                    let x = x.clone();
+                    let e = solve_for(&l, &r, &|e| *e == Ex::Name(x.clone())).map_err(|why| format!("line {line}: `{} = …` cannot be solved for `{x}`: {why}", text(lhs)))?;
+                    let mut toks = Vec::new();
+                    e.toks(&mut toks);
+                    solved.push((Lhs::Alg(x), toks, line));
+                }
+                _ => rest.push((l, r, lhs, line)),
+            }
+        }
+        if rest.len() == before {
+            let (_, _, lhs, line) = &rest[0];
+            return Err(format!("line {line}: `{} = …` and the equations with it are a system in several unknowns, which is not in the subset (each equation is solved for one)", text(lhs)));
+        }
+        left = rest;
     }
     // each variable has one equation
     for (v, _, line) in vars {
@@ -1881,5 +2178,307 @@ fn js(v: &J) -> String {
     match v {
         J::String(s) => s.clone(),
         v => v.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- equations linear in an unknown
+
+/// An expression of an equation, parsed: to solve an equation that is linear in its unknown
+/// (`C*der(v) = i`, `der(x) + x/tau = u`, `0 = y - 2*x`) for it.
+#[derive(Clone, Debug, PartialEq)]
+enum Ex {
+    Num(f64, String),
+    Name(String),
+    Neg(Box<Ex>),
+    /// `+ - * / ^`
+    Bin(char, Box<Ex>, Box<Ex>),
+    Call(String, Vec<Ex>),
+}
+
+/// Parse arithmetic with calls; `None` for anything else (comparisons, `if`, arrays).
+fn parse_ex(toks: &[Tok]) -> Option<Ex> {
+    fn sum(t: &[Tok], i: &mut usize) -> Option<Ex> {
+        let mut a = prod(t, i)?;
+        while let Some(Tok::Sym(c @ ('+' | '-'))) = t.get(*i) {
+            *i += 1;
+            a = Ex::Bin(*c, Box::new(a), Box::new(prod(t, i)?));
+        }
+        Some(a)
+    }
+    fn prod(t: &[Tok], i: &mut usize) -> Option<Ex> {
+        let mut a = unary(t, i)?;
+        while let Some(Tok::Sym(c @ ('*' | '/'))) = t.get(*i) {
+            *i += 1;
+            a = Ex::Bin(*c, Box::new(a), Box::new(unary(t, i)?));
+        }
+        Some(a)
+    }
+    fn unary(t: &[Tok], i: &mut usize) -> Option<Ex> {
+        match t.get(*i) {
+            Some(Tok::Sym('-')) => {
+                *i += 1;
+                Some(Ex::Neg(Box::new(unary(t, i)?)))
+            }
+            Some(Tok::Sym('+')) => {
+                *i += 1;
+                unary(t, i)
+            }
+            _ => {
+                let a = atom(t, i)?;
+                if t.get(*i) == Some(&Tok::Sym('^')) {
+                    *i += 1;
+                    return Some(Ex::Bin('^', Box::new(a), Box::new(unary(t, i)?)));
+                }
+                Some(a)
+            }
+        }
+    }
+    fn atom(t: &[Tok], i: &mut usize) -> Option<Ex> {
+        let tok = t.get(*i)?.clone();
+        *i += 1;
+        match tok {
+            Tok::Num(v, s) => Some(Ex::Num(v, s)),
+            Tok::Name(n) if matches!(n.as_str(), "if" | "then" | "else" | "and" | "or" | "not") => None,
+            Tok::Name(n) if t.get(*i) == Some(&Tok::Sym('(')) => {
+                *i += 1;
+                let mut args = Vec::new();
+                if t.get(*i) != Some(&Tok::Sym(')')) {
+                    loop {
+                        args.push(sum(t, i)?);
+                        match t.get(*i) {
+                            Some(Tok::Sym(',')) => *i += 1,
+                            _ => break,
+                        }
+                    }
+                }
+                (t.get(*i) == Some(&Tok::Sym(')'))).then(|| *i += 1)?;
+                Some(Ex::Call(n, args))
+            }
+            Tok::Name(n) => Some(Ex::Name(n)),
+            Tok::Sym('(') => {
+                let a = sum(t, i)?;
+                (t.get(*i) == Some(&Tok::Sym(')'))).then(|| *i += 1)?;
+                Some(a)
+            }
+            _ => None,
+        }
+    }
+    let toks: Vec<Tok> = toks.iter().filter(|t| !matches!(t, Tok::Str(_))).cloned().collect();
+    let mut i = 0;
+    let e = sum(&toks, &mut i)?;
+    (i == toks.len()).then_some(e)
+}
+
+impl Ex {
+    fn binding(&self) -> u8 {
+        match self {
+            Ex::Bin('+' | '-', ..) => 1,
+            Ex::Bin('*' | '/', ..) => 2,
+            Ex::Neg(_) => 3,
+            Ex::Bin(..) => 4,
+            _ => 5,
+        }
+    }
+    /// Back to tokens, with the parentheses it needs.
+    fn toks(&self, out: &mut Vec<Tok>) {
+        let sub = |e: &Ex, min: u8, out: &mut Vec<Tok>| {
+            if e.binding() < min {
+                out.push(Tok::Sym('('));
+                e.toks(out);
+                out.push(Tok::Sym(')'));
+            } else {
+                e.toks(out);
+            }
+        };
+        match self {
+            Ex::Num(v, s) => out.push(Tok::Num(*v, s.clone())),
+            Ex::Name(n) => out.push(Tok::Name(n.clone())),
+            Ex::Neg(a) => {
+                out.push(Tok::Sym('-'));
+                sub(a, 4, out);
+            }
+            Ex::Bin(op, a, b) => {
+                let (l, r) = match op {
+                    '+' => (1, 2),
+                    '-' => (1, 2),
+                    '*' => (2, 4),
+                    '/' => (2, 4),
+                    _ => (5, 4),
+                };
+                sub(a, l, out);
+                out.push(Tok::Sym(*op));
+                sub(b, r, out);
+            }
+            Ex::Call(n, args) => {
+                out.push(Tok::Name(n.clone()));
+                out.push(Tok::Sym('('));
+                for (k, a) in args.iter().enumerate() {
+                    if k > 0 {
+                        out.push(Tok::Sym(','));
+                    }
+                    a.toks(out);
+                }
+                out.push(Tok::Sym(')'));
+            }
+        }
+    }
+    fn any(&self, f: &dyn Fn(&Ex) -> bool) -> bool {
+        f(self)
+            || match self {
+                Ex::Neg(a) => a.any(f),
+                Ex::Bin(_, a, b) => a.any(f) || b.any(f),
+                Ex::Call(_, args) => args.iter().any(|a| a.any(f)),
+                _ => false,
+            }
+    }
+    /// Every name in it (not the functions called).
+    fn names(&self, out: &mut Vec<String>) {
+        match self {
+            Ex::Name(n) => out.push(n.clone()),
+            Ex::Neg(a) => a.names(out),
+            Ex::Bin(_, a, b) => {
+                a.names(out);
+                b.names(out);
+            }
+            Ex::Call(_, args) => args.iter().for_each(|a| a.names(out)),
+            Ex::Num(..) => {}
+        }
+    }
+    /// `der(x)` of the variable `x`, if this is one.
+    fn der_of(&self) -> Option<&str> {
+        match self {
+            Ex::Call(d, a) if d == "der" => match a.as_slice() {
+                [Ex::Name(x)] => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+fn one() -> Ex {
+    Ex::Num(1.0, "1".into())
+}
+fn neg(a: Option<Ex>) -> Option<Ex> {
+    a.map(|a| match a {
+        Ex::Neg(b) => *b,
+        a => Ex::Neg(Box::new(a)),
+    })
+}
+fn add(a: Option<Ex>, b: Option<Ex>, op: char) -> Option<Ex> {
+    match (a, b) {
+        (a, None) => a,
+        (None, b) => if op == '-' { neg(b) } else { b },
+        (Some(a), Some(Ex::Neg(b))) => Some(Ex::Bin(if op == '-' { '+' } else { '-' }, Box::new(a), b)),
+        (Some(a), Some(b)) => Some(Ex::Bin(op, Box::new(a), Box::new(b))),
+    }
+}
+fn mul(a: Option<Ex>, b: Option<Ex>, op: char) -> Option<Ex> {
+    let (a, b) = (a?, b?);
+    match (a, b) {
+        (a, b) if b == one() => Some(a),
+        (a, b) if a == one() && op == '*' => Some(b),
+        (Ex::Neg(a), Ex::Neg(b)) => mul(Some(*a), Some(*b), op),
+        // `a / (1/k)` → `a * k`
+        (a, Ex::Bin('/', n, k)) if op == '/' && *n == one() => Some(Ex::Bin('*', Box::new(a), k)),
+        (a, b) => Some(Ex::Bin(op, Box::new(a), Box::new(b))),
+    }
+}
+
+/// `e` as `coef * u + rest` (`None` for zero), where `u` is what `is_u` picks; `Err` when `e`
+/// is not linear in it.
+#[allow(clippy::type_complexity)]
+fn linear(e: &Ex, is_u: &dyn Fn(&Ex) -> bool) -> Result<(Option<Ex>, Option<Ex>), ()> {
+    if is_u(e) {
+        return Ok((Some(one()), None));
+    }
+    if !e.any(is_u) {
+        return Ok((None, if matches!(e, Ex::Num(v, _) if *v == 0.0) { None } else { Some(e.clone()) }));
+    }
+    match e {
+        Ex::Neg(a) => {
+            let (c, r) = linear(a, is_u)?;
+            Ok((neg(c), neg(r)))
+        }
+        Ex::Bin(op @ ('+' | '-'), a, b) => {
+            let ((ca, ra), (cb, rb)) = (linear(a, is_u)?, linear(b, is_u)?);
+            Ok((add(ca, cb, *op), add(ra, rb, *op)))
+        }
+        Ex::Bin('*', a, b) if !b.any(is_u) => {
+            let (c, r) = linear(a, is_u)?;
+            Ok((mul(c, Some((**b).clone()), '*'), mul(r, Some((**b).clone()), '*')))
+        }
+        Ex::Bin('*', a, b) if !a.any(is_u) => {
+            let (c, r) = linear(b, is_u)?;
+            Ok((mul(Some((**a).clone()), c, '*'), mul(Some((**a).clone()), r, '*')))
+        }
+        Ex::Bin('/', a, b) if !b.any(is_u) => {
+            let (c, r) = linear(a, is_u)?;
+            Ok((mul(c, Some((**b).clone()), '/'), mul(r, Some((**b).clone()), '/')))
+        }
+        _ => Err(()),
+    }
+}
+
+/// Solve `lhs = rhs` for the unknown `is_u` picks: its value, or why not.
+fn solve_for(lhs: &Ex, rhs: &Ex, is_u: &dyn Fn(&Ex) -> bool) -> Result<Ex, &'static str> {
+    let (cl, rl) = linear(lhs, is_u).map_err(|_| "it is not linear in its unknown")?;
+    let (cr, rr) = linear(rhs, is_u).map_err(|_| "it is not linear in its unknown")?;
+    let coef = add(cl, cr, '-').ok_or("its unknown cancels")?;
+    let rest = add(rr, rl, '-').unwrap_or(Ex::Num(0.0, "0".into()));
+    Ok(mul(Some(rest), Some(coef), '/').unwrap())
+}
+
+/// `der(e)` of an expression linear in one variable with constant coefficients (numbers and
+/// parameters): `k * der(x)`.
+fn der_of_expressions(e: Ex, is_var: &dyn Fn(&str) -> bool, is_const: &dyn Fn(&str) -> bool) -> Result<Ex, String> {
+    Ok(match e {
+        Ex::Call(d, args) if d == "der" && args.len() == 1 && !matches!(args[0], Ex::Name(_)) => {
+            let arg = &args[0];
+            let mut names = Vec::new();
+            arg.names(&mut names);
+            names.sort();
+            names.dedup();
+            let vars: Vec<&String> = names.iter().filter(|n| is_var(n)).collect();
+            let mut back = Vec::new();
+            arg.toks(&mut back);
+            let [x] = vars.as_slice() else {
+                return Err(format!("`der({})`: a derivative of an expression is in the subset for an expression of one variable (`der(L*i)`)", text(&back)));
+            };
+            let x = (*x).clone();
+            let (k, r) = linear(arg, &|e| *e == Ex::Name(x.clone())).map_err(|_| format!("`der({})` is not linear in `{x}`", text(&back)))?;
+            let constant = |e: &Option<Ex>| {
+                let mut ns = Vec::new();
+                if let Some(e) = e {
+                    e.names(&mut ns);
+                }
+                ns.iter().all(|n| is_const(n))
+            };
+            if !constant(&k) || !constant(&r) {
+                return Err(format!("`der({})`: its coefficients must be numbers or parameters", text(&back)));
+            }
+            mul(k, Some(Ex::Call("der".into(), vec![Ex::Name(x)])), '*').unwrap_or(Ex::Num(0.0, "0".into()))
+        }
+        Ex::Neg(a) => Ex::Neg(Box::new(der_of_expressions(*a, is_var, is_const)?)),
+        Ex::Bin(op, a, b) => Ex::Bin(op, Box::new(der_of_expressions(*a, is_var, is_const)?), Box::new(der_of_expressions(*b, is_var, is_const)?)),
+        Ex::Call(n, args) => Ex::Call(n, args.into_iter().map(|a| der_of_expressions(a, is_var, is_const)).collect::<Result<_, _>>()?),
+        e => e,
+    })
+}
+
+/// The variables `x` of the `der(x)` in an expression.
+fn collect_ders(e: &Ex, out: &mut Vec<String>) {
+    if let Some(x) = e.der_of() {
+        out.push(x.to_string());
+        return;
+    }
+    match e {
+        Ex::Neg(a) => collect_ders(a, out),
+        Ex::Bin(_, a, b) => {
+            collect_ders(a, out);
+            collect_ders(b, out);
+        }
+        Ex::Call(_, args) => args.iter().for_each(|a| collect_ders(a, out)),
+        _ => {}
     }
 }

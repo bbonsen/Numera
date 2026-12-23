@@ -1756,9 +1756,12 @@ of its folder (and package folders there, with <code>within</code> and <code>imp
 <code>sub_R1</code>, through their connectors (pins, flanges, heat ports, <code>RealInput</code>, <code>input Real</code>). Arrays of
 variables, parameters and connectors (<code>Real x[3]</code>) are used element by element, also in <code>for</code> loops
 (<code>for i in 1:n - 1 loop connect(R[i].n, R[i + 1].p); end for;</code>); <code>when h &lt;= 0 then reinit(v, -e*pre(v)); end when;</code>
-resets a state at the event; <code>initial equation der(C.v) = 0;</code> starts the physical components in a steady state. What is not
-in this subset is refused with its line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
-<p>Not yet: live tuning of component parameters, and <code>when</code> equations.
+resets a state at the event; <code>initial equation der(C.v) = 0;</code> starts the physical components in a steady state.
+Arrays connect element by element, whole (<code>connect(P.n, Q.p)</code>) or by ranges (<code>connect(R[1:n-1].n, R[2:n].p)</code>).
+An equation linear in one unknown is solved for it: <code>C*der(v) = i</code>, <code>v = der(s)</code>, <code>der(L*i) = u</code>,
+<code>y1 + y2 + y3 = 1</code>. <code>record</code>s group parameters and variables (<code>parameter Data d(R = 200)</code>,
+<code>d.R</code>). What is not in this subset is refused with its line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
+<p>Not yet: live tuning of component parameters; in imported Modelica, <code>if</code> and <code>algorithm</code>, and systems of equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },
     {
