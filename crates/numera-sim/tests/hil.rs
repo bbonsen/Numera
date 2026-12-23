@@ -135,7 +135,11 @@ fn what_cannot_be_a_device_under_test() {
 
 /// Two pseudo-terminals whose bytes cross over, like a null-modem cable.
 const NULL_MODEM: &str = r#"
+/* posix_openpt and friends are XSI; cfmakeraw is BSD: glibc hides it unless _DEFAULT_SOURCE
+   (_BSD_SOURCE before 2.19), macOS unless _DARWIN_C_SOURCE */
 #define _XOPEN_SOURCE 600
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
 #define _DARWIN_C_SOURCE
 #include <fcntl.h>
 #include <poll.h>
@@ -233,11 +237,16 @@ fn run_bench(tag: &str, options: &HilOptions, link: &dyn Fn(&Path) -> LinkArgs) 
 /// Two pseudo-terminals joined as by a null-modem cable: the board's and the bench's arguments.
 fn null_modem(d: &Path) -> LinkArgs {
     std::fs::write(d.join("null_modem.c"), NULL_MODEM).unwrap();
-    run(Command::new(host_cc().unwrap()).arg("-o").arg(d.join("null_modem")).arg(d.join("null_modem.c")));
+    run(Command::new(host_cc().unwrap()).args(["-std=c99", "-Wall", "-Werror", "-o"]).arg(d.join("null_modem")).arg(d.join("null_modem.c")));
     let mut modem = Kill(Command::new(d.join("null_modem")).stdout(Stdio::piped()).spawn().unwrap());
     let mut lines = BufReader::new(modem.0.stdout.take().unwrap()).lines();
     let (a, b) = (lines.next().unwrap().unwrap(), lines.next().unwrap().unwrap());
     (vec!["--serial".into(), a], vec!["--serial".into(), b], Some(modem))
+}
+
+/// A UDP port no one uses now.
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// In lock-step the bench's log is the expected model's, up to the resolution of the link.
@@ -284,10 +293,10 @@ fn in_lock_step_the_bench_follows_the_board_over_can() {
     if let Link::Can { scales, .. } = &mut options.link {
         scales.push(("duty".into(), 1e-6));
     }
-    let port = 17_800 + (std::process::id() % 400) as u16 * 2;
     let link = |_: &Path| {
-        let (a, b) = (port.to_string(), (port + 1).to_string());
-        // live tuning on both would want the same UDP port
+        // free ports, so test runs at the same time do not meet
+        let (a, b) = (free_port().to_string(), free_port().to_string());
+        // live tuning stays off: on both it would want the same UDP port
         (vec!["--tuning".into(), "0".into(), "--can-udp".into(), a.clone(), format!("127.0.0.1:{b}")], vec!["--can-udp".into(), b, format!("127.0.0.1:{a}")], None)
     };
     let Some((rig, names, rows)) = run_bench("lock_can", &options, &link) else { return };
