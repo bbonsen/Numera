@@ -137,3 +137,29 @@ fn lazy_table_properties() {
     assert_eq!(run(&mut it, "S = select(L, \"d\"); disp(S.Properties.VariableUnits)"), "m\n");
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn setting_a_lazy_tables_units() {
+    let d = temp_dir("lazyset");
+    let mut it = interp();
+    let p = d.join("p.parquet").display().to_string().replace('\\', "/");
+    run(&mut it, &format!("T = table(\"g\", [1; 1; 2], \"d\", [1; 3; 5], \"name\", [\"a\"; \"b\"; \"c\"]); writetable(T, \"{p}\"); L = lazytable(\"{p}\");"));
+    // a step in the plan; nothing is read, and the numbers stay
+    run(&mut it, "L.Properties.VariableUnits = [\"\" \"km\" \"\"];");
+    assert_eq!(run(&mut it, "disp(L.VariableUnits)"), "\"\"    \"km\"    \"\"\n");
+    assert!(run(&mut it, "L").contains("units d (km)"), "{}", run(&mut it, "L"));
+    assert_eq!(run(&mut it, "G = gather(groupsummary(L, \"g\", \"sum\")); disp(G.sum_d')"), "   4   5  (km)\n");
+    run(&mut it, "L.Properties.VariableUnits(2) = \"m\";");
+    assert_eq!(run(&mut it, "T2 = gather(L); disp(T2.d')"), "   1   3   5  (m)\n");
+    run(&mut it, "L.VariableUnits = [\"\" \"\" \"\"];");
+    assert_eq!(run(&mut it, "disp(class(gather(L).d))"), "double\n");
+    for (src, msg) in [
+        ("L.Properties.Description = \"x\"", "only its VariableUnits"),
+        ("L.VariableUnits = [\"\" \"\" \"kg\"]", "holds text"),
+        ("L.VariableUnits = \"m\"", "one text per column (3)"),
+    ] {
+        let e = it.run(src).1.expect("an error");
+        assert!(e.message.contains(msg), "{src}: {}", e.message);
+    }
+    std::fs::remove_dir_all(&d).ok();
+}

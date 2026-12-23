@@ -110,6 +110,9 @@ enum Step {
     Tail(usize),
     /// Join with a table in memory on the key columns; `left` keeps unmatched rows.
     Join { right: Rc<Table>, keys: Vec<String>, left: bool },
+    /// `L.Properties.VariableUnits = …`: these columns get these units (None: no unit). The
+    /// numbers stay as they are, as with a table's.
+    Units(Vec<(String, Option<numera_core::units::Unit>)>),
 }
 
 impl Step {
@@ -213,7 +216,7 @@ impl LazyTable {
         let mut s = self.file.clone();
         for step in &self.steps[..n] {
             s = match step {
-                Step::Where { .. } | Step::Head(_) | Step::Tail(_) | Step::Sort(_) => s,
+                Step::Where { .. } | Step::Head(_) | Step::Tail(_) | Step::Sort(_) | Step::Units(_) => s,
                 Step::Join { right, keys, .. } => {
                     let mut s = s;
                     for (c, name) in right.names.iter().enumerate() {
@@ -289,12 +292,66 @@ impl LazyTable {
                     }
                 }
                 Step::Group { by, methods, data, .. } => out = numera_core::data::summary_units(&out, by, methods, data),
+                Step::Units(u) => {
+                    for (c, u) in u {
+                        match u {
+                            Some(u) => out.insert(c.clone(), u.clone()),
+                            None => out.remove(c),
+                        };
+                    }
+                }
                 _ => {}
             }
         }
         let names = self.schema().names;
         out.retain(|k, _| names.contains(k));
         out
+    }
+
+    /// `L.Properties.VariableUnits = u`: a units step, one unit per column ("" for none).
+    fn with_units(&self, v: &Value) -> Result<LazyTable> {
+        let s = self.schema();
+        let texts: Vec<String> = match v {
+            Value::Strs(a) => a.data.clone(),
+            Value::Str(x) | Value::Char(x) => vec![x.clone()],
+            Value::Cell(c) => c.data.iter().map(|x| x.as_str().map(str::to_string)).collect::<Result<_>>()?,
+            v => return Err(Error::msg(format!("VariableUnits must be text, got a {}", v.type_name()))),
+        };
+        if texts.len() != s.names.len() {
+            return Err(Error::msg(format!("VariableUnits needs one text per column ({}), got {}", s.names.len(), texts.len())).hint("give \"\" for a column without one"));
+        }
+        let now = self.units();
+        let mut change = Vec::new();
+        for ((name, numeric), text) in s.names.iter().zip(&s.numeric).zip(&texts) {
+            let u = match text.trim() {
+                "" => None,
+                t => Some(numera_core::units::Unit::parse(t).map_err(|e| Error::msg(format!("column `{name}`: {e}")))?).filter(|u| !u.is_none()),
+            };
+            if u.is_some() && !numeric {
+                return Err(Error::msg(format!("column `{name}` holds text, which cannot have a unit")));
+            }
+            if u.as_ref() != now.get(name) {
+                change.push((name.clone(), u));
+            }
+        }
+        Ok(if change.is_empty() { self.clone() } else { self.with(Step::Units(change)) })
+    }
+
+    /// `L.Properties = p` (as `L.Properties.VariableUnits(2) = "m/s"` sets it): only the
+    /// units can change on a lazy table.
+    fn with_properties(&self, v: &Value) -> Result<LazyTable> {
+        let Value::Struct(new) = v else { return Err(Error::msg(format!("L.Properties must be a struct, got a {}", v.type_name()))) };
+        let Value::Struct(old) = self.properties() else { unreachable!("a struct") };
+        for f in &new.fields {
+            if f != "VariableUnits" && new.get(0, f) != old.get(0, f) {
+                return Err(Error::msg(format!("a lazy table's {f} cannot be set; only its VariableUnits"))
+                    .hint("T = gather(L) reads it into a table, whose properties can all be set"));
+            }
+        }
+        match new.get(0, "VariableUnits") {
+            Some(u) => self.with_units(u),
+            None => Ok(self.clone()),
+        }
     }
 
     /// `L.Properties`: as a table's, from the plan (descriptions and row names are empty).
@@ -311,7 +368,7 @@ impl LazyTable {
         for (k, step) in self.steps.iter().enumerate().rev() {
             let before = self.schema_at(k);
             need = match step {
-                Step::Head(_) | Step::Select(_) | Step::Tail(_) => need,
+                Step::Head(_) | Step::Select(_) | Step::Tail(_) | Step::Units(_) => need,
                 Step::Sort(keys) => need.map(|mut n| {
                     n.extend(keys.iter().map(|k| k.0.clone()));
                     n
@@ -340,7 +397,8 @@ impl LazyTable {
                     let before = self.schema_at(k).names;
                     file_cols.retain(|c| before.contains(c));
                 }
-                Step::Head(_) | Step::Tail(_) | Step::Group { .. } => break,
+                // after a change of units a filter's numbers mean something else
+                Step::Head(_) | Step::Tail(_) | Step::Group { .. } | Step::Units(_) => break,
             }
         }
         let mut last = None;
@@ -550,6 +608,10 @@ impl LazyTable {
             Step::Select(c) => format!("select {}", c.join(", ")),
             Step::Head(n) => format!("head {n}"),
             Step::Tail(n) => format!("tail {n}"),
+            Step::Units(u) => {
+                let u: Vec<String> = u.iter().map(|(c, u)| format!("{c} ({})", u.as_ref().map_or("none".into(), |u| u.text()))).collect();
+                format!("units {}", u.join(", "))
+            }
             Step::Sort(keys) => {
                 let k: Vec<String> = keys.iter().map(|(c, d)| if *d { format!("{c} (descending)") } else { c.clone() }).collect();
                 format!("sortrows by {}", k.join(", "))
@@ -667,6 +729,13 @@ impl Object for LazyTable {
     }
     fn index(&self, _: &mut Interpreter, args: Vec<Value>) -> Option<Result<Value>> {
         Some(self.index_steps(args).map(object_val))
+    }
+    fn replaced(&self, name: &str, v: &Value) -> Option<Result<Rc<dyn Object>>> {
+        match name {
+            "VariableUnits" => Some(self.with_units(v).map(|l| Rc::new(l) as Rc<dyn Object>)),
+            "Properties" => Some(self.with_properties(v).map(|l| Rc::new(l) as Rc<dyn Object>)),
+            _ => None,
+        }
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -849,6 +918,16 @@ fn apply(it: &mut Interpreter, step: &Step, t: Table) -> Result<Table> {
         Step::Tail(n) => t.tail(*n),
         Step::Sort(keys) => sort_rows(&t, keys)?,
         Step::Join { right, keys, left } => t.join(right, keys, *left)?,
+        Step::Units(u) => {
+            let mut t = t;
+            for (c, u) in u {
+                match u {
+                    Some(u) => t.units.insert(c.clone(), u.clone()),
+                    None => t.units.remove(c),
+                };
+            }
+            t
+        }
         Step::Group { by, bins, methods, data } => {
             let (t, by) = t.with_time_bins(by, bins)?;
             let b: Vec<usize> = by.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;

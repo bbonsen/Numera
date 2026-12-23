@@ -403,8 +403,9 @@ fn read_vars_raw(path: &Path) -> Result<numera_core::data::Loaded> {
 /// vector variable of the most common length, in file order.
 pub fn read_table(path: &Path) -> Result<Table> {
     let (mut vars, _) = read_vars(path)?;
-    // the units `writetable` wrote beside the columns
+    // the units and other properties `writetable` wrote beside the columns
     let units = vars.iter().position(|(n, v)| n == UNITS_VAR && unit_fields(v).is_some()).map(|i| vars.remove(i).1);
+    let props = vars.iter().position(|(n, v)| n == PROPS_VAR && props_fields(v).is_some()).map(|i| vars.remove(i).1);
     let tables: Vec<&Value> = vars.iter().map(|(_, v)| v).filter(|v| matches!(v, Value::Table(_))).collect();
     if let [Value::Table(t)] = tables.as_slice() {
         return Ok((**t).clone());
@@ -423,6 +424,9 @@ pub fn read_table(path: &Path) -> Result<Table> {
         let fields: Vec<(String, String)> = fields.into_iter().filter(|(f, _)| t.names.contains(f)).collect();
         apply_units(&mut t, &fields);
     }
+    if let Some(p) = &props {
+        apply_props(&mut t, p);
+    }
     Ok(t)
 }
 
@@ -440,21 +444,131 @@ fn units_struct(t: &Table) -> Option<Value> {
     (!fields.is_empty()).then(|| numera_core::containers::struct_val(numera_core::containers::StructArray::scalar(fields)))
 }
 
-/// After each table with units, its `<name>_units` struct (unless a variable has that name).
+/// After each table with units, its `<name>_units` struct, and with other properties its
+/// `<name>_props` struct (unless a variable has that name).
 fn with_units(vars: &[numera_core::data::Var]) -> Vec<numera_core::data::Var> {
     let mut out = Vec::new();
     for (n, v) in vars {
         out.push((n.clone(), v.clone()));
-        let companion = format!("{n}{UNITS_SUFFIX}");
         if let Value::Table(t) = v {
-            if let Some(u) = units_struct(t) {
-                if !vars.iter().any(|(m, _)| *m == companion) {
-                    out.push((companion, u));
+            for (suffix, companion) in [(UNITS_SUFFIX, units_struct(t)), (PROPS_SUFFIX, props_struct(t))] {
+                let name = format!("{n}{suffix}");
+                if let Some(c) = companion.filter(|_| !vars.iter().any(|(m, _)| *m == name)) {
+                    out.push((name, c));
                 }
             }
         }
     }
     out
+}
+
+// ---------------------------------------------------------------- other properties
+
+/// The suffix of the struct that holds a saved table's other properties: `T` and `T_props`.
+const PROPS_SUFFIX: &str = "_props";
+/// The struct of properties `writetable` writes beside the columns of a table.
+const PROPS_VAR: &str = "Properties";
+
+/// A table's properties other than names and units, as MATLAB's `T.Properties` names them:
+/// `RowNames`, `Description`, `VariableDescriptions`, `DimensionNames`, `UserData`, and
+/// `TimeZones` (a text per zoned datetime column, by its name in the file). `Version` marks
+/// the struct. `None` when the table has none of them.
+fn props_struct(t: &Table) -> Option<Value> {
+    let mut f: Vec<(String, Value)> = vec![("Version".into(), Value::scalar(1.0))];
+    if !t.row_names.is_empty() {
+        f.push(("RowNames".into(), numera_core::strings::value(t.row_names.len(), 1, t.row_names.clone())));
+    }
+    if !t.description.is_empty() {
+        f.push(("Description".into(), Value::Str(t.description.clone())));
+    }
+    if !t.descriptions.is_empty() {
+        let d: Vec<String> = t.names.iter().map(|n| t.descriptions.get(n).cloned().unwrap_or_default()).collect();
+        f.push(("VariableDescriptions".into(), numera_core::strings::value(1, d.len(), d)));
+    }
+    if t.dim_names.len() == 2 {
+        f.push(("DimensionNames".into(), numera_core::strings::value(1, 2, t.dim_names.clone())));
+    }
+    if let Some(u) = &t.user_data {
+        f.push(("UserData".into(), (**u).clone()));
+    }
+    let zones: Vec<(String, Value)> = t.names.iter().filter_map(|n| t.zones.get(n).map(|z| (identifier(n), Value::Str(z.name.clone())))).collect();
+    if !zones.is_empty() {
+        f.push(("TimeZones".into(), numera_core::containers::struct_val(StructArray::scalar(zones))));
+    }
+    (f.len() > 1).then(|| numera_core::containers::struct_val(StructArray::scalar(f)))
+}
+
+/// The fields of a properties struct (one with `Version`): a scalar struct, or the one-row
+/// table a v5 struct of single values reads as.
+fn props_fields(v: &Value) -> Option<Vec<(String, Value)>> {
+    let f: Vec<(String, Value)> = match v {
+        Value::Struct(s) if s.rows * s.cols == 1 => s.fields.iter().cloned().zip(s.elems[0].iter().cloned()).collect(),
+        Value::Table(t) if t.nrows() == 1 => t
+            .names
+            .iter()
+            .zip(&t.cols)
+            .map(|(n, c)| {
+                let v = match c {
+                    Column::Num(v) => Value::scalar(v[0]),
+                    other => Value::Str(other.cell(0)),
+                };
+                (n.clone(), v)
+            })
+            .collect(),
+        _ => return None,
+    };
+    f.iter().any(|(n, _)| n == "Version").then_some(f)
+}
+
+/// Give `t` the properties in `v` (see [`props_struct`]). `false`, and `t` unchanged, when
+/// they do not fit it.
+fn apply_props(t: &mut Table, v: &Value) -> bool {
+    let Some(fields) = props_fields(v) else { return false };
+    let mut keep = Vec::new();
+    let mut zones = Vec::new();
+    for (n, v) in fields {
+        match n.as_str() {
+            // a struct of single values reads as a one-row table: give the struct back
+            "UserData" => keep.push((n, props_fields_plain(&v).filter(|_| matches!(v, Value::Table(_))).map_or(v, |f| numera_core::containers::struct_val(StructArray::scalar(f))))),
+            "RowNames" | "Description" | "VariableDescriptions" | "DimensionNames" => keep.push((n, v)),
+            "TimeZones" => {
+                let Some(z) = props_fields_plain(&v) else { return false };
+                for (f, name) in z {
+                    let (Some(k), Ok(name)) = (t.names.iter().position(|c| identifier(c) == f), name.as_str()) else { return false };
+                    let Ok(zone) = numera_core::tz::zone(name) else { return false };
+                    zones.push((k, zone));
+                }
+            }
+            _ => {}
+        }
+    }
+    let s = numera_core::containers::struct_val(StructArray::scalar(keep));
+    match numera_core::data::reshape::set_properties(t.clone(), &s) {
+        Ok(mut out) => {
+            for (k, zone) in zones {
+                // a zoned column was a datetime: MAT files hold datenums (clock times)
+                out.cols[k] = match &out.cols[k] {
+                    // (a datenum resolves about 10 µs: round to that)
+                    Column::Num(d) => Column::Time(TimeKind::Datetime, d.iter().map(|x| ((x - 719_529.0) * DAY * 1e5).round() / 1e5).collect()),
+                    Column::Time(TimeKind::Datetime, v) => Column::Time(TimeKind::Datetime, v.clone()),
+                    _ => continue,
+                };
+                out.zones.insert(out.names[k].clone(), zone);
+            }
+            *t = out;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The fields of a scalar struct (or a one-row table of text).
+fn props_fields_plain(v: &Value) -> Option<Vec<(String, Value)>> {
+    match v {
+        Value::Struct(s) if s.rows * s.cols == 1 => Some(s.fields.iter().cloned().zip(s.elems[0].iter().cloned()).collect()),
+        Value::Table(t) if t.nrows() == 1 => Some(t.names.iter().zip(&t.cols).map(|(n, c)| (n.clone(), Value::Str(c.cell(0)))).collect()),
+        _ => None,
+    }
 }
 
 /// The field names and texts of a struct of units: a scalar struct of text, or the one-row
@@ -491,10 +605,20 @@ fn apply_units(t: &mut Table, fields: &[(String, String)]) -> bool {
     true
 }
 
-/// Put each `<name>_units` struct back into table `<name>`.
+/// Put each `<name>_units` and `<name>_props` struct back into table `<name>`.
 fn merge_units(mut vars: Vec<numera_core::data::Var>) -> Vec<numera_core::data::Var> {
     let mut used = Vec::new();
     for i in 0..vars.len() {
+        if let Some(base) = vars[i].0.strip_suffix(PROPS_SUFFIX) {
+            let Some(j) = vars.iter().position(|(n, v)| n == base && matches!(v, Value::Table(_))) else { continue };
+            let Value::Table(t) = &vars[j].1 else { continue };
+            let mut t = (**t).clone();
+            if apply_props(&mut t, &vars[i].1) {
+                vars[j].1 = Value::Table(Rc::new(t));
+                used.push(i);
+            }
+            continue;
+        }
         let Some(base) = vars[i].0.strip_suffix(UNITS_SUFFIX) else { continue };
         let Some(fields) = unit_fields(&vars[i].1) else { continue };
         let Some(j) = vars.iter().position(|(n, v)| n == base && matches!(v, Value::Table(_))) else { continue };
@@ -723,6 +847,9 @@ pub fn write_table(t: &Table, path: &Path) -> Result<()> {
     let mut vars = vars;
     if let Some(u) = units_struct(t) {
         vars.push((UNITS_VAR.to_string(), u));
+    }
+    if let Some(p) = props_struct(t) {
+        vars.push((PROPS_VAR.to_string(), p));
     }
     write_v5(path, &vars).map(|_| ())
 }

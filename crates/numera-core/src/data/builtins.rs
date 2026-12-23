@@ -38,7 +38,11 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
                 None => Value::Num(Matrix::col_vec(c.clone())),
             }),
             Column::Str(c) => Ok(crate::strings::column(c.clone())),
-            Column::Time(k, c) => Ok(crate::time::value(*k, Matrix::col_vec(c.clone()))),
+            Column::Time(k, c) => Ok(match t.zones.get(name) {
+                // clock times in the column's zone back to zoned instants
+                Some(z) => Value::Time(std::rc::Rc::new(crate::time::TimeArray { kind: *k, secs: Matrix::col_vec(c.iter().map(|&x| z.to_utc(x)).collect()), zone: Some(z.clone()) })),
+                None => crate::time::value(*k, Matrix::col_vec(c.clone())),
+            }),
             Column::Complex(re, im) => Ok(Column::complex_value(re, im)),
         },
         other => Err(Error::msg(format!("Cannot read `.{name}` from a {}", other.type_name())).hint("only tables have named columns")),
@@ -86,7 +90,19 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Some(u) => t.units.insert(name.to_string(), u),
         None => t.units.remove(name),
     };
+    match zone_of(&v) {
+        Some(z) => t.zones.insert(name.to_string(), z),
+        None => t.zones.remove(name),
+    };
     Ok(t)
+}
+
+/// The time zone of a zoned datetime value.
+pub(crate) fn zone_of(v: &Value) -> Option<std::rc::Rc<crate::tz::Zone>> {
+    match v {
+        Value::Time(t) => t.zone.clone(),
+        _ => None,
+    }
 }
 
 /// A complex vector as a table column.
@@ -155,10 +171,18 @@ fn matlab_table(it: &Interpreter, a: &[Value]) -> Result<Option<Table>> {
             Value::Cell(c) if c.rows == 1 || c.cols == 1 => Column::Str(
                 c.data.iter().map(|v| v.text().map(String::from).ok_or_else(|| Error::msg(format!("column `{name}`: a cell column must hold text")))).collect::<Result<_>>()?,
             ),
+            // a quantity keeps its unit: table(id, speed)
+            Value::Quantity(q) => to_column(&Value::Num(q.value.clone())).map_err(|e| Error { message: format!("column `{name}`: {}", e.message), ..e })?,
             v => to_column(v).map_err(|e| Error { message: format!("column `{name}`: {}", e.message), ..e })?,
         });
     }
-    Ok(Some(Table::new(names, cols)?))
+    let mut t = Table::new(names, cols)?;
+    t.zones = t.names.iter().zip(values).filter_map(|(n, v)| Some((n.clone(), zone_of(v)?))).collect();
+    t.units = t.names.iter().zip(values).filter_map(|(n, v)| match v {
+        Value::Quantity(q) if !q.unit.is_none() => Some((n.clone(), q.unit.clone())),
+        _ => None,
+    }).collect();
+    Ok(Some(t))
 }
 
 fn read_file(path: &str) -> Result<String> {
@@ -191,6 +215,37 @@ fn delimiter_opt(a: &[Value], from: usize) -> Result<Option<char>> {
         i += 2;
     }
     Ok(delim)
+}
+
+/// A true/false option (`"WriteRowNames", true`) taken out of name/value pairs.
+fn take_flag(a: &[Value], key: &str) -> Result<(Vec<Value>, bool)> {
+    let mut rest = Vec::new();
+    let mut on = false;
+    let mut i = 0;
+    while i < a.len() {
+        if matches!(&a[i], Value::Str(k) | Value::Char(k) if k.eq_ignore_ascii_case(key)) {
+            let v = a.get(i + 1).ok_or_else(|| Error::msg(format!("\"{key}\" needs true or false")))?;
+            on = match v {
+                Value::Str(s) | Value::Char(s) => match s.to_lowercase().as_str() {
+                    "true" | "on" => true,
+                    "false" | "off" => false,
+                    _ => return Err(Error::msg(format!("\"{key}\" takes true or false, got \"{s}\""))),
+                },
+                v => v.as_scalar().map_err(|_| Error::msg(format!("\"{key}\" takes true or false")))? != 0.0,
+            };
+            i += 2;
+        } else {
+            rest.push(a[i].clone());
+            i += 1;
+        }
+    }
+    Ok((rest, on))
+}
+
+/// Text files and Excel keep row names only as a first column (`"WriteRowNames", true`).
+fn row_names_in_column(path: &str) -> bool {
+    let p = path.to_lowercase();
+    ["xlsx", "csv", "tsv", "txt", "dat"].iter().any(|e| p.ends_with(&format!(".{e}"))) || !p.contains('.')
 }
 
 /// `readtable`'s "VariableUnits" option taken out of the arguments after the file name:
@@ -342,12 +397,16 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "readtable",
-        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Option: \"delimiter\", \";\" (auto-detected by default).\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files; they keep units too\n  (a units row under an Excel header, a VariableUnits struct in a MAT file, field metadata in Parquet and Arrow).",
+        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Options: \"delimiter\", \";\" (auto-detected by default); \"ReadRowNames\", true takes the first column as row names.\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files; they keep units too\n  (a units row under an Excel header, a VariableUnits struct in a MAT file, field metadata in Parquet and Arrow).",
         |_, a, _| {
             let path = str_arg(&a, 0, "the file name")?;
-            let (rest, units) = take_units(&a[1..])?;
+            let (rest, row_names) = take_flag(&a[1..], "ReadRowNames")?;
+            let (rest, units) = take_units(&rest)?;
             let a: Vec<Value> = std::iter::once(a[0].clone()).chain(rest).collect();
             let with_units = |mut t: Table| -> Result<Vec<Value>> {
+                if row_names {
+                    t = super::reshape::first_column_as_row_names(t)?;
+                }
                 if let Some(u) = &units {
                     set_units(&mut t, u)?;
                 }
@@ -371,9 +430,13 @@ pub fn register(it: &mut Interpreter) {
             with_units(csv::parse(&text, delim).map_err(|e| Error { message: format!("{path}: {}", e.message), ..e })?)
         },
     );
-    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"; a column's unit goes in its header, \"v (km/h)\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather).\n  Units are kept: a row of units under the Excel header, a VariableUnits struct in MAT, field metadata (\"unit\") in Parquet and Arrow", |_, a, _| {
+    it.register("writetable", "writetable(T, \"file.csv\") — write a table as CSV (option \"delimiter\"; a column's unit goes in its header, \"v (km/h)\"), or by extension as Excel (.xlsx),\n  MAT (.mat, one variable per column), Parquet or Arrow IPC (.parquet, .arrow, .feather).\n  Units are kept: a row of units under the Excel header, a VariableUnits struct in MAT, field metadata (\"unit\") in Parquet and Arrow.\n  MAT, Parquet and Arrow also keep row names, descriptions, DimensionNames, UserData and time zones;\n  for CSV and Excel, \"WriteRowNames\", true writes the row names as a first column (as in MATLAB, they are left out otherwise)", |_, a, _| {
         let t = table_arg(&a, 0, "writetable")?;
         let path = str_arg(&a, 1, "the file name")?;
+        let (rest, row_names) = take_flag(&a[2..], "WriteRowNames")?;
+        let a: Vec<Value> = a[..2].iter().cloned().chain(rest).collect();
+        // MAT, Parquet and Arrow keep row names themselves
+        let t = if row_names && row_names_in_column(path) { Rc::new(super::reshape::row_names_as_column(&t)) } else { t };
         if let Some(f) = super::format_for(path) {
             crate::arity::at_most("writetable to this file type", 2, a.len())?;
             (f.write)(&t, std::path::Path::new(path)).map_err(|e| with_path(path, e))?;
@@ -397,6 +460,7 @@ pub fn register(it: &mut Interpreter) {
             let mut names = Vec::new();
             let mut cols = Vec::new();
             let mut units = std::collections::BTreeMap::new();
+            let mut zones = std::collections::BTreeMap::new();
             for p in a.chunks(2) {
                 let name = str_arg(p, 0, "a column name")?.to_string();
                 // a quantity column keeps its unit: table("v", [50; 90] * unit("km/h"))
@@ -407,10 +471,14 @@ pub fn register(it: &mut Interpreter) {
                     }
                     v => cols.push(to_column(v)?),
                 }
+                if let Some(z) = zone_of(&p[1]) {
+                    zones.insert(name.clone(), z);
+                }
                 names.push(name);
             }
             let mut t = Table::new(names, cols)?;
             t.units = units;
+            t.zones = zones;
             table_val(t)
         },
     );
@@ -565,7 +633,13 @@ pub fn register(it: &mut Interpreter) {
     super::timetable::register(it);
     it.register("removevars", "removevars(T, \"a, b\") — the table without these columns (their units and descriptions go too)", |_, a, _| {
         let t = table_arg(&a, 0, "removevars")?;
-        let cols = t.col_list(str_arg(&a, 1, "the column names")?)?;
+        // "a, b", ["a" "b"] or {'a', 'b'}
+        let list = match a.get(1) {
+            Some(Value::Strs(s)) => s.data.join(", "),
+            Some(Value::Cell(c)) => c.data.iter().map(|v| v.text().map(String::from).ok_or_else(|| Error::msg("removevars: the column names must be text"))).collect::<Result<Vec<_>>>()?.join(", "),
+            _ => str_arg(&a, 1, "the column names")?.to_string(),
+        };
+        let cols = t.col_list(&list)?;
         table_val(t.remove_cols(&cols))
     });
 }

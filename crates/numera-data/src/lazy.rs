@@ -43,7 +43,9 @@ fn names_of(v: &Value) -> Result<Vec<String>> {
 
 /// A file read in chunks.
 enum Source {
-    Parquet(parquet::arrow::arrow_reader::ParquetRecordBatchReader),
+    /// The reader and the file's schema metadata (row names, descriptions, …), which the
+    /// batches do not carry.
+    Parquet(parquet::arrow::arrow_reader::ParquetRecordBatchReader, std::collections::HashMap<String, String>),
     /// `keep`: when only some columns are selected, the fields to keep (by position) and
     /// the header written for them; the other fields of each line are never parsed.
     Csv { lines: std::io::Lines<BufReader<File>>, header: String, delim: char, done: bool, keep: Option<(Vec<usize>, usize)> },
@@ -89,7 +91,8 @@ impl Chunks {
                 Some(g) => b.with_row_groups(g),
                 None => b,
             };
-            Source::Parquet(b.with_batch_size(size).build().map_err(|e| io_err("cannot read the Parquet file", e))?)
+            let meta = b.schema().metadata().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            Source::Parquet(b.with_batch_size(size).build().map_err(|e| io_err("cannot read the Parquet file", e))?, meta)
         } else {
             let mut lines = BufReader::new(file).lines();
             let header = match lines.next() {
@@ -118,11 +121,12 @@ impl Chunks {
     /// The next chunk, or None at the end of the file.
     pub fn next_chunk(&mut self) -> Result<Option<Table>> {
         let t = match &mut self.src {
-            Source::Parquet(r) => match r.next() {
+            Source::Parquet(r, meta) => match r.next() {
                 None => return Ok(None),
                 Some(b) => {
                     let b = b.map_err(|e| io_err("cannot read the Parquet file", e))?;
-                    from_batches(&b.schema(), &[b])?
+                    let schema = b.schema().as_ref().clone().with_metadata(meta.clone());
+                    from_batches(&schema, &[b])?
                 }
             },
             Source::Csv { lines, header, delim, done, keep } => {

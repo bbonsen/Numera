@@ -348,15 +348,21 @@ T.v(end)                         % a quantity again</pre>
   <code>T.Properties.VariableUnits = ["s" "km/h" ""]</code> or <code>T.Properties.VariableUnits(2) = "m/s"</code>.
   It also has <code>RowNames</code> (shown as a first column; <code>T("Oslo", :)</code> picks a row by name),
   <code>DimensionNames</code> and <code>UserData</code>. A lazy table's <code>L.Properties</code> gives its names and units
-  from the plan, without reading the file.</li>
+  from the plan, without reading the file; <code>L.Properties.VariableUnits = […]</code> sets its units.</li>
+  <li>Properties in files: Parquet, Arrow and MAT files keep row names, descriptions, <code>DimensionNames</code>,
+  <code>UserData</code> and time zones. In CSV and Excel files, row names are a first column:
+  <code>writetable(T, "t.csv", "WriteRowNames", true)</code> and <code>readtable("t.csv", "ReadRowNames", true)</code>.</li>
   <li><code>unstack(L, "n", "what", "AggregationFunction", @mean)</code> combines the rows of one cell with any function
   that gives one value; it gets them as <code>T.n</code> reads them, so a unit carries through.</li>
   <li>Tables over time: <code>retime(T, "hourly", "mean")</code> resamples a table with a datetime or duration column
   (to <code>"daily"</code>, <code>"monthly"</code>…, a time vector, or <code>"regular"</code> with
-  <code>"TimeStep", minutes(15)</code>) by <code>previous</code>, <code>next</code>, <code>nearest</code>,
-  <code>linear</code>, or over each step by <code>mean</code>, <code>sum</code>, <code>min</code>, <code>max</code>,
-  <code>median</code>, <code>count</code>, <code>firstvalue</code>, <code>lastvalue</code>.
-  <code>synchronize(A, B)</code> puts two such tables on common times side by side. Units stay with their columns.</li>
+  <code>"TimeStep", minutes(15)</code> or <code>"SampleRate", 10</code>) by <code>previous</code>, <code>next</code>,
+  <code>nearest</code>, <code>linear</code>, <code>spline</code>, <code>pchip</code>, <code>makima</code> (these extrapolate;
+  <code>"EndValues", NaN</code> does not), or over each step by <code>mean</code>, <code>sum</code>, <code>prod</code>,
+  <code>min</code>, <code>max</code>, <code>median</code>, <code>mode</code>, <code>count</code>, <code>firstvalue</code>,
+  <code>lastvalue</code> or a function handle. As in MATLAB, the named methods skip missing values.
+  <code>synchronize(A, B, C)</code> puts tables on common times (<code>"union"</code>, <code>"intersection"</code>,
+  <code>"commonrange"</code>, …) side by side. Units stay with their columns; time zones are compared as instants.</li>
 </ul>`,
     },
     {

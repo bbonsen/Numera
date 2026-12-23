@@ -142,7 +142,7 @@ pub struct Interpreter {
 
 /// Builtins that see the variable names of their arguments (`table(id, g)` names its
 /// columns `id` and `g`).
-const WANTS_INPUT_NAMES: &[&str] = &["table"];
+const WANTS_INPUT_NAMES: &[&str] = &["table", "synchronize"];
 
 impl Default for Interpreter {
     fn default() -> Self {

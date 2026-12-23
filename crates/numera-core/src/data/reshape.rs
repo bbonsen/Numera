@@ -335,7 +335,7 @@ fn unstack(it: &mut Interpreter, a: &[Value]) -> Result<Table> {
         }
         let rows = |g: &(Vec<super::Key>, Vec<usize>)| -> Vec<usize> { g.1.iter().copied().filter(|&r| label(r) == *v).collect() };
         if let Some(f) = &agg {
-            let (col, unit) = aggregate(it, &t, data, &groups.iter().map(rows).collect::<Vec<_>>(), f)?;
+            let (col, unit) = aggregate(it, &t, data, &groups.iter().map(rows).collect::<Vec<_>>(), f, "unstack")?;
             out.set_column(&name, col)?;
             if let Some(u) = unit {
                 out.units.insert(name.clone(), u);
@@ -381,7 +381,7 @@ fn unstack(it: &mut Interpreter, a: &[Value]) -> Result<Table> {
 /// `f` applied to the rows of column `data` in each cell (as `T.data` reads them, so a
 /// quantity keeps its unit), one scalar each; an empty cell is missing (NaN, NaT or "").
 /// Gives the column and its unit.
-fn aggregate(it: &mut Interpreter, t: &Table, data: usize, cells: &[Vec<usize>], f: &crate::value::Function) -> Result<(Column, Option<crate::units::Unit>)> {
+pub(super) fn aggregate(it: &mut Interpreter, t: &Table, data: usize, cells: &[Vec<usize>], f: &crate::value::Function, caller: &str) -> Result<(Column, Option<crate::units::Unit>)> {
     let name = &t.names[data];
     let mut results: Vec<Option<Value>> = Vec::new();
     for rows in cells {
@@ -392,10 +392,10 @@ fn aggregate(it: &mut Interpreter, t: &Table, data: usize, cells: &[Vec<usize>],
         let part = Value::Table(Rc::new(t.select_cols(&[data]).take_rows(rows)));
         let x = super::builtins::get_column(&part, name)?;
         let mut r = it.call_function(f, vec![x], 1)?;
-        let v = if r.is_empty() { return Err(Error::msg("unstack: the aggregation function returned nothing")) } else { r.remove(0) };
+        let v = if r.is_empty() { return Err(Error::msg(format!("{caller}: the aggregation function returned nothing"))) } else { r.remove(0) };
         results.push(Some(v));
     }
-    let not_scalar = |v: &Value| Error::msg(format!("unstack: the aggregation function must return one value per cell, got a {}", v.type_name())).hint("e.g. @mean, @numel or @(x) x(end)");
+    let not_scalar = |v: &Value| Error::msg(format!("{caller}: the aggregation function must return one value per cell, got a {}", v.type_name())).hint("e.g. @mean, @numel or @(x) x(end)");
     let first = results.iter().flatten().next().cloned();
     Ok(match first {
         // no cell has rows (only when there are no rows at all)
@@ -491,8 +491,51 @@ fn per_column(v: &Value, n: usize, what: &str) -> Result<Vec<String>> {
     Ok(list)
 }
 
+/// The name of the first dimension (`Row` unless `DimensionNames` says otherwise), made
+/// unique among the column names: the heading of a column of row names in a file.
+pub fn row_dim_name(t: &Table) -> String {
+    let mut n = t.dim_names.first().cloned().unwrap_or_else(|| DIM_NAMES[0].to_string());
+    while t.names.contains(&n) {
+        n.push('_');
+    }
+    n
+}
+
+/// `t` with its row names as a first text column (`WriteRowNames`), and without row names.
+pub fn row_names_as_column(t: &Table) -> Table {
+    if t.row_names.is_empty() {
+        return t.clone();
+    }
+    let mut out = t.clone();
+    out.names.insert(0, row_dim_name(t));
+    out.cols.insert(0, Column::Str(t.row_names.clone()));
+    out.row_names.clear();
+    out
+}
+
+/// The first column of `t` as its row names (`ReadRowNames`); its heading names the first
+/// dimension. Errors on empty or repeated names.
+pub fn first_column_as_row_names(mut t: Table) -> Result<Table> {
+    if t.ncols() == 0 {
+        return Ok(t);
+    }
+    let col = t.cols.remove(0);
+    let head = t.names.remove(0);
+    let names: Vec<String> = (0..col.len()).map(|r| col.cell(r)).collect();
+    t.units.remove(&head);
+    t.descriptions.remove(&head);
+    t.zones.remove(&head);
+    let v = crate::strings::value(names.len(), 1, names);
+    let mut s = vec![("RowNames".to_string(), v)];
+    if head != DIM_NAMES[0] && !head.is_empty() {
+        let second = t.dim_names.get(1).cloned().unwrap_or_else(|| DIM_NAMES[1].to_string());
+        s.push(("DimensionNames".into(), crate::strings::value(1, 2, vec![head, second])));
+    }
+    set_properties(t, &crate::containers::struct_val(StructArray::scalar(s)))
+}
+
 /// `T.Properties = s` (or `T.Properties.VariableUnits = …`): set what `s` holds.
-pub(crate) fn set_properties(mut t: Table, v: &Value) -> Result<Table> {
+pub fn set_properties(mut t: Table, v: &Value) -> Result<Table> {
     let Value::Struct(s) = v else {
         return Err(Error::msg(format!("T.Properties must be a struct, got a {}", v.type_name())).hint("set one property: T.Properties.VariableUnits = [\"s\" \"m\"]"));
     };
