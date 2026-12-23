@@ -450,7 +450,16 @@ impl Matrix {
         let mut u = Mat::<f64>::zeros(n, n);
         let (mut re, mut im, mut beta) = (Diag::<f64>::zeros(n), Diag::<f64>::zeros(n), Diag::<f64>::zeros(n));
         let par = faer::get_global_parallelism();
-        let req = gevd::gevd_scratch::<f64>(n, ComputeEigenvectors::No, ComputeEigenvectors::Yes, par, Default::default())
+        // faer 0.24.4's aggressive early deflation (qz_real/mod.rs:2287) computes LAPACK's
+        // ND = IHI − KWBOT in usize, which is −1 when the whole window deflates. A release build
+        // wraps and the later JW − ND wraps back, so the result is right; with overflow checks (a
+        // debug build: every test) it panics, e.g. for a 200×200 random pencil. There the
+        // unblocked QZ, which has no deflation window, is used instead.
+        let mut params: gevd::GevdParams = faer::Auto::<f64>::auto();
+        if cfg!(debug_assertions) {
+            params.schur.blocking_threshold = usize::MAX;
+        }
+        let req = gevd::gevd_scratch::<f64>(n, ComputeEigenvectors::No, ComputeEigenvectors::Yes, par, params.into())
             .and(StackReq::new::<f64>(8 * n + 64));
         gevd::gevd_real(
             a.as_mut(),
@@ -462,7 +471,7 @@ impl Matrix {
             Some(u.as_mut()),
             par,
             MemStack::new(&mut MemBuffer::new(req)),
-            Default::default(),
+            params.into(),
         )
         .map_err(|e| Error::msg(format!("the generalized eigenvalue problem did not converge ({e:?})")))?;
         let mut vals: Vec<(f64, f64, f64)> = (0..n).map(|i| (re[i], im[i], beta[i])).collect();
