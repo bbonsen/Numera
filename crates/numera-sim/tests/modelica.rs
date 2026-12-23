@@ -124,7 +124,7 @@ fn what_is_not_in_the_subset_is_named() {
     let e = modelica::import("model M Modelica.Electrical.Analog.Basic.Transformer T; end M;").unwrap_err();
     assert!(e.contains("`T`") && e.contains("Transformer") && e.contains("Resistor"), "{e}");
     let e = modelica::import("model M\n Real x;\nequation\n x * x = 1;\nend M;").unwrap_err();
-    assert!(e.contains("line 4") && e.contains("one unknown"), "{e}");
+    assert!(e.contains("line 4") && e.contains("not linear"), "{e}");
     let e = modelica::import("model M\n Modelica.Electrical.Analog.Basic.Ground G;\nequation\n G.p.v = 0;\nend M;").unwrap_err();
     assert!(e.contains("line 4") && e.contains("one unknown"), "{e}");
     let e = modelica::import("model M\n Real x;\nequation\n der(x) = -x;\n x = 2;\nend M;").unwrap_err();
@@ -650,4 +650,295 @@ fn output_at_given_times() {
     json["output_times"] = serde_json::json!([1.0, 0.5]);
     let e = simulate(&prepare_model(&json, None, None).unwrap()).unwrap_err();
     assert!(e.contains("increase"), "{e}");
+}
+
+/// Equations that are not solved for their left side: a derivative on the right
+/// (`v = der(s)`), an implicit second-order equation (`m*der(v) + d*v + k*s = 0`), the
+/// derivative of an expression (`der(L*i)`) and implicit algebraic equations, each solved for
+/// its one unknown; against the exact solutions.
+#[test]
+fn implicit_equations_and_der_of_expressions() {
+    let mo = r#"
+model Implicit
+  parameter Real m = 2, d = 0.5, k = 8, L = 0.5;
+  Real s(start = 1), v(start = 0), i(start = 0), y, z;
+equation
+  v = der(s);
+  m*der(v) + d*v + k*s = 0;
+  der(L*i) = 1 - 2*i;
+  0 = y - 2*s;
+  z/3 + y = 1;
+  annotation(experiment(StopTime = 5, Interval = 0.01));
+end Implicit;
+"#;
+    let mut json = modelica::import(mo).unwrap();
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    let code = json["blocks"].as_array().unwrap().iter().find(|b| b["id"] == "equations").unwrap()["code"].as_str().unwrap().to_string();
+    assert!(code.contains("der_i = ( 1 - 2 * i ) / L;") && code.contains("z = ( 1 - y ) * 3;"), "{code}");
+    for (id, from) in [("ys", "s"), ("yi", "i"), ("yy", "equations:4"), ("yz", "equations:5")] {
+        add_scope(&mut json, id, from);
+    }
+    let outs = json["blocks"].as_array().unwrap().iter().find(|b| b["id"] == "equations").unwrap()["outputs"].clone();
+    assert_eq!(outs[3], "y", "{outs}");
+    assert_eq!(outs[4], "z", "{outs}");
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    // s'' + 0.25 s' + 4 s = 0, s(0) = 1, s'(0) = 0
+    let (a, w) = (0.125f64, (4.0f64 - 0.125 * 0.125).sqrt());
+    for (k, &t) in r.t.iter().enumerate() {
+        let s = (-a * t).exp() * ((w * t).cos() + a / w * (w * t).sin());
+        assert!((r.signals["ys"][k] - s).abs() < 1e-7, "s({t})");
+        assert!((r.signals["yi"][k] - 0.5 * (1.0 - (-4.0 * t).exp())).abs() < 1e-8, "i({t})");
+        assert!((r.signals["yy"][k] - 2.0 * s).abs() < 1e-7, "y({t})");
+        assert!((r.signals["yz"][k] - 3.0 * (1.0 - 2.0 * s)).abs() < 1e-6, "z({t})");
+    }
+    for (eqs, says) in [
+        ("der(x) + der(y) = 0;\n x = y;", "one per equation"),
+        ("der(x*y) = 1;\n y = 2;", "one variable"),
+        ("x + y = 1;\n x - y = 0;", "several unknowns"),
+        ("x*y*y = 1;\n der(x) = 1;", "not linear"),
+    ] {
+        let e = modelica::import(&format!("model M\n Real x, y;\nequation\n {eqs}\nend M;")).unwrap_err();
+        assert!(e.contains(says) && e.contains("line 4"), "{eqs}: {e}");
+    }
+}
+
+/// Records: parameters grouped in a record (with defaults that use each other, changed by
+/// modifiers and by the record's constructor), a record of variables, and a record inside a
+/// model used as a component, named through it (`s.d.tau`).
+#[test]
+fn records_of_parameters_and_variables() {
+    let mo = r#"
+record Data
+  parameter Real R = 100;
+  parameter Real C = 1e-3;
+  parameter Real tau = R*C;
+end Data;
+record Point
+  Real x;
+  Real y;
+end Point;
+model Stage
+  parameter Data d;
+  Modelica.Electrical.Analog.Interfaces.Pin p;
+  Modelica.Electrical.Analog.Basic.Resistor R1(R = d.R);
+  Modelica.Electrical.Analog.Basic.Capacitor C1(C = d.C, v(start = 1));
+  Modelica.Electrical.Analog.Basic.Ground G;
+equation
+  connect(p, R1.p);
+  connect(R1.p, C1.p);
+  connect(R1.n, G.p);
+  connect(C1.n, G.p);
+end Stage;
+model Rec
+  parameter Data e = Data(C = 2e-3);
+  Stage s(d(R = 200));
+  Point q(x(start = 1));
+  Modelica.Electrical.Analog.Sensors.VoltageSensor vm;
+  Modelica.Electrical.Analog.Basic.Ground G;
+equation
+  connect(vm.p, s.p);
+  connect(vm.n, G.p);
+  der(q.x) = -q.x / e.tau;
+  q.y = 2*q.x + s.d.tau;
+  annotation(experiment(StopTime = 1, Interval = 0.01));
+end Rec;
+"#;
+    assert_eq!(modelica::models(mo).unwrap(), ["Stage", "Rec"]);
+    let mut json = modelica::import(mo).unwrap();
+    let init = json["init"].as_str().unwrap().to_string();
+    assert!(init.contains("s_d_R = 200;") && init.contains("s_d_tau = s_d_R*s_d_C;") && init.contains("e_C = 2e-3;"), "{init}");
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    add_scope(&mut json, "v", "vm");
+    add_scope(&mut json, "x", "q_x");
+    add_scope(&mut json, "y", "equations:2");
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    for (k, &t) in r.t.iter().enumerate() {
+        // R C = 0.2 s in the stage; e.tau = 100 × 2e-3 = 0.2 s
+        let ex = (-5.0 * t).exp();
+        assert!((r.signals["v"][k] - ex).abs() < 1e-7, "v({t})");
+        assert!((r.signals["x"][k] - ex).abs() < 1e-8, "x({t})");
+        assert!((r.signals["y"][k] - 2.0 * ex - 0.2).abs() < 1e-8, "y({t})");
+    }
+    let e = modelica::import("record D\n Real a;\nequation\n a = 1;\nend D;\nmodel M\n D d;\nend M;").unwrap_err();
+    assert!(e.contains("record D") && e.contains("only declarations"), "{e}");
+    let e = modelica::import_model("record D\n parameter Real a = 1;\nend D;\nmodel M\nend M;", Some("D")).unwrap_err();
+    assert!(e.contains("is a record"), "{e}");
+}
+
+/// `connect` of whole arrays (an array of components to another, an array of connectors to
+/// components) and of ranges (`R[1:2].n` to `R[2:3].p`): the currents of the resulting
+/// networks.
+#[test]
+fn connect_on_arrays_and_ranges() {
+    let mo = r#"
+model Bank
+  Modelica.Electrical.Analog.Interfaces.Pin p[2];
+  Modelica.Electrical.Analog.Interfaces.Pin n[2];
+  Modelica.Electrical.Analog.Basic.Resistor R[2](R = {100, 100});
+equation
+  connect(p, R.p);
+  connect(R.n, n);
+end Bank;
+model Arr
+  Modelica.Electrical.Analog.Sources.ConstantVoltage V(V = 12);
+  Modelica.Electrical.Analog.Basic.Ground G;
+  Modelica.Electrical.Analog.Sensors.CurrentSensor am;
+  Modelica.Electrical.Analog.Sensors.CurrentSensor bm;
+  Modelica.Electrical.Analog.Basic.Resistor R[3](R = {10, 20, 30});
+  Modelica.Electrical.Analog.Basic.Resistor P[2](R = {30, 30});
+  Modelica.Electrical.Analog.Basic.Resistor Q[2](R = {30, 90});
+  Bank b;
+equation
+  connect(V.p, am.p);
+  connect(am.n, R[1].p);
+  connect(R[1:2].n, R[2:3].p);
+  connect(P.n, Q.p);
+  connect(R[3].n, P[1].p);
+  connect(R[3].n, P[2].p);
+  connect(Q[1].n, G.p);
+  connect(Q[2].n, G.p);
+  connect(V.p, bm.p);
+  connect(bm.n, b.p[1]);
+  connect(bm.n, b.p[2]);
+  connect(b.n[1], G.p);
+  connect(b.n[2], G.p);
+  connect(V.n, G.p);
+end Arr;
+"#;
+    let mut json = modelica::import(mo).unwrap();
+    add_scope(&mut json, "ia", "am");
+    add_scope(&mut json, "ib", "bm");
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    // 10 + 20 + 30 in series, then (30 + 30) ∥ (30 + 90) = 40: 100 Ω; the bank 100 ∥ 100
+    assert!((r.signals["ia"].last().unwrap() - 0.12).abs() < 1e-9, "{}", r.signals["ia"].last().unwrap());
+    assert!((r.signals["ib"].last().unwrap() - 0.24).abs() < 1e-9, "{}", r.signals["ib"].last().unwrap());
+    let e = modelica::import("model M\n Modelica.Electrical.Analog.Basic.Resistor R[3];\nequation\n connect(R[1:2].n, R[1:3].p);\nend M;").unwrap_err();
+    assert!(e.contains("line 4") && e.contains("2 and 3 elements"), "{e}");
+    let e = modelica::import("model M\n Modelica.Electrical.Analog.Basic.Resistor R[3];\n Modelica.Electrical.Analog.Basic.Resistor S[2];\nequation\n connect(R.n, S.p);\nend M;").unwrap_err();
+    assert!(e.contains("line 5") && e.contains("3 elements"), "{e}");
+}
+
+/// More of the Standard Library: a conductor and a heating resistor warming a heat capacitor
+/// through a heat-flow sensor, cooled through a thermal resistor; body radiation between two
+/// temperatures; a rack driven through `IdealGearR2T`; and the signal blocks Feedback,
+/// FirstOrder, Add, Product and Limiter in a loop. Against the exact solutions.
+#[test]
+fn more_standard_library_counterparts() {
+    let mo = r#"
+model Heating
+  import Modelica.Electrical.Analog.Basic;
+  import Modelica.Thermal.HeatTransfer;
+  Modelica.Electrical.Analog.Sources.ConstantVoltage V(V = 10);
+  Basic.Conductor Gc(G = 0.1);
+  Basic.HeatingResistor H(R_ref = 10, T_ref = 293.15, alpha = 0);
+  Basic.Ground G;
+  HeatTransfer.Sensors.HeatFlowSensor q;
+  HeatTransfer.Components.HeatCapacitor C(C = 100, T(start = 293.15));
+  HeatTransfer.Components.ThermalResistor Rth(R = 4);
+  HeatTransfer.Sources.FixedTemperature amb(T = 293.15);
+  HeatTransfer.Sources.FixedTemperature hot(T = 400);
+  HeatTransfer.Sources.FixedTemperature cold(T = 300);
+  HeatTransfer.Sensors.HeatFlowSensor qr;
+  HeatTransfer.Components.BodyRadiation rad(Gr = 0.5);
+  HeatTransfer.Sensors.TemperatureSensor T;
+equation
+  connect(V.p, Gc.p);
+  connect(Gc.n, H.p);
+  connect(H.n, G.p);
+  connect(V.n, G.p);
+  connect(H.heatPort, q.port_a);
+  connect(q.port_b, C.port);
+  connect(C.port, Rth.port_a);
+  connect(Rth.port_b, amb.port);
+  connect(T.port, C.port);
+  connect(hot.port, qr.port_a);
+  connect(qr.port_b, rad.port_a);
+  connect(rad.port_b, cold.port);
+  annotation(experiment(StopTime = 100, Interval = 1));
+end Heating;
+"#;
+    let mut json = modelica::import(mo).unwrap();
+    let res = json["blocks"].as_array().unwrap().iter().find(|b| b["id"] == "Gc").unwrap().clone();
+    assert_eq!((res["type"].as_str(), res["R"].as_f64()), (Some("Resistor"), Some(10.0)));
+    assert!(json["links"].as_array().unwrap().iter().any(|l| l.to_string().contains("H.heat")), "{}", json["links"]);
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    for (id, from) in [("yq", "q"), ("yt", "T"), ("yr", "qr")] {
+        add_scope(&mut json, id, from);
+    }
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    // 0.5 A through 10 Ω: 2.5 W; C T' = 2.5 − (T − T0) / 4
+    let qrad = 0.5 * 5.670374419e-8 * (400f64.powi(4) - 300f64.powi(4));
+    for (k, &t) in r.t.iter().enumerate() {
+        assert!((r.signals["yq"][k] - 2.5).abs() < 1e-9, "q({t}) = {}", r.signals["yq"][k]);
+        assert!((r.signals["yt"][k] - 293.15 - 10.0 * (1.0 - (-t / 400.0).exp())).abs() < 1e-7, "T({t})");
+        assert!((r.signals["yr"][k] - qrad).abs() < 1e-9 * qrad, "radiation {}", r.signals["yr"][k]);
+    }
+
+    let mo = r#"
+model Rack
+  Modelica.Blocks.Sources.Constant c(k = 2);
+  Modelica.Mechanics.Rotational.Sources.Torque tq;
+  Modelica.Mechanics.Rotational.Components.Inertia J(J = 0.01);
+  Modelica.Mechanics.Rotational.Components.IdealGearR2T gear(ratio = 50);
+  Modelica.Mechanics.Translational.Components.Mass m(m = 1);
+  Modelica.Mechanics.Translational.Sensors.PositionSensor s;
+equation
+  connect(c.y, tq.tau);
+  connect(tq.flange, J.flange_a);
+  connect(J.flange_b, gear.flangeR);
+  connect(gear.flangeT, m.flange_a);
+  connect(s.flange, m.flange_b);
+end Rack;
+"#;
+    let mut json = modelica::import(mo).unwrap();
+    add_scope(&mut json, "ys", "s");
+    let r = simulate(&prepare_model(&json, None, None).unwrap());
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => panic!("{e}: {json}"),
+    };
+    // 2 N m × 50 /m = 100 N on m + J ratio² = 26 kg
+    let n = r.t.len() - 1;
+    assert!((r.signals["ys"][n] - 0.5 * 100.0 / 26.0 * r.t[n] * r.t[n]).abs() < 1e-6, "{}", r.signals["ys"][n]);
+
+    let mo = r#"
+model Loop
+  Modelica.Blocks.Sources.Constant r(k = 3);
+  Modelica.Blocks.Math.Feedback e;
+  Modelica.Blocks.Continuous.FirstOrder p(k = 2, T = 0.5);
+  Modelica.Blocks.Math.Add a;
+  Modelica.Blocks.Math.Product sq;
+  Modelica.Blocks.Nonlinear.Limiter lim(uMax = 1, uMin = -1);
+equation
+  connect(r.y, e.u1);
+  connect(p.y, e.u2);
+  connect(e.y, p.u);
+  connect(r.y, a.u1);
+  connect(p.y, a.u2);
+  connect(p.y, sq.u1);
+  connect(p.y, sq.u2);
+  connect(sq.y, lim.u);
+  annotation(experiment(StopTime = 2, Interval = 0.01));
+end Loop;
+"#;
+    let mut json = modelica::import(mo).unwrap();
+    for (id, from) in [("yp", "p"), ("ya", "a"), ("yl", "lim")] {
+        add_scope(&mut json, id, from);
+    }
+    json["solver"] = serde_json::json!("dopri45");
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    for (k, &t) in r.t.iter().enumerate() {
+        // y' = (2 (3 − y) − y) / 0.5: y = 2 (1 − e^(−6t))
+        let y = 2.0 * (1.0 - (-6.0 * t).exp());
+        assert!((r.signals["yp"][k] - y).abs() < 1e-8, "y({t})");
+        assert!((r.signals["ya"][k] - 3.0 - y).abs() < 1e-8, "a({t})");
+        assert!((r.signals["yl"][k] - (y * y).min(1.0)).abs() < 1e-7, "lim({t})");
+    }
+    let e = modelica::import("model M\n Modelica.Blocks.Continuous.FirstOrder p(k = 2, T = 1, y_start = 1);\nend M;").unwrap_err();
+    assert!(e.contains("from rest"), "{e}");
 }
