@@ -52,6 +52,30 @@ pub struct Var {
     pub discrete: bool,
     /// FMI 3: an array (it has `<Dimension>`s).
     pub array: bool,
+    /// FMI 3: a `<Clock>` variable.
+    pub clock: Option<Clock>,
+    /// FMI 3: the value references of the clocks the variable belongs to (`clocks`): it is
+    /// set or read only while one of them ticks.
+    pub clocks: Vec<u32>,
+}
+
+/// An FMI 3 clock: how its interval varies, and (when the description gives them) its
+/// interval and shift in seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clock {
+    /// `constant`, `fixed`, `tunable`, `changing`, `countdown` or `triggered`.
+    pub variability: String,
+    pub interval: Option<f64>,
+    pub shift: f64,
+}
+
+impl Clock {
+    /// A clock that ticks at the times `shift + k·interval` (from the start time), known from
+    /// the description.
+    pub fn periodic(&self) -> Option<(f64, f64)> {
+        let i = self.interval.filter(|&i| i > 0.0 && i.is_finite())?;
+        matches!(self.variability.as_str(), "constant" | "fixed" | "tunable").then_some((i, self.shift))
+    }
 }
 
 /// One interface (`CoSimulation` or `ModelExchange`).
@@ -257,7 +281,7 @@ impl Desc {
         }
         if d.cs.is_none() && d.me.is_none() {
             if xml.contains("<ScheduledExecution") {
-                return Err("the FMU has only the Scheduled Execution interface (clocks), which Numera does not run: it runs Co-Simulation and Model Exchange".into());
+                return Err("the FMU has only the Scheduled Execution interface (its model partitions are scheduled by the importer), which Numera does not run: it runs Co-Simulation (with periodic clocks in event mode) and Model Exchange".into());
             }
             return Err(bad(&"neither CoSimulation nor ModelExchange"));
         }
@@ -295,7 +319,15 @@ fn var_of(e: &BytesStart, _v3: bool) -> Result<Var, String> {
     };
     let fixed = matches!(attr(e, "variability").as_deref(), Some("fixed" | "constant"));
     let discrete = attr(e, "variability").as_deref() == Some("discrete");
-    Ok(Var { name, vr, causality, real: false, kind: Kind::Other, start: None, description: attr(e, "description").unwrap_or_default(), derivative: None, fixed, discrete, array: false })
+    let num = |k: &str| attr(e, k).and_then(|s| s.trim().parse::<f64>().ok());
+    let resolution = num("resolution").unwrap_or(1.0);
+    let clock = (e.name().as_ref() == b"Clock").then(|| Clock {
+        variability: attr(e, "intervalVariability").unwrap_or_default(),
+        interval: num("intervalDecimal").or_else(|| num("intervalCounter").map(|c| c / resolution)),
+        shift: num("shiftDecimal").or_else(|| num("shiftCounter").map(|c| c / resolution)).unwrap_or(0.0),
+    });
+    let clocks = attr(e, "clocks").map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    Ok(Var { name, vr, causality, real: false, kind: Kind::Other, start: None, description: attr(e, "description").unwrap_or_default(), derivative: None, fixed, discrete, array: false, clock, clocks })
 }
 
 #[cfg(test)]
