@@ -1,0 +1,34 @@
+{
+  "name": "rlc",
+  "dt": 0.0001,
+  "t_end": 0.15,
+  "solver": "rodas4",
+  "notes": [
+    { "text": "Series RLC circuit: a 10 V step through 10 Ω and 0.1 H into 100 µF (ω₀ = 316 rad/s, ζ = 0.16)", "pos": [20, 0], "size": "large" }
+  ],
+  "blocks": [
+    { "id": "step", "type": "step", "time": 0.01, "before": 0, "after": 10, "pos": [20, 90] },
+    { "id": "V1", "type": "SignalVoltage", "pos": [170, 78] },
+    { "id": "GND1", "type": "Ground", "pos": [172, 190] },
+    { "id": "R1", "type": "Resistor", "R": 10, "pos": [240, 40] },
+    { "id": "L1", "type": "Inductor", "L": 0.1, "pos": [340, 40] },
+    { "id": "C1", "type": "Capacitor", "C": 1e-4, "rotation": 90, "pos": [443, 100] },
+    { "id": "GND2", "type": "Ground", "pos": [440, 190] },
+    { "id": "Vm1", "type": "VoltageSensor", "pos": [550, 100] },
+    { "id": "GND3", "type": "Ground", "pos": [552, 210] },
+    { "id": "v_C", "type": "scope", "pos": [650, 112] }
+  ],
+  "connections": [
+    ["step", "V1"],
+    ["Vm1", "v_C"]
+  ],
+  "links": [
+    ["V1.n", "GND1.p"],
+    ["V1.p", "R1.p"],
+    ["R1.n", "L1.p"],
+    ["L1.n", "C1.p"],
+    ["C1.n", "GND2.p"],
+    ["Vm1.p", "C1.p"],
+    ["Vm1.n", "GND3.p"]
+  ]
+}
