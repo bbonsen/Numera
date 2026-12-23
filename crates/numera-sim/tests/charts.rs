@@ -353,3 +353,38 @@ fn before_limits_a_transition_to_the_first_seconds_in_its_state() {
     let e = Compiled::new(&parse_model(&BEFORE.replace("SOLVER", "rk4").replace("SLOPE", "1").replace(r#""before":1"#, r#""before":0"#)).unwrap()).err().unwrap();
     assert!(e.contains("`before` must be a positive time"), "{e}");
 }
+
+#[test]
+fn count_takes_a_transition_at_the_nth_event_in_its_state() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&COUNT.replace("SOLVER", solver));
+        // presses at 1, 2, 3: On at 3; at 4 back to Idle; at 5, 6, 7 again: Late (u ≥ 5)
+        for (t, want) in [(0.5, 0.0), (2.5, 0.0), (3.5, 1.0), (4.5, 0.0), (6.5, 0.0), (7.5, 2.0)] {
+            assert_eq!(at(&r, "y", t), want, "{solver} at {t}");
+        }
+    }
+    let bad = |from: &str, to: &str| Compiled::new(&parse_model(&COUNT.replace("SOLVER", "rk4").replace(from, to)).unwrap()).err().unwrap();
+    let e = bad(r#""count":3"#, r#""count":0"#);
+    assert!(e.contains("`count` must be at least 1"), "{e}");
+    let e = bad(r#""event":"press","count":3"#, r#""count":3"#);
+    assert!(e.contains("needs an `event`"), "{e}");
+    let e = bad(r#""count":3"#, r#""count":3,"every":1"#);
+    assert!(e.contains("not both"), "{e}");
+}
+
+#[test]
+fn default_transitions_into_junctions_pick_the_substate_by_their_guards() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&DEFAULT_JUNCTIONS.replace("SOLVER", solver));
+        for (t, y, k) in [(0.2, 0.0, 1.0), (1.0, 1.0, 11.0), (1.8, 0.0, 11.0), (2.5, 2.0, 11.0)] {
+            assert_eq!((at(&r, "y", t), at(&r, "k", t)), (y, k), "{solver} at {t}");
+        }
+    }
+    let bad = |from: &str, to: &str| Compiled::new(&parse_model(&DEFAULT_JUNCTIONS.replace("SOLVER", "rk4").replace(from, to)).unwrap()).err().unwrap();
+    let e = bad(r#"{"from":"j1","to":"Slow","action":"k = k + 10;"}"#, r#"{"from":"j1","to":"Slow","guard":"u < 1"}"#);
+    assert!(e.contains("needs a path without guards"), "{e}");
+    let e = bad(r#"{"from":"j1","to":"Fast","guard":"u > 1"}"#, r#"{"from":"j1","to":"Wait","guard":"u > 1"}"#);
+    assert!(e.contains("not a substate of `Run`"), "{e}");
+    let e = bad(r#"{"name":"Run","initial":"j1"}"#, r#"{"name":"Run","initial":"j1","parallel":true}"#);
+    assert!(e.contains("parallel states have no default substate"), "{e}");
+}

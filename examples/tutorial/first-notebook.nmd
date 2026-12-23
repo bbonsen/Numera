@@ -1,0 +1,33 @@
+# How fast does coffee cool?
+
+A cup of coffee at $T_0 = 90\,°C$ stands in a room at $T_a = 20\,°C$. Newton's law of cooling says
+the difference to the room shrinks exponentially:
+
+$$T(t) = T_a + (T_0 - T_a)\,e^{-kt}$$
+
+with a cooling rate $k$ of about 0.04 per minute for a mug.
+
+```numera
+Ta = 20;      % room temperature [°C]
+T0 = 90;      % coffee at the start [°C]
+k = 0.04;     % cooling rate [1/min]
+t = linspace(0, 60, 200);
+T = Ta + (T0 - Ta) * exp(-k * t);
+plot(t, T, "linewidth", 2)
+hold on
+plot([0 60], [60 60], "--")      % drinkable below this line
+hold off
+xlabel("time [min]"); ylabel("temperature [°C]")
+title("A cooling cup of coffee")
+```
+
+## When can I drink it?
+
+Below 60 °C coffee is comfortable to drink. Solving $T(t) = 60$ for $t$ gives
+$t = \ln\frac{T_0 - T_a}{60 - T_a} / k$.
+
+```numera
+t60 = log((T0 - Ta) / (60 - Ta)) / k
+```
+
+After {{t60:.1f}} minutes the coffee is at 60 °C.
