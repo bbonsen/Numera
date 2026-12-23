@@ -22,11 +22,13 @@ fn clocked(tag: &str, tweak: impl Fn(String) -> String) -> std::path::PathBuf {
 <Float64 name="time" valueReference="9" causality="independent" variability="continuous"/>
 <Clock name="tick" valueReference="10" causality="input" intervalVariability="constant" intervalDecimal="0.3" shiftDecimal="0.1"/>
 <Clock name="big" valueReference="11" causality="output" intervalVariability="triggered" clocks="10"/>
+<Clock name="vary" valueReference="12" causality="input" intervalVariability="changing" shiftDecimal="0.05"/>
 <Float64 name="u" valueReference="0" causality="input" variability="discrete" start="0" clocks="10"/>
 <Int32 name="n" valueReference="1" causality="output" variability="discrete" clocks="10"/>
 <Float64 name="s" valueReference="2" causality="output" variability="discrete" clocks="10"/>
 <Float64 name="x" valueReference="3" causality="output" variability="continuous"/>
 <Int32 name="m" valueReference="4" causality="output" variability="discrete" clocks="11"/>
+<Int32 name="v" valueReference="5" causality="output" variability="discrete" clocks="12"/>
 </ModelVariables>
 <ModelStructure>
 <Output valueReference="11" dependencies="10"/>
@@ -34,6 +36,7 @@ fn clocked(tag: &str, tweak: impl Fn(String) -> String) -> std::path::PathBuf {
 <Output valueReference="2" dependencies="0"/>
 <Output valueReference="3" dependencies=""/>
 <Output valueReference="4" dependencies="11"/>
+<Output valueReference="5" dependencies="12"/>
 </ModelStructure>
 </fmiModelDescription>"#
             .to_string(),
@@ -57,8 +60,8 @@ fn run(p: &std::path::Path, solver: &str, extra: &str) -> Result<SimResult, Stri
     let json = format!(
         r#"{{"name":"host","dt":0.01,"t_end":1.5,"solver":"{solver}",
       "blocks":[{{"id":"u","type":"ramp","slope":1}},{{"id":"F","type":"fmu","file":{:?},"ts":0.1{extra}}},
-        {{"id":"n","type":"outport"}},{{"id":"s","type":"outport"}},{{"id":"x","type":"outport"}},{{"id":"m","type":"outport"}}],
-      "connections":[["u","F"],["F:1","n"],["F:2","s"],["F:3","x"],["F:4","m"]]}}"#,
+        {{"id":"n","type":"outport"}},{{"id":"s","type":"outport"}},{{"id":"x","type":"outport"}},{{"id":"m","type":"outport"}},{{"id":"v","type":"outport"}}],
+      "connections":[["u","F"],["F:1","n"],["F:2","s"],["F:3","x"],["F:4","m"],["F:5","v"]]}}"#,
         p.to_string_lossy()
     );
     simulate(&parse_model(&json).map_err(|e| e.to_string())?)
@@ -103,6 +106,9 @@ fn periodic_input_clocks_tick_with_their_clocked_variables() {
             // the output clock ticks with every third tick
             assert_eq!(at(&r, "m", t), (n / 3.0).floor(), "{solver}: m at {t}");
             assert!((at(&r, "x", t) - t).abs() < 1e-9, "{solver}: x at {t}");
+            // the changing clock: at 0.05, then 0.2, 0.4, 0.6 s after its ticks, as the FMU said
+            let v = [0.05, 0.25, 0.65, 1.25].iter().filter(|&&a| a <= t + 1e-9).count() as f64;
+            assert_eq!(at(&r, "v", t), v, "{solver}: v at {t}");
         }
     }
 }
@@ -115,7 +121,8 @@ fn clocks_numera_cannot_tick_are_refused_by_name() {
     let tick = r#"intervalVariability="constant" intervalDecimal="0.3" shiftDecimal="0.1""#;
     let cases = [
         ("triggered", tick, r#"intervalVariability="triggered""#, "input clock `tick` has a triggered interval"),
-        ("countdown", tick, r#"intervalVariability="countdown""#, "triggered, countdown and changing input clocks need Scheduled Execution, which this FMU does not have"),
+        ("countdown", tick, r#"intervalVariability="countdown""#, "triggered and countdown input clocks need Scheduled Execution, which this FMU does not have"),
+        ("fixed", r#""constant" intervalDecimal="0.3""#, r#""fixed""#, "input clock `tick` has a fixed interval not given in the description: give it as a parameter of the block (`tick = seconds`)"),
         ("noint", r#" intervalDecimal="0.3""#, "", "a constant interval not given in the description"),
         ("noevent", r#" hasEventMode="true""#, "", "has no event mode (hasEventMode)"),
     ];
@@ -147,6 +154,8 @@ fn scheduled(tag: &str, tweak: impl Fn(String) -> String) -> std::path::PathBuf 
 <Clock name="later" valueReference="12" causality="input" intervalVariability="countdown" priority="2"/>
 <Clock name="out" valueReference="13" causality="output" intervalVariability="triggered" clocks="10"/>
 <Clock name="fast" valueReference="14" causality="input" intervalVariability="constant" intervalDecimal="0.3" shiftDecimal="0.05" priority="3"/>
+<Clock name="vary" valueReference="15" causality="input" intervalVariability="changing" priority="4"/>
+<Clock name="set" valueReference="16" causality="input" intervalVariability="fixed" priority="5"/>
 <Float64 name="u" valueReference="0" causality="input" variability="discrete" start="0" clocks="10"/>
 <Int32 name="n" valueReference="1" causality="output" variability="discrete" clocks="10"/>
 <Float64 name="s" valueReference="2" causality="output" variability="discrete" clocks="10"/>
@@ -154,6 +163,8 @@ fn scheduled(tag: &str, tweak: impl Fn(String) -> String) -> std::path::PathBuf 
 <Float64 name="l" valueReference="4" causality="output" variability="discrete" clocks="12"/>
 <Int32 name="m" valueReference="5" causality="output" variability="discrete" clocks="13"/>
 <Int32 name="f" valueReference="6" causality="output" variability="discrete" clocks="14"/>
+<Int32 name="v" valueReference="7" causality="output" variability="discrete" clocks="15"/>
+<Int32 name="w" valueReference="8" causality="output" variability="discrete" clocks="16"/>
 </ModelVariables>
 <ModelStructure>
 <Output valueReference="13" dependencies="10"/>
@@ -163,6 +174,8 @@ fn scheduled(tag: &str, tweak: impl Fn(String) -> String) -> std::path::PathBuf 
 <Output valueReference="4" dependencies="12"/>
 <Output valueReference="5" dependencies="13"/>
 <Output valueReference="6" dependencies="14"/>
+<Output valueReference="7" dependencies="15"/>
+<Output valueReference="8" dependencies="16"/>
 </ModelStructure>
 </fmiModelDescription>"#
             .to_string(),
@@ -182,15 +195,17 @@ fn scheduled(tag: &str, tweak: impl Fn(String) -> String) -> std::path::PathBuf 
     p
 }
 
-/// `go` rises at 0.5 and 1.5 (with a tick of `tick`), `u` is the time.
+/// `go` rises at 0.5 and 1.5 (with a tick of `tick`), `u` is the time. `extra`: more of the FMU
+/// block (`"params"` defaults to the interval of `set`, 0.4 s).
 fn run_scheduled(p: &std::path::Path, solver: &str, extra: &str) -> Result<SimResult, String> {
     let json = format!(
         r#"{{"name":"host","dt":0.1,"t_end":2,"solver":"{solver}",
       "blocks":[{{"id":"go","type":"signal_builder","time":[0,0.5,0.6,1.5,1.6],"values":[0,1,0,1,0],"interp":"previous"}},
-        {{"id":"u","type":"ramp","slope":1}},{{"id":"F","type":"fmu","file":{:?}{extra}}},
-        {{"id":"n","type":"outport"}},{{"id":"s","type":"outport"}},{{"id":"g","type":"outport"}},{{"id":"l","type":"outport"}},{{"id":"m","type":"outport"}},{{"id":"f","type":"outport"}}],
-      "connections":[["go","F:1"],["u","F:2"],["F:1","n"],["F:2","s"],["F:3","g"],["F:4","l"],["F:5","m"],["F:6","f"]]}}"#,
-        p.to_string_lossy()
+        {{"id":"u","type":"ramp","slope":1}},{{"id":"F","type":"fmu","file":{:?}{}}},
+        {{"id":"n","type":"outport"}},{{"id":"s","type":"outport"}},{{"id":"g","type":"outport"}},{{"id":"l","type":"outport"}},{{"id":"m","type":"outport"}},{{"id":"f","type":"outport"}},{{"id":"v","type":"outport"}},{{"id":"w","type":"outport"}}],
+      "connections":[["go","F:1"],["u","F:2"],["F:1","n"],["F:2","s"],["F:3","g"],["F:4","l"],["F:5","m"],["F:6","f"],["F:7","v"],["F:8","w"]]}}"#,
+        p.to_string_lossy(),
+        if extra.contains("params") { extra.to_string() } else { format!(r#"{extra},"params":{{"set":0.4}}"#) }
     );
     simulate(&parse_model(&json).map_err(|e| e.to_string())?)
 }
@@ -222,14 +237,25 @@ fn scheduled_execution_activates_the_partitions_of_every_kind_of_input_clock() {
             assert!((after(&r, "l", t) - l).abs() < 1e-9, "{solver}: l at {t} = {}", after(&r, "l", t));
             let f = (0..7).map(|j| 0.05 + 0.3 * j as f64).filter(|&a| before(a)).count() as f64;
             assert_eq!(after(&r, "f", t), f, "{solver}: f at {t}");
+            // `vary` (changing): at 0, then 0.1, 0.2, 0.3 ... s apart, as the FMU said after each tick
+            let v = [0.0, 0.1, 0.3, 0.6, 1.0, 1.5].iter().filter(|&&a| before(a)).count() as f64;
+            assert_eq!(after(&r, "v", t), v, "{solver}: v at {t}");
+            // `set` (fixed): every 0.4 s, as the block set it
+            let w = (0..6).map(|j| 0.4 * j as f64).filter(|&a| before(a)).count() as f64;
+            assert_eq!(after(&r, "w", t), w, "{solver}: w at {t}");
         }
     }
     // a Scheduled Execution FMU runs only that way
     let e = run_scheduled(&p, "rk4", r#","interface":"cs""#).err().unwrap();
     assert!(e.contains("the FMU has no Co-Simulation interface (use interface \"se\")"), "{e}");
-    // changing input clocks are refused by name
-    let e = run_scheduled(&scheduled("changing", |s| s.replace(r#"intervalVariability="countdown""#, r#"intervalVariability="changing""#)), "rk4", "").err().unwrap();
-    assert!(e.contains("input clock `later` has a changing interval") && e.contains("changing input clocks are not supported"), "{e}");
+    // a fixed clock without an interval needs one from the block; only fixed and tunable input
+    // clocks take one
+    let e = run_scheduled(&p, "rk4", r#","params":{}"#).err().unwrap();
+    assert!(e.contains("input clock `set` has a fixed interval not given in the description: give it as a parameter of the block (`set = seconds`)"), "{e}");
+    let e = run_scheduled(&p, "rk4", r#","params":{"set":0.4,"tick":0.2}"#).err().unwrap();
+    assert!(e.contains("the interval of clock `tick` cannot be set") && e.contains("constant"), "{e}");
+    let e = run_scheduled(&p, "rk4", r#","params":{"set":-1}"#).err().unwrap();
+    assert!(e.contains("must be a positive number of seconds"), "{e}");
 }
 
 #[test]

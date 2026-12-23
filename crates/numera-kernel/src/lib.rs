@@ -1059,6 +1059,8 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 "cs": f.has(false),
                 "me": f.has(true),
                 "se": f.has_se(),
+                // input clocks whose interval the block may set (a parameter by their name)
+                "settable_clocks": f.desc.vars.iter().filter(|v| v.causality == numera_sim::fmu::desc::Causality::Input && v.clock.as_ref().is_some_and(|c| matches!(c.variability.as_str(), "fixed" | "tunable"))).map(|v| json!({ "name": v.name, "interval": v.clock.as_ref().and_then(|c| c.interval) })).collect::<Vec<_>>(),
                 "step_size": f.desc.step_size,
             }))
         }
