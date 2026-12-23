@@ -1137,9 +1137,9 @@ int serial_init(const char *device)
         t.c_cflag |= CLOCAL | CREAD;
 #if defined(__APPLE__)
         {
-            /* any speed: set after the other settings */
+            /* any speed: set after the other settings (a pseudo-terminal has none to set) */
             speed_t speed = @baud@;
-            if (tcsetattr(fd, TCSANOW, &t) == 0 && ioctl(fd, IOSSIOSPEED, &speed) == 0) return 0;
+            if (tcsetattr(fd, TCSANOW, &t) == 0 && (ioctl(fd, IOSSIOSPEED, &speed) == 0 || errno == ENOTTY)) return 0;
         }
 #else
         if (cfsetispeed(&t, B@baud@) == 0 && cfsetospeed(&t, B@baud@) == 0 && tcsetattr(fd, TCSANOW, &t) == 0) return 0;

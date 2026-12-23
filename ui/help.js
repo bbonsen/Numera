@@ -1622,6 +1622,14 @@ the model in a real-time loop, and a shared library with a step function. The mo
 blocks use a serial port of the computer, and CAN uses SocketCAN on Linux or UDP. The program counts the steps that end late (overruns);
 it can log every step to a CSV file, run faster than real time or as fast as it can. With live tuning on it answers on UDP: press
 <b>Live tuning</b> and connect to <code>udp://127.0.0.1:17725</code>. Its README.md lists the options.</p>
+<p><b>Test bench (hardware in the loop).</b> Put the controller in a subsystem and keep a model of the machine outside it.
+<code>numera hil model.nsim --dut control -o bench</code> then makes two projects: <code>bench/board</code> runs the subsystem on the
+model's board, and <code>bench/bench</code> runs the rest of the model in real time on this computer. The two exchange the subsystem's
+inputs and outputs over the board's serial port, one line each way every step. Flash the board, start
+<code>bench/bench/NAME --serial DEVICE --log run.csv</code>, and compare the log with <code>numera sim bench/expected.nsim</code>: the
+whole model with a step of delay each way on the link, as the two clocks are not in step. Hardware blocks belong inside the subsystem;
+live tuning is off on the board, whose serial port carries the link. If the link is too slow, raise the target's <b>serial baud</b>
+or the step size.</p>
 <p><b>Real time.</b> Press <b>Real time</b> next to Simulate to run a fixed-step model paced to the clock, at the speed chosen next to it,
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
