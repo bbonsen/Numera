@@ -153,6 +153,22 @@ struct FxBlock {
     /// Its output is a nonvirtual bus: the model's C fills the bus's struct from its
     /// floating-point signals, so they are always written.
     bus: bool,
+    /// Initial values of members of struct-typed states (`<prefix>_D<slot>.<member>`).
+    struct_init: Vec<(String, i64)>,
+}
+
+/// An inport or outport of a fixed-point subsystem that carries a nonvirtual bus: a C function
+/// ([`FixedCodegen::bus_port_c`]) converts between the model's struct of the bus and the raw
+/// values, `void <function>(const <Bus> *b)` for an input (once per major step, in place of the
+/// conversion of its numbers) and `void <function>(<Bus> *b)` for an output (fills the struct).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FxBusPort {
+    pub input: bool,
+    /// The subsystem's port, from 1.
+    pub port: usize,
+    pub function: String,
+    /// The C type of the model's struct.
+    pub bus_type: String,
 }
 
 /// A tunable parameter of a block in fixed point: `<prefix>_K[k]` is set from the field of the
@@ -189,6 +205,12 @@ pub struct FixedPlan {
     params: Vec<FxParam>,
     /// Copy every signal to the model's floating-point signals (with live tuning, which watches them).
     mirror: bool,
+    /// Its ports with a nonvirtual bus (by the flattened id of the port's block), and the C of
+    /// their conversions.
+    #[allow(dead_code)] // read by `bus_port`, which codegen.rs's hook calls (the simulator session's part)
+    bus_ports: Vec<(String, FxBusPort)>,
+    #[allow(dead_code)]
+    bus_c: String,
 }
 
 pub struct FixedCode {
@@ -534,6 +556,31 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         format!("{kv}[{}]", params.len() - 1)
     };
     let (i32_lo, i32_hi) = (i32::MIN as i64, i32::MAX as i64);
+    // a nonvirtual bus of a bus type: its type, and the C path and data type of each value
+    type BusOf = (String, Vec<String>, Vec<crate::model::DataType>);
+    let bus_of = |i: usize| -> Result<Option<BusOf>, String> {
+        let Some(bus) = c.outs[i].first().and_then(|&sg| c.bus[sg].as_ref()).filter(|b| b.nonvirtual) else { return Ok(None) };
+        let Some(ty) = bus.type_name.clone() else { return Ok(None) };
+        let mut paths = Vec::new();
+        crate::codegen::struct_leaves(bus, "", &mut paths)?;
+        let mut types = Vec::new();
+        bus.dtypes(&mut types);
+        Ok((paths.len() == c.width(i)).then_some((ty, paths, types)))
+    };
+    // the raw struct of a bus type: one 32-bit member per value, named by its path
+    let member = |path: &str| path.trim_start_matches('.').replace(['.', '['], "_").replace(']', "");
+    let mut raw_types: BTreeSet<String> = BTreeSet::new();
+    let mut raw_type = |data: &mut String, ty: &str, paths: &[String]| -> String {
+        let name = format!("{prefix}_{}_q", c_ident(ty));
+        if raw_types.insert(name.clone()) {
+            let _ = writeln!(data, "typedef struct {{  /* bus {ty} in raw values */");
+            for p in paths {
+                let _ = writeln!(data, "    int32_t {};", member(p));
+            }
+            let _ = writeln!(data, "}} {name};");
+        }
+        name
+    };
     for &i in c.order.iter().filter(|i| slot_of.contains_key(i)) {
         let b = &c.model.blocks[i];
         let o = slot_of[&i];
@@ -547,6 +594,8 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         let mut out = format!("/* {name}: {}{} */\n", fo.q(), if w > 1 { format!(" x{w}") } else { String::new() });
         let mut update = String::new();
         let mut init = Vec::new();
+        let mut struct_init = Vec::new();
+        let bus = bus_of(i)?;
         let s = |k: usize| format!("{sv}[{}]", o + k);
         let mut line = |text: String| {
             out.push_str(&text);
@@ -750,6 +799,21 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                     ));
                 }
             }
+            BlockKind::UnitDelay { x0, .. } if bus.is_some() => {
+                // a nonvirtual bus: its state is a struct of raw values
+                let (ty, paths, _) = bus.as_ref().expect("a bus");
+                let a = &ins[0];
+                let q = raw_type(&mut data, ty, paths);
+                let d = format!("{prefix}_D{o}");
+                let _ = writeln!(data, "static {q} {d};  /* {name}: its state */");
+                let reads: Vec<String> = paths.iter().enumerate().map(|(k, p)| format!("{} = {d}.{};", s(k), member(p))).collect();
+                line(format!("if (@HIT@) {{ {} }}", reads.join(" ")));
+                for (k, p) in paths.iter().enumerate() {
+                    let _ = write!(update, "{d}.{} = (int32_t){}; ", member(p), sat(&conv(el(a, k), a.format, fo), fo));
+                    struct_init.push((format!("{d}.{}", member(p)), fo.raw(x0.get(k))));
+                }
+                update.push('\n');
+            }
             BlockKind::UnitDelay { x0, .. } => {
                 let a = &ins[0];
                 for k in 0..w {
@@ -857,7 +921,52 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             }
             _ => unreachable!("checked above"),
         }
-        blocks.push(FxBlock { id: b.id.clone(), name, width: w, slot: o, format: fo, div: div[i], port_in, port_out, out, update, init, bus: c.outs[i].first().is_some_and(|&sg| c.bus[sg].as_ref().is_some_and(|b| b.nonvirtual)) });
+        blocks.push(FxBlock {
+            id: b.id.clone(),
+            name,
+            width: w,
+            slot: o,
+            format: fo,
+            div: div[i],
+            port_in,
+            port_out,
+            out,
+            update,
+            init,
+            bus: c.outs[i].first().is_some_and(|&sg| c.bus[sg].as_ref().is_some_and(|b| b.nonvirtual)),
+            struct_init,
+        });
+    }
+
+    // the ports with a nonvirtual bus: conversions between the model's struct and raw values
+    let mut bus_ports = Vec::new();
+    let mut bus_c = String::new();
+    for b in &blocks {
+        let (input, port) = match (b.port_in, b.port_out) {
+            (Some(k), _) => (true, k + 1),
+            (None, Some(k)) => (false, k + 1),
+            _ => continue,
+        };
+        let Some((ty, paths, types)) = bus_of(index[b.id.as_str()])? else { continue };
+        let function = format!("{prefix}_{}{port}", if input { "in" } else { "out" });
+        let f = b.format;
+        if input {
+            let _ = writeln!(bus_c, "/* {}: input {port} of `{subsystem}`, the bus {ty} in raw values ({}) */
+static void {function}(const {ty} *b)
+{{", b.name, f.q());
+            for (k, p) in paths.iter().enumerate() {
+                let _ = writeln!(bus_c, "    {sv}[{}] = nm_fx_from((double)b->{} * {:e}, {}, {});", b.slot + k, p.trim_start_matches('.'), (f.frac as f64).exp2(), f.raw_min(), f.raw_max());
+            }
+        } else {
+            let _ = writeln!(bus_c, "/* {}: output {port} of `{subsystem}`, the bus {ty} from raw values ({}) */
+static void {function}({ty} *b)
+{{", b.name, f.q());
+            for (k, (p, dt)) in paths.iter().zip(&types).enumerate() {
+                let _ = writeln!(bus_c, "    b->{} = ({})((double){sv}[{}] * {:e});", p.trim_start_matches('.'), dt.c_type(), b.slot + k, f.lsb());
+            }
+        }
+        bus_c.push_str("}\n\n");
+        bus_ports.push((b.id.clone(), FxBusPort { input, port, function, bus_type: ty }));
     }
 
     // inputs and outputs with their simulated values; the tolerance of an output: its own
@@ -891,7 +1000,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
     };
     let inputs = ports(&in_ids, &inport_blocks, false);
     let outputs = ports(&out_ids, &outport_blocks, true);
-    Ok(FixedPlan { subsystem: subsystem.to_string(), prefix, word, signals, inputs, outputs, steps, blocks, slots, states, data, params: params.into_inner(), mirror: options.tuning })
+    Ok(FixedPlan { subsystem: subsystem.to_string(), prefix, word, signals, inputs, outputs, steps, blocks, slots, states, data, params: params.into_inner(), mirror: options.tuning, bus_ports, bus_c })
 }
 
 impl FixedPlan {
@@ -933,6 +1042,9 @@ impl FixedPlan {
         for b in &self.blocks {
             for (k, v) in &b.init {
                 let _ = writeln!(s, "{indent}{p}_X[{k}] = {v};");
+            }
+            for (m, v) in &b.struct_init {
+                let _ = writeln!(s, "{indent}{m} = {v};");
             }
         }
         s
@@ -1227,6 +1339,20 @@ impl FixedCodegen {
         Some((once, always))
     }
 
+    /// The port of a fixed-point subsystem that block `id` (flattened) is, when it carries a
+    /// nonvirtual bus: the function that converts it.
+    #[allow(dead_code)] // until codegen.rs calls it
+    pub fn bus_port(&self, id: &str) -> Option<&FxBusPort> {
+        self.plans.iter().flat_map(|p| &p.bus_ports).find(|(b, _)| b == id).map(|(_, f)| f)
+    }
+
+    /// The C functions of [`FixedCodegen::bus_port`], after [`FixedCodegen::data_c`] and the
+    /// model's bus types; only for a model that calls them all (they are static).
+    #[allow(dead_code)] // until codegen.rs calls it
+    pub fn bus_port_c(&self) -> String {
+        self.plans.iter().map(|p| p.bus_c.as_str()).collect()
+    }
+
     /// The C of block `id` at its sample hits, after the outputs of a step.
     pub fn update(&self, id: &str) -> Option<String> {
         if self.shape {
@@ -1253,6 +1379,59 @@ mod tests {
         assert_eq!(format_for((0.0, 4.0), 16, 1.0).frac, 12);
         assert_eq!(coefficient(0.75), (1610612736, 31));
         assert_eq!(coefficient(-3.0), (-1610612736, 29));
+    }
+
+    /// A bus through a fixed-point subsystem: its delay keeps a struct of raw values, and the
+    /// ports convert the model's struct directly (`bus_port_c`, which codegen.rs's hook calls).
+    #[test]
+    fn buses_are_structs_of_raw_values_at_the_ports_and_in_the_state() {
+        let model = crate::parse_model(
+            r#"{"name":"busq","dt":0.01,"t_end":1,"solver":"rk4",
+            "bus_types":{"Pair":[{"name":"a"},{"name":"n","type":"int8"}]},
+            "blocks":[{"id":"s","type":"sine","frequency":0.5,"amplitude":3},{"id":"r","type":"ramp","slope":20},
+            {"id":"bc","type":"bus_creator","inputs":2,"bus_type":"Pair","nonvirtual":true},
+            {"id":"fx","type":"subsystem","fixed_point":{"word":16},"blocks":[
+              {"id":"u","type":"inport"},{"id":"d","type":"unit_delay","x0":[0.5,2]},{"id":"y","type":"outport"}],
+             "connections":[["u","d"],["d","y"]]},
+            {"id":"sel","type":"bus_selector","select":["a","n"]},{"id":"oa","type":"outport"},{"id":"on","type":"outport"}],
+            "connections":[["s","bc:1"],["r","bc:2"],["bc","fx"],["fx","sel"],["sel:1","oa"],["sel:2","on"]]}"#,
+        )
+        .unwrap();
+        let fx = FixedCodegen::new(&model).unwrap();
+        let input = fx.bus_port(&format!("fx{PATH_SEP}u")).unwrap();
+        assert_eq!(input, &FxBusPort { input: true, port: 1, function: "fx_fx_in1".into(), bus_type: "Pair".into() });
+        let output = fx.bus_port(&format!("fx{PATH_SEP}y")).unwrap();
+        assert_eq!((output.input, output.port, output.function.as_str()), (false, 1, "fx_fx_out1"));
+        assert!(fx.bus_port(&format!("fx{PATH_SEP}d")).is_none());
+        let data = fx.data_c();
+        assert!(data.contains("} fx_fx_Pair_q;") && data.contains("static fx_fx_Pair_q fx_fx_D"), "{data}");
+        // x0 [0.5, 2] in the delay's format, Q5.10 (the ramp reaches 20)
+        assert!(fx.init_c().contains(".a = 512;") && fx.init_c().contains(".n = 2048;"), "{}", fx.init_c());
+        let c = fx.bus_port_c();
+        assert!(c.contains("static void fx_fx_in1(const Pair *b)") && c.contains("(double)b->n * "), "{c}");
+        assert!(c.contains("static void fx_fx_out1(Pair *b)") && c.contains("b->n = (int8_t)("), "{c}");
+        // they compile with the model's C, and a value goes in and comes out again: u, d and y
+        // are all Q5.10, in slots 0-1, 2-3 and 4-5
+        let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok()) else { return };
+        let d = std::env::temp_dir().join(format!("numera_busq_{}", std::process::id()));
+        crate::generate(&model).unwrap().write_to(&d).unwrap();
+        let body = std::fs::read_to_string(d.join("busq.c")).unwrap()
+            + &c
+            + "int busq_round_trip(void);\nint busq_round_trip(void)\n{\n    Pair p = { 1.25, 7 }, q = { 0.0, 0 };\n    fx_fx_in1(&p);\n    fx_fx_S[4] = fx_fx_S[0];\n    fx_fx_S[5] = fx_fx_S[1];\n    fx_fx_out1(&q);\n    return q.a == 1.25 && q.n == 7;\n}\n";
+        std::fs::write(d.join("busq.c"), body).unwrap();
+        std::fs::write(d.join("t.c"), "#include <stdio.h>\nint busq_round_trip(void);\nint main(void) { printf(\"%d\\n\", busq_round_trip()); return 0; }\n").unwrap();
+        let out = std::process::Command::new(cc)
+            .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-o"])
+            .arg(d.join("t"))
+            .arg(d.join("busq.c"))
+            .arg(d.join("t.c"))
+            .arg("-lm")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(d.join("t")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "1\n");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

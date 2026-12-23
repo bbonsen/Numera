@@ -430,8 +430,10 @@ are converted to raw values once per step, its outputs back to `real_t`, and the
 in floating point. `examples/pico_fixed.nsim` is a PI heater controller for the Pico done this way.
 A `fixed_point` subsystem inside another subsystem is refused.
 
-A nonvirtual bus (a C struct) can go into and out of a fixed-point subsystem; inside it, its elements
-are numbers like the elements of a vector, and bus creators and selectors have no fixed-point code yet.
+A nonvirtual bus (a C struct) can go into and out of a fixed-point subsystem. Inside it, its elements are
+raw numbers in one format, like the elements of a vector. A unit delay of the bus keeps its state as a
+struct of raw values (`<sub>_fx_Pair_q`, one member per element). Bus creators and selectors have no
+fixed-point code yet.
 
 The formats come from the simulation, so a signal that goes further on the board than in the simulation
 (an integrator that winds up, a gain you will tune higher) saturates there. Give such a signal its own

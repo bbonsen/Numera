@@ -1996,7 +1996,11 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   the board projects use it the same way. Refused when nested. A nonvirtual bus may cross the subsystem's border: its
   elements are planned per element (the simulation logs them by name, `id.a`), and a member whose
   output is such a bus also writes its floating-point signals, from which the model's C fills the
-  bus's struct (round 8's struct-typed delays, switches and merges then work outside). lookup2d: the region per axis among
+  bus's struct (round 8's struct-typed delays, switches and merges then work outside). A unit
+  delay of a bus inside keeps a struct of raw values (`<prefix>_<Bus>_q`, one `int32_t` per leaf,
+  `<prefix>_D<slot>`), and each port of the subsystem with a bus has a conversion between the model's
+  struct and the raw values (`FixedCodegen::bus_port`/`bus_port_c`: `<prefix>_in<k>(const Bus *)`,
+  `<prefix>_out<k>(Bus *)`), which codegen.rs's hook calls in place of the numbers and the fill. lookup2d: the region per axis among
   its bounds, then a Q30 weight from `(x − breakpoint)` times a coefficient of the segment's inverse
   length (no division on an M0+), then the two blends in 64 bits. Per-signal formats
   (`fixed_point.signals`: word and/or fraction bits) override the ones from the ranges; tolerances use

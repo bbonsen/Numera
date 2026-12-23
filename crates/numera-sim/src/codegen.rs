@@ -1975,7 +1975,7 @@ pub(crate) fn port_struct(c: &Compiled, i: usize) -> Result<Option<Vec<PortValue
 }
 
 /// The C paths of the values of a nonvirtual bus in a struct field `prefix`, in signal order.
-fn struct_leaves(bus: &crate::engine::Bus, prefix: &str, out: &mut Vec<String>) -> Result<(), String> {
+pub(crate) fn struct_leaves(bus: &crate::engine::Bus, prefix: &str, out: &mut Vec<String>) -> Result<(), String> {
     for e in bus {
         if C_KEYWORDS.contains(&e.name.as_str()) {
             return Err(format!("bus type {}: the element `{}` becomes a C struct field, and `{}` is a C keyword: rename it", bus.type_name.as_deref().unwrap_or("?"), e.name, e.name));
