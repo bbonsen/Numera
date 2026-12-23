@@ -489,6 +489,7 @@ fn generated_c_matches_simulation_conditional_subsystems_and_buses() {
             ("condusr", &user_in_conditional()),
             ("condexact", EXACT_IN_ENABLED),
             ("busthrough", BUS_THROUGH),
+            ("buscond", BUS_IN_CONDITIONAL),
         ] {
             check_sil(&parse_model(&with_solver(m, solver)).unwrap(), &format!("{tag}_{solver}"));
         }
@@ -1355,4 +1356,13 @@ fn nonvirtual_buses_are_structs_inside_the_generated_c() {
     }
     // and the outports of the action subsystems, which hold theirs while they do not run
     assert_eq!(c.matches("static Pair B").count(), 8, "{c}");
+    // in conditional subsystems: the state and the held output are structs too, and are reset
+    // with the subsystem
+    let code = generate_c(&parse_model(&conditional::with_solver(conditional::BUS_IN_CONDITIONAL, "rk4")).unwrap()).unwrap();
+    let c = &code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().1;
+    for id in ["held__d", "held__sw", "fresh__d", "fresh__h", "trig__d"] {
+        assert!(!c.contains(&format!("/* {id}: its nonvirtual bus */")), "{id} fills its struct from y: {c}");
+        assert!(c.lines().any(|l| l.starts_with("static Pair GB") && l.contains(&format!("/* {id}: "))), "{id}: no held struct: {c}");
+    }
+    assert!(c.lines().any(|l| l.contains("if (en && !M[") && l.contains(".n = (int8_t)(-4") && l.contains("GB")), "the delay of `fresh` is not reset: {c}");
 }

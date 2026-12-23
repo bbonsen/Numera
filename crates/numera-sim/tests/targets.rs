@@ -114,6 +114,7 @@ fn on_every_board(model: &Model, tag: &str, struct_state: &str) {
 fn nonvirtual_buses_build_and_run_on_every_board() {
     on_every_board(&parse_model(&conditional::with_solver(conditional::BUS_THROUGH, "rk4")).unwrap(), "through", "Pair");
     on_every_board(&parse_model(&conditional::with_solver(conditional::TYPED_BUS, "rk4")).unwrap(), "typed", "");
+    on_every_board(&parse_model(&conditional::with_solver(conditional::BUS_IN_CONDITIONAL, "rk4")).unwrap(), "cond", "Pair");
 }
 
 /// A first-order lag, exported as a Model Exchange FMU and put in a triggered subsystem.
