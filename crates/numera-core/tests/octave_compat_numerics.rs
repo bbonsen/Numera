@@ -293,7 +293,8 @@ const CASES: &[(&str, &str, Want)] = &[
     ("[p, c] = betafit([0.2 0.35 0.5 0.62 0.41 0.15]); x = [p c(:)'];", "x", N(&[3.0497839736531662, 5.177480305428579, 1.0334084458426205, 9.00048990635808, 1.690653351072711, 15.85558760232685])),
     ("[l, c] = poissfit([2 3 1 4 0 2]); x = [l c'];", "x", N(&[2.0, 1.033429184787036, 3.4935975080294903])),
     ("x = [0.8 1.9 2.4 3.1 4.7 1.2 2.2]; [p, c] = raylfit(x); x = [p c'];", "x", N(&[1.8514473103108129, 1.355493796084783, 2.9199157244729825])),
-    ("[p, c] = binofit([7 0 20], 20); x = [p' c(:)'];", "x", N(&[0.35, 0.0, 1.0, 0.15390920478454118, 0.0, 0.8315665290169146, 0.5921885345328282, 0.16843347098308528, 1.0])),
+    ("p = binofit([7; 0], 20); q = binofit(3, [10 20 30]); x = [size(p) size(q) q];", "x", N(&[2.0, 1.0, 1.0, 3.0, 0.3, 0.15, 0.1])),
+    ("[p, c] = binofit([7 0 20], 20); x = [p c(:)'];", "x", N(&[0.35, 0.0, 1.0, 0.15390920478454118, 0.0, 0.8315665290169146, 0.5921885345328282, 0.16843347098308528, 1.0])),
     ("x = [0.8 1.9 2.4 3.1 4.7 1.2 2.2]; [p, c] = lognfit(x); [m, s] = normfit(log(x)); x = [p - [m s]];", "x", N(&[0.0, 0.0])),
     ("x = [0.8 1.9 2.4 3.1 4.7 1.2 2.2]; p = mle(x); q = mle(x, 'Distribution', 'Gamma'); x = [p q];", "x", N(&[2.328571428571428, 1.1972758194146835, 3.7561685698282425, 0.6199326215750499])),
     ("[m, s] = normfit([1 2; 3 5; 4 9]); x = [m s];", "x", N(&[8.0 / 3.0, 16.0 / 3.0, 1.5275252316519468, 3.5118845842842465])),
@@ -319,6 +320,17 @@ const CASES: &[(&str, &str, Want)] = &[
     ("[a, b, c] = meshgrid(0:2); D = delaunayTriangulation(a(:), b(:), c(:)); [K, v] = convexHull(D); x = [size(D.ConnectivityList) size(K) v];", "x", N(&[48.0, 4.0, 48.0, 3.0, 8.0])),
     ("[a, b, c] = meshgrid(linspace(0, 1, 5)); x = size(delaunay(a(:), b(:), c(:)));", "x", N(&[384.0, 4.0])),
     ("D = delaunayTriangulation([0 0 0; 1 0 0; 0 1 0; 0 0 1]); [t, b] = pointLocation(D, [0.1 0.2 0.3; 2 2 2]); [c, r] = circumcenter(D); x = [t' sort(b(1, :)) c r];", "x", N(&[1.0, f64::NAN, 0.1, 0.2, 0.3, 0.4, 0.5, 0.5, 0.5, 0.8660254037844386])),
+    // 3-D scattered data, against SciPy's griddata (LinearNDInterpolator, NearestNDInterpolator)
+    ("i = (1:30)'; px = mod(i*0.618034, 1); py = mod(i*0.414214, 1); pz = mod(i*0.732051, 1); pv = sin(3*px) + py.^2 - pz; qx = [0.5 0.3 0.7 0.2]; qy = [0.5 0.6 0.2 0.4]; qz = [0.5 0.4 0.6 0.3]; x = griddata(px, py, pz, pv, qx, qy, qz);", "x", N(&[0.623446533767616, 0.744113573059829, 0.279337464057721, 0.349059149589292])),
+    ("i = (1:30)'; px = mod(i*0.618034, 1); py = mod(i*0.414214, 1); pz = mod(i*0.732051, 1); pv = sin(3*px) + py.^2 - pz; qx = [0.5 0.3 0.7 0.2]; qy = [0.5 0.6 0.2 0.4]; qz = [0.5 0.4 0.6 0.3]; x = griddata(px, py, pz, pv, qx, qy, qz, 'nearest');", "x", N(&[0.652641200879009, 0.652641200879009, 0.150750131189183, 0.396072216232158])),
+    ("i = (1:30)'; px = mod(i*0.618034, 1); py = mod(i*0.414214, 1); pz = mod(i*0.732051, 1); pv = sin(3*px) + py.^2 - pz; qx = [0.5 0.3 0.7 0.2]; qy = [0.5 0.6 0.2 0.4]; qz = [0.5 0.4 0.6 0.3]; x = isnan(griddata(px, py, pz, pv, 0.9, 0.95, 0.05));", "x", B(&[1.0])),
+    ("i = (1:30)'; px = mod(i*0.618034, 1); py = mod(i*0.414214, 1); pz = mod(i*0.732051, 1); pv = sin(3*px) + py.^2 - pz; qx = [0.5 0.3 0.7 0.2]; qy = [0.5 0.6 0.2 0.4]; qz = [0.5 0.4 0.6 0.3]; F = scatteredInterpolant(px, py, pz, pv); x = [F(0.9, 0.95, 0.05) F([0.5 0.5 0.5])];", "x", N(&[1.12524823006161, 0.623446533767616])),
+    ("i = (1:30)'; px = mod(i*0.618034, 1); py = mod(i*0.414214, 1); pz = mod(i*0.732051, 1); pv = sin(3*px) + py.^2 - pz; qx = [0.5 0.3 0.7 0.2]; qy = [0.5 0.6 0.2 0.4]; qz = [0.5 0.4 0.6 0.3]; F = scatteredInterpolant([px py pz], pv, 'nearest'); e = F({[0.1 0.9], [0.2 0.8], 0.5}); x = [size(e) e(:)'];", "x", N(&[2.0, 2.0, -0.2654635702689, 0.410149249943316, 0.872661653726044, 0.916227768221156])),
+    ("p = [0 0 0; 1 0 0; 0 1 0; 0 0 1; 1 1 1]; F = scatteredInterpolant(p, 1 + 2*p(:,1) - p(:,2) + 3*p(:,3)); x = F(2, -1, 0.5);", "x", N(&[7.5])),
+    ("x = betaln(50, 60);", "x", N(&[-76.52272335335051])),
+    // crossing constraints: the crossing point is added after the given points, both edges split there
+    ("D = delaunayTriangulation([0 0; 1 0; 1 1; 0 1], [1 3; 2 4]); x = [D.Points(5, :) size(D.Constraints, 1) size(D.ConnectivityList, 1)];", "x", N(&[0.5, 0.5, 4.0, 4.0])),
+    ("D = delaunayTriangulation([0 0; 4 0; 4 4; 0 4; 1 1; 3 3; 3 1; 1 3; 2 0.5; 2 3.5], [1 2; 2 3; 3 4; 4 1; 5 6; 7 8; 9 10]); x = [size(D.Points, 1) D.Points(11, :) size(D.Constraints, 1) sum(isInterior(D))];", "x", N(&[11.0, 2.0, 2.0, 10.0, 16.0])),
     ("x = sortrows(sort(delaunayn([0 0 0; 1 0 0; 0 1 0; 0 0 1; 0.8 0.8 0.9]), 2));", "x", N(&[1.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 5.0])),
     ("D = delaunayTriangulation([0 0 0; 1 0 0; 0 1 0; 0 0 1; 0.8 0.8 0.9]); n = neighbors(D); a = vertexAttachments(D, 2); x = [size(n) sum(isnan(n(:))) numel(a{1})];", "x", N(&[3.0, 4.0, 6.0, 2.0])),
     // del2: MATLAB's examples (a quadratic gives ∇²U/4) and uneven spacing with linear extrapolation

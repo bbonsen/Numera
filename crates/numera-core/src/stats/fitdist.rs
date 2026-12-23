@@ -920,7 +920,9 @@ fn binofit(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
         lo.push(if k == 0.0 { 0.0 } else { beta_inv(alpha / 2.0, k, t - k + 1.0) });
         hi.push(if k == t { 1.0 } else { beta_inv(1.0 - alpha / 2.0, k + 1.0, t - k) });
     }
-    let mut out = vec![num(Matrix::col_vec(ph))];
+    // phat has the shape of x (of n when x is a scalar); pci is one row per estimate
+    let like = if x.numel() == m { &x } else { &n };
+    let mut out = vec![num(Matrix::new(like.rows, like.cols, ph))];
     if nargout > 1 {
         out.push(num(Matrix::new(m, 2, [lo, hi].concat())));
     }

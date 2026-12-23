@@ -355,9 +355,9 @@ fn before_limits_a_transition_to_the_first_seconds_in_its_state() {
 }
 
 #[test]
-fn count_waits_for_the_nth_event_in_the_state() {
+fn count_starts_again_when_the_state_is_entered_again() {
     for solver in ["rk4", "dopri45"] {
-        let r = simulate(&parse_model(&COUNT.replace("SOLVER", solver)).unwrap()).unwrap();
+        let r = simulate(&parse_model(&COUNT_RESET.replace("SOLVER", solver)).unwrap()).unwrap();
         let changes: Vec<f64> = (1..r.t.len()).filter(|&k| r.signals["y"][k] != r.signals["y"][k - 1]).map(|k| (r.t[k] * 100.0).round() / 100.0).collect();
         // edges at 0.25, 0.5, …: B at the third (0.75); in B the edge at 1.0 is counted by
         // both, the self-transition takes it and B starts counting again, so back to A at the
@@ -365,14 +365,39 @@ fn count_waits_for_the_nth_event_in_the_state() {
         assert_eq!(changes, [0.75, 1.5, 2.25, 2.75], "{solver}");
         assert_eq!(*r.signals["k"].last().unwrap(), 1.0, "{solver}");
     }
-    // without an event, with every, or zero: refused
-    for (bad, says) in [
-        (r#""event":"up","count":3"#, r#""count":3"#),
-        (r#""event":"up","count":3"#, r#""event":"up","count":3,"every":0.5"#),
-        (r#""event":"up","count":3"#, r#""event":"up","count":0"#),
-    ] {
-        let m = COUNT.replace("SOLVER", "rk4").replace(bad, says);
-        let e = Compiled::new(&parse_model(&m).unwrap()).err().unwrap();
-        assert!(e.contains("count"), "{says}: {e}");
+}
+
+#[test]
+fn count_takes_a_transition_at_the_nth_event_in_its_state() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&COUNT.replace("SOLVER", solver));
+        // presses at 1, 2, 3: On at 3; at 4 back to Idle; at 5, 6, 7 again: Late (u ≥ 5)
+        for (t, want) in [(0.5, 0.0), (2.5, 0.0), (3.5, 1.0), (4.5, 0.0), (6.5, 0.0), (7.5, 2.0)] {
+            assert_eq!(at(&r, "y", t), want, "{solver} at {t}");
+        }
     }
+    let bad = |from: &str, to: &str| Compiled::new(&parse_model(&COUNT.replace("SOLVER", "rk4").replace(from, to)).unwrap()).err().unwrap();
+    let e = bad(r#""count":3"#, r#""count":0"#);
+    assert!(e.contains("`count` must be at least 1"), "{e}");
+    let e = bad(r#""event":"press","count":3"#, r#""count":3"#);
+    assert!(e.contains("needs an `event`"), "{e}");
+    let e = bad(r#""count":3"#, r#""count":3,"every":1"#);
+    assert!(e.contains("not both"), "{e}");
+}
+
+#[test]
+fn default_transitions_into_junctions_pick_the_substate_by_their_guards() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&DEFAULT_JUNCTIONS.replace("SOLVER", solver));
+        for (t, y, k) in [(0.2, 0.0, 1.0), (1.0, 1.0, 11.0), (1.8, 0.0, 11.0), (2.5, 2.0, 11.0)] {
+            assert_eq!((at(&r, "y", t), at(&r, "k", t)), (y, k), "{solver} at {t}");
+        }
+    }
+    let bad = |from: &str, to: &str| Compiled::new(&parse_model(&DEFAULT_JUNCTIONS.replace("SOLVER", "rk4").replace(from, to)).unwrap()).err().unwrap();
+    let e = bad(r#"{"from":"j1","to":"Slow","action":"k = k + 10;"}"#, r#"{"from":"j1","to":"Slow","guard":"u < 1"}"#);
+    assert!(e.contains("needs a path without guards"), "{e}");
+    let e = bad(r#"{"from":"j1","to":"Fast","guard":"u > 1"}"#, r#"{"from":"j1","to":"Wait","guard":"u > 1"}"#);
+    assert!(e.contains("not a substate of `Run`"), "{e}");
+    let e = bad(r#"{"name":"Run","initial":"j1"}"#, r#"{"name":"Run","initial":"j1","parallel":true}"#);
+    assert!(e.contains("parallel states have no default substate"), "{e}");
 }

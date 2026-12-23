@@ -371,6 +371,8 @@ fn generated_c_matches_simulation_state_charts() {
             ("before_fast", BEFORE.replace("SOLVER", solver).replace("SLOPE", "1")),
             ("before_slow", BEFORE.replace("SOLVER", solver).replace("SLOPE", "0.4")),
             ("count", COUNT.replace("SOLVER", solver)),
+            ("default_junctions", DEFAULT_JUNCTIONS.replace("SOLVER", solver)),
+            ("count_reset", COUNT_RESET.replace("SOLVER", solver)),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }
@@ -1366,4 +1368,58 @@ fn nonvirtual_buses_are_structs_inside_the_generated_c() {
         assert!(c.lines().any(|l| l.starts_with("static Pair GB") && l.contains(&format!("/* {id}: "))), "{id}: no held struct: {c}");
     }
     assert!(c.lines().any(|l| l.contains("if (en && !M[") && l.contains(".n = (int8_t)(-4") && l.contains("GB")), "the delay of `fresh` is not reset: {c}");
+}
+
+/// Live tuning of transfer functions: the generated C computes their realizations from `num`
+/// and `den` in `<model>_params_changed()`. New coefficients written into the parameter struct
+/// give what a simulation with those coefficients gives; the coefficients that would change the
+/// realization's order or feedthrough are held by the tuning table's ranges.
+#[test]
+fn transfer_function_coefficients_are_tuned_in_the_generated_c() {
+    let make = |tf1: &str, tf2: &str, dtf: &str, dtf0: &str| -> Model {
+        let json = format!(
+            r#"{{"name":"tftune","dt":0.002,"t_end":2,"solver":"rk4","target":{{"board":"nucleo_f446re","tuning":true}},
+             "blocks":[{{"id":"s","type":"sine","amplitude":1,"frequency":1.3}},
+              {{"id":"tf1","type":"transfer_fn",{tf1}}},{{"id":"tf2","type":"transfer_fn",{tf2}}},
+              {{"id":"dtf","type":"discrete_tf","ts":0.01,{dtf}}},{{"id":"dtf0","type":"discrete_tf",{dtf0}}},
+              {{"id":"y1","type":"outport"}},{{"id":"y2","type":"outport"}},{{"id":"y3","type":"outport"}},{{"id":"y4","type":"outport"}}],
+             "connections":[["s","tf1"],["s","tf2"],["s","dtf"],["s","dtf0"],["tf1","y1"],["tf2","y2"],["dtf","y3"],["dtf0","y4"]]}}"#
+        );
+        parse_model(&json).unwrap()
+    };
+    let before = make(r#""num":[1,2],"den":[1,3,2]"#, r#""num":[2,1],"den":[1,4]"#, r#""num":[0.5,0.1],"den":[0,1,-0.6]"#, r#""num":[0,0.3],"den":[1,-0.5]"#);
+    let after = make(r#""num":[-1,5],"den":[2,1,8]"#, r#""num":[0.5,3],"den":[1,0.5]"#, r#""num":[0.2,-0.4],"den":[0,2,-0.2]"#, r#""num":[0,1.5],"den":[1,0.9]"#);
+    // without changes: the simulation (check_sil runs the tuned C too)
+    check_sil(&before, "tftune");
+    let code = generate_c(&before).unwrap();
+    let src = &code.files.iter().find(|(n, _)| n == "tftune.c").unwrap().1;
+    assert!(src.contains("static real_t TF1[5];") && src.contains("void tftune_params_changed(void)") && src.contains("tftune_P.tf1__den[0]"), "{src}");
+    // the same program, with the coefficients of `after` written in after init
+    let main = &code.files.iter().find(|(n, _)| n == "main.c").unwrap().1;
+    let mut writes = String::new();
+    for (id, num, den) in [("tf1", "-1,5", "2,1,8"), ("tf2", "0.5,3", "1,0.5"), ("dtf", "0.2,-0.4", "0,2,-0.2"), ("dtf0", "0,1.5", "1,0.9")] {
+        for (key, list) in [("num", num), ("den", den)] {
+            for (k, v) in list.split(',').enumerate() {
+                writes += &format!(" tftune_P.{id}__{key}[{k}] = {v};");
+            }
+        }
+    }
+    let main = main.replacen("tftune_init();", &format!("tftune_init();{writes} tftune_params_changed();"), 1);
+    assert!(main.contains("tftune_params_changed();"));
+    let Some(exe) = build_c(&before, "tftune_after", &[], Some(&main)) else { return };
+    let csv = String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap();
+    let names: Vec<&str> = csv.lines().next().unwrap().split(',').skip(1).collect();
+    let sim = simulate(&after).unwrap();
+    for (k, l) in csv.lines().skip(1).enumerate() {
+        for (c, v) in l.split(',').skip(1).enumerate() {
+            let want = sim.signals[names[c]][k];
+            assert!((v.parse::<f64>().unwrap() - want).abs() < 1e-9 * (1.0 + want.abs()), "step {k} {}: C {v} vs sim {want}", names[c]);
+        }
+    }
+    // the tuning table: den's leading zero stays 0 and its first coefficient keeps its sign;
+    // num[0] of a function without feedthrough stays 0
+    let project = generate(&before).unwrap();
+    let tuning = &project.files.iter().find(|f| f.0 == "src/tuning.c").unwrap().1;
+    assert!(tuning.contains("&tftune_P.dtf__den[0], 0.0, 0.0 }") && tuning.contains("&tftune_P.dtf__den[1], 2.2250738585072014e-308, INFINITY }"), "{tuning}");
+    assert!(tuning.contains("&tftune_P.dtf0__num[0], 0.0, 0.0 }") && tuning.contains("&tftune_P.tf2__num[0], (-INFINITY), INFINITY }"), "{tuning}");
 }

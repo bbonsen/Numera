@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Method {
+pub(crate) enum Method {
     Linear,
     Nearest,
     Previous,
@@ -33,7 +33,7 @@ const METHODS: &str = "\"linear\", \"nearest\", \"previous\", \"next\", \"spline
 
 impl Method {
     /// `cubic` means pchip in interp1 and cubic convolution in interp2, as in MATLAB.
-    pub(super) fn parse(s: &str, two_d: bool) -> Result<Method> {
+    pub(crate) fn parse(s: &str, two_d: bool) -> Result<Method> {
         Ok(match s.to_ascii_lowercase().as_str() {
             "linear" | "*linear" => Method::Linear,
             "nearest" | "*nearest" => Method::Nearest,
@@ -58,7 +58,7 @@ impl Method {
 
 /// What to return outside the sample points.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Extrap {
+pub(crate) enum Extrap {
     Value(f64),
     /// Continue the end pieces.
     Extend,
@@ -428,7 +428,7 @@ fn make_pp(x: &[f64], y: &Matrix, m: Method) -> Result<Pp> {
 // ---------------------------------------------------------------- interp1
 
 /// Interpolate one column (x sorted and distinct) at the points q.
-pub(super) fn interp_column(x: &[f64], y: &[f64], q: &[f64], m: Method, ex: Extrap) -> Vec<f64> {
+pub(crate) fn interp_column(x: &[f64], y: &[f64], q: &[f64], m: Method, ex: Extrap) -> Vec<f64> {
     let n = x.len();
     let (lo, hi) = (x[0], x[n - 1]);
     let m = if m == Method::Cubic && !uniform(x) { Method::Spline } else { m };

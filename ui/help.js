@@ -37,7 +37,7 @@
     ["Integrals & ODEs", "gradient del2 trapz cumtrapz integral quadgk integral2 integral3 quad quadl dblquad triplequad ode45 ode23 ode113 ode23s ode15s ode15i decic odeset odeget deval"],
     ["Sparse matrices", "sparse full issparse nnz nzmax nonzeros spones spfun speye spalloc spdiags sprand sprandn sprandsym numgrid delsq gallery ichol ilu"],
     ["Iterative solvers & eigs", "pcg gmres bicgstab minres lsqr eigs svds"],
-    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot initmesh refinemesh assema"],
+    ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot pdeplot3D initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap medfilt1 sgolay sgolayfilt rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
     ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
@@ -240,7 +240,13 @@ the operators, and a <code>disp</code> method how the object is shown. Also supp
 <code>lh = addlistener(obj, 'Changed', @(src, evt) disp(evt.EventName))</code> calls the function each
 time a method runs <code>notify(obj, 'Changed')</code>. A class may have several superclasses
 (<code>classdef Box &lt; Named &amp; Sized</code>). <code>save</code> keeps objects in MAT files and
-<code>load</code> gives them back (MATLAB reads them as structs).</p>
+<code>load</code> gives them back (MATLAB reads them as structs); a class's <code>saveobj</code> and
+static <code>loadobj</code> methods are called on the way. A <code>properties (SetObservable)</code> property fires
+<code>PreSet</code> and <code>PostSet</code>: <code>addlistener(obj, 'level', 'PostSet', @(src, evt) …)</code>.
+<code>delete(obj)</code> runs the class's <code>delete</code> method and ends the object (<code>isvalid(obj)</code> is then false).
+Also: <code>copy(obj)</code> for <code>matlab.mixin.Copyable</code>, <code>properties (Hidden)</code>,
+<code>classdef (Abstract)</code> and <code>methods (Abstract)</code>, <code>addprop</code> for <code>dynamicprops</code>,
+and <code>metaclass(obj)</code>.</p>
 <pre>classdef Point
   properties
     x = 0
@@ -342,15 +348,21 @@ T.v(end)                         % a quantity again</pre>
   <code>T.Properties.VariableUnits = ["s" "km/h" ""]</code> or <code>T.Properties.VariableUnits(2) = "m/s"</code>.
   It also has <code>RowNames</code> (shown as a first column; <code>T("Oslo", :)</code> picks a row by name),
   <code>DimensionNames</code> and <code>UserData</code>. A lazy table's <code>L.Properties</code> gives its names and units
-  from the plan, without reading the file.</li>
+  from the plan, without reading the file; <code>L.Properties.VariableUnits = […]</code> sets its units.</li>
+  <li>Properties in files: Parquet, Arrow and MAT files keep row names, descriptions, <code>DimensionNames</code>,
+  <code>UserData</code> and time zones. In CSV and Excel files, row names are a first column:
+  <code>writetable(T, "t.csv", "WriteRowNames", true)</code> and <code>readtable("t.csv", "ReadRowNames", true)</code>.</li>
   <li><code>unstack(L, "n", "what", "AggregationFunction", @mean)</code> combines the rows of one cell with any function
   that gives one value; it gets them as <code>T.n</code> reads them, so a unit carries through.</li>
   <li>Tables over time: <code>retime(T, "hourly", "mean")</code> resamples a table with a datetime or duration column
   (to <code>"daily"</code>, <code>"monthly"</code>…, a time vector, or <code>"regular"</code> with
-  <code>"TimeStep", minutes(15)</code>) by <code>previous</code>, <code>next</code>, <code>nearest</code>,
-  <code>linear</code>, or over each step by <code>mean</code>, <code>sum</code>, <code>min</code>, <code>max</code>,
-  <code>median</code>, <code>count</code>, <code>firstvalue</code>, <code>lastvalue</code>.
-  <code>synchronize(A, B)</code> puts two such tables on common times side by side. Units stay with their columns.</li>
+  <code>"TimeStep", minutes(15)</code> or <code>"SampleRate", 10</code>) by <code>previous</code>, <code>next</code>,
+  <code>nearest</code>, <code>linear</code>, <code>spline</code>, <code>pchip</code>, <code>makima</code> (these extrapolate;
+  <code>"EndValues", NaN</code> does not), or over each step by <code>mean</code>, <code>sum</code>, <code>prod</code>,
+  <code>min</code>, <code>max</code>, <code>median</code>, <code>mode</code>, <code>count</code>, <code>firstvalue</code>,
+  <code>lastvalue</code> or a function handle. As in MATLAB, the named methods skip missing values.
+  <code>synchronize(A, B, C)</code> puts tables on common times (<code>"union"</code>, <code>"intersection"</code>,
+  <code>"commonrange"</code>, …) side by side. Units stay with their columns; time zones are compared as instants.</li>
 </ul>`,
     },
     {
@@ -425,7 +437,10 @@ from such a file shows the values of its parameters only where they are plain nu
 <h3>Unsaved work</h3>
 <p>Every 45 seconds, and when you switch to another window, unsaved notebooks, scripts and models are copied to a
 recovery folder. If Numera closes without saving them, it offers to restore them the next time it starts. Closing the
-window with unsaved files lists them, with <b>Save</b>, <b>Don't save</b> and <b>Cancel</b>.</p>
+window or quitting with unsaved files lists them, with <b>Save</b>, <b>Don't save</b> and <b>Cancel</b>. On a Mac
+or Windows a logout or shutdown stops at that question (Windows lists Numera as preventing it; <b>Shut down anyway</b>
+ends it, and the recovery copies bring the work back). On Linux it does not wait, and the recovery copies bring the work
+back.</p>
 <h3>Values in text</h3>
 <p>Write <code>{{name}}</code> in a text cell to show the value of a variable as typeset math, for example
 <code>The gain is {{K}}.</code> Inside math it inserts the formula, so <code>$$f'(x) = {{df}}$$</code> is a display
@@ -609,7 +624,7 @@ N = model.Mesh.Nodes'; E = model.Mesh.Elements';
 u = N(:, 3) + N(:, 1).^2;
 tetramesh(E, N, u, "SliceX", 0, "SliceZ", [0.5 1.5])
 colorbar("Label", "u")</pre>
-<p><code>tetramesh(T, X, c)</code> draws the outside of a mesh of tetrahedra (<code>T</code>: m×4 point numbers,
+<p><code>tetramesh(T, X, c)</code> draws the outside of a mesh of tetrahedra (<code>T</code>: m×4 point numbers, or m×10 for quadratic ones,
 <code>X</code>: n×3 points) coloured by <code>c</code>, one value per point or per tetrahedron. With
 <code>"SliceX"</code>, <code>"SliceY"</code> or <code>"SliceZ"</code> and one or more positions it draws the cuts through
 the mesh at those planes instead, with <code>c</code> interpolated on them. <code>clim</code>, <code>zlim</code> and the
@@ -1024,7 +1039,9 @@ double(subs(w, [x t], [0.3 0.01])), symsum(1/k^2, k, 1, Inf), double(ans)
 int(exp(x)*log(x) + exp(x)/x, x), int(1/(2 + cos(x)), x, 0, 2*pi)</pre>
 <p>With an initial condition (and a velocity for the wave equation) <code>pdsolve</code> gives the
 whole solution: a finite sum when the data are modes, otherwise a Fourier series written with
-<code>symsum</code>, which <code>double</code> adds up. <code>int</code> says when an integral such as
+<code>symsum</code>, which <code>double</code> adds up. <code>symsum</code> gives closed forms for polynomial and
+geometric terms (<code>symsum(k*2^k, k, 0, n)</code>), rational terms that telescope, <code>x^k/factorial(k)</code>
+(<code>exp(x)</code>) and <code>1/k^2</code>, <code>1/k^4</code>, … (<code>pi^2/6</code>). <code>int</code> says when an integral such as
 <code>exp(x)/x</code> has no elementary antiderivative.</p>
 <p>For integrands built from <code>exp</code>, <code>log</code> and <code>atan</code> (nested to any depth, with
 rational functions of <code>x</code>) <code>int</code> runs the Risch algorithm: it finds an antiderivative when
@@ -1039,8 +1056,12 @@ roots, as in <code>int(x/(x^4 + x + 1))</code>). <code>asin</code>, <code>acos</
 linear <code>u</code> are handled through <code>u = sin(θ)</code> (<code>int(asin(x)^2)</code>; <code>asin(x)/x</code> and
 <code>atan(x)/x</code> are proved not elementary); so are square roots of quadratics such as
 <code>sqrt(x^2 + 1)</code> (answers with <code>log(x + sqrt(x^2 + 1))</code>; <code>exp(x)/sqrt(x^2 + 1)</code> is
-proved not elementary) and <code>asin(x^2)</code>-type arguments. Square roots of cubics, other roots and
-nested radicals are outside it.</p>
+proved not elementary) and <code>asin(x^2)</code>-type arguments. Other radicals of one base go through
+the algebraic Risch algorithm: <code>int(1/(x*sqrt(x^3 + 1)))</code> gives a logarithm,
+<code>int(x^(1/3)/(x + 1))</code> and <code>int(sqrt((x + 1)/(x - 1)))</code> are rational after a substitution, and
+elliptic integrals such as <code>int(1/sqrt(x^3 + 1))</code> or <code>int(sqrt(1 - x^4))</code> are proved not
+elementary. Two different radicals, nested radicals, radicals mixed with <code>exp</code>/<code>log</code>, and
+logarithms of cube and higher roots are outside it.</p>
 <pre class="ex">syms x
 int(x^x*(log(x) + 1), x), int((exp(x) + 1)/(exp(x) + x), x)
 int(log(log(x))/x, x), int(exp(x)/(1 + exp(2*x)), x)</pre>
@@ -1281,12 +1302,25 @@ equations).</p>
 <code>importGeometry(model, "part.stl")</code> (any closed, connected triangle surface, ASCII or binary STL) make a 3-D model with one cell.
 <code>generateMesh</code> fills it with tetrahedra, quadratic (10-node, midside nodes on curved faces) unless <code>"GeometricOrder", "linear"</code>:
 the three solids get structured meshes, imported ones a Delaunay mesh with quality refinement. Faces of an STL geometry are split where
-neighbouring triangles meet at more than 30°, numbered in file order. Boundary conditions name faces (<code>"Face", ids</code>: block 1 bottom,
+neighbouring triangles meet at more than 30°, numbered in file order; every STL vertex becomes a mesh node, so an Hmax near the STL's
+edge length gives the best-shaped mesh. Boundary conditions name faces (<code>"Face", ids</code>: block 1 bottom,
 2 top, 3 y = −D/2, 4 x = W/2, 5 y = D/2, 6 x = −W/2; cylinder 1 bottom, 2 top, 3 side; sphere 1). Everything else works as in 2-D:
 systems (<code>createpde(N)</code>, <code>EquationIndex</code>), m ≠ 0 and the λ² eigenproblem, coefficients as functions of location
 (<code>.x</code>, <code>.y</code>, <code>.z</code>) and state (<code>.u</code>, <code>.ux</code>, <code>.uy</code>, <code>.uz</code>). c takes 1, 3 (diagonal),
 6 (symmetric: c11 c12 c22 c13 c23 c33) or 9 values per equation, or N², 9N² for coupling. <code>interpolateSolution(result, x, y, z[, iU][, iT])</code>
-and <code>evaluateGradient</code> (three outputs; <code>ZGradients</code> in the result). There are no 3-D plots yet.</p>
+and <code>evaluateGradient</code> (three outputs; <code>ZGradients</code> in the result).
+<code>pdeplot3D(model, "ColorMapData", u)</code> colours the outside of the solid by a value per node (also
+<code>pdeplot3D(result.Mesh, …)</code>; <code>"SliceX"</code>, <code>"SliceY"</code>, <code>"SliceZ"</code> cut through it instead, as in
+<code>tetramesh</code>; <code>"Mesh", "on"</code> outlines the triangles), <code>pdegplot(model, "FaceLabels", "on")</code> shows the solid with
+its faces numbered (labels of faces turned away are hidden) and <code>pdemesh(model)</code> its mesh.</p>
+<pre class="ex" data-fig="pde-3d">model = createpde();
+model.Geometry = multicylinder(1, 2);
+generateMesh(model, "Hmax", 0.25);
+pdegplot(model, "FaceLabels", "on")
+applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);   % the bottom held at 0
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+r = solvepde(model);
+pdeplot3D(model, "ColorMapData", r.NodalSolution)</pre>
 <pre class="ex">model = createpde();
 model.Geometry = multicuboid(1, 1, 1);
 generateMesh(model, "Hmax", 0.15);
@@ -1538,11 +1572,13 @@ other regions starting over), and a <b>history</b> junction (H: resume the last 
 <code>send(name)</code> a <b>local</b> event, taken by the other states in the same step, or an <b>output</b> event, an output port that
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
 fires instead of the next sample. A transition's <b>after</b> waits until its state has been active that long, <b>before</b>
-allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically, and
-<b>count</b> n (with an event) waits for the n-th time the event comes while the state is active. After a simulation the chart shows the active states; the bar at its top plays the run.
+allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically, and with an
+event, <b>count</b> waits for its n-th time while the state is active (<code>after(3, press)</code>: the third press). After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
-and the path is taken only when it reaches a state. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
+and the path is taken only when it reaches a state. Choose a junction as a state's <b>initial substate</b> (or the chart's initial
+state) to pick it when the state is entered: the first path from the junction whose guards hold is taken, and the last one
+needs no guard. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
 actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Its code can read (not change) the
 chart's inputs, outputs and variables and the time <code>t</code>, its inputs and outputs written as <code>x[3]</code> are vectors, and
 renaming it renames its calls. Write a chart's inputs and outputs as
@@ -1579,7 +1615,8 @@ bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up
 <b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
 appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
-On the command line: <code>numera tune model.nsim</code>.</p>
+On the command line: <code>numera tune model.nsim</code>. Gains, limits, constants, PID settings and the coefficients of transfer
+functions can be tuned (a transfer function keeps its order); lookup tables and charts cannot yet.</p>
 <p><b>Desktop computer.</b> With the board <b>Desktop computer</b>, <b>Generate C</b> makes a program for macOS, Linux or Windows that runs
 the model in a real-time loop, and a shared library with a step function. The model's inports and outports travel over UDP, the serial
 blocks use a serial port of the computer, and CAN uses SocketCAN on Linux or UDP. The program counts the steps that end late (overruns);
@@ -1724,9 +1761,12 @@ of its folder (and package folders there, with <code>within</code> and <code>imp
 <code>sub_R1</code>, through their connectors (pins, flanges, heat ports, <code>RealInput</code>, <code>input Real</code>). Arrays of
 variables, parameters and connectors (<code>Real x[3]</code>) are used element by element, also in <code>for</code> loops
 (<code>for i in 1:n - 1 loop connect(R[i].n, R[i + 1].p); end for;</code>); <code>when h &lt;= 0 then reinit(v, -e*pre(v)); end when;</code>
-resets a state at the event; <code>initial equation der(C.v) = 0;</code> starts the physical components in a steady state. What is not
-in this subset is refused with its line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
-<p>Not yet: live tuning of component parameters, and <code>when</code> equations.
+resets a state at the event; <code>initial equation der(C.v) = 0;</code> starts the physical components in a steady state.
+Arrays connect element by element, whole (<code>connect(P.n, Q.p)</code>) or by ranges (<code>connect(R[1:n-1].n, R[2:n].p)</code>).
+An equation linear in one unknown is solved for it: <code>C*der(v) = i</code>, <code>v = der(s)</code>, <code>der(L*i) = u</code>,
+<code>y1 + y2 + y3 = 1</code>. <code>record</code>s group parameters and variables (<code>parameter Data d(R = 200)</code>,
+<code>d.R</code>). What is not in this subset is refused with its line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
+<p>Not yet: live tuning of component parameters; in imported Modelica, <code>if</code> and <code>algorithm</code>, and systems of equations.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },
     {
@@ -2075,7 +2115,8 @@ citation-style: ieee
       const re = /<pre class="ex" data-(?:fig="fn-([\w-]+)"|fn="([\w.]+)")>[\s\S]*?<\/pre>(?:\s*<pre class="out">[\s\S]*?<\/pre>)?/g;
       for (const html of sources)
         for (const m of String(html).matchAll(re)) {
-          const fn = m[1] || m[2];
+          // a second picture of one function is data-fig="fn-name-2" (names have no hyphens)
+          const fn = m[1] ? m[1].split("-")[0] : m[2];
           if (!fnExamples.has(fn)) fnExamples.set(fn, []);
           fnExamples.get(fn).push(m[0].replace(/ data-fn="[\w.]+"/, ""));
         }

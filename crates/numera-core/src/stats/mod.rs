@@ -38,8 +38,8 @@ pub(crate) fn register_all(it: &mut Interpreter) {
 pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
     Some(Some(match name {
         // special functions
-        "gamma" | "gammaln" | "factorial" | "erfinv" | "erfcinv" | "betaln" | "psi" => 1,
-        "beta" | "nchoosek" | "besselj" | "bessely" | "besseli" | "besselk" => 2,
+        "gamma" | "gammaln" | "factorial" | "erfinv" | "erfcinv" | "psi" => 1,
+        "beta" | "betaln" | "nchoosek" | "besselj" | "bessely" | "besseli" | "besselk" => 2,
         "gammainc" => 3,
         "betainc" => 4,
         // distributions

@@ -721,7 +721,15 @@ fn board_c(model: &Model, plan: &Plan) -> String {
         s.push_str(BOARD_C_ENCODER);
     }
     s.push_str(BOARD_C_INIT);
-    fill(&s)
+    let mut s = fill(&s);
+    // a model without pins of its own (and without CAN, serial or buses) calls no pin_mode:
+    // leave it out, or a build with -Werror stops at an unused static function
+    if s.matches("pin_mode(").count() == 1 {
+        let start = s.find("/* mode: 0 input").expect("pin_mode's comment");
+        let end = start + s[start..].find("\n}\n").expect("pin_mode's end") + 3;
+        s.replace_range(start..end, "");
+    }
+    s
 }
 
 fn can_c(plan: &Plan) -> String {

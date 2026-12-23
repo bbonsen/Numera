@@ -16,6 +16,13 @@ use tauri::{Emitter, Manager};
 /// Ids of the list's items start with this.
 pub const PREFIX: &str = "win:";
 
+/// GTK (Linux) shows the predefined Minimize, Maximize and Close Window items greyed out (muda
+/// 0.22 has no action for them there), so on Linux the menu has its own, acting on the window in
+/// front. macOS and Windows act on the window the menu belongs to.
+const OWN_CONTROLS: bool = cfg!(not(any(target_os = "macos", target_os = "windows")));
+/// Kind of the ids of those items (`win:ctl:minimize`).
+const CONTROL: &str = "ctl";
+
 /// A tab of the main window, as the page describes it.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
 pub struct Tab {
@@ -37,20 +44,16 @@ pub struct WindowMenu {
     tabs: Mutex<Vec<Tab>>,
 }
 
-/// A Window submenu: minimize, zoom, close window, then `groups` (each after a separator).
+/// A Window submenu: minimize, maximize, close window, then `groups` (each after a separator).
 fn window_submenu(app: &tauri::AppHandle, n: u32, groups: Vec<Vec<Entry>>) -> tauri::Result<Submenu<tauri::Wry>> {
-    let m = Submenu::with_id_and_items(
-        app,
-        format!("numera-window-{n}"),
-        "Window",
-        true,
-        &[
-            &PredefinedMenuItem::minimize(app, None)?,
-            &PredefinedMenuItem::maximize(app, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::close_window(app, None)?,
-        ],
-    )?;
+    let m = Submenu::with_id(app, format!("numera-window-{n}"), "Window", true)?;
+    if OWN_CONTROLS {
+        // no shortcuts: GTK's are window-wide and would take Ctrl+W and Ctrl+M from the editors
+        let item = |id: &str, title: &str| MenuItem::with_id(app, format!("{PREFIX}{CONTROL}:{id}"), title, true, None::<&str>);
+        m.append_items(&[&item("minimize", "Minimize")?, &item("maximize", "Maximize")?, &PredefinedMenuItem::separator(app)?, &item("close", "Close Window")?])?;
+    } else {
+        m.append_items(&[&PredefinedMenuItem::minimize(app, None)?, &PredefinedMenuItem::maximize(app, None)?, &PredefinedMenuItem::separator(app)?, &PredefinedMenuItem::close_window(app, None)?])?;
+    }
     for group in groups {
         m.append(&PredefinedMenuItem::separator(app)?)?;
         for e in group {
@@ -150,6 +153,10 @@ pub fn chosen(app: &tauri::AppHandle, id: &str) -> bool {
         }
     };
     match rest.split_once(':') {
+        Some((CONTROL, what)) => {
+            control(app, what);
+            return true;
+        }
         Some(("plot", label)) => front(label),
         Some(("away", _)) => front(crate::MODEL_WINDOW),
         Some((kind, id)) => {
@@ -161,6 +168,20 @@ pub fn chosen(app: &tauri::AppHandle, id: &str) -> bool {
     // a CheckMenuItem toggles itself when chosen: draw the list again from the state
     refresh(app);
     true
+}
+
+/// Minimize, Maximize (or restore) or Close the window in front: the one with the focus, else
+/// the main window. Closing the main window asks about unsaved work, as its close button does.
+fn control(app: &tauri::AppHandle, what: &str) {
+    let windows = app.webview_windows();
+    let Some(w) = windows.values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| windows.get("main")) else { return };
+    let _ = match what {
+        "minimize" => w.minimize(),
+        "maximize" if w.is_maximized().unwrap_or(false) => w.unmaximize(),
+        "maximize" => w.maximize(),
+        "close" => w.close(),
+        _ => Ok(()),
+    };
 }
 
 #[cfg(test)]

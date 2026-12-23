@@ -196,6 +196,22 @@ mod stl {
         let v: Vec<P3> = v.iter().map(|q| { let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt(); q.map(|x| x / l) }).collect();
         f.iter().map(|t| t.map(|i| v[i])).collect()
     }
+    /// A torus about the z axis (tube radius r around the circle of radius big).
+    pub fn torus(big: f64, r: f64, nu: usize, nv: usize) -> Vec<[P3; 3]> {
+        let at = |i: usize, j: usize| {
+            let (u, v) = (std::f64::consts::TAU * (i % nu) as f64 / nu as f64, std::f64::consts::TAU * (j % nv) as f64 / nv as f64);
+            [(big + r * v.cos()) * u.cos(), (big + r * v.cos()) * u.sin(), r * v.sin()]
+        };
+        let mut t = vec![];
+        for i in 0..nu {
+            for j in 0..nv {
+                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                t.push([a, b, c]);
+                t.push([a, c, d]);
+            }
+        }
+        t
+    }
     /// Writes a binary STL into a fresh temporary file and returns its path.
     pub fn file(name: &str, tris: &[[P3; 3]]) -> String {
         let dir = std::env::temp_dir().join(format!("numera-fem3d-{}-{name}", std::process::id()));
@@ -420,4 +436,66 @@ fn boundary_surface_for_plots() {
     let it = run("x = 1; m2 = createpde();");
     assert!(boundary_surface(it.get_var("x").unwrap()).is_none());
     assert!(boundary_surface(it.get_var("m2").unwrap()).is_none());
+}
+
+/// Accuracy on imported geometry: quadratic tetrahedra reproduce a quadratic u exactly
+/// (whatever the faceting), and a smooth u = sin x·eʸ·cos z (−Δu = u, Dirichlet values from
+/// u) converges at the nodes at about second order with linear and third order with
+/// quadratic elements. Returns [exactness errors…; linear h, h/2; quadratic h, h/2].
+fn imported_accuracy(files: &[String], hq: &[f64], conv: &str, hs: [f64; 2]) -> (Vec<f64>, Vec<f64>) {
+    let list = files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", ");
+    let hq = hq.iter().map(|h| h.to_string()).collect::<Vec<_>>().join(" ");
+    let it = run(&format!(r#"
+        q = @(x, y, z) x.^2 - 2*y.^2 + z.^2 + 3*x.*y - y.*z + 2*x - 1;
+        files = {{{list}}}; hq = [{hq}]; eq = zeros(1, numel(files));
+        for k = 1:numel(files)
+            model = createpde(); importGeometry(model, files{{k}});
+            generateMesh(model, "Hmax", hq(k));
+            applyBoundaryCondition(model, "dirichlet", "Face", 1:model.Geometry.NumFaces, "u", @(loc, st) q(loc.x, loc.y, loc.z));
+            specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0);
+            r = solvepde(model); p = r.Mesh.Nodes;
+            eq(k) = max(abs(r.NodalSolution - q(p(1,:), p(2,:), p(3,:))'));
+        end
+        ex = @(x, y, z) sin(x).*exp(y).*cos(z);
+        e = zeros(2, 2); hs = [{} {}]; orders = ["linear", "quadratic"];
+        for o = 1:2
+            for k = 1:2
+                model = createpde(); importGeometry(model, "{conv}");
+                generateMesh(model, "Hmax", hs(k), "GeometricOrder", orders(o));
+                applyBoundaryCondition(model, "dirichlet", "Face", 1:model.Geometry.NumFaces, "u", @(loc, st) ex(loc.x, loc.y, loc.z));
+                specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", @(loc, st) ex(loc.x, loc.y, loc.z));
+                r = solvepde(model); p = r.Mesh.Nodes;
+                e(o, k) = max(abs(r.NodalSolution - ex(p(1,:), p(2,:), p(3,:))'));
+            end
+        end
+        e = e';
+    "#, hs[0], hs[1]));
+    (num(&it, "eq"), num(&it, "e"))
+}
+
+#[test]
+fn imported_geometry_accuracy() {
+    let files = [stl::file("lprism2", &stl::l_prism()), stl::file("ball2", &stl::icosphere(3))];
+    let (eq, e) = imported_accuracy(&files, &[0.4, 0.4], &files[1], [0.4, 0.2]);
+    for x in &eq {
+        assert!(*x < 1e-9, "{eq:?}");
+    }
+    convergence("ball", &e);
+}
+
+/// Quadratic elements beat linear ones by an order of magnitude and gain at least 2.5×
+/// when Hmax halves; linear ones improve too (slowly: near the surface the spacing is
+/// the STL's own, whatever Hmax).
+fn convergence(what: &str, e: &[f64]) {
+    assert!(e[1] < e[0] && e[2] < e[0] / 10.0 && e[3] < e[2] / 2.5, "{what}: linear h, h/2, quadratic h, h/2 = {e:?}");
+}
+
+/// The torus: genus 1, curved, read back from STL in single precision. Its dense,
+/// coplanar facet samples (and cocircular quad corners) need the exact predicates.
+#[test]
+fn imported_torus_accuracy() {
+    let f = stl::file("torus", &stl::torus(1.0, 0.35, 64, 24));
+    let (eq, e) = imported_accuracy(std::slice::from_ref(&f), &[0.3], &f, [0.3, 0.15]);
+    assert!(eq[0] < 1e-9, "{eq:?}");
+    convergence("torus", &e);
 }

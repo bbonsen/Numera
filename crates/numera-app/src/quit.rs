@@ -6,7 +6,8 @@
 //! with nothing unsaved the app quits at once (the session is kept by then, `ui/session.js`);
 //! otherwise the quit is cancelled (a logout stops, as with any app that has unsaved documents)
 //! and the main window is closed instead, which asks and then ends the app.
-//! The app's own Quit item (⌘Q) closes the main window directly (main.rs, `QUIT`).
+//! The app's own Quit item (⌘Q, Ctrl+Q) closes the main window directly (main.rs, `QUIT`).
+//! Windows gets the same answer before a logout or shutdown (`win`, below); Linux does not ask.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +26,8 @@ pub fn ending() {
     ENDING.store(true, Ordering::Relaxed);
 }
 
+/// macOS and Windows ask the app before the session ends (below); Linux does not.
+#[cfg(any(target_os = "macos", windows, test))]
 #[derive(Debug, PartialEq)]
 enum Answer {
     /// Quit now.
@@ -33,6 +36,7 @@ enum Answer {
     CloseFirst,
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 fn answer(unsaved: bool, ending: bool, has_main: bool) -> Answer {
     if unsaved && !ending && has_main {
         Answer::CloseFirst
@@ -112,8 +116,83 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::install;
 
-/// Elsewhere closing the main window (or the system's end of session) needs nothing more.
-#[cfg(not(target_os = "macos"))]
+/// Windows: before a logout, restart or shutdown every top-level window gets
+/// `WM_QUERYENDSESSION`; tao (0.38) does not handle it and ends the process at `WM_ENDSESSION`.
+/// A subclass of the main window answers it as macOS's delegate does: with nothing unsaved the
+/// session may end; otherwise it says no (FALSE), gives Windows a reason to show on its "apps are
+/// preventing shutdown" screen, and closes the main window, which asks. "Shut down anyway" there
+/// still ends the app, and the recovery copies bring the work back. The same answer goes to the
+/// Restart Manager (an installer replacing the app). Declared here against user32 and comctl32
+/// (both part of Windows; tao links them too), so no crate.
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use tauri::Manager;
+
+    type Hwnd = *mut c_void;
+    type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(hwnd: Hwnd, proc_: SubclassProc, id: usize, data: usize) -> i32;
+        fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShutdownBlockReasonCreate(hwnd: Hwnd, reason: *const u16) -> i32;
+        fn ShutdownBlockReasonDestroy(hwnd: Hwnd) -> i32;
+    }
+
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    /// Our subclass among those of the window (tao has its own).
+    const SUBCLASS_ID: usize = 0x4e75_6d65; // "Nume"
+
+    static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+    unsafe extern "system" fn proc_(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize, _id: usize, _data: usize) -> isize {
+        if msg == WM_QUERYENDSESSION {
+            let main = APP.get().and_then(|app| app.get_webview_window("main"));
+            match answer(UNSAVED.load(Ordering::Relaxed), ENDING.load(Ordering::Relaxed), main.is_some()) {
+                Answer::Now => {
+                    ShutdownBlockReasonDestroy(hwnd);
+                }
+                Answer::CloseFirst => {
+                    static REASON: OnceLock<Vec<u16>> = OnceLock::new();
+                    let reason = REASON.get_or_init(|| "Numera has unsaved work.\0".encode_utf16().collect());
+                    ShutdownBlockReasonCreate(hwnd, reason.as_ptr());
+                    if let Some(main) = main {
+                        let _ = main.unminimize();
+                        let _ = main.set_focus();
+                        let _ = main.close(); // the page asks, then ends the app
+                    }
+                    return 0; // FALSE: not now
+                }
+            }
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    /// Subclasses the main window. Call once, from setup (on the thread that made the window).
+    pub fn install(app: &tauri::AppHandle) {
+        let _ = APP.set(app.clone());
+        let Some(hwnd) = app.get_webview_window("main").and_then(|w| w.hwnd().ok()) else { return };
+        unsafe {
+            SetWindowSubclass(hwnd.0 as Hwnd, proc_, SUBCLASS_ID, 0);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win::install;
+
+/// Linux: the app's own Quit (Ctrl+Q, File ▸ Quit) closes the main window, which asks, as
+/// closing it does. A logout or shutdown ends the process unasked; what is kept then is the
+/// session (saved every second) and the recovery copies of unsaved work (`ui/app.js`, written
+/// every 45 seconds and whenever the window loses the focus, as it usually does when a logout
+/// begins; offered at the next start).
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn install(_app: &tauri::AppHandle) {}
 
 #[cfg(test)]

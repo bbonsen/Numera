@@ -21,11 +21,16 @@ static void nm_inputs0(void)
 {
 @U0@}
 
+#define NM_SOLVER @SOLVER@  /* the model's method: 0 Euler, 1 RK4, 2 ROS2 */
+static double nm_ahead;
+static void nm_lookahead(void);
+
 /* Bring the outputs up to date with the inputs, states and time. */
 static void nm_refresh(void)
 {
     if (!nm_dirty) return;
     if (nm_me) @N@_output_at(nm_time, 0);
+    else if (nm_ahead > 0.0) nm_lookahead();
     else @N@_output_at((double)K * @UP@_DT, 1);
     nm_dirty = 0;
 }
@@ -62,17 +67,92 @@ static int nm_get(unsigned int vr, double *v)
     return 0;
 }
 
-/* Advance a co-simulation from t by h: a whole number of the model's steps. */
+/* Co-simulation: nm_ahead is how far the communication time is past the model's last step.
+   The model runs on its own grid of steps (sampled blocks on theirs); at a communication
+   point between two steps the outputs are those of a shorter step, by the model's own
+   method, from a copy of the states: the model itself stays on its grid. */
+static void nm_lookahead(void)
+{
+#if NM_NX > 0
+    const double t = (double)K * @UP@_DT, h = nm_ahead;
+    real_t x0[NX_ALLOC], xe[NX_ALLOC], k1[NX_ALLOC], y[NY_ALLOC] = {0};
+    int i;
+    memcpy(x0, X, sizeof x0);
+    outputs(t, X, y, 0); derivatives(X, y, k1);
+#if NM_SOLVER == 0
+    for (i = 0; i < NX; ++i) xe[i] = X[i] + h * k1[i];
+#elif NM_SOLVER == 2
+    {
+        static real_t J[NX * NX], W[NX * NX], Wc[NX * NX];
+        real_t xt[NX_ALLOC], fp[NX_ALLOC], r1[NX_ALLOC], r2[NX_ALLOC];
+        int c, r, ok = 0;
+        for (c = 0; c < NX; ++c) {
+            const real_t d = 1.4901161193847656e-08 * fmax(fabs(X[c]), 1e-3);
+            real_t dp;
+            for (r = 0; r < NX; ++r) xt[r] = X[r];
+            xt[c] = X[c] + d;
+            dp = xt[c] - X[c];
+            outputs(t, xt, y, 0); derivatives(xt, y, fp);
+            for (r = 0; r < NX; ++r) J[r * NX + c] = (fp[r] - k1[r]) / dp;
+        }
+        for (i = 0; i < NX * NX; ++i) W[i] = (i / NX == i % NX ? 1.0 : 0.0) - h * @GAMMA@ * J[i];
+        for (i = 0; i < NX; ++i) r1[i] = k1[i];
+        memcpy(Wc, W, sizeof W);
+        if (nm_lu(NX, Wc, r1)) {
+            for (i = 0; i < NX; ++i) xt[i] = X[i] + h * r1[i];
+            outputs(t + h, xt, y, 0); derivatives(xt, y, fp);
+            for (i = 0; i < NX; ++i) r2[i] = fp[i] - 2.0 * r1[i];
+            memcpy(Wc, W, sizeof W);
+            ok = nm_lu(NX, Wc, r2);
+        }
+        for (i = 0; i < NX; ++i) xe[i] = ok ? X[i] + h * (1.5 * r1[i] + 0.5 * r2[i]) : X[i];
+    }
+#else
+    {
+        real_t k2[NX_ALLOC], k3[NX_ALLOC], k4[NX_ALLOC], xt[NX_ALLOC];
+        for (i = 0; i < NX; ++i) xt[i] = X[i] + 0.5 * h * k1[i];
+        outputs(t + 0.5 * h, xt, y, 0); derivatives(xt, y, k2);
+        for (i = 0; i < NX; ++i) xt[i] = X[i] + 0.5 * h * k2[i];
+        outputs(t + 0.5 * h, xt, y, 0); derivatives(xt, y, k3);
+        for (i = 0; i < NX; ++i) xt[i] = X[i] + h * k3[i];
+        outputs(t + h, xt, y, 0); derivatives(xt, y, k4);
+        for (i = 0; i < NX; ++i) xe[i] = X[i] + h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+    }
+#endif
+    memcpy(X, xe, sizeof xe);
+    @N@_output_at(t + h, 0);
+    memcpy(X, x0, sizeof x0);
+#else
+    @N@_output_at((double)K * @UP@_DT + nm_ahead, 0);
+#endif
+}
+
+static void nm_init(void)
+{
+    @N@_init();
+    nm_ahead = 0.0;
+}
+
+/* The communication time reached. */
+static double nm_comm_time(void)
+{
+    return (double)K * @UP@_DT + nm_ahead;
+}
+
+/* Advance a co-simulation from t by h: every step of the model up to t + h (the outputs at a
+   point between two of them: nm_lookahead). */
 static int nm_do_step(double t, double h)
 {
-    double n = floor(h / @UP@_DT + 0.5);
-    long k;
-    if (nm_me || h < 0.0 || fabs(n * @UP@_DT - h) > 1e-9 * (h > @UP@_DT ? h : @UP@_DT)) return 0;
-    if (fabs(t - (double)K * @UP@_DT) > 1e-9 * (fabs(t) > 1.0 ? fabs(t) : 1.0)) return 0;
-    for (k = 0; k < (long)n; ++k) {
+    double now = nm_comm_time(), end = t + h;
+    double tol = 1e-9 * (fabs(end) > @UP@_DT ? fabs(end) : @UP@_DT);
+    if (nm_me || h < 0.0) return 0;
+    if (fabs(t - now) > 1e-9 * (fabs(t) > 1.0 ? fabs(t) : 1.0)) return 0;
+    while ((double)(K + 1) * @UP@_DT <= end + tol) {
         @N@_step();
         if (@N@_fault) return 0;
     }
+    nm_ahead = end - (double)K * @UP@_DT;
+    if (nm_ahead <= tol) nm_ahead = 0.0;
     nm_dirty = 1;
     return 1;
 }

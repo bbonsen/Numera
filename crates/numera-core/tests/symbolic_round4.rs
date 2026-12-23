@@ -74,7 +74,9 @@ fn symsum_exact_and_numeric() {
     let mut it = Interpreter::new();
     shown(&mut it, "syms k");
     assert_eq!(ans(&mut it, "symsum(k^2, k, 1, 10)"), "385");
-    assert_eq!(ans(&mut it, "symsum(1/k^2, k, 1, Inf)"), "symsum(1/k^2, k, 1, Inf)");
+    // a closed form since round 9 (ζ(2)); ζ(3) stays a sum
+    assert_eq!(ans(&mut it, "symsum(1/k^2, k, 1, Inf)"), "pi^2/6");
+    assert_eq!(ans(&mut it, "symsum(1/k^3, k, 1, Inf)"), "symsum(1/k^3, k, 1, Inf)");
     // slowly converging series get their tail added in closed form
     assert!((number(&mut it, "symsum(1/k^2, k, 1, Inf)") - std::f64::consts::PI.powi(2) / 6.0).abs() < 1e-12);
     assert!((number(&mut it, "symsum((-1)^k/k^3, k, 1, Inf)") + 0.75 * 1.2020569031595942).abs() < 1e-12);

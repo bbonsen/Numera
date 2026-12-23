@@ -4,8 +4,9 @@
 //!
 //! Constrained edges are inserted into the Delaunay triangulation by flipping the edges
 //! they cross (Sloan's algorithm), then the new edges are flipped back towards Delaunay
-//! without crossing a constraint. A constraint through another point is split there;
-//! constraints that cross each other are refused (MATLAB adds the crossing point).
+//! without crossing a constraint. A constraint through another point is split there; where
+//! two constraints cross, the crossing point is added after the given points and both are
+//! split there, as MATLAB does.
 
 use crate::delaunay3::{orient, tetrahedralize, Tet3};
 use crate::error::{Error, Result};
@@ -173,6 +174,44 @@ fn has_edge(t: &[[usize; 3]], u: usize, v: usize) -> bool {
 
 fn key(u: usize, v: usize) -> (usize, usize) {
     (u.min(v), u.max(v))
+}
+
+/// Where constraints cross, add the crossing point (after the others, as MATLAB does) and
+/// split both constraints there.
+fn split_crossings(x: &mut Vec<f64>, y: &mut Vec<f64>, given: &[[usize; 2]]) -> Vec<[usize; 2]> {
+    let mut segs: Vec<[usize; 2]> = given.iter().copied().filter(|e| e[0] != e[1]).collect();
+    let o = |x: &[f64], y: &[f64], a: usize, b: usize, c: usize| (x[b] - x[a]) * (y[c] - y[a]) - (y[b] - y[a]) * (x[c] - x[a]);
+    let mut guard = 0;
+    'scan: loop {
+        guard += 1;
+        if guard > 10 * (segs.len() + 1).pow(2) {
+            break;
+        }
+        for i in 0..segs.len() {
+            for j in 0..i {
+                let ([a, b], [c, d]) = (segs[i], segs[j]);
+                if a == c || a == d || b == c || b == d {
+                    continue;
+                }
+                let (o1, o2, o3, o4) = (o(x, y, a, b, c), o(x, y, a, b, d), o(x, y, c, d, a), o(x, y, c, d, b));
+                if !(o1 * o2 < 0.0 && o3 * o4 < 0.0) {
+                    continue;
+                }
+                // ab meets cd at a + t (b − a), t = o3 / (o3 − o4)
+                let t = o3 / (o3 - o4);
+                x.push(x[a] + t * (x[b] - x[a]));
+                y.push(y[a] + t * (y[b] - y[a]));
+                let p = x.len() - 1;
+                segs[i] = [a, p];
+                segs[j] = [c, p];
+                segs.push([p, b]);
+                segs.push([p, d]);
+                continue 'scan;
+            }
+        }
+        break;
+    }
+    segs
 }
 
 /// Insert the constraints (zero-based point pairs) into a Delaunay triangulation.
@@ -345,8 +384,8 @@ fn delaunay_triangulation(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Resul
         let m = tetrahedralize(&tet_points(&u)).map_err(|e| Error::msg(format!("{name}: {e}")))?;
         return Ok(vec![object_val(DelTri(Rc::new(Mesh::Three(m))))]);
     }
-    let tri = Tri2::new(u[0].clone(), u[1].clone());
     let Some(c) = cons.filter(|c| !c.is_empty()) else {
+        let tri = Tri2::new(u[0].clone(), u[1].clone());
         return Ok(vec![object_val(DelTri(Rc::new(Mesh::Two { tri, cons: vec![] })))]);
     };
     if c.cols != 2 {
@@ -365,6 +404,9 @@ fn delaunay_triangulation(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Resul
         }
         given.push(e);
     }
+    let (mut x, mut y) = (u[0].clone(), u[1].clone());
+    let given = split_crossings(&mut x, &mut y, &given);
+    let tri = Tri2::new(x, y);
     let (tri, segs) = constrain(tri, &given)?;
     Ok(vec![object_val(DelTri(Rc::new(Mesh::Two { tri, cons: segs })))])
 }
@@ -638,7 +680,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
 pub(crate) fn register(it: &mut Interpreter) {
     it.register(
         "delaunayTriangulation",
-        "DT = delaunayTriangulation(x, y) or delaunayTriangulation(P) — a Delaunay triangulation object (repeated points used once).\n  delaunayTriangulation(P, C) or (x, y, C) with constrained edges: C is m×2, one edge per row as point indices; the edges are\n  kept in the triangulation (a constraint through another point is split there; crossing constraints are refused).\n  delaunayTriangulation(x, y, z) or an n×3 P gives tetrahedra.\n  DT.Points (the distinct points), DT.ConnectivityList (one triangle per row, counter-clockwise; tetrahedra of positive volume),\n  DT.Constraints. Functions: pointLocation(DT, x, y[, z]) (the element holding each point, NaN outside; [ti, bc] also gives\n  barycentric coordinates), nearestNeighbor(DT, ...) ([vi, d] with the distance), [K, a] = convexHull(DT) (2-D: a closed loop of\n  vertex indices, counter-clockwise, and the area; 3-D: outward hull triangles and the volume), edges(DT), neighbors(DT[, ti])\n  (the element across the face opposite each vertex, NaN on the hull), vertexAttachments(DT[, vi]) (a cell array),\n  [C, r] = circumcenter(DT[, ti]), isInterior(DT) (2-D constrained: the triangles inside the loops the constraints bound).\n  The order of the elements can differ from MATLAB.",
+        "DT = delaunayTriangulation(x, y) or delaunayTriangulation(P) — a Delaunay triangulation object (repeated points used once).\n  delaunayTriangulation(P, C) or (x, y, C) with constrained edges: C is m×2, one edge per row as point indices; the edges are\n  kept in the triangulation (a constraint through another point is split there; where constraints cross, the crossing point\n  is added to DT.Points after the given points and both constraints are split there).\n  delaunayTriangulation(x, y, z) or an n×3 P gives tetrahedra.\n  DT.Points (the distinct points), DT.ConnectivityList (one triangle per row, counter-clockwise; tetrahedra of positive volume),\n  DT.Constraints. Functions: pointLocation(DT, x, y[, z]) (the element holding each point, NaN outside; [ti, bc] also gives\n  barycentric coordinates), nearestNeighbor(DT, ...) ([vi, d] with the distance), [K, a] = convexHull(DT) (2-D: a closed loop of\n  vertex indices, counter-clockwise, and the area; 3-D: outward hull triangles and the volume), edges(DT), neighbors(DT[, ti])\n  (the element across the face opposite each vertex, NaN on the hull), vertexAttachments(DT[, vi]) (a cell array),\n  [C, r] = circumcenter(DT[, ti]), isInterior(DT) (2-D constrained: the triangles inside the loops the constraints bound).\n  The order of the elements can differ from MATLAB.",
         delaunay_triangulation,
     );
     it.register("pointLocation", "[ti, bc] = pointLocation(DT, x, y) (2-D), pointLocation(DT, x, y, z) (3-D) or pointLocation(DT, Q) — see delaunayTriangulation", point_location);

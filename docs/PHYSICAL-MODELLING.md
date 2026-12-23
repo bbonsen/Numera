@@ -617,9 +617,13 @@ FMU exchange, FMI 2.0 and 3.0, in `crates/numera-sim/src/fmu/` (no new crates: `
   generated C (fixed-step solver; its inports and outputs are the FMU's inputs and outputs,
   scalars and vector elements `u[1]`…; bus ports refused) is wrapped by `fmi2.c` or `fmi3.c`,
   which `#include` it: value references are the inputs, then the outputs, then (Model
-  Exchange) the states and their derivatives. A co-simulation step is a whole number of the
-  model's steps `dt` from t = 0 (`fixedInternalStepSize` in FMI 3); outputs read after a step
-  are the outputs at the new time (`{name}_output_at`, added to the generated C, evaluates
+  Exchange) the states and their derivatives. The model runs on its own grid of steps `dt` from
+  t = 0 (`fixedInternalStepSize` in FMI 3); a co-simulation step of any length takes every
+  model step up to its end (since round 9; before, one that was not a whole number of model
+  steps was refused); at a communication point between two model steps the outputs are those
+  of a shorter step by the model's own method (Euler, RK4 or ROS2) from a copy of the states,
+  so the model itself stays on its grid and sampled blocks on theirs. Outputs read after a
+  step are the outputs at the communication time (`{name}_output_at`, added to the generated C, evaluates
   them without stepping). Model Exchange is offered only for models without sample times,
   modes, events or discrete states: the importer sets time, states and inputs and reads the
   derivatives (`outputs` + `derivatives` of the generated C). The generated C keeps its state
@@ -802,9 +806,27 @@ in the repository.
   called again and they hold. Discrete Real inputs (`variability="discrete"`) of a
   Model Exchange FMU are set only in event mode, like Integer and Boolean ones (a change is an
   event). FMI 3 arrays and Scheduled Execution get clear messages.
-- **Not done**: the FMU Compliance Checker (modelica-tools, 2.0.4, FMI 1 and 2 only) publishes
-  binaries for Linux and Windows only; its source needs the FMI Library's sources and cmake,
-  which were outside what was approved, so Numera's exported FMUs have not been run through it.
+- **FMU Compliance Checker** (round 9, with the user's OK): modelica-tools' FMUChecker 2.0.4
+  (FMI 1 and 2) built from source with the FMI Library 2.0.3 (its GitHub tag, put where the
+  checker's build expects its old Subversion checkout) and cmake 3.31.7 (the official macOS
+  archive, its SHA-256 as published), all outside the repository. Built twice, for the
+  `darwin64` folder Numera's FMI 2 export uses and for `aarch64-darwin`. The Reference FMUs
+  (FMI 2: BouncingBall, Dahlquist, VanDerPol, Feedthrough, Stair, Resource; ME and CS) pass
+  with no warning or error, so the checker works. FMUs exported by Numera (FMI 2) from
+  eleven examples — rc_filter, dc_motor, quarter_car, buck_converter, bouncing_ball,
+  heated_room, motor_speed, hydraulic_cylinder, fmu_plant, rolling_wheel, servo; Co-Simulation,
+  and Model Exchange where the model allows it (fmu_plant, rolling_wheel) — pass with no
+  warning or error at their own step size (`-h` = the DefaultExperiment's `stepSize`).
+- **Found by the checker, and fixed**: with its default step (the stop time / 500), four of
+  them stopped at the first step: Numera's co-simulation FMU refused a communication step that
+  was not a whole number of the model's steps, although it declares
+  `canHandleVariableCommunicationStepSize="true"`. Now it takes every model step up to the end
+  of the communication step, and the outputs there come from a shorter step of the model's
+  own method from a copy of the states (`nm_do_step` and `nm_lookahead` in
+  `fmu/common.c.in`): the model stays on its grid, sampled blocks on theirs. All eleven pass
+  at the checker's default step and at an uneven 0.7 ms; a test steps the exported lag
+  (10 ms steps) to 13.7, 15, 33.3, 50, 73.1, 73.2 and 90 ms against its exact solution, with
+  RK4 to 1e-8, Euler and ROS2 within their own error (FMI 2 and 3).
 
 ### Modelica import, round 4, and output at given times as built
 
@@ -840,6 +862,45 @@ in the repository.
   (`x[n]`, `for`) against the exact solution, a series of resistors built by a `for` loop of
   `connect`s through an array of connectors, a steady start (constant output), output at
   log-spaced times (e^(−t)), and Roberts.
+
+### Modelica import, round 9, as built
+
+- **Equations linear in one unknown** are solved for it (a small expression parser,
+  `parse_ex`, and `linear`/`solve_for` in `modelica.rs`): an equation with one derivative
+  `der(x)` defines it (`m*der(v) + d*v + k*s = 0`, `v = der(s)`, `der(x) + k*x = 0`); the others
+  are solved for their one variable that is neither a state nor given by another equation, in
+  turn (`0 = y - 2*s`, then `z/3 + y = 1`; Roberts' `y1 + y2 + y3 = 1` for `y3`). The code
+  reads as written by hand: `der_i = ( 1 - 2 * i ) / L;`. A derivative of an expression of one
+  variable with constant coefficients becomes `k * der(x)` (`der(L*i)`). Refused by line:
+  nonlinear in the unknown (`x*y*y = 1`), two derivatives in one equation, and systems
+  (equations that share two unknowns).
+- **Records**: `record` classes of parameters and variables, used as components
+  (`parameter Data d(R = 200)`, `parameter Data e = Data(C = 2e-3)`, `Point q(x(start = 1))`);
+  their fields become `d_R`, `q_x`, named `d.R`, `q.x` in equations and modifiers, also through
+  a model used as a component (`s.d.tau`, modified by `Stage s(d(R = 200))`). Records with
+  equations, and a record as the model to import, are refused.
+- **`connect` on arrays**: whole arrays element by element (`connect(P.n, Q.p)`, an array of
+  connectors to an array of components, `connect(p, R.p)`, also inside a model used as a
+  component), and ranges (`connect(R[1:n-1].n, R[2:n].p)`); different sizes are refused.
+- **More of the Standard Library**: `Conductor` (a resistor of 1/G), `HeatingResistor`,
+  `IdealGearR2T` (a rack and pinion of radius 1/ratio), `HeatFlowSensor`, `ThermalResistor`
+  (a conductor of 1/R), `BodyRadiation` (Numera's radiation with ε = 1, A = Gr), and the signal
+  blocks `Add`, `Feedback`, `Product`, `Limiter` and `FirstOrder` (from rest). A mapping may
+  now rename ports, fix parameters and take a reciprocal.
+- **Reference FMUs, compared further**: Dahlquist (written implicitly), Van der Pol, the
+  bouncing ball (`when … reinit`) and Roberts (as the FMU has it, a DAE with
+  `y1 + y2 + y3 = 1`) written in Modelica, imported and simulated, equal the Reference FMUs run
+  through Model Exchange with the same solver: to 1e-13 (FMI 2 and 3), Roberts to 2e-8
+  relative at its log-spaced times.
+- **Tests**: the implicit equations against a damped oscillator, an RL current and the
+  algebraic variables exactly; records through a submodel against an RC exponential; the
+  currents of networks connected by whole arrays and ranges; the heating resistor warming a
+  capacitor (heat flow, temperature), radiation between two temperatures, a rack driven
+  through a gear, a first-order loop with Add, Product and Limiter, all exact.
+- Not yet: `if` and `algorithm` sections, `elsewhen` and conditions with `and`/`or`, systems of
+  equations (a whole-array equation like `der(x) = -x` included), user-defined connectors,
+  `Modelica.Blocks` beyond these, MSL hydraulics (Modelica.Fluid differs from Numera's
+  incompressible ports).
 
 ### Networks across subsystems as built
 

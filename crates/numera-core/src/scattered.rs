@@ -432,7 +432,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
     match name {
         "delaunay" => Some(Some(3)),
 
-        "scatteredInterpolant" => Some(Some(5)),
+        "scatteredInterpolant" => Some(Some(6)),
         _ => None,
     }
 }
@@ -445,7 +445,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "scatteredInterpolant",
-        "F = scatteredInterpolant(x, y, v) — an interpolant of values v at scattered points (x, y); F(xq, yq) gives values.\n  scatteredInterpolant(P, v) with an n×2 matrix of points; scatteredInterpolant(..., method, extrapolation):\n  method \"linear\" (default), \"natural\" (natural neighbours) or \"nearest\"; extrapolation outside the convex hull \"linear\"\n  (default for linear and natural: the plane of the triangle on the nearest hull edge), \"nearest\" or \"none\" (NaN).\n  F(xq, yq) with arrays of the same size, F(Pq) with an m×2 matrix, F({xg, yg}) on the grid ndgrid(xg, yg).\n  F.Points, F.Values, F.Method and F.ExtrapolationMethod can be read and set (setting Values keeps the triangulation).\n  Repeated points are merged and their values averaged. Two dimensions only. Copies of F share one object.",
+        "F = scatteredInterpolant(x, y, v) — an interpolant of values v at scattered points (x, y); F(xq, yq) gives values.\n  scatteredInterpolant(P, v) with an n×2 matrix of points; scatteredInterpolant(..., method, extrapolation):\n  method \"linear\" (default), \"natural\" (natural neighbours) or \"nearest\"; extrapolation outside the convex hull \"linear\"\n  (default for linear and natural: the plane of the triangle on the nearest hull edge), \"nearest\" or \"none\" (NaN).\n  F(xq, yq) with arrays of the same size, F(Pq) with an m×2 matrix, F({xg, yg}) on the grid ndgrid(xg, yg).\n  F.Points, F.Values, F.Method and F.ExtrapolationMethod can be read and set (setting Values keeps the triangulation).\n  Repeated points are merged and their values averaged. Copies of F share one object.\n  3-D: scatteredInterpolant(x, y, z, v) or (P, v) with an n×3 P, method \"linear\" or \"nearest\"; F(xq, yq, zq), F(Pq), F({xg, yg, zg}).",
         scattered_interpolant,
     );
 }
@@ -505,11 +505,14 @@ fn delaunay(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> 
 struct SiData {
     x: Vec<f64>,
     y: Vec<f64>,
+    /// the third coordinate of 3-D points
+    z: Option<Vec<f64>>,
     v: Vec<f64>,
     method: String,
     extrap: String,
     tri: Option<Rc<Tri2>>,
     grads: Option<Rc<Vec<(f64, f64)>>>,
+    tri3: Option<Rc<crate::scattered3::Interp3>>,
 }
 
 #[derive(Clone, Debug)]
@@ -527,34 +530,92 @@ fn method_of(v: &Value, what: &str, allowed: &[&str]) -> Result<String> {
 const METHODS: [&str; 3] = ["linear", "natural", "nearest"];
 const EXTRAPS: [&str; 3] = ["linear", "nearest", "none"];
 
+/// x, y, z, v and the number of arguments they took.
+type Xyzv = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, usize);
+
+/// The points and values of a 3-D call: (x, y, z, v) or (P, v) with an n×3 P; None for 2-D.
+fn xyz_v_args(a: &[Value]) -> Result<Option<Xyzv>> {
+    let numeric = |i: usize| a.get(i).is_some_and(|v| v.text().is_none());
+    if numeric(3) {
+        let m: Vec<Vec<f64>> = (0..4).map(|i| mat(a, i).map(|m| m.data)).collect::<Result<_>>()?;
+        let n = m[0].len();
+        if m[1].len() != n || m[2].len() != n {
+            return Err(Error::msg("scatteredInterpolant: x, y and z must have the same number of elements"));
+        }
+        if m[3].len() != n {
+            return Err(Error::msg(format!("scatteredInterpolant: there are {n} points but {} values", m[3].len())));
+        }
+        let mut it = m.into_iter();
+        let (x, y, z, v) = (it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default());
+        return Ok(Some((x, y, z, v, 4)));
+    }
+    let first = mat(a, 0)?;
+    if first.cols == 3 && numeric(1) && !numeric(2) {
+        let n = first.rows;
+        let v = mat(a, 1)?.data;
+        if v.len() != n {
+            return Err(Error::msg(format!("scatteredInterpolant: there are {n} points but {} values", v.len())));
+        }
+        let c = |k: usize| first.data[k * n..(k + 1) * n].to_vec();
+        return Ok(Some((c(0), c(1), c(2), v, 2)));
+    }
+    Ok(None)
+}
+
 fn scattered_interpolant(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
-    let (x, y, v, rest) = if a.is_empty() {
-        (vec![], vec![], vec![], 0)
+    let three = if a.is_empty() { None } else { xyz_v_args(&a)? };
+    let (x, y, z, v, rest) = if let Some((x, y, z, v, used)) = three {
+        (x, y, Some(z), v, used)
+    } else if a.is_empty() {
+        (vec![], vec![], None, vec![], 0)
     } else {
         let (x, y, used) = xy_args(&a, "scatteredInterpolant")?;
-        if a.get(used + 1).is_some_and(|v| v.text().is_none()) {
-            return Err(Error::msg("scatteredInterpolant: only two dimensions are supported (x, y, v)"));
-        }
         let v = mat(&a, used).map_err(|_| Error::msg("scatteredInterpolant needs the values v"))?.data;
         if v.len() != x.len() {
             return Err(Error::msg(format!("scatteredInterpolant: there are {} points but {} values", x.len(), v.len())));
         }
-        (x, y, v, used + 1)
+        (x, y, None, v, used + 1)
     };
     let method = a.get(rest).map_or(Ok("linear".to_string()), |m| method_of(m, "method", &METHODS))?;
+    if z.is_some() && method == "natural" {
+        return Err(Error::msg("scatteredInterpolant: \"natural\" works in two dimensions only so far").hint("use \"linear\" or \"nearest\" for 3-D points"));
+    }
     let extrap = match a.get(rest + 1) {
         Some(e) => method_of(e, "extrapolation method", &EXTRAPS)?,
         None if method == "nearest" => "nearest".into(),
         None => "linear".into(),
     };
     if a.len() > rest + 2 {
-        return Err(Error::msg("scatteredInterpolant takes (x, y, v, method, extrapolation)"));
+        return Err(Error::msg("scatteredInterpolant takes (x, y, v, method, extrapolation) or (x, y, z, v, method, extrapolation)"));
     }
-    let (x, y, v) = unique_points(&x, &y, &v);
-    Ok(vec![object_val(Scattered(Rc::new(RefCell::new(SiData { x, y, v, method, extrap, tri: None, grads: None }))))])
+    let (x, y, z, v) = match z {
+        Some(z) => {
+            let (p, v) = crate::scattered3::unique_points3(&x, &y, &z, &v);
+            (p.iter().map(|q| q[0]).collect(), p.iter().map(|q| q[1]).collect(), Some(p.iter().map(|q| q[2]).collect()), v)
+        }
+        None => {
+            let (x, y, v) = unique_points(&x, &y, &v);
+            (x, y, None, v)
+        }
+    };
+    Ok(vec![object_val(Scattered(Rc::new(RefCell::new(SiData { x, y, z, v, method, extrap, tri: None, grads: None, tri3: None }))))])
 }
 
 impl Scattered {
+    fn eval3(&self, q: &[[f64; 3]]) -> Vec<f64> {
+        let mut d = self.0.borrow_mut();
+        if d.tri3.is_none() {
+            let z = d.z.clone().unwrap_or_default();
+            let p = (0..d.x.len()).map(|i| [d.x[i], d.y[i], z[i]]).collect();
+            d.tri3 = Some(Rc::new(crate::scattered3::Interp3::new(p)));
+        }
+        let Some(t) = d.tri3.clone() else { return vec![f64::NAN; q.len()] };
+        if d.v.is_empty() {
+            return vec![f64::NAN; q.len()];
+        }
+        t.eval(&d.v, &d.method, &d.extrap, q)
+    }
+
     fn eval(&self, qx: &[f64], qy: &[f64]) -> Vec<f64> {
         let mut d = self.0.borrow_mut();
         if d.tri.is_none() {
@@ -576,6 +637,39 @@ impl Scattered {
     }
 }
 
+impl Scattered {
+    fn index3(&self, args: Vec<Value>) -> Result<Value> {
+        match args.as_slice() {
+            [Value::Cell(c)] if c.data.len() == 3 => {
+                let g: Vec<Matrix> = c.data.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
+                let (n1, n2, n3) = (g[0].numel(), g[1].numel(), g[2].numel());
+                let q: Vec<[f64; 3]> = (0..n1 * n2 * n3).map(|e| [g[0].data[e % n1], g[1].data[(e / n1) % n2], g[2].data[e / (n1 * n2)]]).collect();
+                Ok(num(Matrix::nd(&[n1, n2, n3], self.eval3(&q))))
+            }
+            [p] => {
+                let p = p.to_matrix()?;
+                if p.cols != 3 {
+                    return Err(Error::msg("F(Pq) needs an m×3 matrix of points, or use F(xq, yq, zq)"));
+                }
+                let n = p.rows;
+                let q: Vec<[f64; 3]> = (0..n).map(|i| [p.data[i], p.data[n + i], p.data[2 * n + i]]).collect();
+                Ok(num(Matrix::col_vec(self.eval3(&q))))
+            }
+            [x, y, z] => {
+                let (x, y, z) = (x.to_matrix()?, y.to_matrix()?, z.to_matrix()?);
+                if x.numel() != y.numel() || x.numel() != z.numel() {
+                    return Err(Error::msg("F(xq, yq, zq) needs xq, yq and zq of the same size"));
+                }
+                let q: Vec<[f64; 3]> = (0..x.numel()).map(|i| [x.data[i], y.data[i], z.data[i]]).collect();
+                let mut out = x.clone();
+                out.data = self.eval3(&q);
+                Ok(num(out))
+            }
+            _ => Err(Error::msg("use F(xq, yq, zq), F(Pq) or F({xg, yg, zg})")),
+        }
+    }
+}
+
 impl Object for Scattered {
     fn class(&self) -> &'static str {
         "scatteredInterpolant"
@@ -583,8 +677,9 @@ impl Object for Scattered {
     fn display(&self, name: &str) -> String {
         let d = self.0.borrow();
         format!(
-            "{name} =\n  scatteredInterpolant with properties:\n\n                 Points: [{}×2 double]\n                 Values: [{}×1 double]\n                 Method: '{}'\n    ExtrapolationMethod: '{}'\n",
+            "{name} =\n  scatteredInterpolant with properties:\n\n                 Points: [{}×{} double]\n                 Values: [{}×1 double]\n                 Method: '{}'\n    ExtrapolationMethod: '{}'\n",
             d.x.len(),
+            if d.z.is_some() { 3 } else { 2 },
             d.v.len(),
             d.method,
             d.extrap
@@ -598,7 +693,10 @@ impl Object for Scattered {
         Some(match name {
             "Points" => {
                 let n = d.x.len();
-                Value::Num(Matrix::new(n, 2, [d.x.clone(), d.y.clone()].concat()))
+                match &d.z {
+                    Some(z) => Value::Num(Matrix::new(n, 3, [d.x.clone(), d.y.clone(), z.clone()].concat())),
+                    None => Value::Num(Matrix::new(n, 2, [d.x.clone(), d.y.clone()].concat())),
+                }
             }
             "Values" => Value::Num(Matrix::col_vec(d.v.clone())),
             "Method" => Value::Char(d.method.clone()),
@@ -612,8 +710,11 @@ impl Object for Scattered {
             match name {
                 "Points" => {
                     let p = v.to_matrix()?;
-                    if p.cols != 2 {
-                        return Err(Error::msg("Points must be an n×2 matrix"));
+                    if p.cols != 2 && p.cols != 3 {
+                        return Err(Error::msg("Points must be an n×2 or n×3 matrix"));
+                    }
+                    if p.cols == 3 && d.method == "natural" {
+                        return Err(Error::msg("scatteredInterpolant: \"natural\" works in two dimensions only so far"));
                     }
                     let n = p.rows;
                     if n != d.v.len() && !d.v.is_empty() {
@@ -621,9 +722,11 @@ impl Object for Scattered {
                         d.v = vec![f64::NAN; n];
                     }
                     d.x = p.data[..n].to_vec();
-                    d.y = p.data[n..].to_vec();
+                    d.y = p.data[n..2 * n].to_vec();
+                    d.z = (p.cols == 3).then(|| p.data[2 * n..].to_vec());
                     d.tri = None;
                     d.grads = None;
+                    d.tri3 = None;
                 }
                 "Values" => {
                     let m = v.to_matrix()?;
@@ -633,7 +736,13 @@ impl Object for Scattered {
                     d.v = m.data;
                     d.grads = None;
                 }
-                "Method" => d.method = method_of(v, "method", &METHODS)?,
+                "Method" => {
+                    let m = method_of(v, "method", &METHODS)?;
+                    if d.z.is_some() && m == "natural" {
+                        return Err(Error::msg("scatteredInterpolant: \"natural\" works in two dimensions only so far"));
+                    }
+                    d.method = m;
+                }
                 "ExtrapolationMethod" => d.extrap = method_of(v, "extrapolation method", &EXTRAPS)?,
                 _ => return Err(Error::msg(format!("A scatteredInterpolant has no property `{name}`"))),
             }
@@ -642,6 +751,9 @@ impl Object for Scattered {
         Some(r)
     }
     fn index(&self, _: &mut Interpreter, args: Vec<Value>) -> Option<Result<Value>> {
+        if self.0.borrow().z.is_some() {
+            return Some(self.index3(args));
+        }
         Some((|| -> Result<Value> {
             match args.as_slice() {
                 [Value::Cell(c)] if c.data.len() == 2 => {

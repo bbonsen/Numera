@@ -17,9 +17,7 @@
 //!      enabled when its `event`, if any, is present; the state has been active for at least
 //!      `after` seconds, if given, and for less than `before` seconds, if given; for `every`,
 //!      another period has passed since the state was entered (or the transition last fired);
-//!      with `count` n, its event has come n times since the state was entered (counted each
-//!      time the state executes with the event present and no earlier transition fired); and
-//!      its `guard`, if any, is nonzero.
+//!      and its `guard`, if any, is nonzero.
 //!    * The first enabled transition fires: the states it leaves are exited (innermost first,
 //!      running `exit` actions), its `action` runs, and the target is entered (outermost first,
 //!      running `entry` actions, then down to the default substates, or to the remembered ones
@@ -83,7 +81,7 @@ pub struct Tr {
     /// Enabled only while its state has been active for less than this.
     pub before: Option<f64>,
     pub every: Option<f64>,
-    /// Enabled from the count-th time its event comes (in the state).
+    /// With an event: taken only from the n-th time the event comes in the state.
     pub count: Option<u32>,
     /// Counter slot of an `every` or `count` transition.
     pub slot: Option<usize>,
@@ -102,6 +100,19 @@ pub struct Tr {
     /// The transition goes between parallel top-level states: it exits all top-level states
     /// and enters them again (`exit` and `path` then start below the top).
     pub whole: bool,
+}
+
+/// A default path into a state's substates through junctions: when its guards all hold, its
+/// actions run and the substate `to` is entered.
+#[derive(Debug, Clone)]
+pub struct DefaultPath {
+    /// The state whose substates it enters (`root()`: the top-level states).
+    pub of: usize,
+    pub to: usize,
+    pub guards: Vec<String>,
+    pub action: String,
+    /// For messages: `the default path j1 → B`.
+    pub label: String,
 }
 
 /// What makes an `exact` chart execute between its sample hits.
@@ -168,6 +179,10 @@ pub struct ChartInfo {
     pub initial: Vec<usize>,
     pub history: Vec<Option<History>>,
     pub trans: Vec<Tr>,
+    /// Default paths through junctions, for the states whose `initial` is a junction, in the
+    /// order they are tried (the last one of each state has no guards).
+    pub defaults: Vec<DefaultPath>,
+    /// Counters of the `every` and `count` transitions.
     pub n_every: usize,
     pub state_output: bool,
     pub exact: bool,
@@ -445,9 +460,17 @@ impl ChartInfo {
         let mut par: Vec<bool> = states.iter().map(|s| s.parallel).collect();
         par.push(d.parallel);
         let mut init = vec![usize::MAX; n + 1];
+        let mut def_junctions: Vec<(usize, usize)> = Vec::new(); // (state, junction node)
         for c in 0..=n {
             let want = if c == root { d.initial.as_deref() } else { states[c].initial.as_deref() }.filter(|s| !s.is_empty());
             init[c] = match want {
+                Some(nm) if d.junctions.iter().any(|j| j.name == nm) => {
+                    if par[c] {
+                        return Err(e(format!("the default junction `{nm}`: parallel states have no default substate")));
+                    }
+                    def_junctions.push((c, n + 1 + d.junctions.iter().position(|j| j.name == nm).unwrap()));
+                    usize::MAX // set from the paths below
+                }
                 Some(nm) => {
                     let k = state_ix(nm)?;
                     if parent[k] != c {
@@ -625,14 +648,14 @@ impl ChartInfo {
                 return Err(e(format!("{what}: a segment leaving a junction has only a guard and an action (the event, after, before, every or count go on the segment leaving the state)")));
             }
             if let Some(c) = t.count {
+                if event.is_none() {
+                    return Err(e(format!("{what}: `count` counts an event, so the transition needs an `event`")));
+                }
                 if c == 0 {
                     return Err(e(format!("{what}: `count` must be at least 1")));
                 }
-                if event.is_none() {
-                    return Err(e(format!("{what}: `count` counts its event: give the transition an event")));
-                }
                 if t.every.is_some() {
-                    return Err(e(format!("{what}: `count` and `every` cannot be on one transition")));
+                    return Err(e(format!("{what}: use `count` or `every`, not both")));
                 }
             }
             let guard = match t.guard.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
@@ -672,6 +695,40 @@ impl ChartInfo {
             if sg.from < n {
                 walk(&segs, n, &mut vec![j], &mut paths, &node_name).map_err(e)?;
             }
+        }
+        // default paths: from a junction to a substate, the last one always taken
+        let mut defaults = Vec::new();
+        for &(c, jn_node) in &def_junctions {
+            let of = if c == root { "the top-level states".to_string() } else { format!("`{}`", states[c].name) };
+            let mut dp: Vec<Vec<usize>> = Vec::new();
+            for (k, sg) in segs.iter().enumerate() {
+                if sg.from == jn_node {
+                    walk(&segs, n, &mut vec![k], &mut dp, &node_name).map_err(e)?;
+                }
+            }
+            if dp.is_empty() {
+                return Err(e(format!("no transition leaves the junction `{}`, the default of {of}", node_name(jn_node))));
+            }
+            for p in &dp {
+                let to = segs[*p.last().unwrap()].to;
+                let via: Vec<String> = std::iter::once(jn_node).chain(p.iter().map(|&k| segs[k].to)).map(node_name).collect();
+                let label = format!("the default path {}", via.join(" → "));
+                if parent[to] != c {
+                    return Err(e(format!("{label} ends in `{}`, which is not a substate of {of}", states[to].name)));
+                }
+                let guards: Vec<String> = p.iter().filter_map(|&k| segs[k].guard.clone()).collect();
+                let action = p.iter().map(|&k| segs[k].action.as_str()).filter(|a| !a.trim().is_empty()).collect::<Vec<_>>().join("\n");
+                let open = guards.is_empty();
+                defaults.push(DefaultPath { of: c, to, guards, action, label });
+                if open {
+                    break; // the ones after it are never tried
+                }
+            }
+            let last = defaults.last().unwrap();
+            if !last.guards.is_empty() {
+                return Err(e(format!("the default junction `{}` of {of} needs a path without guards (an else), so that a substate is always entered", node_name(jn_node))));
+            }
+            init[c] = last.to;
         }
         let mut trans = Vec::new();
         for p in paths {
@@ -749,11 +806,25 @@ impl ChartInfo {
             parallel: par,
             initial: init,
             trans,
+            defaults,
             n_every,
             state_output: d.state_output,
             exact: d.exact,
             triggers,
         })
+    }
+
+    /// The `count` transitions' counters, once each: (source state, counter slot, event).
+    pub fn counted(&self) -> Vec<(usize, usize, usize)> {
+        let mut v: Vec<(usize, usize, usize)> = Vec::new();
+        for t in &self.trans {
+            if let (Some(_), Some(slot), Some(ev)) = (t.count, t.slot, t.event) {
+                if !v.iter().any(|x| x.1 == slot) {
+                    v.push((t.from, slot, ev));
+                }
+            }
+        }
+        v
     }
 
     pub fn root(&self) -> usize {
@@ -939,6 +1010,9 @@ pub struct ChartFns {
     exit: Vec<Option<String>>,
     action: Vec<Option<String>>,
     guard: Vec<Option<String>>,
+    /// The actions and guards of the default paths.
+    def_action: Vec<Option<String>>,
+    def_guard: Vec<Option<String>>,
 }
 
 /// Numera code that sets `nm__g` to the guards, all true (1) or not: each is evaluated only
@@ -1021,12 +1095,21 @@ impl ChartFns {
         for t in &info.trans {
             f.action.push(act(&t.action)?);
         }
-        for t in &info.trans {
-            f.guard.push(match t.guards.as_slice() {
+        for d in &info.defaults {
+            f.def_action.push(act(&d.action)?);
+        }
+        let mut guard = |gs: &[String]| -> Result<Option<String>, String> {
+            Ok(match gs {
                 [] => None,
                 [g] => Some(host.define(&args, &["nm__g"], &uniq(&format!("nm__g = {g};")))?),
                 gs => Some(host.define(&args, &["nm__g"], &uniq(&guard_code(gs)))?),
-            });
+            })
+        };
+        for t in &info.trans {
+            f.guard.push(guard(&t.guards)?);
+        }
+        for d in &info.defaults {
+            f.def_guard.push(guard(&d.guards)?);
         }
         Ok(f)
     }
@@ -1090,6 +1173,12 @@ impl Exec<'_> {
             self.st[0] = 1.0;
             return self.enter_children(root, false);
         }
+        // the events that `count` transitions count, while their states are active
+        for (k, slot, ev) in self.info.counted() {
+            if self.present[ev] && self.active(k) {
+                self.st[self.info.off_counter(slot)] += 1.0;
+            }
+        }
         self.exec_container(root)
     }
     fn exec_container(&mut self, c: usize) -> Result<(), String> {
@@ -1126,21 +1215,16 @@ impl Exec<'_> {
         let tr = &info.trans[j];
         let tin = self.t - self.st[info.off_tin(tr.from)];
         let eps = time_eps(self.t);
-        if tr.event.is_some_and(|ev| !self.present[ev]) {
-            return Ok(false);
-        }
-        // the event came: count it
-        if let (Some(n), Some(slot)) = (tr.count, tr.slot) {
-            self.st[info.off_counter(slot)] += 1.0;
-            if self.st[info.off_counter(slot)] < n as f64 - 0.5 {
-                return Ok(false);
-            }
-        }
-        if tr.after.is_some_and(|a| tin < a - eps) || tr.before.is_some_and(|b| tin >= b - eps) {
+        if tr.event.is_some_and(|ev| !self.present[ev]) || tr.after.is_some_and(|a| tin < a - eps) || tr.before.is_some_and(|b| tin >= b - eps) {
             return Ok(false);
         }
         if let (Some(p), Some(slot)) = (tr.every, tr.slot) {
             if tin < (self.st[info.off_counter(slot)] + 1.0) * p - eps {
+                return Ok(false);
+            }
+        }
+        if let (Some(c), Some(slot)) = (tr.count, tr.slot) {
+            if self.st[info.off_counter(slot)] < c as f64 {
                 return Ok(false);
             }
         }
@@ -1242,8 +1326,28 @@ impl Exec<'_> {
             return Ok(());
         }
         let h = self.st[info.off_hist(c)];
-        let child = if (deep || hist.is_some()) && h >= 0.0 { h as usize } else { info.initial[c] };
+        let child = if (deep || hist.is_some()) && h >= 0.0 { h as usize } else { self.default_child(c)? };
         self.enter_default(child, deeper)
+    }
+    /// The default substate of `c`: its initial one, or the first default path through
+    /// junctions whose guards hold (its actions run).
+    fn default_child(&mut self, c: usize) -> Result<usize, String> {
+        let info = self.info;
+        for (i, d) in info.defaults.iter().enumerate() {
+            if d.of != c {
+                continue;
+            }
+            if let Some(g) = &self.fns.def_guard[i] {
+                let v = self.host.call(g, action_args(info, self.st, &self.sent, self.ins, self.t), 1)?;
+                let ok = script::elements(&v[0], 1, &format!("the guard of {}", d.label))?[0];
+                if ok == 0.0 || ok.is_nan() {
+                    continue;
+                }
+            }
+            self.act(&self.fns.def_action[i])?;
+            return Ok(d.to);
+        }
+        Ok(info.initial[c])
     }
 }
 
@@ -1364,9 +1468,9 @@ fn c_decls(info: &ChartInfo, base: usize, ins: &[String], read_only: bool, pad: 
 }
 
 /// The C condition that every guard of transition `t` holds (NaN counts as false).
-fn c_guards(t: &Tr, tr: &CTranslator, known: &HashSet<String>, what: &str) -> Result<Vec<String>, String> {
+fn c_guards(guards: &[String], tr: &CTranslator, known: &HashSet<String>, what: &str) -> Result<Vec<String>, String> {
     let mut conds = Vec::new();
-    for g in &t.guards {
+    for g in guards {
         let stmts = script::parse(g, "guard")?;
         let numera_core::ast::StmtKind::Expr(e) = &stmts[0].kind else { unreachable!("checked by ChartInfo::new") };
         let ge = tr.expr(e, known).map_err(|m| format!("{m} (guard of {what})"))?;
@@ -1567,15 +1671,12 @@ impl Emit<'_> {
             if let (Some(pd), Some(slot)) = (t.every, t.slot) {
                 conds.push(format!("{tin} >= (XD[{}] + 1.0) * {} - eps", p + info.off_counter(slot), crate::codegen::c_num(pd)));
             }
-            // count the event when the transition is looked at with it present
-            if let (Some(n), Some(slot), Some(ev)) = (t.count, t.slot, t.event) {
-                let cnt = format!("XD[{}]", p + info.off_counter(slot));
-                let _ = writeln!(s, "{pad}if (!{done} && e_{}) {cnt} += 1.0;", info.events[ev].name);
-                conds.push(format!("{cnt} >= {} - 0.5", crate::codegen::c_num(n as f64)));
+            if let (Some(c), Some(slot)) = (t.count, t.slot) {
+                conds.push(format!("XD[{}] >= {c}.0", p + info.off_counter(slot)));
             }
             let _ = j;
             let what = t.label.replace('→', "->");
-            conds.extend(c_guards(t, &tr, &self.known, &what)?);
+            conds.extend(c_guards(&t.guards, &tr, &self.known, &what)?);
             let _ = writeln!(s, "{pad}if ({}) {{  /* {what} */", conds.join(" && "));
             let pad2 = "    ".repeat(ind + 1);
             let _ = writeln!(s, "{pad2}{done} = 1;");
@@ -1669,7 +1770,7 @@ impl Emit<'_> {
             return Ok(());
         }
         if !(deep || hist.is_some()) {
-            return self.enter_default(info.initial[c], deeper, ind, s);
+            return self.enter_initial(c, deeper, ind, s);
         }
         let pad = "    ".repeat(ind);
         let h = format!("XD[{}]", self.p + info.off_hist(c));
@@ -1679,8 +1780,29 @@ impl Emit<'_> {
             let _ = writeln!(s, "{pad}}}");
         }
         let _ = writeln!(s, "{pad}else {{");
-        self.enter_default(info.initial[c], deeper, ind + 1, s)?;
+        self.enter_initial(c, deeper, ind + 1, s)?;
         let _ = writeln!(s, "{pad}}}");
+        Ok(())
+    }
+    /// Enter the default substate of `c`: its initial one, or the first default path through
+    /// junctions whose guards hold (the last one has none).
+    fn enter_initial(&self, c: usize, deeper: bool, ind: usize, s: &mut String) -> Result<(), String> {
+        let info = self.info;
+        let paths: Vec<&DefaultPath> = info.defaults.iter().filter(|d| d.of == c).collect();
+        if paths.is_empty() {
+            return self.enter_default(info.initial[c], deeper, ind, s);
+        }
+        let pad = "    ".repeat(ind);
+        let tr = CTranslator { known: &self.known, what: self.id, vectors: &self.vectors, funcs: &self.funcs };
+        for (i, d) in paths.iter().enumerate() {
+            let what = d.label.replace('→', "->");
+            let conds = c_guards(&d.guards, &tr, &self.known, &what)?;
+            let head = if conds.is_empty() { "{".to_string() } else { format!("if ({}) {{", conds.join(" && ")) };
+            let _ = writeln!(s, "{pad}{}{head}  /* {what} */", if i == 0 { "" } else { "else " });
+            self.action(&d.action, &format!("action of {what}"), ind + 1, s)?;
+            self.enter_default(d.to, deeper, ind + 1, s)?;
+            let _ = writeln!(s, "{pad}}}");
+        }
         Ok(())
     }
     fn state_number(&self, c: usize, ind: usize, s: &mut String) {
@@ -1766,6 +1888,9 @@ pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[St
     let _ = writeln!(s, "{pad2}    XD[{p}] = 1.0;");
     em.enter_children(info.root(), false, ind + 1, &mut s)?;
     let _ = writeln!(s, "{pad2}}} else {{");
+    for (k, slot, ev) in info.counted() {
+        let _ = writeln!(s, "{pad2}    if (e_{} && {} != 0.0) XD[{}] += 1.0;  /* count {} in {} */", info.events[ev].name, em.active(k), p + info.off_counter(slot), info.events[ev].name, em.name(k));
+    }
     em.exec_container(info.root(), ind + 1, &mut s)?;
     let _ = writeln!(s, "{pad2}}}");
     // events sent in this pass
@@ -1841,7 +1966,7 @@ pub fn emit_c_triggers(info: &ChartInfo, id: &str, base: usize, ins: &[String], 
             Trigger::Event { port, .. } => evs[port].clone(),
             Trigger::Guard(j) => {
                 let t = &info.trans[j];
-                let conds = c_guards(t, &tr, &known, &t.label.replace('→', "->"))?;
+                let conds = c_guards(&t.guards, &tr, &known, &t.label.replace('→', "->"))?;
                 format!("({}) ? (({}) ? 1.0 : -1.0) : -1.0", on(t.from), conds.join(" && "))
             }
             Trigger::Timer(j) => {

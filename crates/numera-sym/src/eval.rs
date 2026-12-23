@@ -233,6 +233,14 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
         }
         Node::Pfun(f, a, k) if crate::sum::is_symsum(f, a, k) => crate::sum::eval_sum(a, env)?,
         Node::Pfun(f, a, k) if crate::sum::is_rootsum(f, a, k) => crate::sum::eval_rootsum(a, env)?,
+        // n! at a nonnegative integer (the terms of a series such as Σ xⁿ/n!)
+        Node::Pfun(f, a, k) if &**f == "factorial" && a.len() == 1 && k.iter().all(|&o| o == 0) => {
+            let v = eval_complex(&a[0], env)?;
+            if v.im != 0.0 || v.re < 0.0 || v.re.fract() != 0.0 || v.re > 170.0 {
+                return Err("factorial(...)".into());
+            }
+            Complex::real((1..=v.re as u64).fold(1.0, |acc, i| acc * i as f64))
+        }
         Node::Ufun(f, ..) | Node::Pfun(f, ..) => return Err(format!("{f}(...)")),
     })
 }

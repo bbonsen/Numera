@@ -176,12 +176,20 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
     // a string compared with a string or characters compares whole texts; two char rows
     // compare character by character (the numeric code handles that)
     let both_text = matches!((a, b), (Value::Str(_), Value::Str(_) | Value::Char(_)) | (Value::Char(_), Value::Str(_))) && matches!(op, BinOp::Eq | BinOp::Ne);
-    if !matches!(a, Value::Strs(_)) && !matches!(b, Value::Strs(_)) && !both_text {
+    // "total: " + 6 joins the number as text, as string(6) gives it
+    let number = |v: &Value| matches!(v, Value::Num(_) | Value::Bool(_));
+    let joins_number = op == BinOp::Add && ((matches!(a, Value::Str(_)) && number(b)) || (number(a) && matches!(b, Value::Str(_))));
+    if !matches!(a, Value::Strs(_)) && !matches!(b, Value::Strs(_)) && !both_text && !joins_number {
         return None;
     }
+    // a logical joins as "true" or "false"
+    let texts = |v: &Value| match v {
+        Value::Bool(m) => Ok((m.rows, m.cols, m.data.iter().map(|&x| if x != 0.0 { "true" } else { "false" }.to_string()).collect())),
+        other => to_strings(other),
+    };
     Some((|| {
-        let (ar, ac, ad) = to_strings(a)?;
-        let (br, bc, bd) = to_strings(b)?;
+        let (ar, ac, ad) = texts(a)?;
+        let (br, bc, bd) = texts(b)?;
         let (rows, cols) = if ad.len() == 1 {
             (br, bc)
         } else if bd.len() == 1 || (ar, ac) == (br, bc) {
@@ -457,7 +465,15 @@ pub fn register(it: &mut Interpreter) {
                     },
                 });
             }
-            Ok(vec![acc.unwrap_or_else(|| Value::Str(String::new()))])
+            let out = acc.unwrap_or_else(|| Value::Str(String::new()));
+            // with a cell array among the inputs, a cell array of char comes back, as in MATLAB
+            if a.iter().any(|v| matches!(v, Value::Cell(_))) {
+                let (r, c, d) = to_strings(&out)?;
+                let mut cell = crate::containers::CellArray::row(d.into_iter().map(Value::Char).collect());
+                (cell.rows, cell.cols) = (r, c);
+                return Ok(vec![crate::containers::cell_val(cell)]);
+            }
+            Ok(vec![out])
         },
     );
     it.register("upper", "upper(s) — uppercase (strings and string arrays)", |_, a, _| map_strings(&a, str::to_uppercase));

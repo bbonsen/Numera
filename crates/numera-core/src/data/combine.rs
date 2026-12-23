@@ -66,11 +66,35 @@ pub fn vcat(ts: &[&Table]) -> Result<Table> {
         }
         for (i, name) in first.names.iter().enumerate() {
             agree(name, first.unit(name), t.unit(name))?;
-            let col = column_in(t, name, first.unit(name))?;
+            let col = rezone(column_in(t, name, first.unit(name))?, name, t.zones.get(name), first.zones.get(name))?;
             out.cols[i] = append(&out.cols[i], &col, name)?;
         }
     }
+    // row names: all tables have them (and they stay unique), or none keeps any
+    if ts.iter().any(|t| !t.row_names.is_empty()) {
+        if ts.iter().any(|t| t.row_names.is_empty() && t.nrows() > 0) {
+            return Err(Error::msg("some of the tables have row names and some do not").hint("give them all row names, or remove them with T.Properties.RowNames = []"));
+        }
+        let names: Vec<String> = ts.iter().flat_map(|t| t.row_names.iter().cloned()).collect();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(d) = names.iter().find(|n| !seen.insert(n.as_str())) {
+            return Err(Error::msg(format!("row name \"{d}\" is in more than one table")).hint("row names must be unique"));
+        }
+        out.row_names = names;
+    }
     Ok(out)
+}
+
+/// A datetime column's clock times in zone `from`, as clock times in zone `to`; zoned and
+/// unzoned datetimes do not mix.
+fn rezone(c: Column, name: &str, from: Option<&Rc<crate::tz::Zone>>, to: Option<&Rc<crate::tz::Zone>>) -> Result<Column> {
+    match (c, from, to) {
+        (Column::Time(k, v), Some(a), Some(b)) if a.name != b.name => Ok(Column::Time(k, v.iter().map(|&x| if x.is_finite() { b.to_local(a.to_utc(x)) } else { x }).collect())),
+        (Column::Time(crate::time::TimeKind::Datetime, _), Some(_), None) | (Column::Time(crate::time::TimeKind::Datetime, _), None, Some(_)) => {
+            Err(Error::msg(format!("column `{name}` has a time zone in one table but not in the other")).hint(format!("give both a zone: T.{name}.TimeZone = \"UTC\"")))
+        }
+        (c, _, _) => Ok(c),
+    }
 }
 
 /// The columns of `ts` side by side; every table needs the same number of rows and its own
@@ -92,6 +116,12 @@ pub fn hcat(ts: &[&Table]) -> Result<Table> {
             out.cols.push(t.cols[i].clone());
             if let Some(u) = t.units.get(n) {
                 out.units.insert(n.clone(), u.clone());
+            }
+            if let Some(d) = t.descriptions.get(n) {
+                out.descriptions.insert(n.clone(), d.clone());
+            }
+            if let Some(z) = t.zones.get(n) {
+                out.zones.insert(n.clone(), z.clone());
             }
         }
     }

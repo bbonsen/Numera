@@ -1,6 +1,6 @@
 //! Objects of classdef classes in MAT v5, MAT v7.3 and HDF5 files: value objects,
 //! handle objects, arrays of them, enumeration members and objects inside cells come back
-//! as objects of their class.
+//! as objects of their class; `saveobj` and `loadobj` methods are called.
 
 use numera_core::{Interpreter, Value};
 
@@ -183,6 +183,63 @@ end
   end
 end
 "#),
+    ("Conn.m", r#"classdef Conn < handle
+  properties
+    host = ''
+    socket = []
+  end
+  methods
+    function obj = Conn(h)
+      if nargin > 0
+        obj.host = h;
+        obj.socket = 99;
+      end
+    end
+    function s = saveobj(obj)
+      s.host = obj.host;
+    end
+  end
+  methods (Static)
+    function obj = loadobj(s)
+      obj = Conn(s.host);
+      obj.socket = 7;
+    end
+  end
+end
+"#),
+    ("Stamp.m", r#"classdef Stamp
+  properties
+    v = 0
+    loaded = false
+  end
+  methods
+    function obj = Stamp(v)
+      if nargin > 0
+        obj.v = v;
+      end
+    end
+    function obj = saveobj(obj)
+      obj.v = obj.v * 10;
+    end
+  end
+  methods (Static)
+    function obj = loadobj(obj)
+      obj.loaded = true;
+    end
+  end
+end
+"#),
+    ("Only.m", r#"classdef Only
+  properties
+    a = 1
+  end
+  methods
+    function s = saveobj(obj)
+      s = struct('a', obj.a);
+    end
+  end
+end
+"#),
 ];
 
 /// An interpreter with the class files in a folder on its path, and that folder.
@@ -221,6 +278,30 @@ fn objects_round_trip_through_files() {
         // a handle object comes back as a handle: a copy shares it
         run_in(&mut it, "a2 = a; a2.value = 1; r4 = a.value;");
         assert_eq!(num(&it, "r4"), [1.0], "{file}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn saveobj_and_loadobj() {
+    let (_, dir) = with_classes("saveobj");
+    for (file, flag) in [("v5.mat", ""), ("v73.mat", ", '-v7.3'"), ("plain.h5", "")] {
+        let path = dir.join(file).to_string_lossy().replace('\\', "/");
+        let mut it = Interpreter::new();
+        numera_data::register(&mut it);
+        run_in(&mut it, &format!("addpath('{}');", dir.display()));
+        run_in(
+            &mut it,
+            &format!(
+                "c = Conn('db'); cs = [Conn('x'), Conn('y')]; s = Stamp(2); ss = [Stamp(1), Stamp(3)]; o = Only(); w = {{Conn('in')}};\n\
+                 save('{path}', 'c', 'cs', 's', 'ss', 'o', 'w'{flag}); clear c cs s ss o w; load('{path}');\n\
+                 r1 = [c.socket size(cs) cs(2).socket s.v s.loaded ss.v w{{1}}.socket]; r2 = [class(c) class(cs) class(o) cs(2).host];"
+            ),
+        );
+        // loadobj makes Conn again (socket 7); Stamp's saveobj gives the object, its loadobj marks it
+        assert_eq!(num(&it, "r1"), [7.0, 1.0, 2.0, 7.0, 20.0, 1.0, 10.0, 30.0, 7.0], "{file}");
+        // a struct from saveobj with no loadobj comes back as that struct
+        assert_eq!(text(&it, "r2"), "ConnConnstructy", "{file}");
     }
     std::fs::remove_dir_all(&dir).ok();
 }

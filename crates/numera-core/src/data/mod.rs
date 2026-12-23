@@ -235,6 +235,9 @@ pub struct Table {
     pub dim_names: Vec<String>,
     /// `T.Properties.UserData`: anything the user keeps with the table.
     pub user_data: Option<Box<crate::value::Value>>,
+    /// The time zones of zoned datetime columns, by column name. The column holds clock
+    /// times in that zone; `T.t` gives the zoned datetimes back.
+    pub zones: BTreeMap<String, std::rc::Rc<crate::tz::Zone>>,
 }
 
 
@@ -377,6 +380,7 @@ impl Table {
             description: self.description.clone(),
             dim_names: self.dim_names.clone(),
             user_data: self.user_data.clone(),
+            zones: self.zones.clone(),
             ..Default::default()
         }
     }
@@ -479,6 +483,9 @@ impl Table {
         }
         if let Some(d) = self.descriptions.remove(&old) {
             self.descriptions.insert(new.to_string(), d);
+        }
+        if let Some(z) = self.zones.remove(&old) {
+            self.zones.insert(new.to_string(), z);
         }
         self.names[i] = new.to_string();
         Ok(())

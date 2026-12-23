@@ -247,7 +247,8 @@ pub(super) fn tuning_c(model: &Model, name: &str, version: u32, capture_values: 
     for p in &all {
         for k in 0..p.values.len() {
             let element = if p.values.len() > 1 { format!("[{k}]") } else { String::new() };
-            table += &format!("    {{ &{name}_P.{}{element}, {}, {} }},\n", p.field(), c_num(p.range.0), c_num(p.range.1));
+            let (lo, hi) = p.range_of(k);
+            table += &format!("    {{ &{name}_P.{}{element}, {}, {} }},\n", p.field(), c_num(lo), c_num(hi));
             n += 1;
         }
     }
@@ -407,7 +408,7 @@ static void set_parameter(unsigned k, uint64_t bits)
     if (ok) {
         *parameters[k].at = value;
 #ifdef @NAME@_PARAMS_CHANGED
-        @NAME@_PARAMS_CHANGED();  /* the integers of the fixed-point subsystems */
+        @NAME@_PARAMS_CHANGED();  /* coefficients of transfer functions, integers of fixed-point subsystems */
 #endif
         send_parameter(k);
     } else {

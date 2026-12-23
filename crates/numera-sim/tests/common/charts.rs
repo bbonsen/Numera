@@ -205,10 +205,39 @@ pub const BEFORE: &str = r#"{"name":"before","dt":0.01,"t_end":3,"solver":"SOLVE
  {"id":"y","type":"outport"}],
  "connections":[["u","c"],["c","y"]]}"#;
 
-/// `count`: from A to B on the third rising edge of the pulse (period 0.25 s) after entering
+/// `count`: `press` rises at 1, 2, 3, …; from Idle the third press leads, through a
+/// junction, to On (while u < 5) or Late; a press in On goes back to Idle, which starts
+/// counting again. The two paths share one counter.
+pub const COUNT: &str = r#"{"name":"count","dt":0.01,"t_end":8,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"ramp","slope":1},
+ {"id":"b","type":"pulse","period":1,"duty":0.5},
+ {"id":"c","type":"chart","inputs":["u"],"outputs":["y"],"ts":0.1,"events":[{"name":"press"}],
+  "junctions":[{"name":"j1"}],
+  "states":[{"name":"Idle","entry":"y = 0;"},{"name":"On","entry":"y = 1;"},{"name":"Late","entry":"y = 2;"}],
+  "transitions":[{"from":"Idle","to":"j1","event":"press","count":3},{"from":"j1","to":"On","guard":"u < 5"},
+   {"from":"j1","to":"Late"},{"from":"On","to":"Idle","event":"press"}]},
+ {"id":"y","type":"outport"}],
+ "connections":[["u","c:1"],["b","c:2"],["c","y"]]}"#;
+
+/// Default transitions into junctions: the chart starts in Wait (the guard to Run fails;
+/// the else path adds 1 to k); Run is entered at 0.5 and 2.0 and picks Slow (u ≤ 1, adding
+/// 10 to k) or Fast through its default junction j1.
+pub const DEFAULT_JUNCTIONS: &str = r#"{"name":"defj","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"ramp","slope":1},
+ {"id":"c","type":"chart","inputs":["u"],"outputs":["y","k"],"ts":0.1,"initial":"j0",
+  "junctions":[{"name":"j0"},{"name":"j1"}],
+  "states":[{"name":"Wait","entry":"y = 0;"},{"name":"Run","initial":"j1"},
+   {"name":"Slow","parent":"Run","entry":"y = 1;"},{"name":"Fast","parent":"Run","entry":"y = 2;"}],
+  "transitions":[{"from":"j0","to":"Run","guard":"u > 100"},{"from":"j0","to":"Wait","action":"k = k + 1;"},
+   {"from":"j1","to":"Fast","guard":"u > 1"},{"from":"j1","to":"Slow","action":"k = k + 10;"},
+   {"from":"Wait","to":"Run","after":0.5},{"from":"Run","to":"Wait","after":1}]},
+ {"id":"y","type":"outport"},{"id":"k","type":"outport"}],
+ "connections":[["u","c"],["c:1","y"],["c:2","k"]]}"#;
+
+/// `count` with a reset: from A to B on the third rising edge of the pulse (period 0.25 s) after entering
 /// A, back on the second in B; B's self-transition (a count of 1, once: while k < 1) adds one
 /// to `k` and, entering B again, starts B's counts again.
-pub const COUNT: &str = r#"{"name":"count","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+pub const COUNT_RESET: &str = r#"{"name":"count","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
  {"id":"p","type":"pulse","period":0.25,"duty":0.5},
  {"id":"c","type":"chart","outputs":["y","k"],"ts":0.05,
   "events":[{"name":"up","trigger":"rising"}],

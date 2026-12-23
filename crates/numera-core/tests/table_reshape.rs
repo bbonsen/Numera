@@ -144,3 +144,16 @@ fn row_names_dimension_names_and_user_data() {
     assert_eq!(run("T = table(\"a\", [1; 2]); T.Properties.UserData = struct(\"source\", \"lab\"); U = T(1, :); disp(U.Properties.UserData.source)"), "lab\n");
     assert_eq!(run("T = table(\"a\", 1); disp(isempty(T.Properties.UserData))"), "1\n");
 }
+
+#[test]
+fn matlab_form_table_keeps_units() {
+    // table(id, speed): a quantity column keeps its unit, as with table("speed", …)
+    assert_eq!(run("id = [1; 2]; speed = [50; 90] * unit(\"km/h\"); T = table(id, speed); disp(T.speed(2)); disp(class(T.id))"), "90 km/h\ndouble\n");
+}
+
+#[test]
+fn unique_rows_and_removevars_with_a_string_array() {
+    let t = "T = table(\"s\", [\"a\"; \"a\"; \"b\"], \"x\", [1; 1; 2] * unit(\"kg\"), \"y\", [3; 3; 4]);";
+    assert_eq!(run(&format!("{t} U = unique(T, \"stable\"); disp(height(U)); disp(unitof(U.x))")), "2\nkg\n");
+    assert_eq!(run(&format!("{t} R = removevars(T, [\"s\" \"y\"]); disp(colnames(R)); disp(unitof(R.x))")), "x\nkg\n");
+}

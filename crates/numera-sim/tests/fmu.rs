@@ -42,6 +42,31 @@ fn exported_fmu_steps_like_the_simulation() {
         let y = it.outputs().unwrap()[0];
         assert!((y - (1.0 - (-t / 0.5f64).exp())).abs() < 1e-6, "{v:?}: {y}");
         drop(it);
+        // communication steps that are not whole numbers of the model's 10 ms steps: the model
+        // runs on its own grid, and the outputs between two of its steps are those of a
+        // shorter RK4 step from the earlier one
+        let lag = |t: f64| 1.0 - (-t / 0.5f64).exp();
+        let mut it = fmu::Instance::new(&f, false, 0.0, &[], &[1.0]).unwrap();
+        for to in [0.0137, 0.015, 0.0333, 0.05, 0.0731, 0.0732, 0.09] {
+            it.step_to(to).unwrap_or_else(|e| panic!("{v:?} to {to}: {e}"));
+            let y = it.outputs().unwrap()[0];
+            assert!((y - lag(to)).abs() < 1e-8, "{v:?} at {to}: {y} vs {}", lag(to));
+        }
+        drop(it);
+        // the same with Euler and ROS2 (their own shorter step), within their own error
+        for (solver, tol) in [("euler", 2e-3), ("ros2", 1e-4)] {
+            let e = fmu::export(&model(&LAG.replace("rk4", solver)), &ExportOptions { version: v, model_exchange: false, binary: true }).unwrap();
+            let p = write(&e.bytes, &format!("lag_{solver}_{v:?}.fmu"));
+            let f = fmu::get(&p).unwrap();
+            let mut it = fmu::Instance::new(&f, false, 0.0, &[], &[1.0]).unwrap();
+            let mut last = 0.0;
+            for to in [0.0137, 0.015, 0.0333, 0.05, 0.0731, 0.09] {
+                it.step_to(to).unwrap_or_else(|e| panic!("{v:?} {solver} to {to}: {e}"));
+                let y = it.outputs().unwrap()[0];
+                assert!((y - lag(to)).abs() < tol && y > last, "{v:?} {solver} at {to}: {y} vs {}", lag(to));
+                last = y;
+            }
+        }
         // Model Exchange: the derivative at a point
         let mut me = fmu::Instance::new(&f, true, 0.0, &[], &[1.0]).unwrap();
         let x0 = me.states().unwrap();

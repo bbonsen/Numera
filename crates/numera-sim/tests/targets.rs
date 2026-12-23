@@ -74,9 +74,12 @@ fn on_every_board(model: &Model, tag: &str, struct_state: &str) {
         }
         // the board's files, as the firmware tests build them for this computer
         let mut cmd = Command::new(cc);
-        // a project without hardware blocks keeps the board's unused pin helpers (static), so
-        // that one warning is not an error here
-        cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsyntax-only", "-I"]).arg(&src);
+        cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I"]).arg(&src);
+        if b.id == "raspberry_pi_pico" {
+            // the Pico's board.c keeps its static pin_function in a project without hardware
+            // blocks (the STM32's pin_mode no longer does): that one warning is not an error here
+            cmd.arg("-Wno-unused-function");
+        }
         match b.id {
             "esp32_devkitc" => {
                 cmd.arg("-I").arg(tests.join("esp_fake"));

@@ -5,6 +5,7 @@
 //! The FMUs are not in the repository: set `NUMERA_REFERENCE_FMUS` to the unpacked release
 //! (the folder with `2.0/` and `3.0/`). Without it the test passes without checking anything.
 
+use numera_sim::physical::modelica;
 use numera_sim::*;
 use std::path::{Path, PathBuf};
 
@@ -282,5 +283,124 @@ fn roberts_at_log_spaced_times() {
     for (name, exact) in [("y1", 0.7158270687), ("y2", 9.185535e-6), ("y3", 0.2841637457)] {
         let v = r.signals[name][k];
         assert!((v - exact).abs() <= 2e-6 * exact.max(1e-3), "{name}(40) = {v}, accurately {exact}");
+    }
+}
+
+/// A Modelica model imported and simulated, its variables recorded by name (states from their
+/// integrators, algebraic variables from the equations block's outputs).
+fn run_modelica(mo: &str, names: &[&str], set: &dyn Fn(&mut serde_json::Value)) -> SimResult {
+    let mut json = modelica::import(mo).unwrap();
+    let outs = json["blocks"].as_array().unwrap().iter().find(|b| b["id"] == "equations").unwrap()["outputs"].clone();
+    for n in names {
+        let from = match outs.as_array().unwrap().iter().position(|o| o == n) {
+            Some(k) => format!("equations:{}", k + 1),
+            None => n.to_string(),
+        };
+        json["blocks"].as_array_mut().unwrap().push(serde_json::json!({"id": format!("m_{n}"), "type": "scope"}));
+        json["connections"].as_array_mut().unwrap().push(serde_json::json!([from, format!("m_{n}")]));
+    }
+    set(&mut json);
+    simulate(&prepare_model(&json, None, None).unwrap()).unwrap()
+}
+
+/// The largest difference between `a`'s signal `sa` and `b`'s `sb` at the times both
+/// recorded (`skip`: times not compared), and how many were compared.
+fn differ(a: &SimResult, sa: &str, b: &SimResult, sb: &str, rel: bool, skip: &dyn Fn(f64) -> bool) -> (f64, usize) {
+    let (mut worst, mut n) = (0.0f64, 0);
+    for (k, &t) in a.t.iter().enumerate() {
+        if skip(t) {
+            continue;
+        }
+        let near: Vec<f64> = b.t.iter().zip(&b.signals[sb]).filter(|(tb, _)| (**tb - t).abs() <= 1e-12 * t.max(1.0)).map(|(_, y)| *y).collect();
+        let x = a.signals[sa][k];
+        let Some(d) = near.iter().map(|y| (y - x).abs() / if rel { x.abs().max(1e-12) } else { 1.0 }).reduce(f64::min) else { continue };
+        worst = worst.max(d);
+        n += 1;
+    }
+    (worst, n)
+}
+
+/// The same models written in Modelica, imported by Numera and simulated, against the
+/// Reference FMUs run through Model Exchange with the same solver: Dahlquist written
+/// implicitly (`der(x) + k*x = 0`), Van der Pol, the bouncing ball with `when … reinit` (until
+/// the FMU stops the ball, below `v_min`) and Roberts as the FMU has it, a DAE with
+/// `y1 + y2 + y3 = 1` solved for `y3`.
+#[test]
+fn modelica_versions_match_the_reference_fmus() {
+    let Some(dir) = folder() else {
+        eprintln!("NUMERA_REFERENCE_FMUS is not set: the Reference FMUs are not checked");
+        return;
+    };
+    let tight = |j: &mut serde_json::Value| {
+        j["solver"] = serde_json::json!("dopri45");
+        j["rtol"] = serde_json::json!(1e-10);
+        j["atol"] = serde_json::json!(1e-12);
+    };
+    let cases: [(&str, &str, &[&str], f64, f64); 3] = [
+        ("Dahlquist", "model Dahlquist\n parameter Real k = 1;\n Real x(start = 1);\nequation\n der(x) + k*x = 0;\nend Dahlquist;", &["x"], 10.0, 0.1),
+        ("VanDerPol", "model VanDerPol\n parameter Real mu = 1;\n Real x0(start = 2), x1(start = 0);\nequation\n der(x0) = x1;\n der(x1) = mu*(1 - x0^2)*x1 - x0;\nend VanDerPol;", &["x0", "x1"], 20.0, 0.01),
+        (
+            "BouncingBall",
+            "model BouncingBall\n parameter Real g = -9.81, e = 0.7;\n Real h(start = 1), v(start = 0);\nequation\n der(h) = v;\n der(v) = g;\n when h <= 0 then\n  reinit(v, -e*pre(v));\n end when;\nend BouncingBall;",
+            &["h", "v"],
+            2.4,
+            0.01,
+        ),
+    ];
+    for v in ["2.0", "3.0"] {
+        for (model, mo, names, t_end, dt) in cases {
+            let f = run_me(&dir.join(v).join(format!("{model}.fmu")), t_end, dt);
+            let m = run_modelica(mo, names, &|j| {
+                tight(j);
+                j["t_end"] = serde_json::json!(t_end);
+                j["dt"] = serde_json::json!(dt);
+            });
+            // the bounces: samples at an event hold either side of it
+            let (g, e) = (9.81f64, 0.7);
+            let mut bounces = vec![(2.0f64 / g).sqrt()];
+            let mut speed = e * (2.0 * g).sqrt();
+            while speed > 0.01 {
+                bounces.push(bounces.last().unwrap() + 2.0 * speed / g);
+                speed *= e;
+            }
+            let at_bounce = |t: f64| model == "BouncingBall" && bounces.iter().any(|b| (t - b).abs() < 1e-6);
+            for n in names {
+                let (d, count) = differ(&f, n, &m, &format!("m_{n}"), false, &at_bounce);
+                assert!(count as f64 >= 0.9 * t_end / dt, "{v} {model} {n}: {count} samples compared");
+                if std::env::var_os("NUMERA_REFERENCE_DEBUG").is_some() {
+                    eprintln!("{v} {model} {n}: {d:e} over {count} samples");
+                }
+                assert!(d < 1e-10, "{v} {model} {n}: Modelica vs FMU differ by {d}");
+            }
+        }
+    }
+    // Roberts, stiff, at log-spaced times over 1e-5 … 1e8 (the FMU and its Modelica version
+    // both start at 0 here)
+    let fmu = dir.join("3.0").join("Roberts.fmu");
+    let (_, rows) = reference(&fmu, "Roberts").unwrap();
+    let mut times: Vec<f64> = rows.iter().map(|r| r[0]).collect();
+    times.dedup();
+    let stiff = |j: &mut serde_json::Value| {
+        j["solver"] = serde_json::json!("rodas4");
+        j["rtol"] = serde_json::json!(1e-8);
+        j["atol"] = serde_json::json!(1e-14);
+        j["t_end"] = serde_json::json!(*times.last().unwrap());
+        j["dt"] = serde_json::json!(*times.last().unwrap());
+        j["output_times"] = serde_json::json!(times);
+    };
+    let mut json = fmu::host_model(&fmu).unwrap();
+    json["blocks"][0]["interface"] = serde_json::json!("me");
+    stiff(&mut json);
+    let f = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
+    let mo = "model Roberts\n Real y1(start = 1), y2(start = 0), y3;\nequation\n der(y1) = -0.04*y1 + 1e4*y2*y3;\n der(y2) = 0.04*y1 - 1e4*y2*y3 - 3e7*y2^2;\n y1 + y2 + y3 = 1;\nend Roberts;";
+    let m = run_modelica(mo, &["y1", "y2", "y3"], &stiff);
+    for n in ["y1", "y2", "y3"] {
+        // relative, after the first steps (y2 and y3 start at 0)
+        let (d, count) = differ(&f, n, &m, &format!("m_{n}"), true, &|t| t < 1e-4);
+        assert!(count >= times.len() - 10, "Roberts {n}: {count} samples compared");
+        if std::env::var_os("NUMERA_REFERENCE_DEBUG").is_some() {
+            eprintln!("Roberts {n}: {d:e} relative over {count} samples");
+        }
+        assert!(d < 1e-6, "Roberts {n}: Modelica vs FMU differ by {d} (relative)");
     }
 }
