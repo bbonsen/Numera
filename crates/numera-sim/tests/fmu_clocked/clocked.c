@@ -10,11 +10,15 @@
  *   vr 12 vary  input clock, changing: ticks first at 0.05 s, then 0.2 s times its ticks after
  *               each tick (the FMU gives the interval, asked after the tick)
  *   vr 5  v     Int32   output, clocked by vary: the ticks of vary so far
+ *   vr 13 later input clock, countdown: every second tick of `tick` sets it 0.15 s ahead
+ *               (the importer asks for its interval in each event mode)
+ *   vr 6  l     Float64 output, clocked by later: the time of its last tick
  *
  * It follows the importer strictly: fmi3SetClock only in event mode, a clocked variable set or
  * read only while its clock is active, no step past a tick of `tick` or `vary` and no tick
  * missed, the interval of `vary` asked in the event mode of each of its ticks (before step
- * mode, and never otherwise), and fmi3DoStep only in step mode. Anything else is an error. */
+ * mode, and never otherwise), `later` asked before step mode once set and ticked only then,
+ * and fmi3DoStep only in step mode. Anything else is an error. */
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -28,7 +32,8 @@ typedef void (*Log3)(void *, int, const char *, const char *);
 typedef struct {
     double t, u, t0;
     int n, m, k, in_event, tick_on, big_on, big_unread, v, vary_on, vary_unasked;
-    double vary_at;
+    double vary_at, later_at, l;
+    int later_set, later_told, later_on;
     void *env;
     Log3 log;
 } C;
@@ -41,7 +46,9 @@ static double next_periodic(C *c) { return c->t0 + 0.1 + 0.3 * c->k; }
 /* the next tick of either input clock (`vary` unknown while its interval is not asked) */
 static double next_tick(C *c) {
     double a = next_periodic(c), b = c->vary_unasked ? 1e300 : c->vary_at;
-    return a < b ? a : b;
+    double l = c->later_set && c->later_told ? c->later_at : 1e300;
+    if (b < a) a = b;
+    return l < a ? l : a;
 }
 
 EXPORT const char *fmi3GetVersion(void) { return "3.0"; }
@@ -75,6 +82,7 @@ EXPORT int fmi3EnterStepMode(void *p) {
     C *c = p;
     if (!c->in_event) return fail(c, "fmi3EnterStepMode outside event mode");
     if (c->vary_unasked) return fail(c, "step mode before the interval of `vary` was asked");
+    if (c->later_set && !c->later_told) return fail(c, "step mode before the interval of `later` was asked");
     if (c->t >= next_tick(c) - 1e-9) return fail(c, "a tick of `tick` was missed");
     c->in_event = 0;
     return 0;
@@ -83,6 +91,14 @@ EXPORT int fmi3SetClock(void *p, const unsigned *vr, size_t n, const bool *on) {
     C *c = p;
     if (!c->in_event) return fail(c, "fmi3SetClock outside event mode");
     for (size_t i = 0; i < n; ++i) {
+        if (vr[i] == 13) {
+            if (!on[i]) continue;
+            if (!c->later_set || !c->later_told || c->t < c->later_at - 1e-9 || c->t > c->later_at + 1e-9) return fail(c, "`later` set at the wrong time");
+            c->later_set = 0;
+            c->later_on = 1;
+            c->l = c->t;
+            continue;
+        }
         if (vr[i] == 12) {
             if (!on[i]) continue;
             if (c->vary_unasked || c->t < c->vary_at - 1e-9 || c->t > c->vary_at + 1e-9) return fail(c, "`vary` set at the wrong time");
@@ -98,6 +114,7 @@ EXPORT int fmi3SetClock(void *p, const unsigned *vr, size_t n, const bool *on) {
         c->k += 1;
         c->n += 1;
         if (c->n % 3 == 0) { c->big_on = 1; c->big_unread = 1; c->m += 1; }
+        if (c->n % 2 == 0) { c->later_set = 1; c->later_told = 0; c->later_at = c->t + 0.15; }
     }
     return 0;
 }
@@ -118,11 +135,20 @@ EXPORT int fmi3UpdateDiscreteStates(void *p, bool *need, bool *term, bool *nom, 
     c->tick_on = 0;
     c->big_on = 0;
     c->vary_on = 0;
+    c->later_on = 0;
     return 0;
 }
 EXPORT int fmi3GetIntervalDecimal(void *p, const unsigned *vr, size_t n, double *iv, int *q) {
     C *c = p;
     for (size_t i = 0; i < n; ++i) {
+        if (vr[i] == 13) {
+            if (!c->in_event) return fail(c, "the interval of `later` asked outside event mode");
+            /* fmi3IntervalChanged once after it was set, then fmi3IntervalUnchanged */
+            q[i] = c->later_set && !c->later_told ? 2 : 1;
+            iv[i] = 0.15;
+            c->later_told = 1;
+            continue;
+        }
         if (vr[i] != 12) return fail(c, "fmi3GetIntervalDecimal of a clock that is not changing");
         if (!c->in_event || !c->vary_unasked) return fail(c, "the interval of `vary` asked when it did not tick");
         c->vary_unasked = 0;
@@ -137,7 +163,7 @@ EXPORT int fmi3DoStep(void *p, double t, double h, bool nosave, bool *ev, bool *
     (void)nosave;
     *ev = false; *term = false; *early = false;
     if (c->in_event) return fail(c, "fmi3DoStep in event mode");
-    if (t + h > next_tick(c) + 1e-9) return fail(c, "fmi3DoStep past a tick of `tick` or `vary`");
+    if (t + h > next_tick(c) + 1e-9) return fail(c, "fmi3DoStep past a tick of `tick`, `vary` or `later`");
     c->t = t + h;
     *last = c->t;
     return 0;
@@ -159,6 +185,9 @@ EXPORT int fmi3GetFloat64(void *p, const unsigned *vr, size_t n, double *x, size
         if (vr[i] == 2) {
             if (!c->tick_on) return fail(c, "s read while `tick` is not active");
             x[i] = c->u;
+        } else if (vr[i] == 6) {
+            if (!c->later_on) return fail(c, "l read while `later` is not active");
+            x[i] = c->l;
         } else if (vr[i] == 3) x[i] = c->t;
         else return 3;
     }

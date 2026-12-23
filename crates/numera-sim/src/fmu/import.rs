@@ -377,6 +377,8 @@ struct ClockIn {
     k: u64,
     priority: i64,
     ask: bool,
+    /// A countdown clock in Co-Simulation: it ticks once for each interval the FMU gives.
+    once: bool,
 }
 
 impl ClockIn {
@@ -464,18 +466,20 @@ fn clock_plan(fmu: &Fmu, iface: Iface, event_mode: bool, set: &[(u32, f64)], t0:
                 let given = set.iter().find(|s| s.0 == v.vr).map(|s| s.1);
                 let ask = matches!(c.variability.as_str(), "tunable" | "changing");
                 if let Some(interval) = given.or_else(|| c.periodic().map(|p| p.0)) {
-                    plan.periodic.push(ClockIn { vr: v.vr, interval: Some(interval), base: t0 + c.shift, k: 0, priority: c.priority, ask });
+                    plan.periodic.push(ClockIn { vr: v.vr, interval: Some(interval), base: t0 + c.shift, k: 0, priority: c.priority, ask, once: false });
                     continue;
                 }
                 if c.variability == "changing" {
                     // ticks first at its shift, then when the FMU says
-                    plan.periodic.push(ClockIn { vr: v.vr, interval: None, base: t0 + c.shift, k: 0, priority: c.priority, ask });
+                    plan.periodic.push(ClockIn { vr: v.vr, interval: None, base: t0 + c.shift, k: 0, priority: c.priority, ask, once: false });
                     continue;
                 }
                 let port = fmu.inputs.iter().position(|&i| fmu.desc.vars[i].vr == v.vr);
                 match (c.variability.as_str(), port) {
                     ("triggered", Some(port)) if se => plan.triggered.push(Triggered { vr: v.vr, port, priority: c.priority, before: 0.0 }),
                     ("countdown", _) if se => plan.countdown.push(Countdown { vr: v.vr, priority: c.priority, at: None }),
+                    // Co-Simulation: no tick until the FMU gives an interval (asked in each event mode)
+                    ("countdown", _) => plan.periodic.push(ClockIn { vr: v.vr, interval: None, base: t0, k: 1, priority: c.priority, ask: true, once: true }),
                     (var, _) => {
                         if matches!(var, "fixed" | "tunable") {
                             return Err(format!("input clock `{}` has a {var} interval not given in the description: give it as a parameter of the block (`{} = seconds`)", v.name, v.name));
@@ -484,9 +488,9 @@ fn clock_plan(fmu: &Fmu, iface: Iface, event_mode: bool, set: &[(u32, f64)], t0:
                         let what = if se {
                             "Numera ticks time-based input clocks (constant, fixed, tunable and changing), triggered ones (from an input of the block) and countdown ones"
                         } else if fmu.se_lib.is_some() {
-                            "in Co-Simulation Numera ticks time-based input clocks (constant, fixed, tunable and changing): use interface \"se\" (Scheduled Execution) for triggered and countdown clocks"
+                            "in Co-Simulation Numera ticks time-based input clocks (constant, fixed, tunable, changing and countdown): use interface \"se\" (Scheduled Execution) for triggered clocks"
                         } else {
-                            "in Co-Simulation Numera ticks time-based input clocks (constant, fixed, tunable and changing); triggered and countdown input clocks need Scheduled Execution, which this FMU does not have"
+                            "in Co-Simulation Numera ticks time-based input clocks (constant, fixed, tunable, changing and countdown); triggered input clocks need Scheduled Execution, which this FMU does not have"
                         };
                         return Err(format!("input clock `{}` has {why}: {what}", v.name));
                     }
@@ -993,6 +997,11 @@ impl Instance {
         }
         let time = self.time;
         for c in self.clocks_in.iter_mut().filter(|c| due.contains(&c.vr)) {
+            if c.once {
+                c.interval = None;
+                c.k = 1;
+                continue;
+            }
             while c.next() <= time + tol {
                 c.k += 1;
             }
@@ -1001,10 +1010,17 @@ impl Instance {
     }
 
     /// After the ticks of the input clocks `ticked` at `te`: the intervals the FMU gives its
-    /// changing and tunable input clocks that ticked, and those whose interval it did not know
-    /// yet (fmi3GetIntervalDecimal: 2 changed, 1 unchanged, 0 not yet known).
+    /// changing and tunable input clocks that ticked, those whose interval it did not know yet,
+    /// and its countdown clocks (Co-Simulation) (fmi3GetIntervalDecimal: 2 changed, 1 unchanged,
+    /// 0 not yet known).
     fn ask_intervals(&mut self, ticked: &[u32], te: f64) -> Result<(), String> {
-        let at: Vec<usize> = (0..self.clocks_in.len()).filter(|&k| self.clocks_in[k].ask && (ticked.contains(&self.clocks_in[k].vr) || self.clocks_in[k].next().is_infinite())).collect();
+        // countdown clocks (Co-Simulation) in every event mode, the FMU may set them in any
+        let at: Vec<usize> = (0..self.clocks_in.len())
+            .filter(|&k| {
+                let c = &self.clocks_in[k];
+                c.ask && (c.once || ticked.contains(&c.vr) || c.next().is_infinite())
+            })
+            .collect();
         if at.is_empty() {
             return Ok(());
         }
@@ -1017,6 +1033,21 @@ impl Instance {
         }
         for (&k, (&i, &q)) in at.iter().zip(iv.iter().zip(&q)) {
             let c = &mut self.clocks_in[k];
+            if c.once {
+                // a countdown clock: ticks that long from now, once
+                if q == 2 {
+                    if !(i > 0.0 && i.is_finite()) {
+                        return Err(format!(
+                            "the FMU set countdown clock {} to an interval of {i}: in Co-Simulation Numera ticks a countdown clock after a positive interval (one that ticks at once runs in Scheduled Execution)",
+                            c.vr
+                        ));
+                    }
+                    c.interval = Some(i);
+                    c.base = te;
+                    c.k = 1;
+                }
+                continue;
+            }
             match q {
                 2 => {
                     if !(i > 0.0 && i.is_finite()) {

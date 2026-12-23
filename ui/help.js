@@ -1670,7 +1670,8 @@ the end of a step are handled before the next. Its <b>clocks</b> run there too: 
 with their clocked inputs, and clocked outputs change only when their clock ticks. A periodic clock has its interval from the
 description; a <b>fixed</b> or <b>tunable</b> one without it takes it from the block, under parameters by the clock's name
 (<code>tick = 0.2</code>, in seconds; set in its initialization); a <b>changing</b> clock ticks first at its shift and then
-when the FMU says, asked after each tick (a tunable one may change its interval that way too). An FMI 3.0
+when the FMU says, asked after each tick (a tunable one may change its interval that way too); a <b>countdown</b> clock
+ticks once after each interval the FMU sets, asked in each event mode. An FMI 3.0
 FMU with <b>Scheduled Execution</b> (interface <code>"se"</code>, the default when it has neither of the others) runs its model
 partitions at the ticks of its input clocks, in time order and, at one time, by priority: periodic clocks at their times, a
 <b>triggered</b> clock when its input of the block rises above 0 (it is a port, in the order of the FMU's inputs), and a
