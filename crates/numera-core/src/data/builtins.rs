@@ -574,11 +574,12 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "groupsummary",
-        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.\n  Time bins: groupsummary(T, \"time\", \"hour\", \"mean\", \"x\") groups a datetime or duration column by the hour (or year, quarter,\n  month, week, day, minute, second) it falls in; the group column hour_time holds the start of each hour.\n  Bin edges: groupsummary(T, \"x\", [0 10 20 50], \"mean\", \"y\") groups x into [0, 10), [10, 20), [20, 50]; disc_x holds each\n  bin's lower edge, and rows outside the edges are left out.\n  Units are kept: a key keeps its unit, mean_v the unit of v (std and range a difference, °C → Δ°C; var its square).",
+        "groupsummary(T, \"groupcol\") — one row per group with its GroupCount.\n  groupsummary(T, \"g\", \"mean\") adds mean_<col> for every other numeric column; groupsummary(T, \"g\", \"mean, max\", \"a, b\") picks methods and columns.\n  Methods: mean, sum, min, max, median, std, var, range, count.\n  Time bins: groupsummary(T, \"time\", \"hour\", \"mean\", \"x\") groups a datetime or duration column by the hour (or year, quarter,\n  month, week, day, minute, second) it falls in; the group column hour_time holds the start of each hour.\n  Bin edges: groupsummary(T, \"x\", [0 10 20 50], \"mean\", \"y\") groups x into [0, 10), [10, 20), [20, 50]; disc_x names\n  each bin so, in order, and rows outside the edges are left out.\n  Units are kept: a key keeps its unit, mean_v the unit of v (std and range a difference, °C → Δ°C; var its square).",
         |_, a, _| {
             let t0 = table_arg(&a, 0, "groupsummary")?;
             let by_names: Vec<String> = t0.col_list(str_arg(&a, 1, "the grouping column")?)?.into_iter().map(|c| t0.names[c].clone()).collect();
             let (bins, a) = split_time_bins(a);
+            let given = by_names.clone();
             let (t, by_names) = t0.with_time_bins(&by_names, &bins)?;
             let t = &t;
             let by: Vec<usize> = by_names.iter().map(|n| t.col_index(n)).collect::<Result<_>>()?;
@@ -592,7 +593,7 @@ pub fn register(it: &mut Interpreter) {
                 Some(_) => return Err(Error::msg("the data columns must be a string such as \"a, b\"")),
                 None => (0..t.ncols()).filter(|c| !by.contains(c) && matches!(t.cols[*c], Column::Num(_))).collect(),
             };
-            table_val(t.group_summary(&by, &methods, &data)?)
+            table_val(t.group_summary(&by, &methods, &data)?.label_edge_bins(&given, &bins))
         },
     );
     for (name, left, help) in [

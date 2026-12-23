@@ -321,6 +321,21 @@ impl Table {
         Ok((t, names))
     }
 
+    /// After `groupsummary` with bin edges: the `disc_<col>` columns, grouped by each bin's lower
+    /// edge (so the bins stay in order), get MATLAB's interval names, "[0, 10)", …, the last bin
+    /// closed, "[20, 50]". `by` and `bins` are as given to [`Table::with_time_bins`].
+    pub fn label_edge_bins(mut self, by: &[String], bins: &[String]) -> Table {
+        for (k, col) in by.iter().enumerate() {
+            let Some(spec) = bins.get(if bins.len() == 1 { 0 } else { k }) else { continue };
+            let Some(list) = spec.trim().strip_prefix("edges:") else { continue };
+            let Ok(edges) = list.split(',').map(|s| s.parse::<f64>()).collect::<std::result::Result<Vec<f64>, _>>() else { continue };
+            let Ok(c) = self.col_index(&format!("disc_{col}")) else { continue };
+            let Column::Num(v) = &self.cols[c] else { continue };
+            self.cols[c] = Column::Str(v.iter().map(|&lo| interval_label(&edges, lo)).collect());
+        }
+        self
+    }
+
     /// Column `col` binned by the edges in `list` ("0,10,20"): each value becomes the lower edge
     /// of its bin, [e₀, e₁), [e₁, e₂), …, the last bin closed on the right; rows outside the
     /// edges (and NaN) are left out. The column is renamed `name` and keeps its unit.
@@ -831,6 +846,16 @@ pub(crate) mod stats {
         }
         let m = mean(v);
         v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64
+    }
+}
+
+/// The name of the bin starting at `lo`: "[lo, hi)", the last one "[lo, hi]".
+fn interval_label(edges: &[f64], lo: f64) -> String {
+    let n = crate::strings::short_num;
+    match edges.iter().position(|&e| e == lo) {
+        Some(k) if k + 2 == edges.len() => format!("[{}, {}]", n(lo), n(edges[k + 1])),
+        Some(k) if k + 1 < edges.len() => format!("[{}, {})", n(lo), n(edges[k + 1])),
+        _ => n(lo),
     }
 }
 

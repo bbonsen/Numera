@@ -301,3 +301,56 @@ fn legend_keeps_commas_when_given_several_strings() {
     assert_eq!(names("plot(1:3, 1:3, 1:3, 3:-1:1); legend(\"a, b\")"), ["a", "b"]);
     assert_eq!(names("plot(1:3, 1:3, 1:3, 3:-1:1); legend(\"a, b\", \"Location\", \"northwest\")"), ["a", "b"]);
 }
+
+#[test]
+fn tetramesh_colours_each_tetrahedron_flat_by_its_value() {
+    // two tetrahedra sharing the face 2-3-4: six outside faces, three from each
+    let src = "X = [0 0 0; 1 0 0; 0 1 0; 0 0 1; 1 1 1]; T = [1 2 3 4; 2 3 4 5];";
+    let it = it_after(&format!("{src} tetramesh(T, X, [10 20])"));
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!("a surface") };
+    assert_eq!(s.tri.len(), 6);
+    for t in &s.tri {
+        let v: Vec<f64> = t.iter().map(|&k| s.cdata[k]).collect();
+        assert!(v[0] == v[1] && v[1] == v[2] && (v[0] == 10.0 || v[0] == 20.0), "{v:?}");
+    }
+    assert_eq!(s.cdata.iter().filter(|&&v| v == 10.0).count(), 9);
+    // a slice: each piece in the value of the tetrahedron it cuts
+    let it = it_after(&format!("{src} tetramesh(T, X, [10 20], \"SliceZ\", 0.3)"));
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!("a surface") };
+    assert!(!s.tri.is_empty() && s.cdata.iter().all(|&v| v == 10.0 || v == 20.0));
+    assert!(s.cdata.contains(&10.0) && s.cdata.contains(&20.0));
+    // one value per point still interpolates
+    let it = it_after(&format!("{src} tetramesh(T, X, [1 2 3 4 5])"));
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!("a surface") };
+    assert_eq!(s.cdata.len(), 5);
+    assert!(err(&format!("{src} tetramesh(T, X, [1 2 3])")).contains("per tetrahedron (2)"));
+}
+
+#[test]
+fn pdeplot3d_takes_one_value_per_element() {
+    let src = "N = [0 0 0; 1 0 0; 0 1 0; 0 0 1; 1 1 1]'; E = [1 2 3 4; 2 3 4 5]';";
+    let it = it_after(&format!("{src} pdeplot3D(N, E, \"ColorMapData\", [3 7])"));
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!("a surface") };
+    assert!(s.cdata.iter().all(|&v| v == 3.0 || v == 7.0));
+    assert!(err(&format!("{src} pdeplot3D(N, E, \"ColorMapData\", [1 2 3])")).contains("per element (2)"));
+}
+
+#[test]
+fn faces_of_layers_that_cross_are_cut_where_they_cross() {
+    // a tilted plane through a bowl: faces of each that pass through the other are cut in two
+    let one = it_after("[X, Y] = meshgrid(linspace(-1, 1, 9)); surf(X, Y, X.^2 + Y.^2)");
+    let alone = count(&last_svg(&one), "class=\"face\"");
+    assert_eq!(alone, 64);
+    assert_eq!(count(&last_svg(&one), "face-edge"), 0);
+    let both = it_after("[X, Y] = meshgrid(linspace(-1, 1, 9)); surf(X, Y, X.^2 + Y.^2); hold on; surf(X, Y, 0.3 + 0.4 * X); hold off");
+    let svg = last_svg(&both);
+    let faces = count(&svg, "class=\"face\"");
+    assert!(faces > 128, "{faces}");
+    // the pieces are outlined only along the faces' own edges, one outline path each
+    assert!(count(&svg, "face-edge") > 0 && count(&svg, "face-edge") <= faces);
+    // two slices through a mesh cross along a line
+    let src = "X = [0 0 0; 1 0 0; 0 1 0; 1 1 0; 0 0 1; 1 0 1; 0 1 1; 1 1 1]; T = [1 2 4 8; 1 2 6 8; 1 3 4 8; 1 3 7 8; 1 5 6 8; 1 5 7 8];";
+    let it = it_after(&format!("{src} tetramesh(T, X, X(:, 3), \"SliceX\", 0.4, \"SliceZ\", 0.7)"));
+    let parts: usize = it.figures[0].layers.iter().map(|l| if let Layer::Surface(s) = l { s.tri.len() } else { 0 }).sum();
+    assert!(count(&last_svg(&it), "class=\"face\"") > parts);
+}

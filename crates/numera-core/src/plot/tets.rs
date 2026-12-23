@@ -7,17 +7,22 @@ use std::collections::HashMap;
 
 /// The faces that belong to one tetrahedron only: the outside of the mesh.
 pub fn boundary(t: &[[usize; 4]]) -> Vec<[usize; 3]> {
-    let mut count: HashMap<[usize; 3], (usize, [usize; 3])> = HashMap::new();
-    for e in t {
+    boundary_owned(t).into_iter().map(|(f, _)| f).collect()
+}
+
+/// The outside faces, each with the number of the tetrahedron it belongs to.
+pub fn boundary_owned(t: &[[usize; 4]]) -> Vec<([usize; 3], usize)> {
+    let mut count: HashMap<[usize; 3], (usize, [usize; 3], usize)> = HashMap::new();
+    for (k, e) in t.iter().enumerate() {
         for skip in 0..4 {
-            let f: Vec<usize> = (0..4).filter(|&k| k != skip).map(|k| e[k]).collect();
+            let f: Vec<usize> = (0..4).filter(|&i| i != skip).map(|i| e[i]).collect();
             let face = [f[0], f[1], f[2]];
             let mut key = face;
             key.sort_unstable();
-            count.entry(key).or_insert((0, face)).0 += 1;
+            count.entry(key).or_insert((0, face, k)).0 += 1;
         }
     }
-    let mut out: Vec<[usize; 3]> = count.into_values().filter(|(n, _)| *n == 1).map(|(_, f)| f).collect();
+    let mut out: Vec<([usize; 3], usize)> = count.into_values().filter(|(n, _, _)| *n == 1).map(|(_, f, k)| (f, k)).collect();
     // the same order every time (a HashMap has none), for the same drawing
     out.sort_unstable();
     out
@@ -47,13 +52,42 @@ pub fn surface(p: &[[f64; 3]], t: &[[usize; 4]], c: &[f64]) -> Surface {
     layer(col(0), col(1), col(2), boundary(t), c.to_vec())
 }
 
+/// The outer surface coloured flat by `c`, one value per tetrahedron: each outside face takes
+/// the value of the tetrahedron it belongs to (its corners are its own points).
+pub fn surface_by_element(p: &[[f64; 3]], t: &[[usize; 4]], c: &[f64]) -> Surface {
+    let faces = boundary_owned(t);
+    let (mut x, mut y, mut z, mut v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut tri = Vec::with_capacity(faces.len());
+    for (f, k) in faces {
+        let base = x.len();
+        for q in f {
+            x.push(p[q][0]);
+            y.push(p[q][1]);
+            z.push(p[q][2]);
+            v.push(c.get(k).copied().unwrap_or(f64::NAN));
+        }
+        tri.push([base, base + 1, base + 2]);
+    }
+    layer(x, y, z, tri, v)
+}
+
 /// The cut of the mesh by the plane where coordinate `axis` (0, 1, 2 for x, y, z) is `at`,
 /// as triangles with the values `c` interpolated along the edges of the tetrahedra.
 pub fn slice(p: &[[f64; 3]], t: &[[usize; 4]], c: &[f64], axis: usize, at: f64) -> Surface {
+    slice_with(p, t, axis, at, |_, k| c.get(k).copied().unwrap_or(f64::NAN))
+}
+
+/// A cut as [`slice`], each piece flat in the value of its tetrahedron (`c` per tetrahedron).
+pub fn slice_by_element(p: &[[f64; 3]], t: &[[usize; 4]], c: &[f64], axis: usize, at: f64) -> Surface {
+    slice_with(p, t, axis, at, |e, _| c.get(e).copied().unwrap_or(f64::NAN))
+}
+
+/// The cut, with `value(tetrahedron, point)` interpolated along the edges.
+fn slice_with(p: &[[f64; 3]], t: &[[usize; 4]], axis: usize, at: f64, value: impl Fn(usize, usize) -> f64) -> Surface {
     let (mut x, mut y, mut z, mut v) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut tri = Vec::new();
-    let value = |k: usize| c.get(k).copied().unwrap_or(f64::NAN);
-    for e in t {
+    for (ei, e) in t.iter().enumerate() {
+        let value = |k: usize| value(ei, k);
         // a node on the plane counts as above it, so a face lying in the plane is drawn once,
         // from the tetrahedron below it
         let above: Vec<bool> = e.iter().map(|&k| p[k][axis] >= at).collect();

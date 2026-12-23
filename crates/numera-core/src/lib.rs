@@ -59,6 +59,7 @@ pub mod plot;
 pub mod search_path;
 pub mod signal;
 pub mod sparse;
+mod plot_annot;
 mod plot_cmds;
 mod plot_handles;
 pub mod imaging;

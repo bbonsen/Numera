@@ -4,6 +4,7 @@
 //! counter-clockwise from the negative y axis, elevation upwards from the x-y plane.
 //! The data are scaled into a box of fixed aspect before projecting.
 
+use super::cross::{split_crossing, Face3};
 use super::field::{colorbar, Colorbar};
 use super::layer::{Curve3, Surface};
 use super::style::{dash_attr, marker_svg};
@@ -23,7 +24,8 @@ fn shade(hex: &str, f: f64) -> String {
 /// far to near: faces, line pieces and markers of all the 3-D layers together.
 enum Prim {
     /// A face (clipped to the box): screen corners and its place on the colour scale, 0–1.
-    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool, fill: Option<String>, dark: Vec<[(f64, f64); 2]> },
+    /// `cut[k]`: the edge from corner k on is where a crossing face cut it (not outlined).
+    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool, fill: Option<String>, dark: Vec<[(f64, f64); 2]>, cut: Vec<bool> },
     /// A piece of a `plot3` line: curve index, two screen points.
     Seg { curve: usize, k: usize, a: (f64, f64), b: (f64, f64) },
     /// A marker: curve index, point index, screen point.
@@ -172,7 +174,7 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     let scale = (shows_scale && !fig.colorbar_off).then_some((vlo, vhi));
 
     // fit the projected box into the drawing area
-    let head = if fig.title.is_some() { 36.0 } else { 10.0 };
+    let head = if fig.has_heading() { 36.0 + fig.subtitle_room() } else { 10.0 };
     let right = if scale.is_some() { 90.0 + if fig.clabel.is_some() { 18.0 } else { 0.0 } } else { 20.0 };
     let (aw, ah) = (w - 50.0 - right, h - head - 40.0);
     let corners: Vec<(f64, f64, f64)> = [-1.0, 1.0]
@@ -230,7 +232,8 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
 
     // faces of every surface, cut to the box
     let mut prims: Vec<(f64, Prim)> = Vec::new();
-    for sf in grids.iter().filter(|g| !g.tri.is_empty()) {
+    let mut faces: Vec<Face3> = Vec::new();
+    for (group, sf) in grids.iter().enumerate().filter(|(_, g)| !g.tri.is_empty()) {
         // edges between regions (a solid's faces) and on the rim of the surface
         let mut region_of: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
         if !sf.regions.is_empty() {
@@ -267,18 +270,16 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                 let facing = if n3 > 0.0 { (n2 / n3).min(1.0) } else { 1.0 };
                 shade(base, 0.55 + 0.45 * facing)
             });
-            let placed: Vec<((f64, f64), f64)> = c.iter().map(|&q| place(q)).collect();
-            let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
             // dark edges, when the triangle was not cut by the box
             let dark = if sf.regions.is_empty() || c.len() != 3 {
                 vec![]
             } else {
-                (0..3).filter(|&e| is_dark(t[e], t[(e + 1) % 3])).map(|e| [placed[e].0, placed[(e + 1) % 3].0]).collect()
+                (0..3).filter(|&e| is_dark(t[e], t[(e + 1) % 3])).map(|e| [c[e], c[(e + 1) % 3]]).collect()
             };
-            prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc, mesh: sf.mesh, smooth: sf.smooth, fill, dark }));
+            faces.push(Face3 { pts: c, group, tc, mesh: sf.mesh, smooth: sf.smooth, fill, dark, cut: vec![] });
         }
     }
-    for sf in grids.iter().filter(|g| g.tri.is_empty()) {
+    for (group, sf) in grids.iter().enumerate().filter(|(_, g)| g.tri.is_empty()) {
         let nx = sf.x.len();
         let p3 = |i: usize, j: usize| [sf.x[i], sf.y[j], sf.z[j * nx + i]];
         for j in 0..sf.y.len() - 1 {
@@ -293,11 +294,16 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                     continue;
                 }
                 let tc = (c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64 - fscale.0) / (fscale.1 - fscale.0);
-                let placed: Vec<((f64, f64), f64)> = c.iter().map(|&q| place(q)).collect();
-                let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
-                prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc, mesh: sf.mesh, smooth: sf.smooth, fill: None, dark: vec![] }));
+                faces.push(Face3 { pts: c, group, tc, mesh: sf.mesh, smooth: sf.smooth, fill: None, dark: vec![], cut: vec![] });
             }
         }
+    }
+    // faces of different layers that cross are cut where they cross, so each piece sorts on its own
+    for f in split_crossing(faces, |q| [bx(q[0]), by(q[1]), bz(q[2])]) {
+        let placed: Vec<((f64, f64), f64)> = f.pts.iter().map(|&q| place(q)).collect();
+        let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
+        let dark = f.dark.iter().map(|[a, b]| [place(*a).0, place(*b).0]).collect();
+        prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc: f.tc, mesh: f.mesh, smooth: f.smooth, fill: f.fill, dark, cut: f.cut }));
     }
     // lines and markers of the curves, cut to the box
     let finite = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
@@ -368,13 +374,28 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     }
     for (_, p) in &prims {
         match p {
-            Prim::Face { pts, tc, mesh, smooth, fill, dark } => {
+            Prim::Face { pts, tc, mesh, smooth, fill, dark, cut } => {
                 let col = match fill {
                     Some(f) => f.clone(),
                     None if tc.is_finite() => fig.colormap.hex(tc.clamp(0.0, 1.0)),
                     None => "#9ca3af".to_string(),
                 };
-                if *mesh {
+                if cut.iter().any(|&c| c) {
+                    // a piece of a cut face: filled, outlined only along the face's own edges
+                    let bg = if *mesh { "nm:bg" } else { col.as_str() };
+                    let _ = write!(s, r#"<path class="face" d="{}" fill="{bg}" stroke="{bg}" stroke-width="0.4"/>"#, poly(pts));
+                    if *mesh || !(dense || *smooth) {
+                        let d: String = (0..pts.len())
+                            .filter(|&k| !cut.get(k).copied().unwrap_or(false))
+                            .map(|k| {
+                                let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+                                format!("M{:.1},{:.1}L{:.1},{:.1}", a.0, a.1, b.0, b.1)
+                            })
+                            .collect();
+                        let stroke = if *mesh { format!(r#"stroke="{col}" stroke-width="0.9""#) } else { r##"stroke="#000000" stroke-opacity="0.25" stroke-width="0.5""##.to_string() };
+                        let _ = write!(s, r#"<path class="face-edge" d="{d}" fill="none" {stroke}/>"#);
+                    }
+                } else if *mesh {
                     let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg" stroke="{col}" stroke-width="0.9"/>"##, poly(pts));
                 } else if dense || *smooth {
                     let _ = write!(s, r#"<path class="face" d="{}" fill="{col}" stroke="{col}" stroke-width="0.4"/>"#, poly(pts));
@@ -428,6 +449,14 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                     super::esc(text)
                 );
             }
+        }
+    }
+    // text(x, y, z, "…")
+    for n in fig.notes.iter() {
+        let p = [n.x, n.y, n.z.unwrap_or(z0)];
+        if p.iter().all(|v| v.is_finite()) {
+            let ((x, y), _) = place(p);
+            super::annot::draw_note(n, x, y, true, s);
         }
     }
     // tick labels on the near floor edges and a vertical edge on the left
@@ -495,9 +524,7 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
             s.push_str(&svg_label(c.label.as_deref().unwrap_or(""), &format!("translate({:.1} {:.1})", lx + 34.0, y + 4.0), 11.0, Anchor::Start, "nm:ink", ""));
         }
     }
-    if let Some(t) = &fig.title {
-        s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
-    }
+    fig.draw_heading(s, w / 2.0, top + 24.0);
 }
 
 /// The area of a flat-ish polygon, in box units (each axis scaled to 0–1).

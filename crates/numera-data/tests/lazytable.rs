@@ -355,9 +355,10 @@ fn bin_edges_match_memory() {
     let (a, b) = (table(&it, "A"), table(&it, "B"));
     same(&a, &b);
     assert_eq!(a.names[0], "disc_x");
-    // groups named by their lower edges; rows below 0 or above 100 left out, 100 itself in the last bin
+    // groups named as intervals, in order; rows below 0 or above 100 left out, 100 itself in the last bin
     eval(&mut it, "k = A.disc_x'; c = sum(A.GroupCount); n = sum(T.x >= 0 & T.x <= 100);");
-    assert_eq!(it.get_var("k").unwrap().to_matrix().unwrap().data, vec![0.0, 25.0, 50.0]);
+    let Some(numera_core::Value::Strs(k)) = it.get_var("k") else { panic!("disc_x holds text") };
+    assert_eq!(k.data, vec!["[0, 25)", "[25, 50)", "[50, 100]"]);
     assert_eq!(num(&it, "c"), num(&it, "n"));
     assert!(it.eval("groupsummary(T, \"x\", [5 1], \"mean\", \"y\")").unwrap_err().to_string().contains("increasing"));
 }
