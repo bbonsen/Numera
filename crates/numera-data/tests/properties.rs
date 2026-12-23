@@ -126,3 +126,24 @@ C = [A; B];"#);
     let e = it.run(r#"D = table("t", datetime(2024, 1, 1), "x", 3); D.Properties.RowNames = "d"; [A; D]"#).1.expect("an error");
     assert!(e.message.contains("time zone in one table"), "{}", e.message);
 }
+
+#[test]
+fn mat_files_keep_timetables_and_time_columns() {
+    let d = temp_dir("timetable");
+    let mut it = interp();
+    let tt = r#"x = [1; 2; 3]; TT = timetable(x, "TimeStep", minutes(15), "StartTime", datetime(2024, 1, 1)); TT.d = seconds([1; 2; 3]); TT.Properties.DimensionNames = ["When" "Data"];"#;
+    for flag in ["", ", \"-v7.3\""] {
+        let p = d.join("tt.mat").display().to_string();
+        run(&mut it, &format!("{tt} save(\"{p}\", \"TT\"{flag}); clear TT; load(\"{p}\");"));
+        let t = table(&it, "TT");
+        assert!(t.row_times, "a timetable again ({flag})");
+        assert_eq!(t.names, ["When", "x", "d"]);
+        assert_eq!(t.dim_names, ["When", "Data"]);
+        assert_eq!(run(&mut it, "disp(TT.When(2)); disp(class(TT.d)); disp(seconds(TT.d)')"), "2024-01-01 00:15\nduration\n   1   2   3\n");
+    }
+    // writetable to MAT: an unzoned datetime column comes back as datetimes
+    let p = d.join("w.mat").display().to_string();
+    run(&mut it, &format!(r#"T = table("t", datetime(2024, 5, 1) + hours([0; 1]), "v", [1; 2]); writetable(T, "{p}"); B = readtable("{p}");"#));
+    assert_eq!(run(&mut it, "disp(class(B.t)); disp(B.t(2))"), "datetime\n2024-05-01 01:00\n");
+    std::fs::remove_dir_all(&d).ok();
+}

@@ -107,6 +107,10 @@ impl Opts {
 
 /// The index of the time column: the `"TimeVariable"` one, or the first datetime or duration.
 fn time_col(t: &Table, name: Option<&str>, f: &str) -> Result<usize> {
+    // a timetable's row times
+    if t.row_times && name.is_none_or(|n| n == t.names[0]) {
+        return Ok(0);
+    }
     if let Some(n) = name {
         let c = t.col_index(n)?;
         return match t.cols[c] {
@@ -528,7 +532,7 @@ fn fill(name: &str, what: &str, c: Column, unit: Option<&crate::units::Unit>, ga
 #[allow(clippy::too_many_arguments)]
 fn retime_at(it: &mut Interpreter, t: &Table, tc: usize, ts: &[f64], nt: &[f64], last_width: f64, zone: Option<&Rc<Zone>>, o: &Opts) -> Result<Table> {
     let Column::Time(kind, _) = t.cols[tc] else { unreachable!("a time column") };
-    let mut out = Table { description: t.description.clone(), user_data: t.user_data.clone(), dim_names: t.dim_names.clone(), ..Default::default() };
+    let mut out = Table { description: t.description.clone(), user_data: t.user_data.clone(), dim_names: t.dim_names.clone(), row_times: t.row_times && tc == 0, ..Default::default() };
     for (c, name) in t.names.iter().enumerate() {
         let (col, unit) = if c == tc {
             let local = nt.iter().map(|&x| zone.map_or(x, |z| z.to_local(x))).collect();
@@ -642,7 +646,7 @@ fn synchronize(it: &mut Interpreter, a: &[Value]) -> Result<Table> {
     let tags: Vec<String> = (0..tables.len()).map(tag).collect();
     let time_name = parts[0].names[cols[0]].clone();
     let count = |n: &str| parts.iter().enumerate().filter(|(k, p)| p.names.iter().enumerate().any(|(c, m)| c != cols[*k] && m == n)).count() + usize::from(n == time_name);
-    let mut out = Table { names: vec![time_name.clone()], cols: vec![parts[0].cols[cols[0]].clone()], description: parts[0].description.clone(), user_data: parts[0].user_data.clone(), ..Default::default() };
+    let mut out = Table { names: vec![time_name.clone()], cols: vec![parts[0].cols[cols[0]].clone()], description: parts[0].description.clone(), user_data: parts[0].user_data.clone(), row_times: parts[0].row_times && cols[0] == 0, ..Default::default() };
     if let Some(z) = &zone {
         out.zones.insert(time_name.clone(), z.clone());
     }

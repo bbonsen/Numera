@@ -247,6 +247,7 @@ fn build(ins: &[&Input], picks: &[(usize, usize)], as_row: bool, rows: bool) -> 
             if tables.iter().all(|x| x.units == first.units && x.zones == first.zones) {
                 t.units = first.units.clone();
                 t.zones = first.zones.clone();
+                t.row_times = first.row_times && tables.iter().all(|x| x.row_times);
                 t.descriptions = first.descriptions.clone();
                 t.description = first.description.clone();
             }

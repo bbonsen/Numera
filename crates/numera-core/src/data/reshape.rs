@@ -33,7 +33,7 @@ fn out(t: Table) -> Result<Vec<Value>> {
 }
 
 /// Texts from a string, a string array or a cell array of text.
-fn texts(v: &Value) -> Option<Vec<String>> {
+pub(super) fn texts(v: &Value) -> Option<Vec<String>> {
     match v {
         Value::Str(s) | Value::Char(s) => Some(vec![s.clone()]),
         Value::Strs(a) => Some(a.data.clone()),
@@ -60,10 +60,11 @@ fn columns(t: &Table, v: &Value) -> Result<Vec<usize>> {
                 .data
                 .iter()
                 .map(|&k| {
-                    if k >= 1.0 && k.fract() == 0.0 && (k as usize) <= t.ncols() {
-                        Ok(k as usize - 1)
+                    // a timetable's variables are counted after its row times
+                    if k >= 1.0 && k.fract() == 0.0 && (k as usize) <= t.width() {
+                        Ok(k as usize - 1 + t.first_var())
                     } else {
-                        Err(Error::msg(format!("column {k} is not in a table with {} columns", t.ncols())))
+                        Err(Error::msg(format!("column {k} is not in a {} with {} variables", t.kind(), t.width())))
                     }
                 })
                 .collect();
@@ -456,7 +457,7 @@ pub(super) fn aggregate(it: &mut Interpreter, t: &Table, data: usize, cells: &[V
 // ---------------------------------------------------------------- Properties
 
 /// Property names of a table, as `T.Properties` lists them.
-const PROPERTIES: &[&str] = &["VariableNames", "VariableUnits", "VariableDescriptions", "Description", "RowNames", "DimensionNames", "UserData"];
+pub(super) const PROPERTIES: &[&str] = &["VariableNames", "VariableUnits", "VariableDescriptions", "Description", "RowNames", "DimensionNames", "UserData"];
 
 /// The default `DimensionNames`.
 const DIM_NAMES: [&str; 2] = ["Row", "Variables"];
@@ -465,6 +466,9 @@ const DIM_NAMES: [&str; 2] = ["Row", "Variables"];
 /// table's description, row names (a column of text, or `[]`), the names of the two
 /// dimensions and the user data (`[]` when there is none).
 pub fn properties(t: &Table) -> Value {
+    if t.row_times {
+        return super::rowtimes::properties(t);
+    }
     let row = |v: Vec<String>| crate::strings::value(1, v.len(), v);
     let units = t.names.iter().map(|n| t.unit(n).map(|u| u.text()).unwrap_or_default()).collect();
     let descriptions = t.names.iter().map(|n| t.descriptions.get(n).cloned().unwrap_or_default()).collect();
@@ -541,6 +545,9 @@ pub fn set_properties(mut t: Table, v: &Value) -> Result<Table> {
     };
     if s.numel() != 1 {
         return Err(Error::msg("T.Properties must be one struct"));
+    }
+    if t.row_times {
+        return super::rowtimes::set_properties(t, s);
     }
     if let Some(f) = s.fields.iter().find(|f| !PROPERTIES.contains(&f.as_str())) {
         return Err(Error::msg(format!("a table has no property `{f}`")).hint(format!("the properties are {}", PROPERTIES.join(", "))));

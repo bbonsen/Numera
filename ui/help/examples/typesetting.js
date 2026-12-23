@@ -639,4 +639,143 @@ isnat(t - t(1))      % durations: NaN is missing too</pre>
 ans =
 
    0   1   0</pre>
+
+<pre class="ex" data-fn="timetable">Time = datetime(2024, 3, 1) + hours(0:3)';
+temp = [3; 4; 6; 7] * unit("°C");
+wind = [2; 3; 3; 4];
+TT = timetable(Time, temp, wind)
+width(TT)          % the row times are not a variable
+TT(2:3, "wind")
+TT{:, "wind"}'</pre>
+<pre class="out">TT = 4×2 timetable
+
+          Time          temp (°C)    wind
+    ────────────────    ─────────    ────
+          2024-03-01            3       2
+    2024-03-01 01:00            4       3
+    2024-03-01 02:00            6       3
+    2024-03-01 03:00            7       4
+ans = 2
+ans = 2×1 timetable
+
+          Time          wind
+    ────────────────    ────
+    2024-03-01 01:00       3
+    2024-03-01 02:00       3
+ans =
+
+   2   3   3   4</pre>
+
+<pre class="ex" data-fn="timetable">% regular times from a sample rate, or a step and a start
+x = sin((0:5)' / 2);
+A = timetable(x, "SampleRate", 2)
+B = timetable(x, "TimeStep", minutes(10), "StartTime", datetime(2024, 3, 1, 12, 0, 0));
+B.Properties.TimeStep</pre>
+<pre class="out">A = 6×1 timetable
+
+        Time           x
+    ────────────    ────────
+        00:00:00           0
+    00:00:00.500    0.479426
+        00:00:01    0.841471
+    00:00:01.500    0.997495
+        00:00:02    0.909297
+    00:00:02.500    0.598472
+ans = 00:10:00</pre>
+
+<pre class="ex" data-fig="fn-timetable">% a day of readings every 30 minutes, and its 3-hour maxima
+t = datetime(2024, 6, 1) + minutes(0:30:1410)';
+P = 2 + 1.5 * sin(2*pi*(hours(t - t(1)) - 6) / 24) + 0.3 * cos((1:48)');
+TT = timetable(t, P * unit("kW"), "VariableNames", "P");
+M = retime(TT, "regular", "max", "TimeStep", hours(3));
+plot(TT.t, TT.P, ".-"); hold on
+stairs(M.t, M.P, "LineWidth", 2)
+legend("every 30 min", "3-hour maximum")</pre>
+
+<pre class="ex" data-fn="table2timetable">T = table("x", [1; 2; 3], "t", seconds([0; 10; 20]));
+TT = table2timetable(T)          % the first datetime or duration column
+U = table2timetable(table("x", [5; 6]), "RowTimes", hours([1; 2]));
+U.Time</pre>
+<pre class="out">TT = 3×1 timetable
+
+       t        x
+    ────────    ─
+    00:00:00    1
+    00:00:10    2
+    00:00:20    3
+ans = 2×1 duration array
+
+    01:00:00
+    02:00:00</pre>
+
+<pre class="ex" data-fn="timetable2table">TT = timetable([1; 2], "RowTimes", hours([0; 1]), "VariableNames", "x");
+T = timetable2table(TT);
+class(T)
+width(T)          % the row times are a column now</pre>
+<pre class="out">ans = table
+ans = 2</pre>
+
+<pre class="ex" data-fn="readtimetable">% write a small CSV file first, then read it as a timetable
+fid = fopen("log.csv", "w");
+fprintf(fid, "time,level (m)\\n2024-04-01 06:00,1.2\\n2024-04-01 07:00,1.5\\n2024-04-01 08:00,1.4\\n");
+fclose(fid);
+TT = readtimetable("log.csv")
+TT.Properties.StartTime</pre>
+<pre class="out">TT = 3×1 timetable
+
+          time          level (m)
+    ────────────────    ─────────
+    2024-04-01 06:00          1.2
+    2024-04-01 07:00          1.5
+    2024-04-01 08:00          1.4
+ans = 2024-04-01 06:00</pre>
+
+<pre class="ex" data-fn="istimetable">TT = timetable([1; 2], "RowTimes", seconds([0; 1]), "VariableNames", "x");
+[istimetable(TT) istable(TT) istabular(TT)]
+T = timetable2table(TT);
+[istimetable(T) istable(T) istabular(T)]</pre>
+<pre class="out">ans =
+
+   1   0   1
+
+ans =
+
+   0   1   1</pre>
+
+<pre class="ex" data-fn="istable">T = table("x", [1; 2]);
+istable(T)
+istable([1 2])</pre>
+<pre class="out">ans = 1
+ans = 0</pre>
+
+<pre class="ex" data-fn="istabular">istabular(table("x", 1))
+istabular(timetable(1, "RowTimes", seconds(0), "VariableNames", "x"))</pre>
+<pre class="out">ans = 1
+ans = 1</pre>
+
+<pre class="ex" data-fn="isregular">x = (1:4)';
+A = timetable(x, "TimeStep", minutes(5));
+[tf, dt] = isregular(A)
+B = timetable(x, "RowTimes", minutes([0; 5; 10; 20]));
+isregular(B)</pre>
+<pre class="out">tf = 1
+dt = 00:05:00
+ans = 0</pre>
+
+<pre class="ex" data-fn="timerange">t = datetime(2024, 3, 1) + hours(0:5)';
+x = (1:6)';
+TT = timetable(t, x);
+r = timerange("2024-03-01 01:00", "2024-03-01 03:00")   % up to 03:00, not included
+TT(r, :)
+TT(timerange(t(2), t(4), "closed"), :).x'</pre>
+<pre class="out">r = timerange [2024-03-01 01:00, 2024-03-01 03:00)
+ans = 2×1 timetable
+
+           t            x
+    ────────────────    ─
+    2024-03-01 01:00    2
+    2024-03-01 02:00    3
+ans =
+
+   2   3   4</pre>
 `);
