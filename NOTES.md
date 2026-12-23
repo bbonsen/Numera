@@ -692,6 +692,44 @@ value that large and suggests getting a part of it. A bug in one call answers wi
 the session goes on. At the `numera` prompt, `Ctrl+C` stops the
 running line without leaving the session (if a long built-in does not notice, a second `Ctrl+C` quits).
 
+### 3-D Delaunay: what the tetrahedral mesher needs
+
+There are two 3-D Delaunay codes: `numera_core::delaunay3` (numerics: `delaunay(x, y, z)`,
+`delaunayn`, `delaunayTriangulation`) and `numera_core::pde::delaunay3` (the PDE mesher,
+`pde/mesh3.rs`). Whichever one stays, the mesher needs from it:
+
+- **Exact predicates.** `orient` and `insphere` must have the right sign on every input
+  (`numera_core::predicates`: Shewchuk's filter with an exact expansion fallback). The
+  mesher's points are degenerate by construction: lattices of exactly coplanar points on
+  each planar STL facet, cocircular quad corners on tori and cylinders, a near-cospherical
+  BCC lattice inside. With floating-point predicates, both codes failed on an STL torus
+  (64×24 quads, read back in single precision): the triangulation folded (total volume 5.27
+  and 7.71 against a hull of 3.57), and `crate::delaunay3` also panicked (`delaunay3.rs:175`,
+  a missing neighbour in the walk: the torus at Hmax 0.15 and an icosphere(3) at Hmax 0.06).
+  With exact predicates both meshed. A patch that makes `crate::delaunay3` exact (all
+  numera-core tests pass with it) is in the PDE session's shared notes.
+- **No panics and no broken adjacency.** When a cavity cannot be filled consistently, undo
+  it and retry the point later, or return an error.
+- **The hull filled exactly once, with no holes.** Tets must be positively oriented. Flat
+  tets of coplanar points may be peeled off the hull, but flat ones inside must stay.
+  The mesher keeps tets by the sign of the distance at their centroid, so a hole inside
+  looks like a boundary.
+- **Repeated points reported as an error**, not merged silently.
+- **Speed for whole re-triangulations.** The mesher re-tetrahedralizes everything after
+  each refinement and sliver round: 10⁴–10⁵ points, 10–20 times per `generateMesh`. Both
+  codes take about 0.2 s for 20 000 points. Incremental insertion and removal on an
+  existing triangulation would make that cheaper.
+- **Not needed:** constrained Delaunay or boundary recovery inside the kernel. The mesher
+  recovers the surface itself: boundary triangles must join surface samples and lie on the
+  surface, and the volume must equal the surface's. If not, it samples the surface more
+  densely. Quality (radius–edge refinement, sliver repair) is also the mesher's job.
+
+Mesh quality of the mesher (min of 12V/(√2·Lmax³), 1 = regular): about 0.05 or better for
+boxes, the L-prism, an icosphere and an STL torus at Hmax down to h/8 of their size. The
+exception is an STL whose triangles are much smaller than Hmax: the layer between the fine
+surface and the coarse interior is poorly shaped (0.024 for an icosphere(4) at Hmax 0.4),
+because the mesh is not graded. There, Hmax near the STL's edge length works best.
+
 ## Workspace
 
 ```
