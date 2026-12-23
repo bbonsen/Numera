@@ -36,7 +36,7 @@ pub struct ModelData {
 
 #[path = "cmds3.rs"]
 mod three;
-pub use three::{boundary_surface, Surface3};
+pub use three::{boundary_surface, geometry_surface, Surface3};
 
 impl ModelData {
     fn neq(&self) -> usize {

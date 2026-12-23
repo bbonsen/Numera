@@ -354,3 +354,98 @@ fn faces_of_layers_that_cross_are_cut_where_they_cross() {
     let parts: usize = it.figures[0].layers.iter().map(|l| if let Layer::Surface(s) = l { s.tri.len() } else { 0 }).sum();
     assert!(count(&last_svg(&it), "class=\"face\"") > parts);
 }
+
+#[test]
+fn pdegplot_draws_a_3d_model_before_it_is_meshed() {
+    for g in ["multicuboid(2, 1, 1)", "multicylinder(1, 2)", "multisphere(1)"] {
+        let src = format!("model = createpde(); model.Geometry = {g}; pdegplot(model, \"FaceLabels\", \"on\")");
+        let it = it_after(&src);
+        let f = it.figures.last().unwrap();
+        let Layer::Surface(s) = &f.layers[0] else { panic!("a surface") };
+        assert!(!s.tri.is_empty() && s.fill.is_some(), "{g}");
+        assert!(!s.labels.is_empty() && s.labels.iter().any(|l| l.2 == "F1"), "{g}");
+        // the model is still without a mesh
+        assert!(err(&format!("{src}; pdeplot3D(model)")).contains("no mesh"), "{g}");
+    }
+    let it = it_after("model = createpde(); model.Geometry = multicuboid(2, 1, 1); pdegplot(model, \"FaceLabels\", \"on\")");
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!() };
+    assert_eq!(s.labels.len(), 6);
+    assert!(err("model = createpde(); model.Geometry = multicuboid(1, 1, 1); pdemesh(model)").contains("no mesh"));
+}
+
+#[test]
+fn patch_draws_polygons_in_2d_and_faces_in_3d() {
+    // 2-D: as fill draws them, one polygon per column
+    let it = it_after("patch([0 1 0.5; 1 2 1.5]', [0 0 1; 0 0 1]', \"r\", \"FaceAlpha\", 0.5)");
+    let Layer::Polygons(p) = &it.figures[0].layers[0] else { panic!("polygons") };
+    assert_eq!(p.shapes.len(), 2);
+    assert_eq!(p.face_alpha, 0.5);
+    let it = it_after("patch([0 1 1 0; 1 2 2 1]', [0 0 1 1; 0 0 1 1]', [1 2])");
+    let Layer::Polygons(p) = &it.figures[0].layers[0] else { panic!("polygons") };
+    assert_eq!(p.values.as_deref(), Some(&[1.0, 2.0][..]));
+    // 3-D: a cube from Faces and Vertices, each face cut into two triangles
+    let cube = "V = [0 0 0; 1 0 0; 1 1 0; 0 1 0; 0 0 1; 1 0 1; 1 1 1; 0 1 1]; F = [1 2 3 4; 5 6 7 8; 1 2 6 5; 2 3 7 6; 3 4 8 7; 4 1 5 8];";
+    let it = it_after(&format!("{cube} patch(\"Faces\", F, \"Vertices\", V, \"FaceColor\", \"c\", \"FaceAlpha\", 0.3)"));
+    let f = &it.figures[0];
+    let Layer::Surface(s) = &f.layers[0] else { panic!("a surface") };
+    assert_eq!(s.tri.len(), 12);
+    assert_eq!(s.alpha, Some(0.3));
+    let svg = f.to_svg();
+    assert_eq!(svg.matches("fill-opacity=\"0.300\"").count(), 12, "every face see-through");
+    // a value per face: each face keeps its own corners, so it is drawn in one colour
+    let it = it_after(&format!("{cube} patch(\"Faces\", F, \"Vertices\", V, \"FaceVertexCData\", (1:6)', \"FaceColor\", \"flat\")"));
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!() };
+    assert_eq!(s.x.len(), 24);
+    assert_eq!(s.cdata.len(), 24);
+    // patch(X, Y, Z, C)
+    let it = it_after("patch([0 1 0]', [0 0 1]', [0 0 1]', \"g\")");
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!() };
+    assert_eq!(s.tri, vec![[0, 1, 2]]);
+    assert!(err(&format!("{cube} patch(\"Faces\", F, \"Vertices\", V(1:7, :))")).contains("names vertex 8"));
+    assert!(err("patch(\"Faces\", [1 2 3])").contains("both"));
+    assert!(err("patch([0 1 0]', [0 0 1]', [0 0 1]', [1 2])").contains("one per face"));
+    assert!(err(&format!("{cube} patch(\"Faces\", F, \"Vertices\", V, \"FaceAlpha\", 2)")).contains("between 0 and 1"));
+}
+
+#[test]
+fn face_alpha_on_solids_draws_every_face_see_through_back_to_front() {
+    let src = "model = createpde(); model.Geometry = multicuboid(1, 1, 1); generateMesh(model, \"Hmax\", 0.5);";
+    for call in ["pdegplot(model, \"FaceAlpha\", 0.4)", "pdeplot3D(model, \"FaceAlpha\", 0.4)", "pdemesh(model, \"FaceAlpha\", 0.4)"] {
+        let it = it_after(&format!("{src} {call}"));
+        let f = it.figures.last().unwrap();
+        let Layer::Surface(s) = &f.layers[0] else { panic!("a surface") };
+        assert_eq!(s.alpha, Some(0.4), "{call}");
+        let svg = f.to_svg();
+        let faces = svg.matches("class=\"face\"").count();
+        assert!(faces > 0 && svg.matches("fill-opacity=\"0.400\"").count() == faces, "{call}");
+    }
+    let it = it_after("X = [0 0 0; 1 0 0; 0 1 0; 0 0 1]; tetramesh([1 2 3 4], X, \"FaceAlpha\", 0.5)");
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!() };
+    assert_eq!(s.alpha, Some(0.5));
+    let it = it_after("[X, Y] = meshgrid(0:0.25:1); surf(X, Y, X.*Y, \"FaceAlpha\", 0.6)");
+    let Layer::Surface(s) = &it.figures[0].layers[0] else { panic!() };
+    assert_eq!(s.alpha, Some(0.6));
+    assert!(err(&format!("{src} pdegplot(model, \"FaceAlpha\", -1)")).contains("between 0 and 1"));
+}
+
+#[test]
+fn faces_of_one_patch_that_cross_are_cut_where_they_meet() {
+    // two squares through each other at right angles, one patch: each is cut in two
+    let src = "X = [0 1 1 0; 0.5 0.5 0.5 0.5]'; Y = [0.5 0.5 0.5 0.5; 0 1 1 0]'; Z = [0 0 1 1; 0 0 1 1]';";
+    let svg = |extra: &str| it_after(&format!("{src} patch(X, Y, Z, [1 2]{extra})")).figures[0].to_svg();
+    let crossing = svg("");
+    assert_eq!(crossing.matches("class=\"face\"").count(), 8, "four triangles, each cut in two");
+    // neighbours in one mesh only meet: a grid surface and a closed solid are not cut
+    let it = it_after("[X, Y] = meshgrid(0:0.25:1); surf(X, Y, X.*Y)");
+    assert_eq!(it.figures[0].to_svg().matches("class=\"face\"").count(), 16);
+    let it = it_after("X = [0 0 0; 1 0 0; 0 1 0; 0 0 1]; tetramesh([1 2 3 4], X)");
+    assert_eq!(it.figures[0].to_svg().matches("class=\"face\"").count(), 4);
+}
+
+#[test]
+fn see_through_solids_show_the_labels_of_faces_behind() {
+    let src = "model = createpde(); model.Geometry = multicuboid(1, 1, 1); pdegplot(model, \"FaceLabels\", \"on\"";
+    let count = |extra: &str| it_after(&format!("{src}{extra})")).figures[0].to_svg().matches("class=\"label3\"").count();
+    assert_eq!(count(""), 3);
+    assert_eq!(count(", \"FaceAlpha\", 0.5"), 6);
+}

@@ -22,4 +22,4 @@ pub mod solid;
 pub mod surface;
 mod cmds;
 
-pub use cmds::{boundary_surface, register, PdeModel, Surface3};
+pub use cmds::{boundary_surface, geometry_surface, register, PdeModel, Surface3};

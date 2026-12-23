@@ -112,3 +112,40 @@ fn annotations_are_kept_under_hold_on() {
     let f = &it.figures[0];
     assert_eq!((f.series.len(), f.refs.len(), f.notes.len()), (2, 1, 1));
 }
+
+#[test]
+fn annotations_in_figure_units() {
+    use numera_core::plot::annot::AnnotKind;
+    let it = it_after(
+        "plot(1:3); annotation(\"arrow\", [0.2 0.5], [0.3 0.6], \"Color\", \"r\"); annotation(\"textbox\", [0.6 0.6 0.2 0.1], \"String\", [\"two\", \"lines\"], \"EdgeColor\", \"none\"); annotation(\"ellipse\", [0.1 0.1 0.2 0.2], \"FaceColor\", \"g\", \"FaceAlpha\", 0.4); annotation(\"textarrow\", [0.8 0.7], [0.2 0.3], \"String\", \"here\")",
+    );
+    let f = &it.figures[0];
+    assert_eq!(f.annotations.len(), 4);
+    assert_eq!(f.annotations[0].kind, AnnotKind::Arrow);
+    assert_eq!(f.annotations[0].at, [0.2, 0.3, 0.5, 0.6]);
+    assert_eq!(f.annotations[1].text, ["two", "lines"]);
+    let svg = f.to_svg();
+    // 640 × 400: the arrow runs from (128, 280) to its head at (320, 160)
+    assert!(svg.contains("M320.0,160.0"), "{svg}");
+    assert!(svg.contains(">two<") && svg.contains(">lines<") && svg.contains(">here<"));
+    assert!(svg.contains("<ellipse") && svg.contains("fill-opacity=\"0.400\""));
+    // defaults, a figure is started, the type and position are checked
+    let it = it_after("annotation(\"rectangle\")");
+    assert_eq!(it.figures[0].annotations[0].at, [0.3, 0.3, 0.1, 0.1]);
+    assert!(err("annotation(\"star\")").contains("unknown annotation type"));
+    assert!(err("annotation(\"arrow\", [0 1 2], [0 1])").contains("2 finite numbers"));
+    assert!(err("annotation(\"line\", [0 1], [0 1], \"Units\", \"pixels\")").contains("figure units"));
+    assert!(err("annotation(\"line\", [0 1], [0 1], \"Size\", 2)").contains("no option"));
+}
+
+#[test]
+fn annotations_stay_when_the_plot_is_replaced_and_go_on_the_whole_figure() {
+    let it = it_after("figure(1); plot(1:3); annotation(\"line\", [0 1], [0 1]); plot(3:-1:1);");
+    assert_eq!(it.figures.len(), 1);
+    assert_eq!(it.figures[0].annotations.len(), 1);
+    assert_eq!(it.figures[0].series[0].y, vec![3.0, 2.0, 1.0]);
+    let it = it_after("subplot(1, 2, 1); plot(1:3); subplot(1, 2, 2); plot(1:3); annotation(\"arrow\", [0.4 0.6], [0.5 0.5]);");
+    let f = &it.figures[0];
+    assert_eq!(f.annotations.len(), 1);
+    assert!(f.panels.iter().all(|p| p.annotations.is_empty()));
+}

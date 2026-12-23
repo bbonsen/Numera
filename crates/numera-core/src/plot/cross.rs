@@ -1,7 +1,8 @@
-//! Faces of different 3-D layers that cross each other (two slice planes through a mesh, two
-//! surfaces under `hold on`): the painter's sort draws whole faces back to front, so a face
-//! that pierces another would be drawn wholly in front of it or wholly behind. Each such face
-//! is cut along the plane of the face it crosses, and the pieces are sorted on their own.
+//! Faces that cross each other (two slice planes through a mesh, two surfaces under `hold on`,
+//! the faces of one `patch` or `trisurf` that pass through each other): the painter's sort
+//! draws whole faces back to front, so a face that pierces another would be drawn wholly in
+//! front of it or wholly behind. Each such face is cut along the plane of the face it crosses,
+//! and the pieces are sorted on their own.
 
 use std::collections::HashMap;
 
@@ -20,6 +21,8 @@ pub(crate) struct Face3 {
     /// `cut[k]`: the edge from corner k to k + 1 is a cut, not an edge of the face (no outline);
     /// empty: none are.
     pub cut: Vec<bool>,
+    /// Opacity, 0–1 (1: opaque).
+    pub alpha: f64,
 }
 
 type V3 = [f64; 3];
@@ -155,16 +158,20 @@ fn split(f: &Face3, b: &[V3], (n, d): (V3, f64), unit: &dyn Fn(V3) -> V3) -> [Fa
 /// At most this many pairs of faces are looked at; a scene with more is drawn as it is.
 const MAX_PAIRS: usize = 400_000;
 
-/// Cut every face that crosses a face of another layer along that face's plane. `unit` maps
-/// data units to the box (each axis −1…1), where the tests are made.
-pub(crate) fn split_crossing(faces: Vec<Face3>, unit: impl Fn(V3) -> V3) -> Vec<Face3> {
-    let groups = {
-        let mut g: Vec<usize> = faces.iter().map(|f| f.group).collect();
-        g.sort_unstable();
-        g.dedup();
-        g.len()
-    };
-    if groups < 2 {
+/// Do the faces share a corner (neighbours in one mesh, which meet but do not cross)?
+fn neighbours(a: &[V3], b: &[V3]) -> bool {
+    a.iter().any(|p| b.contains(p))
+}
+
+/// Cut every face that crosses another along that face's plane. `unit` maps data units to the
+/// box (each axis −1…1), where the tests are made. Faces of one layer are tested against each
+/// other too, unless `whole(group)` says that layer cannot cross itself (a height field over a
+/// grid); faces that share a corner are taken to meet, not cross.
+pub(crate) fn split_crossing(faces: Vec<Face3>, unit: impl Fn(V3) -> V3, whole: impl Fn(usize) -> bool) -> Vec<Face3> {
+    let mut groups: Vec<usize> = faces.iter().map(|f| f.group).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    if groups.len() < 2 && groups.iter().all(|&g| whole(g)) {
         return faces;
     }
     let boxed: Vec<Vec<V3>> = faces.iter().map(|f| f.pts.iter().map(|&q| unit(q)).collect()).collect();
@@ -197,7 +204,8 @@ pub(crate) fn split_crossing(faces: Vec<Face3>, unit: impl Fn(V3) -> V3) -> Vec<
     for list in grid.values() {
         for (a, &i) in list.iter().enumerate() {
             for &j in &list[a + 1..] {
-                if faces[i].group == faces[j].group || !overlap(i, j) || !seen.insert((i.min(j), i.max(j))) {
+                let same = faces[i].group == faces[j].group;
+                if (same && whole(faces[i].group)) || !overlap(i, j) || (same && neighbours(&faces[i].pts, &faces[j].pts)) || !seen.insert((i.min(j), i.max(j))) {
                     continue;
                 }
                 pairs += 1;
@@ -247,7 +255,7 @@ mod tests {
     use super::*;
 
     fn face(pts: Vec<V3>, group: usize) -> Face3 {
-        Face3 { pts, group, tc: 0.5, mesh: false, smooth: false, fill: None, dark: vec![], cut: vec![] }
+        Face3 { pts, group, tc: 0.5, mesh: false, smooth: false, fill: None, dark: vec![], cut: vec![], alpha: 1.0 }
     }
 
     #[test]
@@ -255,7 +263,7 @@ mod tests {
         // the plane z = 0 and the plane x = 0, both across the box
         let a = face(vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], 0);
         let b = face(vec![[0.0, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 1.0, 1.0], [0.0, -1.0, 1.0]], 1);
-        let out = split_crossing(vec![a, b], |q| q);
+        let out = split_crossing(vec![a, b], |q| q, |_| false);
         assert_eq!(out.len(), 4);
         for f in &out {
             assert_eq!(f.pts.len(), 4);
@@ -276,16 +284,24 @@ mod tests {
         let b = face(vec![[-1.0, -1.0, 0.2], [1.0, 1.0, 0.9], [0.0, 1.0, 0.5]], 1);
         // standing on its edge: touches the plane z = 0 along y = -1 only
         let c = face(vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, -1.0, 1.0]], 2);
-        // the same layer as a, crossing it: not cut (one layer is drawn as it is)
-        let d = face(vec![[0.9, -1.0, -1.0], [0.9, -0.5, -1.0], [0.9, -0.75, 0.3]], 0);
-        assert_eq!(split_crossing(vec![a, b, c, d], |q| q).len(), 4);
+        // a neighbour of a in its own layer, folded down through the plane at their shared edge
+        let d = face(vec![[1.0, -1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, -0.5]], 0);
+        assert_eq!(split_crossing(vec![a, b, c, d], |q| q, |_| false).len(), 4);
+    }
+
+    #[test]
+    fn faces_of_one_layer_are_cut_unless_it_cannot_cross_itself() {
+        let a = face(vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], 0);
+        let b = face(vec![[0.0, -1.0, -1.0], [0.0, 1.0, -1.0], [0.0, 1.0, 1.0], [0.0, -1.0, 1.0]], 0);
+        assert_eq!(split_crossing(vec![a.clone(), b.clone()], |q| q, |_| false).len(), 4);
+        assert_eq!(split_crossing(vec![a, b], |q| q, |_| true).len(), 2);
     }
 
     #[test]
     fn a_triangle_piercing_a_square_is_cut_where_it_passes() {
         let sq = face(vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], 0);
         let tri = face(vec![[-0.5, 0.0, -0.5], [0.5, 0.0, -0.5], [0.0, 0.0, 0.5]], 1);
-        let out = split_crossing(vec![sq, tri], |q| q);
+        let out = split_crossing(vec![sq, tri], |q| q, |_| false);
         let pieces: Vec<&Face3> = out.iter().filter(|f| f.group == 1).collect();
         assert_eq!(pieces.len(), 2);
         assert!(pieces.iter().any(|f| f.pts.iter().all(|q| q[2] >= -1e-12)));

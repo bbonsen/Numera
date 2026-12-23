@@ -25,7 +25,8 @@ fn shade(hex: &str, f: f64) -> String {
 enum Prim {
     /// A face (clipped to the box): screen corners and its place on the colour scale, 0–1.
     /// `cut[k]`: the edge from corner k on is where a crossing face cut it (not outlined).
-    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool, fill: Option<String>, dark: Vec<[(f64, f64); 2]>, cut: Vec<bool> },
+    /// `alpha`: opacity of the fill (1 opaque).
+    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool, fill: Option<String>, dark: Vec<[(f64, f64); 2]>, cut: Vec<bool>, alpha: f64 },
     /// A piece of a `plot3` line: curve index, two screen points.
     Seg { curve: usize, k: usize, a: (f64, f64), b: (f64, f64) },
     /// A marker: curve index, point index, screen point.
@@ -276,7 +277,7 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
             } else {
                 (0..3).filter(|&e| is_dark(t[e], t[(e + 1) % 3])).map(|e| [c[e], c[(e + 1) % 3]]).collect()
             };
-            faces.push(Face3 { pts: c, group, tc, mesh: sf.mesh, smooth: sf.smooth, fill, dark, cut: vec![] });
+            faces.push(Face3 { pts: c, group, tc, mesh: sf.mesh, smooth: sf.smooth, fill, dark, cut: vec![], alpha: sf.alpha.unwrap_or(1.0) });
         }
     }
     for (group, sf) in grids.iter().enumerate().filter(|(_, g)| g.tri.is_empty()) {
@@ -294,16 +295,17 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                     continue;
                 }
                 let tc = (c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64 - fscale.0) / (fscale.1 - fscale.0);
-                faces.push(Face3 { pts: c, group, tc, mesh: sf.mesh, smooth: sf.smooth, fill: None, dark: vec![], cut: vec![] });
+                faces.push(Face3 { pts: c, group, tc, mesh: sf.mesh, smooth: sf.smooth, fill: None, dark: vec![], cut: vec![], alpha: sf.alpha.unwrap_or(1.0) });
             }
         }
     }
     // faces of different layers that cross are cut where they cross, so each piece sorts on its own
-    for f in split_crossing(faces, |q| [bx(q[0]), by(q[1]), bz(q[2])]) {
+    // a grid surface is a height field, which never crosses itself
+    for f in split_crossing(faces, |q| [bx(q[0]), by(q[1]), bz(q[2])], |g| grids[g].tri.is_empty()) {
         let placed: Vec<((f64, f64), f64)> = f.pts.iter().map(|&q| place(q)).collect();
         let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
         let dark = f.dark.iter().map(|[a, b]| [place(*a).0, place(*b).0]).collect();
-        prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc: f.tc, mesh: f.mesh, smooth: f.smooth, fill: f.fill, dark, cut: f.cut }));
+        prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc: f.tc, mesh: f.mesh, smooth: f.smooth, fill: f.fill, dark, cut: f.cut, alpha: f.alpha }));
     }
     // lines and markers of the curves, cut to the box
     let finite = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
@@ -374,16 +376,19 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     }
     for (_, p) in &prims {
         match p {
-            Prim::Face { pts, tc, mesh, smooth, fill, dark, cut } => {
+            Prim::Face { pts, tc, mesh, smooth, fill, dark, cut, alpha } => {
                 let col = match fill {
                     Some(f) => f.clone(),
                     None if tc.is_finite() => fig.colormap.hex(tc.clamp(0.0, 1.0)),
                     None => "#9ca3af".to_string(),
                 };
+                // see-through faces: the fill only, without a seam stroke that would darken where they meet
+                let see = *alpha < 1.0;
+                let op = if see { format!(r#" fill-opacity="{:.3}""#, alpha.max(0.0)) } else { String::new() };
                 if cut.iter().any(|&c| c) {
                     // a piece of a cut face: filled, outlined only along the face's own edges
                     let bg = if *mesh { "nm:bg" } else { col.as_str() };
-                    let _ = write!(s, r#"<path class="face" d="{}" fill="{bg}" stroke="{bg}" stroke-width="0.4"/>"#, poly(pts));
+                    let _ = write!(s, r#"<path class="face" d="{}" fill="{bg}"{op} stroke="{}" stroke-width="0.4"/>"#, poly(pts), if see { "none" } else { bg });
                     if *mesh || !(dense || *smooth) {
                         let d: String = (0..pts.len())
                             .filter(|&k| !cut.get(k).copied().unwrap_or(false))
@@ -396,11 +401,11 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                         let _ = write!(s, r#"<path class="face-edge" d="{d}" fill="none" {stroke}/>"#);
                     }
                 } else if *mesh {
-                    let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg" stroke="{col}" stroke-width="0.9"/>"##, poly(pts));
+                    let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg"{op} stroke="{col}" stroke-width="0.9"/>"##, poly(pts));
                 } else if dense || *smooth {
-                    let _ = write!(s, r#"<path class="face" d="{}" fill="{col}" stroke="{col}" stroke-width="0.4"/>"#, poly(pts));
+                    let _ = write!(s, r#"<path class="face" d="{}" fill="{col}"{op} stroke="{}" stroke-width="0.4"/>"#, poly(pts), if see { "none" } else { col.as_str() });
                 } else {
-                    let _ = write!(s, r##"<path class="face" d="{}" fill="{col}" stroke="#000000" stroke-opacity="0.25" stroke-width="0.5"/>"##, poly(pts));
+                    let _ = write!(s, r##"<path class="face" d="{}" fill="{col}"{op} stroke="#000000" stroke-opacity="0.25" stroke-width="0.5"/>"##, poly(pts));
                 }
                 if !dark.is_empty() {
                     let d: String = dark.iter().map(|[a, b]| format!("M{:.1},{:.1}L{:.1},{:.1}", a.0, a.1, b.0, b.1)).collect();
@@ -439,7 +444,9 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
         for (p, n, text) in &sf.labels {
             // the normal in the box's units (its axes are scaled to the box), toward the viewer?
             let nb = [n[0] * (x1 - x0) / stretch[0], n[1] * (y1 - y0) / stretch[1], n[2] * (z1 - z0) / zb / stretch[2]];
-            let turned_away = view.project(nb[0], nb[1], nb[2]).2 < -1e-9 * (nb[0].abs() + nb[1].abs() + nb[2].abs());
+            // (faces you see through show the labels of those behind)
+            let see_through = sf.alpha.is_some_and(|a| a < 1.0);
+            let turned_away = !see_through && view.project(nb[0], nb[1], nb[2]).2 < -1e-9 * (nb[0].abs() + nb[1].abs() + nb[2].abs());
             if p.iter().all(|v| v.is_finite()) && !turned_away {
                 let ((x, y), _) = place(*p);
                 let _ = write!(

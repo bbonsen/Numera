@@ -59,6 +59,9 @@ pub struct Surface {
     /// Text at points in space (face labels "F1", …), drawn on top: point, the outward normal
     /// of the face it names (hidden when the face is turned away; zero: always shown), text.
     pub labels: Vec<([f64; 3], [f64; 3], String)>,
+    /// `"FaceAlpha"`: opacity of the faces, 0–1 (None: opaque). The faces behind show through,
+    /// drawn back to front.
+    pub alpha: Option<f64>,
 }
 
 impl Surface {
