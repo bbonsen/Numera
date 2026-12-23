@@ -344,6 +344,15 @@ const QUIT: &str = "app:quit";
 const TOGGLE_VIEW: &str = "view:toggle";
 const SEPARATE_MODEL: &str = "view:model-window";
 
+/// "Quit Numera" (macOS's wording), "Quit" in the File menu elsewhere.
+fn quit_title(app: &tauri::AppHandle) -> String {
+    if cfg!(target_os = "macos") {
+        format!("Quit {}", app.package_info().name)
+    } else {
+        "Quit".to_string()
+    }
+}
+
 /// The system's default menu, plus the file commands in File, the editor and console in View
 /// and the in-app help in Help.
 fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -370,13 +379,14 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    if let Some(m) = menu.items()?.first().and_then(|m| m.as_submenu().cloned()) {
-        let items = m.items()?;
-        let is_quit = |i: &tauri::menu::MenuItemKind<tauri::Wry>| i.as_predefined_menuitem().is_some_and(|p| p.text().is_ok_and(|t| t.starts_with("Quit")));
-        if let Some(at) = items.iter().position(is_quit) {
+    // The default Quit (macOS: app menu; Windows: File) ends the app past the unsaved-work
+    // question; ours closes the main window, which asks. Linux has none: see the File menu.
+    let quit_item = || menu_item(app, "", QUIT, &quit_title(app), Some("CmdOrCtrl+Q"));
+    for m in menu.items()?.iter().filter_map(|m| m.as_submenu().cloned()) {
+        let is_quit = |i: &tauri::menu::MenuItemKind<tauri::Wry>| i.as_predefined_menuitem().is_some_and(|p| p.text().is_ok_and(|t| t.starts_with("Quit") || t.starts_with("&Quit")));
+        if let Some(at) = m.items()?.iter().position(is_quit) {
             m.remove_at(at)?;
-            m.insert(&menu_item(app, "", QUIT, &format!("Quit {}", app.package_info().name), Some("CmdOrCtrl+Q"))?, at)?;
+            m.insert(&quit_item()?, at)?;
         }
     }
 
@@ -433,7 +443,11 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             m.insert_items(&file_items, 0)?;
             m.insert(&PredefinedMenuItem::separator(app)?, file_items.len())?;
         }
-        None => menu.insert(&Submenu::with_items(app, "File", true, &file_items)?, 0)?,
+        None => {
+            let file = Submenu::with_items(app, "File", true, &file_items)?;
+            file.append_items(&[&PredefinedMenuItem::separator(app)?, &quit_item()?])?;
+            menu.insert(&file, 0)?;
+        }
     }
     app.manage(RecentMenu(recent));
     if let Some(w) = window_menu::WindowMenu::replace(app, &menu)? {
@@ -527,7 +541,7 @@ fn main() {
         .manage(OpenedFiles::default())
         .manage(updates::Pending::default())
         .setup(|app| {
-            quit::install(app.handle()); // Dock ▸ Quit and logout ask about unsaved work (macOS)
+            quit::install(app.handle()); // Dock ▸ Quit and logout ask about unsaved work (macOS, Windows)
             // Windows and Linux pass the files to open as arguments
             let args: Vec<String> = std::env::args().collect();
             queue_opened(app.handle(), launch_files(&args, &std::env::current_dir().unwrap_or_default()));
@@ -537,7 +551,7 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while starting Numera")
         .run(|_app, _event| {
-            // Quit (⌘Q; on macOS the QUIT menu item) goes through the main window's close request, which asks about
+            // Quit (⌘Q / Ctrl+Q, the QUIT menu item) goes through the main window's close request, which asks about
             // unsaved work (ui/app.js); the window, once closed, ends the app with a code
             // one arm and the catch-all outside macOS
             #[allow(clippy::single_match)]

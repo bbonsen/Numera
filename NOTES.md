@@ -120,10 +120,17 @@ The open notebooks and scripts, the open block diagrams and the simulation view,
 window's place, size and maximized state come back at the next start (`ui/session.js`, kept
 every second, so also after a crash). Quitting with unsaved work asks first, from ⌘Q, the Dock
 or a logout alike (macOS: `crates/numera-app/src/quit.rs`; a logout or shutdown stops there, as
-it does for any app with unsaved documents). The Window menu lists the open notebooks and
-scripts, block diagrams and plot windows; choosing one brings it to the front
+it does for any app with unsaved documents). On Windows and Linux, Quit (Ctrl+Q, File ▸ Quit)
+and closing the main window ask. A Windows logout or shutdown asks too: a subclass of the main
+window answers `WM_QUERYENDSESSION` (tao does not), says no while work is unsaved, gives
+Windows the reason "Numera has unsaved work." and closes the main window, which asks; "Shut down
+anyway" still ends it. A Linux logout ends the app unasked, and the recovery copies (every 45
+seconds and when the window loses the focus) bring the work back at the next start. The Window menu lists the open
+notebooks and scripts, block diagrams and plot windows; choosing one brings it to the front
 (`window_menu.rs`, `ui/window-menu.js`). On macOS it lacks the system's tiling items: the system
-adds those to the Window menu in a way the menu library cannot update around.
+adds those to the Window menu in a way the menu library cannot update around. On Windows each
+window's menu bar has it; on Linux its Minimize, Maximize and Close Window are the app's own
+(GTK greys out the menu library's), acting on the window in front.
 
 ### Desktop app
 
@@ -136,6 +143,16 @@ npm install
 npm run dev      # run the app in development mode
 npm run build    # build an installer: .dmg/.app (macOS), .msi/.exe (Windows), .deb/.rpm/.AppImage (Linux)
 ```
+
+Optional, and not needed for any normal build or test: to compile-check the app's Windows-only
+code from a Mac, add the Windows target (`rustup target add x86_64-pc-windows-msvc`, a download)
+and run `cargo clippy -p numera-app --target x86_64-pc-windows-msvc`. CI does not need this; the
+Windows release build checks the same code. Two build scripts want Windows tools: `stacker`
+compiles a C file against `windows.h`, and Tauri's embeds the icon with `llvm-rc`. For a check
+only, stand-ins that write empty outputs do: point `CC_x86_64_pc_windows_msvc` and
+`AR_x86_64_pc_windows_msvc` at them, and put an `llvm-rc` that answers `/?` with "LLVM Resource
+Converter" on `PATH` for that one command. Never name them `cc` or `ar` on `PATH`: the Mac
+build would link with them.
 
 The app has:
 
