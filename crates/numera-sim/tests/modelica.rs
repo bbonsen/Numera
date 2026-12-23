@@ -1017,7 +1017,7 @@ end Switching;
         ("if time < 1 then\n x = 1;\n end if;", "`else`"),
         ("x = 1;\nalgorithm\n y := 2 * q;\n q := 1;", "used before"),
         ("x = 1;\nalgorithm\n if time < 1 then\n y := 1;\n end if;", "without `else`"),
-        ("x = 1;\nalgorithm\n for i in 1:2 loop\n y := i;\n end for;", "`for` in an algorithm"),
+        ("x = 1;\nalgorithm\n y := 0;\n while y < 2 loop\n y := y + 1;\n end while;", "`while` in an algorithm"),
     ] {
         let e = modelica::import(&format!("model M\n Real x, y, q;\nequation\n {src}\nend M;")).unwrap_err();
         assert!(e.contains(says), "{src}: {e}");
@@ -1093,4 +1093,119 @@ end Systems;
     }
     let e = modelica::import("model M\n Real a, b, c;\nequation\n a + b + c = 1;\n a - b = 0;\nend M;").unwrap_err();
     assert!(e.contains("2 equations in 3 unknowns"), "{e}");
+}
+
+/// More of Modelica.Blocks: SecondOrder, Derivative, TransferFunction, PI, PID, Abs, Sign,
+/// DeadZone and Pulse become Numera blocks with the same responses.
+#[test]
+fn more_standard_library_blocks() {
+    let src = r#"
+model Blocks2
+  Modelica.Blocks.Sources.Step st(startTime = 0.5);
+  Modelica.Blocks.Continuous.SecondOrder so(k = 2, w = 10, D = 0.5);
+  Modelica.Blocks.Continuous.TransferFunction tf(b = {1}, a = {0.2, 1});
+  Modelica.Blocks.Continuous.Derivative de(k = 1, T = 0.1);
+  Modelica.Blocks.Continuous.PI pi(k = 2, T = 0.5);
+  Modelica.Blocks.Continuous.PID pid(k = 1, Ti = 0.5, Td = 0.1, Nd = 10);
+  Modelica.Blocks.Sources.Sine sn(amplitude = 2, f = 1);
+  Modelica.Blocks.Math.Abs ab;
+  Modelica.Blocks.Math.Sign sg;
+  Modelica.Blocks.Nonlinear.DeadZone dz(uMax = 1);
+  Modelica.Blocks.Sources.Pulse pu(amplitude = 3, width = 25, period = 0.4, startTime = 0.1);
+equation
+  connect(st.y, so.u);
+  connect(st.y, tf.u);
+  connect(st.y, de.u);
+  connect(st.y, pi.u);
+  connect(st.y, pid.u);
+  connect(sn.y, ab.u);
+  connect(sn.y, sg.u);
+  connect(sn.y, dz.u);
+end Blocks2;
+"#;
+    let model = numera_sim::physical::modelica::import(src).unwrap();
+    let b = |id: &str| model["blocks"].as_array().unwrap().iter().find(|b| b["id"] == id).unwrap().clone();
+    assert_eq!(b("so")["den"], serde_json::json!([1.0, 10.0, 100.0]));
+    assert_eq!(b("pid")["kd"], serde_json::json!(0.1));
+    assert_eq!(b("dz")["start"], serde_json::json!(-1.0));
+    assert_eq!(b("pu")["duty"], serde_json::json!(0.25));
+    let mut m = model.clone();
+    m["dt"] = serde_json::json!(1e-3);
+    m["t_end"] = serde_json::json!(2.0);
+    m["solver"] = serde_json::json!("rk4");
+    let ids = ["so", "tf", "de", "pi", "pid", "ab", "sg", "dz", "pu"];
+    let blocks = m["blocks"].as_array_mut().unwrap();
+    for id in ids {
+        blocks.push(serde_json::json!({"id": format!("s_{id}"), "type": "scope"}));
+    }
+    let conns = m["connections"].as_array_mut().unwrap();
+    for id in ids {
+        conns.push(serde_json::json!([id, format!("s_{id}")]));
+    }
+    let r = numera_sim::simulate(&numera_sim::parse_model(&m.to_string()).unwrap()).unwrap();
+    let at = |id: &str, t: f64| r.signals[&format!("s_{id}")][r.t.iter().position(|&x| x >= t - 1e-12).unwrap()];
+    let tau: f64 = 1.5 - 0.5;
+    // SecondOrder, w = 10, D = 0.5: 2 (1 - e^(-5t) (cos wd t + 5/wd sin wd t))
+    let wd = 75f64.sqrt();
+    let so = 2.0 * (1.0 - (-5.0 * tau).exp() * ((wd * tau).cos() + 5.0 / wd * (wd * tau).sin()));
+    assert!((at("so", 1.5) - so).abs() < 1e-4, "{} {so}", at("so", 1.5));
+    assert!((at("tf", 1.5) - (1.0 - (-tau / 0.2).exp())).abs() < 1e-4);
+    // the derivative of a step through 1/(0.1 s + 1): 10 e^(-10 t)
+    assert!((at("de", 0.6) - 10.0 * (-1.0f64).exp()).abs() < 1e-2, "{}", at("de", 0.6));
+    // PI: 2 (1 + t / 0.5)
+    assert!((at("pi", 1.5) - 2.0 * (1.0 + tau / 0.5)).abs() < 1e-3);
+    // PID: 1 + t / 0.5 + Td (Nd/Td) e^(-(Nd/Td) t) = 1 + 2 t + 10 e^(-100 t)
+    assert!((at("pid", 1.5) - (1.0 + 2.0 * tau)).abs() < 1e-3, "{}", at("pid", 1.5));
+    let sine = |t: f64| 2.0 * (2.0 * std::f64::consts::PI * t).sin();
+    for t in [0.1, 0.3, 0.6, 0.9] {
+        assert!((at("ab", t) - sine(t).abs()).abs() < 1e-9);
+        assert_eq!(at("sg", t), sine(t).signum());
+        let dz = if sine(t) > 1.0 { sine(t) - 1.0 } else if sine(t) < -1.0 { sine(t) + 1.0 } else { 0.0 };
+        assert!((at("dz", t) - dz).abs() < 1e-9, "{t}: {} {dz}", at("dz", t));
+    }
+    // high for 0.1 s of every 0.4 s from 0.1 s
+    for (t, y) in [(0.05, 0.0), (0.15, 3.0), (0.25, 0.0), (0.55, 3.0), (0.65, 0.0)] {
+        assert_eq!(at("pu", t), y, "pulse at {t}");
+    }
+}
+
+/// Whole-array equations and `for` loops in algorithms: `der(x) = -k .* x` with `Real x[3]`
+/// is three equations (each x_i = x0_i e^(-k_i t)), `sum`, an array literal, and a running
+/// sum and a product built by a `for` loop.
+#[test]
+fn whole_array_equations_and_for_loops_in_algorithms() {
+    let mo = r#"
+model Arrays
+  parameter Integer n = 3;
+  parameter Real k[n] = {1, 2, 4};
+  Real x[n](start = {1, 2, 3});
+  Real v[n], total, s, p;
+equation
+  der(x) = -k .* x;
+  v = {10, 20, 30} + x;
+  total = sum(x);
+algorithm
+  s := 0;
+  p := 1;
+  for i in 1:n loop
+    s := s + i * x[i];
+    p := p * v[i];
+  end for;
+  annotation(experiment(StopTime = 1, Interval = 0.01));
+end Arrays;
+"#;
+    let json = modelica::import(mo).unwrap();
+    let r = sim_with(json, &[("x1", "x_1"), ("x3", "x_3"), ("v2", "v_2"), ("tot", "total"), ("ss", "s"), ("pp", "p")]);
+    for (j, &t) in r.t.iter().enumerate() {
+        let x = [(-t).exp(), 2.0 * (-2.0 * t).exp(), 3.0 * (-4.0 * t).exp()];
+        assert!((r.signals["x1"][j] - x[0]).abs() < 1e-8 && (r.signals["x3"][j] - x[2]).abs() < 1e-8, "x({t})");
+        assert!((r.signals["v2"][j] - 20.0 - x[1]).abs() < 1e-8);
+        assert!((r.signals["tot"][j] - x.iter().sum::<f64>()).abs() < 1e-8);
+        assert!((r.signals["ss"][j] - (x[0] + 2.0 * x[1] + 3.0 * x[2])).abs() < 1e-8);
+        let p = (10.0 + x[0]) * (20.0 + x[1]) * (30.0 + x[2]);
+        assert!((r.signals["pp"][j] - p).abs() < 1e-6 * p, "p({t})");
+    }
+    // arrays of different lengths are named
+    let e = modelica::import("model B\n  Real x[2](start = {1, 1}), y[3];\nequation\n  der(x) = -x;\n  y = x;\nend B;").unwrap_err();
+    assert!(e.contains("the arrays `y` and `x` have 3 and 2 elements"), "{e}");
 }

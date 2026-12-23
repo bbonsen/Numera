@@ -175,6 +175,17 @@
       w: 90, h: 40, ports: { port: [20, 40, B], flange: [90, 20, R] },
       body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M38,6 V34`, "thick") + path(`M38,20 H90`, "thick") + path(`M20,34 V40`),
     },
+    // the barrel with two oil ports below, chamber A behind the piston and B on the rod side
+    double_cylinder: {
+      w: 90, h: 40, ports: { port_a: [20, 40, B], port_b: [50, 40, B], flange: [90, 20, R] },
+      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M35,6 V34`, "thick") + path(`M35,20 H90`, "thick") + path(`M20,34 V40 M50,34 V40`),
+    },
+    // three cells of a spool: crossed (u < 0), closed centre, parallel (u > 0); the signal moves it
+    directional_valve: {
+      w: 100, h: 60, ports: { A: [40, 0, T], B: [60, 0, T], P: [40, 60, B], T: [60, 60, B] }, ins: [[0, 30, L]],
+      body: path(`M0,30 H8`) + `<rect class="sym fill" x="8" y="14" width="84" height="32"/>` + path(`M36,14 V46 M64,14 V46 M40,0 V14 M60,0 V14 M40,46 V60 M60,46 V60`) +
+        path(`M14,44 L30,16 M30,44 L14,16 M70,44 V16 M86,16 V44 M44,22 H56 M44,38 H56`, "thin"),
+    },
     accumulator: { w: 40, h: 60, ports: { port: [20, 60, B] }, body: `<rect class="sym fill" x="6" y="4" width="28" height="44" rx="14"/>` + path(`M6,26 H34 M20,48 V60`) },
     pressure_sensor: { w: 50, h: 50, ports: { port: [20, 50, B] }, outs: [[50, 20, R]], body: circle(20, 20, 12, "fill") + path(`M20,32 V50 M32,20 H50`), texts: [[20, 20, "p"]] },
     flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "q"]] },

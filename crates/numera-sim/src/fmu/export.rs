@@ -311,8 +311,9 @@ pub fn export(model: &Model, opts: &ExportOptions) -> Result<Exported, String> {
                 let _ = writeln!(x, "    <InitialUnknown valueReference=\"{}\"/>", ni + k);
             }
             if me {
-                for k in 0..nx {
-                    let _ = writeln!(x, "    <InitialUnknown valueReference=\"{}\"/>", ni + no + nx + k);
+                // the states (initial = calculated) and their derivatives, as in FMI 2
+                for k in 0..2 * nx {
+                    let _ = writeln!(x, "    <InitialUnknown valueReference=\"{}\"/>", ni + no + k);
                 }
             }
             let _ = writeln!(x, "  </ModelStructure>\n</fmiModelDescription>");

@@ -238,6 +238,10 @@ fn exported_description_reads_back() {
         // states: the capacitor's voltage and the oscillator's two
         assert_eq!(d.derivatives.len(), 3, "{xml}");
         assert_eq!(d.step_size, Some(0.0005));
+        // every output, state and derivative is an initial unknown (2 + 3 + 3; FMI 3's
+        // validators check the set)
+        let n = if v == Version::V3 { xml.matches("<InitialUnknown ").count() } else { xml.matches("<Unknown index").count() - 2 - 3 };
+        assert_eq!(n, 8, "{xml}");
     }
 }
 
@@ -288,4 +292,39 @@ fn fmus_in_conditional_subsystems() {
     assert_eq!(at(&me, 0.15), 0.0);
     assert!((at(&me, 0.45) - lag(0.3)).abs() < 1e-6, "{}", at(&me, 0.45));
     assert_eq!(at(&me, 0.45), at(&me, 0.4), "held between triggers");
+}
+
+/// A bouncing ball (an integrator reset by the height falling through zero) exported and
+/// hosted again: at the bounces the outputs are those after the reset, as in the simulation
+/// (the reset at a step's end is applied before the outputs are read at that time).
+#[test]
+fn exported_resets_show_at_the_communication_point() {
+    if fmu::export::c_compiler().is_none() {
+        eprintln!("no C compiler: skipped");
+        return;
+    }
+    let ball = r#"{"name":"ball","dt":0.001,"t_end":4,"solver":"rk4",
+      "blocks":[{"id":"g","type":"constant","value":-9.81},{"id":"v","type":"integrator","x0":0,"reset":"falling"},
+        {"id":"h","type":"integrator","x0":10},{"id":"e","type":"gain","k":-0.8},{"id":"hy","type":"outport"},{"id":"vy","type":"outport"}],
+      "connections":[["g","v:1"],["h","v:2"],["e","v:3"],["v","e"],["v","h"],["h","hy"],["v","vy"]]}"#;
+    let direct = simulate(&model(ball)).unwrap();
+    for ver in [Version::V2, Version::V3] {
+        let e = fmu::export(&model(ball), &ExportOptions { version: ver, ..Default::default() }).unwrap();
+        let p = write(&e.bytes, &format!("ball_{ver:?}.fmu"));
+        let host = format!(
+            r#"{{"name":"host","dt":0.001,"t_end":4,"solver":"rk4",
+          "blocks":[{{"id":"B","type":"fmu","file":{:?}}},{{"id":"hs","type":"scope"}},{{"id":"vs","type":"scope"}}],
+          "connections":[["B:1","hs"],["B:2","vs"]]}}"#,
+            p.to_string_lossy()
+        );
+        let r = simulate(&model(&host)).unwrap();
+        assert_eq!(r.t.len(), direct.t.len());
+        // the bounces: v jumps up
+        let ups = direct.signals["vy"].windows(2).filter(|w| w[1] > w[0] + 1.0).count();
+        assert!(ups >= 2, "{ups} bounces");
+        for (key, want) in [("hs", "hy"), ("vs", "vy")] {
+            let d = r.signals[key].iter().zip(&direct.signals[want]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(d < 1e-12, "{ver:?} {key}: {d}");
+        }
+    }
 }
