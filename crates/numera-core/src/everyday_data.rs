@@ -90,8 +90,8 @@ const SPECS: &[Spec] = &[
     ),
     spec(
         "griddata",
-        Some(6),
-        "vq = griddata(x, y, v, xq, yq) — the surface through the scattered points (x(i), y(i), v(i)), evaluated at (xq, yq) (same shape as xq).\n  griddata(..., method): \"linear\" (default: on a Delaunay triangulation), \"natural\" (natural neighbours, Sibson),\n  \"cubic\" (Clough–Tocher, C¹, as SciPy: close to MATLAB's cubic but not the same), \"nearest\" (the value of the nearest point);\n  these give NaN outside the convex hull of the points. \"v4\" (the biharmonic spline of Sandwell) gives values everywhere.\n  Repeated points have their values averaged. scatteredInterpolant keeps the triangulation for repeated use.\n  Example: griddata([0 1 0 1], [0 0 1 1], [0 1 1 2], 0.5, 0.25) gives 0.75.",
+        Some(8),
+        "vq = griddata(x, y, v, xq, yq) — the surface through the scattered points (x(i), y(i), v(i)), evaluated at (xq, yq) (same shape as xq).\n  griddata(..., method): \"linear\" (default: on a Delaunay triangulation), \"natural\" (natural neighbours, Sibson),\n  \"cubic\" (Clough–Tocher, C¹, as SciPy: close to MATLAB's cubic but not the same), \"nearest\" (the value of the nearest point);\n  these give NaN outside the convex hull of the points. \"v4\" (the biharmonic spline of Sandwell) gives values everywhere.\n  Repeated points have their values averaged. scatteredInterpolant keeps the triangulation for repeated use.\n  griddata(x, y, z, v, xq, yq, zq) interpolates in 3-D on a Delaunay tetrahedralization, method \"linear\" or \"nearest\".\n  Example: griddata([0 1 0 1], [0 0 1 1], [0 1 1 2], 0.5, 0.25) gives 0.75.",
         griddata,
     ),
     spec(
@@ -1306,7 +1306,39 @@ fn mvnpdf(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
 
 // ---------------------------------------------------------------- griddata
 
+/// griddata(x, y, z, v, xq, yq, zq[, method]) on a 3-D Delaunay triangulation.
+fn griddata3(a: &[Value]) -> Result<Vec<Value>> {
+    let c: Vec<Matrix> = (0..7).map(|i| mat(a, i)).collect::<Result<_>>()?;
+    let n = c[0].numel();
+    if (1..4).any(|i| c[i].numel() != n) {
+        return Err(Error::msg("griddata(x, y, z, v, xq, yq, zq) needs x, y, z and v with the same number of elements"));
+    }
+    let (xq, yq, zq) = (&c[4], &c[5], &c[6]);
+    if xq.numel() != yq.numel() || xq.numel() != zq.numel() {
+        return Err(Error::msg("griddata: xq, yq and zq must have the same size").hint("make them with ndgrid or meshgrid"));
+    }
+    let method = match a.get(7) {
+        None => "linear".to_string(),
+        Some(m) => lower_text(m).ok_or_else(|| Error::msg("griddata: the method is text"))?,
+    };
+    if !matches!(method.as_str(), "linear" | "nearest") {
+        return Err(Error::msg(format!("griddata: the method \"{method}\" works in two dimensions only so far")).hint("use \"linear\" or \"nearest\" for 3-D points"));
+    }
+    let (p, pv) = crate::scattered3::unique_points3(&c[0].data, &c[1].data, &c[2].data, &c[3].data);
+    let it = crate::scattered3::Interp3::new(p);
+    if !it.has_tets() && method == "linear" {
+        return Err(Error::msg("griddata: the points must not all lie in one plane (or there are fewer than four)"));
+    }
+    let q: Vec<[f64; 3]> = (0..xq.numel()).map(|i| [xq.data[i], yq.data[i], zq.data[i]]).collect();
+    let mut out = xq.clone();
+    out.data = it.eval(&pv, &method, "none", &q);
+    Ok(vec![num(out)])
+}
+
 fn griddata(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    if a.len() >= 7 && a[6].text().is_none() {
+        return griddata3(&a);
+    }
     let x = mat(&a, 0)?.data;
     let y = mat(&a, 1)?.data;
     let v = mat(&a, 2)?.data;
