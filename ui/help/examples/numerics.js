@@ -448,6 +448,14 @@ x = linspace(0, 4*pi, 200);
 y = cos(x) + 0.4*randn(size(x));
 plot(x, y, ".", x, smoothdata(y, "gaussian", 20))
 legend("noisy", "gaussian, window 20")</pre>
+<pre class="ex" data-fig="fn-truncate">pd = makedist("Normal");
+t = truncate(pd, -1, 2);
+rng(5);
+k = fitdist(randn(300, 1), "Kernel");
+x = linspace(-3, 3, 301);
+plot(x, pdf(pd, x), x, pdf(t, x), x, pdf(k, x))
+legend("normal", "truncated to [-1, 2]", "kernel fit of 300 samples")
+title(sprintf("mean of the truncated normal: %.4f", mean(t)))</pre>
 <pre class="ex" data-fn="isoutlier">x = [10 11 9 10 52 11 10];
 isoutlier(x)</pre>
 <pre class="out">ans =
