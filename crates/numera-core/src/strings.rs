@@ -263,11 +263,11 @@ pub(crate) const RAW_CHAR: &[&str] = &[
 pub(crate) const RAW_FIRST: &[&str] = &["fliplr", "flipud", "flip", "circshift", "repmat", "reshape", "sort", "unique"];
 
 /// Builtins that return a string whatever their input (MATLAB's `string`).
-pub(crate) const STRING_OUT: &[&str] = &["string", "strings", "compose"];
+pub(crate) const STRING_OUT: &[&str] = &["string", "strings", "compose", "convertCharsToStrings"];
 
 /// Builtins whose text result is a character row whatever their input, as in MATLAB.
 pub(crate) const CHAR_OUT: &[&str] = &[
-    "num2str", "mat2str", "int2str", "class", "pwd", "lasterr", "which", "path", "blanks", "func2str", "datestr", "fileread", "tempdir",
+    "num2str", "mat2str", "int2str", "genpath", "class", "pwd", "lasterr", "which", "path", "blanks", "func2str", "datestr", "fileread", "tempdir",
 ];
 
 /// Builtins that keep the characters of a character row in a new order (`fliplr('abc')`).
@@ -307,7 +307,7 @@ pub(crate) fn text_args(name: &str, args: Vec<Value>) -> (Vec<Value>, CharArgs) 
         mat: args.iter().any(|v| matches!(v, Value::CharMat(_))),
         string: args.iter().any(|v| matches!(v, Value::Str(_) | Value::Strs(_))),
     };
-    if !args.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_) | Value::Cell(_))) || RAW_CHAR.contains(&name) {
+    if !args.iter().any(|v| matches!(v, Value::Char(_) | Value::CharMat(_) | Value::Cell(_))) || RAW_CHAR.contains(&name) || crate::everyday_text::RAW_TEXT.contains(&name) {
         return (args, had_char);
     }
     let keep = RAW_FIRST.contains(&name) as usize;

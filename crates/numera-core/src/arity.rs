@@ -25,6 +25,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
     if let Some(n) = crate::everyday_more::max_args(name) {
         return Some(n);
     }
+    if let Some(n) = crate::everyday_text::max_args(name) {
+        return Some(n);
+    }
     if let Some(n) = crate::deltri::max_args(name) {
         return Some(n);
     }
@@ -80,7 +83,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // containers.Map, inputParser and type checks (language)
         "keys" | "isnumeric" | "islogical" | "isfloat" | "isinteger" | "isscalar" | "isvector" | "isrow" | "iscolumn" | "ismatrix" | "isobject" |
         "mustBeNumeric" | "mustBeNumericOrLogical" | "mustBePositive" | "mustBeNonnegative" | "mustBeInteger" | "mustBeFinite" | "mustBeNonempty" |
-        "mustBeText" => 1,
+        "mustBeText" | "mustBeTextScalar" | "mustBeNonzeroLengthText" => 1,
         "values" | "isKey" | "remove" | "isa" | "mustBeMember" => 2,
         // N-D arrays, integer and single classes (ndarray)
         "ndims" | "squeeze" | "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64" | "single" | "flintmax" | "realmax" |
@@ -138,7 +141,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "addlistener" | "listener" => 4,
         "notify" => 3,
         "isvalid" | "copy" | "metaclass" => 1,
-        "addprop" => 2,
+        "addprop" | "findprop" => 2,
+        "findobj" => return Some(None),
         // delete(lh) of a listener
         "delete" => 1,
         // units: unit("km/h"), convert(x, "m/s"), unitof(x), isquantity(x)

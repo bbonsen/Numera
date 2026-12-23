@@ -447,7 +447,9 @@ impl Parser {
     /// `classdef Name < handle`, then `properties`, `methods` and `methods (Static)` blocks,
     /// each closed by `end`; the methods' functions need their own `end`.
     fn classdef(&mut self) -> Result<ClassDef> {
-        let abstract_class = self.attributes()?.iter().any(|(a, v)| a == "Abstract" && v == "true");
+        let attrs = self.attributes()?;
+        let abstract_class = attrs.iter().any(|(a, v)| a == "Abstract" && v == "true");
+        let sealed = attrs.iter().any(|(a, v)| a == "Sealed" && v == "true");
         let name = self.ident()?;
         let mut supers = Vec::new();
         if self.eat_op("<") {
@@ -464,7 +466,7 @@ impl Parser {
                 }
             }
         }
-        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new(), method_access: Vec::new(), enums: Vec::new(), declared_static: Vec::new(), events: Vec::new(), abstract_class, abstract_methods: Vec::new() };
+        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new(), method_access: Vec::new(), enums: Vec::new(), declared_static: Vec::new(), events: Vec::new(), abstract_class, abstract_methods: Vec::new(), sealed, sealed_methods: Vec::new() };
         // functions inside a class always end with `end`
         let open = std::mem::replace(&mut self.open_functions, false);
         let r = self.class_body(&mut class);
@@ -541,6 +543,7 @@ impl Parser {
                     let attrs = self.attributes()?;
                     let is_static = attrs.iter().any(|(a, v)| a == "Static" && v == "true");
                     let is_abstract = attrs.iter().any(|(a, v)| a == "Abstract" && v == "true");
+                    let is_sealed = attrs.iter().any(|(a, v)| a == "Sealed" && v == "true");
                     let access = attrs.iter().filter(|(a, _)| a == "Access").map(|(_, v)| access_of(v)).next_back().unwrap_or_default();
                     loop {
                         self.skip_separators();
@@ -552,6 +555,9 @@ impl Parser {
                             Some("function") => {
                                 self.next();
                                 let f = Rc::new(self.function()?);
+                                if is_sealed {
+                                    class.sealed_methods.push(f.name.clone());
+                                }
                                 if access != Visibility::Public {
                                     class.method_access.push((f.name.clone(), access));
                                 }
@@ -570,6 +576,9 @@ impl Parser {
                                 if let Some(n) = name {
                                     if is_abstract {
                                         class.abstract_methods.push(n.clone());
+                                    }
+                                    if is_sealed {
+                                        class.sealed_methods.push(n.clone());
                                     }
                                     if is_static {
                                         class.declared_static.push(n.clone());
@@ -1023,6 +1032,16 @@ impl Parser {
                 } else {
                     Ok(Expr::FuncHandle(self.ident()?))
                 }
+            }
+            // `?Name` (or `?pkg.Name`): the class's meta.class, as metaclass("Name")
+            Tok::Op("?") => {
+                let mut name = self.ident()?;
+                while self.is_op(".") && matches!(self.peek_at(1), Tok::Ident(_)) {
+                    self.next();
+                    name.push('.');
+                    name.push_str(&self.ident()?);
+                }
+                Ok(self.at(col, Expr::Call(Box::new(Expr::Ident("metaclass".into())), vec![Expr::Str(name)])))
             }
             t => Err(self.err(&format!("Unexpected {}", describe(&t)))),
         }

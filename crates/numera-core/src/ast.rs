@@ -130,6 +130,10 @@ pub struct ClassDef {
     pub abstract_class: bool,
     /// Methods declared in a `methods (Abstract)` block: a subclass must define them.
     pub abstract_methods: Vec<String>,
+    /// `classdef (Sealed) Name`: no class may derive from it.
+    pub sealed: bool,
+    /// Methods in a `methods (Sealed)` block: a subclass may not redefine them.
+    pub sealed_methods: Vec<String>,
 }
 
 /// Who may get or set a property, or call a method.

@@ -634,4 +634,203 @@ names</pre>
     {'Low'}
     {'Medium'}
     {'High'}</pre>
+<pre class="ex" data-fn="mkdir">mkdir("results/run1")       % makes results too
+isfolder("results/run1")
+[ok, msg] = mkdir("results")</pre>
+<pre class="out">ans = 1
+ok = 1
+msg = Directory already exists.</pre>
+<pre class="ex" data-fn="rmdir">mkdir("scratch");
+fid = fopen("scratch/tmp.txt", "w"); fclose(fid);
+rmdir("scratch", "s")         % "s": with everything in it
+isfolder("scratch")</pre>
+<pre class="out">ans = 0</pre>
+<pre class="ex" data-fn="isfolder">isfolder(tempdir)
+isfolder({".", "nowhere"})</pre>
+<pre class="out">ans = 1
+ans =
+
+   1   0</pre>
+<pre class="ex" data-fn="isfile">fid = fopen("notes.txt", "w"); fclose(fid);
+isfile("notes.txt")
+isfile(pwd)                   % a folder is not a file</pre>
+<pre class="out">ans = 1
+ans = 0</pre>
+<pre class="ex" data-fn="filesep">f = ['data' filesep 'run.csv']</pre>
+<pre class="out">f = data/run.csv</pre>
+<pre class="ex" data-fn="pathsep">mkdir("lib/a"); mkdir("lib/b");
+p = genpath("lib");
+folders = numel(strfind(p, pathsep))   % lib, lib/a, lib/b</pre>
+<pre class="out">folders = 3</pre>
+<pre class="ex" data-fn="genpath">mkdir("tools/io"); mkdir("tools/plots");
+p = genpath("tools");
+parts = strsplit(p, pathsep);
+numel(parts) - 1               % the list ends with pathsep</pre>
+<pre class="out">ans = 3</pre>
+<pre class="ex" data-fn="mustBeFile">fid = fopen("input.csv", "w"); fclose(fid);
+mustBeFile("input.csv")
+try
+  mustBeFile("missing.csv")
+catch e
+  disp(e.message)
+end</pre>
+<pre class="out">The following files do not exist: missing.csv</pre>
+<pre class="ex" data-fn="mustBeFolder">mustBeFolder(pwd)
+try
+  mustBeFolder("no_such_folder")
+catch e
+  disp(e.message)
+end</pre>
+<pre class="out">The following folders do not exist: no_such_folder</pre>
+<pre class="ex" data-fn="extractBefore">name = extractBefore("data_2024.csv", "_")
+stem = extractBefore('report.pdf', 7)   % the 6 characters before position 7</pre>
+<pre class="out">name = data
+stem = report</pre>
+<pre class="ex" data-fn="extractAfter">value = extractAfter("speed=42", "=")
+units = extractAfter(["12 km" "7 m"], " ")</pre>
+<pre class="out">value = 42
+units = 1×2 string array
+
+    "km"    "m"</pre>
+<pre class="ex" data-fn="extractBetween">values = extractBetween("x=[1] y=[22] z=[333]", "[", "]")</pre>
+<pre class="out">values = 3×1 string array
+
+    "1"
+    "22"
+    "333"</pre>
+<pre class="ex" data-fn="extractBetween">middle = extractBetween("abcdef", 2, 4)
+withBrackets = extractBetween("x[10]", "[", "]", "Boundaries", "inclusive")</pre>
+<pre class="out">middle = bcd
+withBrackets = [10]</pre>
+<pre class="ex" data-fn="insertBefore">insertBefore("12345", 4, ",")
+insertBefore("a+b", "+", " ")</pre>
+<pre class="out">ans = 123,45
+ans = a +b</pre>
+<pre class="ex" data-fn="insertAfter">insertAfter("a,b,c", ",", " ")
+insertAfter('file', 4, '.txt')</pre>
+<pre class="out">ans = a, b, c
+ans = file.txt</pre>
+<pre class="ex" data-fn="splitlines">text = "first line" + newline + "second line";
+lines = splitlines(text)</pre>
+<pre class="out">lines = 2×1 string array
+
+    "first line"
+    "second line"</pre>
+<pre class="ex" data-fn="newline">msg = ['Line one' newline 'Line two'];
+disp(msg)
+double(newline)</pre>
+<pre class="out">Line one
+Line two
+ans = 10</pre>
+<pre class="ex" data-fn="isStringScalar">isStringScalar("abc")
+isStringScalar('abc')          % characters, not a string
+isStringScalar(["a" "b"])      % a string array</pre>
+<pre class="out">ans = 1
+ans = 0
+ans = 0</pre>
+<pre class="ex" data-fn="convertStringsToChars">[a, b] = convertStringsToChars("north", ["x" "y"])</pre>
+<pre class="out">a = north
+b =
+  1×2 cell array
+    {'x'}    {'y'}</pre>
+<pre class="ex" data-fn="convertCharsToStrings">s = convertCharsToStrings('north')
+c = convertCharsToStrings({'x', 'y'})</pre>
+<pre class="out">s = north
+c = 1×2 string array
+
+    "x"    "y"</pre>
+<pre class="ex" data-fn="mustBeText">mustBeText({'red', 'green'})   % a cell array of text is text too
+try
+  mustBeText({1, 2})
+catch e
+  disp(e.message)
+end</pre>
+<pre class="out">Value must be text.</pre>
+<pre class="ex" data-fn="mustBeTextScalar">mustBeTextScalar("one")
+try
+  mustBeTextScalar(["one" "two"])
+catch e
+  disp(e.message)
+end</pre>
+<pre class="out">Value must be a character vector or string scalar.</pre>
+<pre class="ex" data-fn="mustBeNonzeroLengthText">mustBeNonzeroLengthText("label")
+try
+  mustBeNonzeroLengthText({'a', ''})
+catch e
+  disp(e.message)
+end</pre>
+<pre class="out">Value must be text with one or more characters.</pre>
+<pre class="ex" data-fn="display">speed = 12.5;
+display(speed)            % shows the name, as speed without a semicolon does
+display(speed, "v")</pre>
+<pre class="out">speed = 12.5000
+v = 12.5000</pre>
+<pre class="ex" data-fn="findobj">% Numera takes a classdef in a script; in MATLAB put it in Node.m
+classdef Node &lt; handle
+  properties (SetObservable)
+    name = ""
+    level = 0
+  end
+  events
+    Ping
+  end
+end
+n = [Node, Node, Node];
+n(1).name = "pump"; n(2).name = "valve"; n(3).name = "tank";
+n(2).level = 3; n(3).level = 3;
+high = findobj(n, "level", 3);
+[high.name]
+tank = findobj(n, "level", 3, "name", "tank");
+tank.name</pre>
+<pre class="out">ans = 1×2 string array
+
+    "valve"    "tank"
+
+ans = tank</pre>
+<pre class="ex" data-fn="findprop">% Numera takes a classdef in a script; in MATLAB put it in Node.m
+classdef Node &lt; handle
+  properties (SetObservable)
+    name = ""
+    level = 0
+  end
+  events
+    Ping
+  end
+end
+p = findprop(Node, "level");
+p.Name
+p.SetObservable
+isempty(findprop(Node, "colour"))</pre>
+<pre class="out">ans = level
+ans = 1
+ans = 1</pre>
+<pre class="ex" data-fn="metaclass">% Numera takes a classdef in a script; in MATLAB put it in Shape.m
+classdef (Sealed) Shape
+  properties
+    sides = 3
+  end
+end
+m = ?Shape;              % the same as metaclass("Shape")
+m.Name
+m.Sealed                 % no class may derive from Shape</pre>
+<pre class="out">ans = Shape
+ans = 1</pre>
+<pre class="ex" data-fn="addlistener">% Numera takes a classdef in a script; in MATLAB put it in Node.m
+classdef Node &lt; handle
+  properties (SetObservable)
+    name = ""
+    level = 0
+  end
+  events
+    Ping
+  end
+end
+n = [Node, Node];
+n(1).name = "left"; n(2).name = "right";
+lh = addlistener(n, "Ping", @(src, evt) fprintf("ping from %s\\n", src.name));
+notify(n(2), "Ping")
+lp = addlistener(n(1), {'name', 'level'}, 'PostSet', @(src, evt) fprintf("%s changed\\n", src.Name));
+n(1).level = 4;</pre>
+<pre class="out">ping from right
+level changed</pre>
 `);

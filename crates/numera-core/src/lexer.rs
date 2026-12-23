@@ -26,7 +26,7 @@ pub struct Token {
 
 const OPS: &[&str] = &[
     "...", ".*", "./", ".\\", ".^", ".'", "==", "~=", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "\\",
-    "^", "'", "<", ">", "&", "|", "!", "~", "=", ":", "(", ")", "[", "]", "{", "}", ",", ";", "@", ".",
+    "^", "'", "<", ">", "&", "|", "!", "~", "=", ":", "(", ")", "[", "]", "{", "}", ",", ";", "@", "?", ".",
 ];
 
 /// Commands whose arguments are raw words (`print -dpng plot.png`, `pkg install ../tools.zip`),
@@ -67,7 +67,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 let n = chars[i];
                 let next2 = chars.get(i + 1).copied().unwrap_or(' ');
                 let starts_value = n.is_ascii_alphanumeric()
-                    || matches!(n, '_' | '(' | '[' | '{' | '\'' | '"' | '@')
+                    || matches!(n, '_' | '(' | '[' | '{' | '\'' | '"' | '@' | '?')
                     || (n == '.' && next2.is_ascii_digit())
                     || (matches!(n, '+' | '-') && !matches!(next2, ' ' | '\t' | '='))
                     || (matches!(n, '!' | '~') && next2 != '=');

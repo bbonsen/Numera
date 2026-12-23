@@ -141,8 +141,8 @@ pub struct Interpreter {
 }
 
 /// Builtins that see the variable names of their arguments (`table(id, g)` names its
-/// columns `id` and `g`).
-const WANTS_INPUT_NAMES: &[&str] = &["table", "synchronize"];
+/// columns `id` and `g`, `display(x)` shows `x = …`).
+const WANTS_INPUT_NAMES: &[&str] = &["table", "synchronize", "display"];
 
 impl Default for Interpreter {
     fn default() -> Self {
@@ -202,6 +202,7 @@ impl Interpreter {
         crate::everyday_numeric::register(&mut it);
         crate::everyday_data::register(&mut it);
         crate::everyday_more::register(&mut it);
+        crate::everyday_text::register(&mut it);
         crate::deltri::register(&mut it);
         crate::scattered::register(&mut it);
         crate::optim::register(&mut it);

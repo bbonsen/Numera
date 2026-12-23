@@ -43,6 +43,17 @@ pub fn is_a(v: &Value, class: &str) -> bool {
     }
 }
 
+
+/// Text as the text validators take it: a string, string array, character row, or a cell
+/// array whose elements are all text (character rows reach builtins as strings).
+fn all_text(v: &Value) -> bool {
+    match v {
+        Value::Str(_) | Value::Strs(_) | Value::Char(_) => true,
+        Value::Cell(c) => c.data.iter().all(|x| matches!(x, Value::Str(_) | Value::Char(_))),
+        _ => false,
+    }
+}
+
 pub fn register(it: &mut Interpreter) {
     type Pred = fn(&Value) -> bool;
     let preds: [(&str, &'static str, Pred); 9] = [
@@ -76,7 +87,7 @@ pub fn register(it: &mut Interpreter) {
 
     // validators: return nothing, raise an error when the value does not qualify
     type Check = fn(&Value) -> bool;
-    let checks: [(&str, &'static str, &'static str, Check); 8] = [
+    let checks: [(&str, &'static str, &'static str, Check); 10] = [
         ("mustBeNumeric", "mustBeNumeric(x) — error unless x is numeric", "Value must be numeric.", is_numeric),
         ("mustBeNumericOrLogical", "mustBeNumericOrLogical(x) — error unless x is numeric or logical", "Value must be numeric or logical.", |v| {
             is_numeric(v) || matches!(v, Value::Bool(_))
@@ -97,8 +108,20 @@ pub fn register(it: &mut Interpreter) {
             let (r, c) = v.size();
             r * c > 0
         }),
-        ("mustBeText", "mustBeText(x) — error unless x is text (a string, string array or character row)", "Value must be text.", |v| {
-            matches!(v, Value::Str(_) | Value::Strs(_) | Value::Char(_))
+        ("mustBeText", "mustBeText(x) — error unless x is text: a string, string array, character row or cell array of character rows", "Value must be text.", |v| {
+            all_text(v)
+        }),
+        ("mustBeTextScalar", "mustBeTextScalar(x) — error unless x is one text: a string or a character row", "Value must be a character vector or string scalar.", |v| {
+            matches!(v, Value::Str(_) | Value::Char(_))
+        }),
+        ("mustBeNonzeroLengthText", "mustBeNonzeroLengthText(x) — error unless x is text and every element has at least one character", "Value must be text with one or more characters.", |v| {
+            all_text(v)
+                && match v {
+                    Value::Str(s) | Value::Char(s) => !s.is_empty(),
+                    Value::Strs(a) => a.data.iter().all(|s| !s.is_empty()),
+                    Value::Cell(c) => c.data.iter().all(|x| x.text().is_some_and(|s| !s.is_empty())),
+                    _ => false,
+                }
         }),
     ];
     for (name, help, msg, f) in checks {
