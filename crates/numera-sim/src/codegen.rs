@@ -430,7 +430,10 @@ fn fingerprint(parts: &[&str]) -> u32 {
 /// [`generate_c`], and a number that identifies the code apart from the values of its tunable
 /// parameters.
 pub(crate) fn generate_versioned(model: &Model) -> Result<(GeneratedCode, u32), String> {
-    generate_versioned_with(model, &crate::firmware::fixed::FixedCodegen::new(model)?)
+    let mut fixed = crate::firmware::fixed::FixedCodegen::new(model)?;
+    // the ports of fixed-point subsystems with a bus convert the structs directly
+    fixed.use_bus_ports();
+    generate_versioned_with(model, &fixed)
 }
 
 /// [`generate_versioned`] with the fixed-point subsystems planned from the model before it was
@@ -522,8 +525,9 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             BlockKind::Inport { .. } if leaves.contains_key(&i) => format!("{name}_U.{}", b.id),
             BlockKind::Inport { .. } => continue,
             // passes its input's struct on (below); in a conditional subsystem its output may be
-            // held or reset, so it has one of its own
-            BlockKind::Mux { inputs: 1 } if c.cond[i].is_none() => continue,
+            // held or reset, so it has one of its own, and so has an output port of a
+            // fixed-point subsystem (its conversion from raw values fills it)
+            BlockKind::Mux { inputs: 1 } if c.cond[i].is_none() && fixed.bus_port(&b.id).is_none_or(|f| f.input) => continue,
             _ => format!("B{sg}"),
         };
         let Some(bus) = c.bus[sg].as_ref().filter(|b| b.nonvirtual && b.type_name.is_some()) else { continue };
@@ -539,6 +543,9 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     // the ports of subsystems pass the struct on
     for &i in &c.order {
         if let (BlockKind::Mux { inputs: 1 }, None) = (&model.blocks[i].kind, c.cond[i]) {
+            if fixed.bus_port(&model.blocks[i].id).is_some_and(|f| !f.input) {
+                continue;
+            }
             if let Some(v) = bus_vars.get(&c.inputs[i][0]).cloned() {
                 bus_vars.insert(c.outs[i][0], v);
             }
@@ -802,6 +809,8 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     }
     // replaced by the helper functions the code uses
     let _ = writeln!(s, "{HELPERS_MARK}");
+    // the conversions of the buses at the ports of fixed-point subsystems (each is called below)
+    let _ = write!(s, "{}", fixed.bus_port_c());
     for (&i, info) in charts_sorted(&c) {
         if !info.funcs.is_empty() {
             let _ = writeln!(s, "{}", crate::chart::emit_c_functions(info, &model.blocks[i].id, &format!("nm_cf{i}_"))?);
@@ -835,8 +844,19 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         if let Some((var, vals)) = c.outs[i].first().filter(|_| !struct_blocks.contains_key(&i)).and_then(|&sg| bus_vars.get(&sg).filter(|(v, _)| *v == format!("B{sg}"))) {
             let from = c.sig_off[c.outs[i][0]];
             let mut f = String::new();
-            for (k, (path, dt)) in vals.iter().enumerate() {
-                let _ = writeln!(f, "    {var}{path} = ({})y[{}];  /* {}: its nonvirtual bus */", dt.c_type(), from + k, b.id);
+            match fixed.bus_port(&b.id) {
+                // an output port of a fixed-point subsystem: from its raw values, directly
+                Some(port) if !port.input => {
+                    let _ = writeln!(f, "    if (major) {}(&{var});  /* {}: its nonvirtual bus, from raw values */", port.function, b.id);
+                    for (k, (path, _)) in vals.iter().enumerate() {
+                        let _ = writeln!(f, "    y[{}] = (real_t){var}{path};  /* {} */", from + k, b.id);
+                    }
+                }
+                _ => {
+                    for (k, (path, dt)) in vals.iter().enumerate() {
+                        let _ = writeln!(f, "    {var}{path} = ({})y[{}];  /* {}: its nonvirtual bus */", dt.c_type(), from + k, b.id);
+                    }
+                }
             }
             fill = Some(f);
         }
@@ -908,7 +928,12 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             continue;
         }
         // a block of a fixed-point subsystem: its integer code, once per step
-        if let Some((once, always)) = fixed.output(&b.id, &hit(i), &|k| u(0, k), &|k| format!("y[{}]", c.out_idx(i, k))) {
+        if let Some((mut once, always)) = fixed.output(&b.id, &hit(i), &|k| u(0, k), &|k| format!("y[{}]", c.out_idx(i, k))) {
+            // an input port with a bus: its raw values from the model's struct (after anything
+            // else the block does, so they are the ones that count)
+            if let Some((port, (var, _))) = fixed.bus_port(&b.id).filter(|f| f.input).zip(c.inputs[i].first().and_then(|sg| bus_vars.get(sg))) {
+                once.push_str(&format!("{}(&{var});\n", port.function));
+            }
             let _ = writeln!(s, "    if (major) {{  {comment}");
             for l in once.lines() {
                 let _ = writeln!(s, "        {l}");

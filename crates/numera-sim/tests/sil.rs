@@ -1424,3 +1424,55 @@ fn transfer_function_coefficients_are_tuned_in_the_generated_c() {
     assert!(tuning.contains("&tftune_P.dtf__den[0], 0.0, 0.0 }") && tuning.contains("&tftune_P.dtf__den[1], 2.2250738585072014e-308, INFINITY }"), "{tuning}");
     assert!(tuning.contains("&tftune_P.dtf0__num[0], 0.0, 0.0 }") && tuning.contains("&tftune_P.tf2__num[0], (-INFINITY), INFINITY }"), "{tuning}");
 }
+
+/// A nonvirtual bus of two types (a double and an int8) through a fixed-point subsystem, in
+/// a delay there (whose state is a struct of raw values) and a gain (a vector), then out through a delay
+/// outside (a struct of the model) and as a struct outport. The ports of the subsystem convert
+/// between the model's structs and the raw values directly (no element through y on the way
+/// in, no fill from y on the way out), and the C follows the simulation within the formats'
+/// tolerances.
+const BUS_FIXED: &str = r#"{"name":"busfixed","dt":0.01,"t_end":2,"solver":"rk4",
+ "bus_types":{"Pair":[{"name":"a"},{"name":"n","type":"int8"}]},
+ "blocks":[
+ {"id":"s","type":"sine","frequency":0.5,"amplitude":3},
+ {"id":"r","type":"ramp","slope":20},
+ {"id":"bc","type":"bus_creator","inputs":2,"bus_type":"Pair","nonvirtual":true},
+ {"id":"fx","type":"subsystem","fixed_point":{"word":16},"blocks":[
+   {"id":"u","type":"inport"},{"id":"d","type":"unit_delay","ts":0.05,"x0":[0.5,2]},{"id":"y","type":"outport"},
+   {"id":"g","type":"gain","k":0.5},{"id":"z","type":"outport"}],
+  "connections":[["u","d"],["d","y"],["u","g"],["g","z"]]},
+ {"id":"d2","type":"unit_delay","ts":0.05},
+ {"id":"sel","type":"bus_selector","select":["a","n"]},
+ {"id":"oa","type":"outport"},{"id":"on","type":"outport"},{"id":"og","type":"outport"},{"id":"ob","type":"outport"}],
+ "connections":[["s","bc:1"],["r","bc:2"],["bc","fx"],["fx:1","d2"],["d2","sel"],["sel:1","oa"],["sel:2","on"],["fx:2","og"],["fx:1","ob"]]}"#;
+
+#[test]
+fn a_struct_bus_through_a_fixed_point_subsystem_is_converted_at_its_ports() {
+    let model = parse_model(BUS_FIXED).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let plan = numera_sim::firmware::fixed::plan_fixed(&model, "fx", &numera_sim::firmware::fixed::FixedOptions::of(&fx, false)).unwrap();
+    let code = generate_c(&model).unwrap();
+    let src = &code.files.iter().find(|(n, _)| n == "busfixed.c").unwrap().1;
+    // the input port reads the bus creator's struct, the output ports fill their own structs
+    // from raw values; the delay inside keeps a struct of raw values
+    assert!(src.contains("static void fx_fx_in1(const Pair *b)") && src.lines().any(|l| l.trim_start().starts_with("fx_fx_in1(&B")), "{src}");
+    // (the gain's output is a vector, not a bus: only the first output port is one)
+    assert!(src.lines().any(|l| l.contains("fx_fx_out1(&B")) && !src.contains("fx_fx_out2"), "{src}");
+    // and no struct of the subsystem's ports is filled from y
+    let y_port = format!("fx{}y: its nonvirtual bus */", model::PATH_SEP);
+    assert!(!src.lines().any(|l| l.contains(&y_port) && l.contains("= (")), "{src}");
+    assert!(src.contains("_Pair_q fx_fx_D"), "{src}");
+    let Some((names, rows)) = run_generated_c(&model, "busfixed") else { return };
+    let sim = simulate(&model).unwrap();
+    for (col, name) in names.iter().enumerate() {
+        // og is the gain's output (the subsystem's second), the rest come from the delay
+        let tol = plan.outputs[if name.starts_with("og") { 1 } else { 0 }].tolerance;
+        let worst = rows.iter().enumerate().map(|(s, row)| (row[col + 1] - sim.signals[name][s]).abs()).fold(0.0, f64::max);
+        assert!(worst <= tol, "{name}: {worst:e} > {tol:e}");
+    }
+    // oa, on, og (a and n), ob (a and n)
+    assert_eq!(names.len(), 6, "{names:?}");
+}
