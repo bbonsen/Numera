@@ -4,11 +4,13 @@
 //!    inside each triangle) and fill the inside with a body-centred cubic lattice of
 //!    spacing h, keeping only lattice points at least 0.5·h inside. (The BCC lattice has a
 //!    unique Delaunay triangulation of well-shaped tetrahedra.)
-//! 2. Delaunay-tetrahedralize all points ([`delaunay3::tetrahedralize`]) and keep the
+//! 2. Delaunay-tetrahedralize all points ([`delaunay3::tetrahedralize`], exact predicates)
+//!    and keep the
 //!    tetrahedra whose centroids are inside.
 //! 3. Check the boundary: every boundary triangle of the kept set must join surface
-//!    points and lie on the surface (within 2% of h); if not, sample the surface twice as
-//!    densely and start again (at most twice).
+//!    points and lie on the surface (within 2% of h), and the volume must be the
+//!    surface's; if not, sample the surface twice as densely and start again (at most three
+//!    times).
 //! 4. Quality refinement: tetrahedra whose radius–edge ratio exceeds 2 get their
 //!    circumcentre inserted, when it is inside and at least 0.5·h from the surface and
 //!    0.35·h from every other point; then step 2 and 3 again (at most three rounds).
@@ -65,14 +67,22 @@ impl Hash {
     }
 }
 
-/// Tetrahedra of all points with centroids inside the surface.
+/// Tetrahedra of all points with centroids inside the surface, by more than 1e-6 of their
+/// longest edge: a flat cap of four (nearly) coplanar surface points lying on the surface,
+/// such as the corners of a planar quad of the STL, stays out.
 fn inside_tets(s: &TriSurface, pts: &[P3], h: f64) -> Result<Vec<[usize; 4]>> {
     let all = tetrahedralize(pts)?;
     Ok(all
         .into_iter()
         .filter(|t| {
             let c = [0, 1, 2].map(|k| t.iter().map(|&v| pts[v][k]).sum::<f64>() / 4.0);
-            s.distance(c).0 < -1e-9 * h
+            let mut l: f64 = 0.0;
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    l = l.max(dist2(pts[t[i]], pts[t[j]]));
+                }
+            }
+            s.distance(c).0 < -(1e-9 * h).max(1e-6 * l.sqrt())
         })
         .collect())
 }
@@ -93,7 +103,15 @@ fn boundary(t: &[[usize; 4]]) -> Vec<[usize; 3]> {
 
 /// Whether the boundary of the tetrahedra is the surface: every boundary triangle joins
 /// surface points (indices below `nsurf`) and its centroid lies within 0.02·h of the surface.
+/// … and their volume is the surface's (to 1e-6), which also catches tetrahedra that
+/// overlap (a Delaunay triangulation folded by rounding in its predicates) and boundary
+/// triangles that cut across a fold of the surface.
 fn conforms(s: &TriSurface, pts: &[P3], t: &[[usize; 4]], nsurf: usize, h: f64) -> bool {
+    let vol: f64 = t.iter().map(|q| super::solid::volume(pts[q[0]], pts[q[1]], pts[q[2]], pts[q[3]]).abs()).sum();
+    let want = s.volume();
+    if (vol - want).abs() > 1e-6 * want {
+        return false;
+    }
     boundary(t).iter().all(|f| {
         if f.iter().any(|&v| v >= nsurf) {
             return false;
@@ -114,6 +132,9 @@ fn radius_edge(p: [P3; 4]) -> (f64, Option<P3>) {
     }
     (dist2(c, p[0]).sqrt() / lmin.sqrt(), Some(c))
 }
+
+/// Surface samplings tried (each twice as dense as the last) before giving up.
+const ATTEMPTS: usize = 4;
 
 /// Tetrahedra below this quality (12V/(√2·Lmax³), 1 for the regular one) count as slivers.
 const SLIVER: f64 = 0.05;
@@ -163,14 +184,14 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
         }
     }
     let mut hs = h;
-    for attempt in 0..3 {
+    for attempt in 0..ATTEMPTS {
         let surf = s.sample(hs);
-        let nsurf = surf.len();
+        let mut nsurf = surf.len();
         let mut pts = surf;
         pts.extend_from_slice(&lattice);
         let mut t = inside_tets(s, &pts, h)?;
         if !conforms(s, &pts, &t, nsurf, h) {
-            if attempt == 2 {
+            if attempt == ATTEMPTS - 1 {
                 break;
             }
             hs /= 2.0;
@@ -245,8 +266,40 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
                     }
                 }
             }
+            // three collinear surface samples (along a straight edge) make a flat
+            // tetrahedron whatever the fourth point: the middle one goes, unless it is a
+            // vertex of the surface
+            let mut gone = vec![false; nsurf];
+            for tet in &slivers {
+                let on: Vec<usize> = tet.iter().copied().filter(|&v| v < nsurf).collect();
+                for a in 0..on.len() {
+                    for b in a + 1..on.len() {
+                        for c in b + 1..on.len() {
+                            let tri = [on[a], on[b], on[c]];
+                            let (p0, p1, p2) = (pts[tri[0]], pts[tri[1]], pts[tri[2]]);
+                            let (u, w) = ([0, 1, 2].map(|k| p1[k] - p0[k]), [0, 1, 2].map(|k| p2[k] - p0[k]));
+                            let cr = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+                            let l2 = dist2(p0, p1).max(dist2(p0, p2)).max(dist2(p1, p2));
+                            if cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] > 1e-12 * l2 * l2 {
+                                continue;
+                            }
+                            // the middle one: opposite the longest side
+                            let mid = if l2 == dist2(p1, p2) { tri[0] } else if l2 == dist2(p0, p2) { tri[1] } else { tri[2] };
+                            if mid >= s.p.len() {
+                                gone[mid] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let ndrop = gone.iter().filter(|&&g| g).count();
+            let mut nsurf2 = nsurf;
+            if ndrop > 0 {
+                trial = trial.iter().enumerate().filter(|&(i, _)| i >= nsurf || !gone[i]).map(|(_, &q)| q).collect();
+                nsurf2 -= ndrop;
+            }
             let t2 = inside_tets(s, &trial, h)?;
-            if !conforms(s, &trial, &t2, nsurf, h) {
+            if !conforms(s, &trial, &t2, nsurf2, h) {
                 continue;
             }
             let sc = score(&trial, &t2);
@@ -254,6 +307,7 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
                 best = sc;
                 pts = trial;
                 t = t2;
+                nsurf = nsurf2;
             }
         }
         // drop unused points and renumber
@@ -277,7 +331,7 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
 #[cfg(test)]
 mod tests {
     use super::super::solid::min_quality;
-    use super::super::surface::tests::{box_tris, icosphere, l_prism};
+    use super::super::surface::tests::{box_tris, icosphere, l_prism, torus};
     use super::*;
 
     fn total(m: &TetMesh) -> f64 {
@@ -296,6 +350,18 @@ mod tests {
         assert!(min_quality(&m) > 0.01, "{}", min_quality(&m));
     }
 
+    /// A torus read back from single-precision STL: genus 1, curved, with coplanar and
+    /// cocircular quad corners (which need exact predicates and drop flat caps).
+    #[test]
+    fn a_torus_from_stl() {
+        let t = torus(1.0, 0.35, 64, 24);
+        let s = TriSurface::new(&super::super::surface::read_stl(&super::super::surface::write_stl(&t)).unwrap()).unwrap();
+        let m = mesh_surface(&s, 0.15).unwrap();
+        // the flat caps left out hold a volume of about 1e-8
+        assert!((total(&m) - s.volume()).abs() < 1e-6 * s.volume(), "{} {}", total(&m), s.volume());
+        assert!(min_quality(&m) > 0.04, "{}", min_quality(&m));
+    }
+
     #[test]
     fn a_nonconvex_prism_and_a_ball() {
         let s = TriSurface::new(&l_prism()).unwrap();
@@ -310,5 +376,51 @@ mod tests {
         let m = mesh_surface(&b, 0.3).unwrap();
         assert!((total(&m) - b.volume()).abs() < 0.02 * b.volume(), "{} {}", total(&m), b.volume());
         assert!(min_quality(&m) > 0.01, "{}", min_quality(&m));
+    }
+
+    /// Smallest dihedral angle of a tetrahedron, in degrees.
+    pub(super) fn min_dihedral(p: [P3; 4]) -> f64 {
+        let sub = |a: P3, b: P3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cr = |a: P3, b: P3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let dot = |a: P3, b: P3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut best = 180.0f64;
+        for (i, j) in super::super::solid::TET_EDGES {
+            let (k, l) = { let o: Vec<usize> = (0..4).filter(|&x| x != i && x != j).collect(); (o[0], o[1]) };
+            let e = sub(p[j], p[i]);
+            let n1 = cr(e, sub(p[k], p[i]));
+            let n2 = cr(e, sub(p[l], p[i]));
+            let c = dot(n1, n2) / (dot(n1, n1) * dot(n2, n2)).sqrt();
+            best = best.min(c.clamp(-1.0, 1.0).acos().to_degrees());
+        }
+        best
+    }
+
+    #[test]
+    #[ignore]
+    fn quality_survey() {
+        let shapes: Vec<(&str, TriSurface, Vec<f64>)> = vec![
+            
+            
+            
+            
+            ("box", TriSurface::new(&box_tris(2.0, 1.0, 0.5)).unwrap(), vec![0.25, 0.1, 0.05]),
+            ("L", TriSurface::new(&l_prism()).unwrap(), vec![0.4, 0.2, 0.1]),
+            ("ball", TriSurface::new(&icosphere(4)).unwrap(), vec![0.4, 0.2, 0.1]),
+            ("torus", TriSurface::new(&torus(1.0, 0.35, 64, 24)).unwrap(), vec![0.3, 0.15, 0.08]),
+        ];
+        for (name, s, hs) in shapes {
+            for h in hs {
+                let t0 = std::time::Instant::now();
+                let m = mesh_surface(&s, h).unwrap();
+                let q: Vec<f64> = m.t.iter().map(|t| quality(t.map(|v| m.p[v]))).collect();
+                let d: Vec<f64> = m.t.iter().map(|t| min_dihedral(t.map(|v| m.p[v]))).collect();
+                let low = q.iter().filter(|&&x| x < 0.1).count();
+                eprintln!(
+                    "{name:5} h {h:5}: {:6} tets {:5} nodes  qmin {:.3}  q<0.1 {:4}  dihedral min {:5.1}°  mean q {:.3}  vol err {:.1e}  {:?}",
+                    m.t.len(), m.p.len(), q.iter().cloned().fold(1.0, f64::min), low, d.iter().cloned().fold(180.0, f64::min),
+                    q.iter().sum::<f64>() / q.len() as f64, (total(&m) - s.volume()) / s.volume(), t0.elapsed()
+                );
+            }
+        }
     }
 }

@@ -1,14 +1,19 @@
-//! 3-D Delaunay tetrahedralization (Bowyer–Watson), shared by the tetrahedral mesher and
-//! anything else that needs it (`delaunayn` in 3-D).
+//! 3-D Delaunay tetrahedralization (Bowyer–Watson) for the tetrahedral mesher
+//! ([`super::mesh3`]).
 //!
 //! [`tetrahedralize`] takes points and returns positively oriented tetrahedra (indices
 //! into the input) that fill the convex hull and whose circumspheres hold no other point.
 //! Points are scaled into a unit box and inserted in z-order (Morton) so the walk that
-//! locates each one is short. The
-//! predicates are plain floating point. Hull faces carry tetrahedra with a vertex at
-//! infinity, so the hull is exact (no enclosing tetrahedron). Each cavity is made star-shaped from the new
-//! point before it is filled, so rounding on nearly cospherical input can only make the
-//! result slightly non-Delaunay, never invalid; exact duplicates are reported as such.
+//! locates each one is short. Hull faces carry tetrahedra with a vertex at infinity, so the
+//! hull is exact (no enclosing tetrahedron). The predicates are exact in sign
+//! ([`crate::predicates`]): with plain floating point, the mesher's input (many coplanar
+//! points on each planar facet of an STL surface, cocircular quad corners) folded the
+//! triangulation over itself. A cavity is made star-shaped from the new point before it is
+//! filled (a boundary face coplanar with it pulls its neighbour in); a cavity that still
+//! cannot be filled consistently is undone and the point inserted again at the end, so the
+//! adjacency is never left broken. Exact duplicates are reported as such; flat tetrahedra
+//! of exactly coplanar points are peeled off the hull, and flat ones inside are kept so
+//! nothing leaves a hole.
 
 use super::solid::P3;
 use crate::error::{Error, Result};
@@ -21,25 +26,16 @@ fn sub(a: P3, b: P3) -> P3 {
 }
 
 /// Six times the signed volume of (a, b, c, d): positive when d is on the side of the
-/// plane (a, b, c) that the right-hand rule points to.
+/// plane (a, b, c) that the right-hand rule points to. Exact in sign
+/// ([`crate::predicates::orient`]).
 pub fn orient(a: P3, b: P3, c: P3, d: P3) -> f64 {
-    let u = sub(b, a);
-    let v = sub(c, a);
-    let w = sub(d, a);
-    u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0])
+    crate::predicates::orient(a, b, c, d)
 }
 
 /// Positive when e lies inside the circumsphere of the positively oriented (a, b, c, d).
+/// Exact in sign ([`crate::predicates::insphere`]).
 pub fn insphere(a: P3, b: P3, c: P3, d: P3, e: P3) -> f64 {
-    let r = |p: P3| {
-        let q = sub(p, e);
-        [q[0], q[1], q[2], q[0] * q[0] + q[1] * q[1] + q[2] * q[2]]
-    };
-    let m = [r(a), r(b), r(c), r(d)];
-    // 4×4 determinant by cofactors along the last column
-    let det3 = |r0: [f64; 4], r1: [f64; 4], r2: [f64; 4]| r0[0] * (r1[1] * r2[2] - r1[2] * r2[1]) - r0[1] * (r1[0] * r2[2] - r1[2] * r2[0]) + r0[2] * (r1[0] * r2[1] - r1[1] * r2[0]);
-    let d = -m[0][3] * det3(m[1], m[2], m[3]) + m[1][3] * det3(m[0], m[2], m[3]) - m[2][3] * det3(m[0], m[1], m[3]) + m[3][3] * det3(m[0], m[1], m[2]);
-    -d
+    crate::predicates::insphere(a, b, c, d, e)
 }
 
 /// The circumcentre of a tetrahedron (None when it is flat).
@@ -59,6 +55,14 @@ pub fn circumcenter(a: P3, b: P3, c: P3, d: P3) -> Option<P3> {
 
 fn dot(a: P3, b: P3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[derive(PartialEq)]
+enum Inserted {
+    Done,
+    Repeated,
+    /// the cavity could not be filled consistently; the triangulation is unchanged
+    Failed,
 }
 
 struct Tri {
@@ -168,12 +172,12 @@ impl Tri {
         (0..self.t.len()).find(|&t| self.alive[t] && self.conflict(t, q)).unwrap_or(cur)
     }
 
-    /// Insert point index v; false when it coincides with a vertex.
-    fn insert(&mut self, v: usize) -> bool {
+    /// Insert point index v.
+    fn insert(&mut self, v: usize) -> Inserted {
         let q = self.p[v];
         let start = self.locate(q);
         if self.t[start].iter().any(|&w| w != self.inf && self.p[w] == q) {
-            return false;
+            return Inserted::Repeated;
         }
         // the cavity: tetrahedra in conflict with q, connected to `start`
         let mut inside: HashMap<usize, bool> = HashMap::new();
@@ -208,16 +212,11 @@ impl Tri {
                         continue;
                     }
                     if let Some(f) = self.with(t, i, q) {
+                        // exact signs: q on the plane of a boundary face would make a flat
+                        // tetrahedron, so the neighbour joins; behind it, t leaves
                         let o = orient(f[0], f[1], f[2], f[3]);
-                        let mut l: f64 = 0.0;
-                        for a in 0..4 {
-                            for b in a + 1..4 {
-                                l = l.max(dot(sub(f[a], f[b]), sub(f[a], f[b])));
-                            }
-                        }
-                        let eps = 1e-10 * l.powf(1.5);
-                        if o <= eps {
-                            if o > -eps && rounds < 200 {
+                        if o <= 0.0 {
+                            if o == 0.0 && rounds < 200 {
                                 change = Some((n, true));
                             } else if t != start {
                                 change = Some((t, false));
@@ -267,6 +266,7 @@ impl Tri {
         // fill it: one new tetrahedron per boundary face, q in place of the inner vertex
         let mut edges: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
         let mut made = Vec::new();
+        let mut relinked: Vec<(usize, usize, usize)> = Vec::new();
         let old: Vec<(usize, [usize; 4], [usize; 4])> = cavity.iter().map(|&t| (t, self.t[t], self.nb[t])).collect();
         for &(t, _, _) in &old {
             self.alive[t] = false;
@@ -284,6 +284,7 @@ impl Tri {
                 let id = self.add(nt, nn);
                 if let Some(j) = self.nb[n].iter().position(|&x| x == t) {
                     self.nb[n][j] = id;
+                    relinked.push((n, j, t));
                 }
                 // the other faces contain q and an edge of the boundary face
                 for kk in 0..4 {
@@ -309,11 +310,29 @@ impl Tri {
                 made.push(id);
             }
         }
+        // a cavity that is not a ball (nearly degenerate points) leaves faces unmatched:
+        // undo the fill and leave the point for later
+        if !edges.is_empty() || made.iter().any(|&id| self.nb[id].contains(&NONE)) {
+            for &id in &made {
+                self.alive[id] = false;
+                self.free.push(id);
+            }
+            for &(n, j, t) in relinked.iter().rev() {
+                self.nb[n][j] = t;
+            }
+            for &(t, tet, nb) in &old {
+                self.t[t] = tet;
+                self.nb[t] = nb;
+                self.alive[t] = true;
+            }
+            self.last = start;
+            return Inserted::Failed;
+        }
         // free the old slots only now: reusing one while its neighbours still point to it
         // would confuse the back-links above
         self.free.extend(old.iter().map(|o| o.0));
         self.last = made.iter().copied().find(|&t| self.infinite(t).is_none()).or(made.first().copied()).unwrap_or(self.last);
-        true
+        Inserted::Done
     }
 }
 
@@ -414,23 +433,59 @@ pub fn tetrahedralize(pts: &[P3]) -> Result<Vec<[usize; 4]>> {
     let alive = vec![true; t0.len()];
     let mut tri = Tri { p, inf, t: t0, nb: nb0, alive, free: vec![], last: 0 };
     let mut dup = 0usize;
+    let mut later = Vec::new();
     for &i in &order {
         if first.contains(&i) {
             continue;
         }
-        if !tri.insert(i) {
-            dup += 1;
+        match tri.insert(i) {
+            Inserted::Done => {}
+            Inserted::Repeated => dup += 1,
+            Inserted::Failed => later.push(i),
         }
+    }
+    // points whose cavity was degenerate: again, once the others are in
+    for _ in 0..3 {
+        if later.is_empty() {
+            break;
+        }
+        let mut again = Vec::new();
+        for &i in &later {
+            match tri.insert(i) {
+                Inserted::Done => {}
+                Inserted::Repeated => dup += 1,
+                Inserted::Failed => again.push(i),
+            }
+        }
+        later = again;
+    }
+    if !later.is_empty() {
+        return Err(Error::msg(format!("3-D Delaunay: {} point{} could not be inserted (the points are too nearly degenerate)", later.len(), if later.len() == 1 { "" } else { "s" })).hint("perturb the points slightly, or remove near-duplicates"));
     }
     if dup > 0 {
         return Err(Error::msg(format!("{dup} point{} repeated", if dup == 1 { " is" } else { "s are" })).hint("remove duplicate points first (unique(P, \"rows\"))"));
     }
-    let out: Vec<[usize; 4]> = (0..tri.t.len()).filter(|&t| tri.alive[t] && tri.infinite(t).is_none()).map(|t| tri.t[t]).collect();
+    // flat tetrahedra (exactly coplanar points) on the hull are peeled off from outside;
+    // flat ones inside stay, so the tetrahedra still fill the hull without holes
+    let flat = |t: usize| orient(pts[tri.t[t][0]], pts[tri.t[t][1]], pts[tri.t[t][2]], pts[tri.t[t][3]]) <= 0.0;
+    let mut gone: Vec<bool> = (0..tri.t.len()).map(|t| !tri.alive[t] || tri.infinite(t).is_some()).collect();
+    let mut stack: Vec<usize> = (0..tri.t.len()).filter(|&t| !gone[t] && tri.nb[t].iter().any(|&n| tri.infinite(n).is_some()) && flat(t)).collect();
+    while let Some(t) = stack.pop() {
+        if gone[t] {
+            continue;
+        }
+        gone[t] = true;
+        for &n in &tri.nb[t] {
+            if !gone[n] && flat(n) {
+                stack.push(n);
+            }
+        }
+    }
+    let out: Vec<[usize; 4]> = (0..tri.t.len()).filter(|&t| !gone[t]).map(|t| tri.t[t]).collect();
     if out.is_empty() {
         return Err(Error::msg("the points are coplanar: there are no tetrahedra"));
     }
-    // drop flat tetrahedra of exactly coplanar points on the hull
-    Ok(out.into_iter().filter(|t| orient(pts[t[0]], pts[t[1]], pts[t[2]], pts[t[3]]) > 0.0).collect())
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -440,6 +495,39 @@ mod tests {
     fn lcg(seed: &mut u64) -> f64 {
         *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (*seed >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Exactly coplanar lattices on the faces of a box with points just inside, and an
+    /// exactly cospherical grid: the triangulation stays consistent, fills the hull once
+    /// (no folds) and has the empty-sphere property.
+    #[test]
+    fn degenerate_inputs_fill_the_hull_once() {
+        let mut seed = 3;
+        let n = 12;
+        let mut pts: Vec<P3> = vec![];
+        for a in 0..=n {
+            for b in 0..=n {
+                let (u, v) = (a as f64 / n as f64, b as f64 / n as f64);
+                pts.extend([[u, v, 0.0], [u, v, 1.0], [u, 0.0, v], [u, 1.0, v], [0.0, u, v], [1.0, u, v]]);
+            }
+        }
+        pts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        pts.dedup();
+        for i in 1..n {
+            for j in 1..n {
+                for k in 1..n {
+                    let jit = |x: usize, s: &mut u64| (x as f64 + 1e-3 * (lcg(s) - 0.5)) / n as f64;
+                    pts.push([jit(i, &mut seed), jit(j, &mut seed), jit(k, &mut seed)]);
+                }
+            }
+        }
+        let grid: Vec<P3> = (0..6 * 6 * 6).map(|i| [(i % 6) as f64, ((i / 6) % 6) as f64, (i / 36) as f64]).collect();
+        for (set, vol) in [(&pts, 1.0), (&grid, 125.0)] {
+            let t = tetrahedralize(set).unwrap();
+            let v: f64 = t.iter().map(|t| orient(set[t[0]], set[t[1]], set[t[2]], set[t[3]]) / 6.0).sum();
+            assert!((v - vol).abs() < 1e-9 * vol, "{v} vs {vol}");
+            assert!(t.iter().all(|t| orient(set[t[0]], set[t[1]], set[t[2]], set[t[3]]) > 0.0));
+        }
     }
 
     #[test]

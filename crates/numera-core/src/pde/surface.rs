@@ -630,6 +630,24 @@ pub(crate) mod tests {
         f.iter().map(|t| t.map(|i| v[i])).collect()
     }
 
+    /// A torus about the z axis (tube radius r around the circle of radius big), nu×nv quads
+    /// split into triangles; outward.
+    pub fn torus(big: f64, r: f64, nu: usize, nv: usize) -> Vec<[P3; 3]> {
+        let at = |i: usize, j: usize| {
+            let (u, v) = (std::f64::consts::TAU * (i % nu) as f64 / nu as f64, std::f64::consts::TAU * (j % nv) as f64 / nv as f64);
+            [(big + r * v.cos()) * u.cos(), (big + r * v.cos()) * u.sin(), r * v.sin()]
+        };
+        let mut t = vec![];
+        for i in 0..nu {
+            for j in 0..nv {
+                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                t.push([a, b, c]);
+                t.push([a, c, d]);
+            }
+        }
+        t
+    }
+
     #[test]
     fn an_l_prism_and_a_sphere() {
         let s = TriSurface::new(&l_prism()).unwrap();

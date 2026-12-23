@@ -1281,7 +1281,8 @@ equations).</p>
 <code>importGeometry(model, "part.stl")</code> (any closed, connected triangle surface, ASCII or binary STL) make a 3-D model with one cell.
 <code>generateMesh</code> fills it with tetrahedra, quadratic (10-node, midside nodes on curved faces) unless <code>"GeometricOrder", "linear"</code>:
 the three solids get structured meshes, imported ones a Delaunay mesh with quality refinement. Faces of an STL geometry are split where
-neighbouring triangles meet at more than 30°, numbered in file order. Boundary conditions name faces (<code>"Face", ids</code>: block 1 bottom,
+neighbouring triangles meet at more than 30°, numbered in file order; every STL vertex becomes a mesh node, so an Hmax near the STL's
+edge length gives the best-shaped mesh. Boundary conditions name faces (<code>"Face", ids</code>: block 1 bottom,
 2 top, 3 y = −D/2, 4 x = W/2, 5 y = D/2, 6 x = −W/2; cylinder 1 bottom, 2 top, 3 side; sphere 1). Everything else works as in 2-D:
 systems (<code>createpde(N)</code>, <code>EquationIndex</code>), m ≠ 0 and the λ² eigenproblem, coefficients as functions of location
 (<code>.x</code>, <code>.y</code>, <code>.z</code>) and state (<code>.u</code>, <code>.ux</code>, <code>.uy</code>, <code>.uz</code>). c takes 1, 3 (diagonal),
