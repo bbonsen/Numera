@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements of the signed macOS app and CLI (tauri.macos.conf.json, the release workflow,
+  scripts/release-local.sh). Signing with the hardened runtime, which notarization requires,
+  turns on library validation: the process may then load only libraries signed by Apple or by
+  the same team. An FMU's binary is someone else's (or built here by `cc` when exporting), so
+  dlopen refuses it ("different Team IDs") unless library validation is off.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+</dict>
+</plist>

@@ -34,6 +34,8 @@
 - **Command line only:** the `numera` tool for [macOS (Apple silicon)](https://github.com/bbonsen/Numera/releases/latest/download/numera-cli-aarch64-apple-darwin.tar.gz), [macOS (Intel)](https://github.com/bbonsen/Numera/releases/latest/download/numera-cli-x86_64-apple-darwin.tar.gz), [Windows](https://github.com/bbonsen/Numera/releases/latest/download/numera-cli-x86_64-pc-windows-msvc.zip) and [Linux](https://github.com/bbonsen/Numera/releases/latest/download/numera-cli-x86_64-unknown-linux-gnu.tar.gz).
 
 Earlier versions and the checksums (`SHA256SUMS.txt`) are on the [releases page](https://github.com/bbonsen/Numera/releases).
+To check that a download is genuine (checksums, and on macOS its signature and notarization),
+see [Verifying a release](docs/RELEASING.md#4-verifying-a-release).
 Or build it yourself: see [For developers](#for-developers).
 
 ## Features

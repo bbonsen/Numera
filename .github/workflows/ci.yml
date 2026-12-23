@@ -68,7 +68,8 @@ jobs:
       - name: UI tests
         if: runner.os == 'Linux'
         # Node 24 takes files or globs, not a folder
-        run: node --test "ui/tests/*.test.mjs"
+        # .github/scripts: the release scripts, and a check of the updater key in tauri.conf.json
+        run: node --test "ui/tests/*.test.mjs" ".github/scripts/*.test.mjs"
 
   esp-idf:
     # The ESP32 projects built with ESP-IDF in Espressif's own image. Allowed to fail until its
