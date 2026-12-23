@@ -31,6 +31,8 @@ pub(crate) struct Origin {
     pub text: Rc<str>,
     /// File name for display, or None for the code being run.
     pub file: Option<String>,
+    /// The file's full path, for `mfilename` (None for code typed or given as text).
+    pub path: Option<Rc<Path>>,
 }
 
 pub(crate) enum Unit {
@@ -53,6 +55,20 @@ const EXTENSIONS: &[&str] = &["nm", "m"];
 impl Interpreter {
     /// The file that defines `name`, if any: current folder first, then the search path.
     pub(crate) fn find_file(&mut self, name: &str) -> Option<PathBuf> {
+        let fresh = self.path_index.is_none();
+        let found = self.indexed_file(name);
+        // a file made in the current folder since the listing was read (a script that
+        // writes a function file and calls it): read the folders again
+        let named = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if found.is_none() && !fresh && named && (EXTENSIONS.iter().any(|x| Path::new(&format!("{name}.{x}")).is_file()) || Path::new(&format!("@{name}")).is_dir()) {
+            self.path_index = None;
+            return self.indexed_file(name);
+        }
+        found
+    }
+
+    /// [`Interpreter::find_file`] in the folder listing (read when there is none).
+    fn indexed_file(&mut self, name: &str) -> Option<PathBuf> {
         if self.path_index.is_none() {
             let mut index = HashMap::new();
             for dir in std::iter::once(PathBuf::from(".")).chain(self.search_path.iter().cloned()) {
@@ -104,7 +120,7 @@ impl Interpreter {
         }
         let shown = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         let text: Rc<str> = std::fs::read_to_string(path).map_err(|e| Error::msg(format!("cannot read `{}`: {e}", path.display())))?.into();
-        let origin = Rc::new(Origin { text: text.clone(), file: Some(shown.clone()) });
+        let origin = Rc::new(Origin { text: text.clone(), file: Some(shown.clone()), path: Some(Rc::from(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).as_path())) });
         let stmts = crate::parser::parse_file(&text).map_err(|mut e| {
             e.info.file = Some(shown.clone());
             e.with_source(&text)

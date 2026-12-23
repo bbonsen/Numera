@@ -95,7 +95,7 @@ fn cutting_text() {
     assert_eq!((text(&it, "b"), class(&mut it, "b")), ("data".into(), "char".into()));
     assert_eq!(text(&it, "c"), "value");
     assert_eq!(text(&it, "d"), "bc");
-    assert_eq!(text(&it, "e"), "");
+    assert_eq!(run_in(&mut it, "e"), "e = <missing>\n");
     assert_eq!(run_in(&mut it, "f"), "f = 1×2 string array\n\n    \"1\"    \"22\"\n\n");
     assert_eq!(class(&mut it, "g"), "cell");
     assert_eq!(run_in(&mut it, "disp(g{2})"), "2\n");

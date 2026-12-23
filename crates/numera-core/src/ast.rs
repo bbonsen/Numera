@@ -105,6 +105,8 @@ pub struct FuncDef {
     pub params: Vec<String>,
     pub outputs: Vec<String>,
     pub body: Vec<Stmt>,
+    /// The body calls `inputname`: calls of this function keep their argument names.
+    pub uses_inputname: bool,
 }
 
 /// A `classdef` block: a value class, or a handle class (`classdef Name < handle`).

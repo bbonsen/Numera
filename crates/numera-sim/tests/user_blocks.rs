@@ -142,8 +142,8 @@ fn script_errors_are_reported() {
         .and_then(|m| simulate(&m))
         .unwrap_err()
     };
-    let e = run("y = u + missing;", "");
-    assert!(e.starts_with("f: ") && e.contains("missing"), "{e}");
+    let e = run("y = u + nosuchname;", "");
+    assert!(e.starts_with("f: ") && e.contains("nosuchname"), "{e}");
     let e = run("y = [u u];", "");
     assert!(e.contains("output `y` must have 1 element"), "{e}");
     let e = run("y = u;", r#","state":{"n":0}"#);

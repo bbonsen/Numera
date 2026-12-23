@@ -31,7 +31,7 @@ const OPS: &[&str] = &[
 
 /// Commands whose arguments are raw words (`print -dpng plot.png`, `pkg install ../tools.zip`),
 /// not expressions: paths may contain `/`, `.` and `-`.
-const RAW_COMMANDS: &[&str] = &["print", "pkg", "addpath", "rmpath", "cd"];
+const RAW_COMMANDS: &[&str] = &["print", "pkg", "addpath", "rmpath", "cd", "dir", "ls", "type", "what", "mkdir", "rmdir", "delete", "copyfile", "movefile", "fileattrib"];
 
 fn ends_value(t: Option<&Token>) -> bool {
     matches!(
@@ -170,7 +170,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 while matches!(chars.get(j), Some(' ' | '\t')) {
                     j += 1;
                 }
-                if chars.get(j).is_some_and(|&c| c == '-' || c.is_alphanumeric() || c == '.' || c == '/' || c == '_') && chars.get(j + 1) != Some(&'=') {
+                if chars.get(j).is_some_and(|&c| c == '-' || c.is_alphanumeric() || c == '.' || c == '/' || c == '_' || c == '*' || c == '~') && chars.get(j + 1) != Some(&'=') {
                     i = j;
                     while i < chars.len() && !matches!(chars[i], '\n' | ';' | ',' | '%' | '#') {
                         let s = i;

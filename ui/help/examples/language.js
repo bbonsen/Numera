@@ -833,4 +833,177 @@ lp = addlistener(n(1), {'name', 'level'}, 'PostSet', @(src, evt) fprintf("%s cha
 n(1).level = 4;</pre>
 <pre class="out">ping from right
 level changed</pre>
+<pre class="ex" data-fn="dir">mkdir("data");
+for k = 1:3
+  fid = fopen(sprintf("data/run%d.csv", k), "w"); fprintf(fid, "%d\\n", 1:k); fclose(fid);
+end
+files = dir("data/*.csv");
+{files.name}
+[files.bytes]</pre>
+<pre class="out">ans =
+  1×3 cell array
+    {'run1.csv'}    {'run2.csv'}    {'run3.csv'}
+ans =
+
+   2   4   6</pre>
+<pre class="ex" data-fn="dir">mkdir("data");
+for k = 1:3
+  fid = fopen(sprintf("data/run%d.csv", k), "w"); fprintf(fid, "%d\\n", 1:k); fclose(fid);
+end
+mkdir("data/old"); copyfile("data/run1.csv", "data/old");
+all = dir("data/**/*.csv");    % ** looks in every folder below
+numel(all)</pre>
+<pre class="out">ans = 4</pre>
+<pre class="ex" data-fn="ls">mkdir("data");
+for k = 1:3
+  fid = fopen(sprintf("data/run%d.csv", k), "w"); fprintf(fid, "%d\\n", 1:k); fclose(fid);
+end
+ls data
+names = ls("data/*.csv")</pre>
+<pre class="out">run1.csv  run2.csv  run3.csv
+names = run1.csv
+run2.csv
+run3.csv</pre>
+<pre class="ex" data-fn="copyfile">mkdir("data");
+for k = 1:3
+  fid = fopen(sprintf("data/run%d.csv", k), "w"); fprintf(fid, "%d\\n", 1:k); fclose(fid);
+end
+copyfile("data/run1.csv", "first.csv");
+copyfile("data", "backup");      % a folder with everything in it
+isfile("backup/run3.csv")</pre>
+<pre class="out">ans = 1</pre>
+<pre class="ex" data-fn="movefile">mkdir("data");
+for k = 1:3
+  fid = fopen(sprintf("data/run%d.csv", k), "w"); fprintf(fid, "%d\\n", 1:k); fclose(fid);
+end
+movefile("data/run1.csv", "data/start.csv");   % rename
+movefile("data/*.csv", "archive");               % move several into a folder
+ls archive</pre>
+<pre class="out">run2.csv   run3.csv   start.csv</pre>
+<pre class="ex" data-fn="delete">mkdir("data");
+for k = 1:3
+  fid = fopen(sprintf("data/run%d.csv", k), "w"); fprintf(fid, "%d\\n", 1:k); fclose(fid);
+end
+delete("data/*.csv")
+numel(dir("data/*.csv"))
+delete data/none.csv</pre>
+<pre class="out">ans = 0
+Warning: File 'data/none.csv' not found.</pre>
+<pre class="ex" data-fn="type">lines = ["function greet(name)", "  disp(""Hello, "" + name)", "end"];
+fid = fopen("greet.m", "w"); fprintf(fid, "%s\\n", lines); fclose(fid);
+type greet
+greet("Ada")</pre>
+<pre class="out">
+function greet(name)
+  disp("Hello, " + name)
+end
+
+Hello, Ada</pre>
+<pre class="ex" data-fn="tempname">f = tempname;
+startsWith(f, tempdir)
+isfile(f)                 % only a name: nothing is made</pre>
+<pre class="out">ans = 1
+ans = 0</pre>
+<pre class="ex" data-fn="what">mkdir("data");
+for k = 1:3
+  fid = fopen(sprintf("data/run%d.csv", k), "w"); fprintf(fid, "%d\\n", 1:k); fclose(fid);
+end
+fid = fopen("data/plot_runs.m", "w"); fclose(fid);
+w = what("data");
+w.m</pre>
+<pre class="out">ans =
+  1×1 cell array
+    {'plot_runs.m'}</pre>
+<pre class="ex" data-fn="fileattrib">fid = fopen("notes.txt", "w"); fclose(fid);
+[ok, a] = fileattrib("notes.txt");
+a.UserWrite
+fileattrib("notes.txt", "-w");     % read-only
+[~, a] = fileattrib("notes.txt");
+a.UserWrite</pre>
+<pre class="out">ans = 1
+ans = 0</pre>
+<pre class="ex" data-fn="missing">names = ["Ann" "Bob"];
+names(4) = "Dee"           % the gap is &lt;missing&gt;
+ismissing(names)
+names(2) = missing</pre>
+<pre class="out">names = 1×4 string array
+
+    "Ann"    "Bob"    &lt;missing&gt;    "Dee"
+
+ans =
+
+   0   0   1   0
+
+names = 1×4 string array
+
+    "Ann"    &lt;missing&gt;    &lt;missing&gt;    "Dee"</pre>
+<pre class="ex" data-fn="ismissing">s = ["red" string(missing) "blue"];
+ismissing(s)</pre>
+<pre class="out">ans =
+
+   0   1   0</pre>
+<pre class="ex" data-fn="inputname">lines = ["function describe(x)", "  disp(inputname(1) + "" has "" + numel(x) + "" elements"")", "end"];
+fid = fopen("describe.m", "w"); fprintf(fid, "%s\\n", lines); fclose(fid);
+speeds = [3 5 8];
+describe(speeds)</pre>
+<pre class="out">speeds has 3 elements</pre>
+<pre class="ex" data-fn="mfilename">fid = fopen("whoami.m", "w"); fprintf(fid, "disp(""running "" + mfilename)\\n"); fclose(fid);
+whoami</pre>
+<pre class="out">running whoami</pre>
+<pre class="ex" data-fn="evalc">out = evalc("disp(magic(3))");
+lines = splitlines(string(strtrim(out)))</pre>
+<pre class="out">lines = 3×1 string array
+
+    "8   1   6"
+    "   3   5   7"
+    "   4   9   2"</pre>
+<pre class="ex" data-fn="validatestring">method = validatestring("lin", ["linear" "cubic" "spline"])
+try
+  validatestring("quad", ["linear" "cubic" "spline"])
+catch e
+  disp(e.message)
+end</pre>
+<pre class="out">method = linear
+validatestring: 'quad' does not match any of the valid values: 'linear', 'cubic', 'spline'</pre>
+<pre class="ex" data-fn="count">count("banana", "an")
+count(["a,b,c" "x"], ",")
+count("Mississippi", "S", "IgnoreCase", true)</pre>
+<pre class="out">ans = 2
+ans =
+
+   2   0
+
+ans = 4</pre>
+<pre class="ex" data-fn="reverse">reverse("stressed")
+reverse({'abc', 'xy'})</pre>
+<pre class="out">ans = desserts
+ans =
+  1×2 cell array
+    {'cba'}    {'yx'}</pre>
+<pre class="ex" data-fn="extractBefore">extractBefore(["k=v" "none"], "=")   % &lt;missing&gt; where there is no =</pre>
+<pre class="out">ans = 1×2 string array
+
+    "k"    &lt;missing&gt;</pre>
+<pre class="ex" data-fn="findobj">% Numera takes a classdef in a script; in MATLAB put it in Part.m
+classdef Part &lt; handle
+  properties
+    name = ""
+    level = 0
+  end
+end
+p = [Part, Part, Part];
+p(1).name = "pump1"; p(2).name = "valve"; p(3).name = "pump2"; p(2).level = 5;
+pumps = findobj(p, "-regexp", "name", "^pump");
+[pumps.name]
+findobj(p, "level", 5, "-or", "name", "pump2").name
+quiet = findobj(p, "-not", "level", 5);
+[quiet.name]</pre>
+<pre class="out">ans = 1×2 string array
+
+    "pump1"    "pump2"
+
+ans = valve
+ans = 1×2 string array
+
+    "pump1"    "pump2"</pre>
 `);

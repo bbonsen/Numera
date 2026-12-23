@@ -50,7 +50,7 @@ const SPECS: &[Spec] = &[
     spec("issorted", Some(2), "issorted(A) — true if A is in ascending order (each column of a matrix); issorted(A, \"descend\"), \"monotonic\" (either way), or \"rows\" (rows as sortrows orders them).\n  NaN counts as larger than any number. Example: issorted([1 2 2 5]) gives true.", issorted),
     spec("perms", Some(1), "perms(v) — all orderings of the elements of v, one per row, in reverse lexicographic order (as MATLAB); at most 11 elements.\n  Example: perms([1 2 3]) gives [3 2 1; 3 1 2; 2 3 1; 2 1 3; 1 3 2; 1 2 3].", perms),
     // ---- missing data
-    spec("ismissing", Some(1), "ismissing(A) — true at the missing entries: NaN in numbers, a space in text, an empty text in a cell array of text.\n  Example: ismissing([1 NaN 3]) gives [false true false].", ismissing),
+    spec("ismissing", Some(1), "ismissing(A) — true at the missing entries: NaN in numbers, <missing> in strings, a space in text, an empty text in a cell array of text.\n  Example: ismissing([1 NaN 3]) gives [false true false].", ismissing),
     spec("rmmissing", Some(2), "B = rmmissing(A) — A without its missing entries (a vector), or without the rows that hold one (a matrix); rmmissing(A, 2) removes columns instead.\n  [B, TF] = rmmissing(A) also gives which were removed. Example: rmmissing([1 NaN 3]) gives [1 3].", rmmissing),
     spec(
         "fillmissing",
@@ -486,6 +486,8 @@ fn missing_mask(v: &Value) -> Result<Matrix> {
             Ok(Matrix::new(c.rows, c.cols, d))
         }
         Value::Bool(m) => Ok(m.map(|_| 0.0)),
+        Value::Str(s) => Ok(Matrix::scalar(f64::from(crate::strings::is_missing(s)))),
+        Value::Strs(a) => Ok(Matrix::new(a.rows, a.cols, a.data.iter().map(|s| f64::from(crate::strings::is_missing(s))).collect())),
         _ => Ok(v.to_matrix()?.map(|x| f64::from(x.is_nan()))),
     }
 }

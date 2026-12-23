@@ -254,6 +254,7 @@ impl Value {
     /// Render as `name = value` the way the REPL shows it.
     pub fn display(&self, name: &str) -> String {
         match self {
+            Value::Str(s) if crate::strings::is_missing(s) => format!("{name} = <missing>\n"),
             Value::Str(s) | Value::Char(s) => format!("{name} = {s}\n"),
             // Octave's layout: the rows under the name, between blank lines
             Value::CharMat(m) => format!("{name} =\n\n{}\n", char_rows(m).iter().map(|r| format!("{r}\n")).collect::<String>()),

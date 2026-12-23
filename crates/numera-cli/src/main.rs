@@ -114,7 +114,7 @@ fn main() -> ExitCode {
             None => Err("-e needs code to evaluate".into()),
         },
         Some("run") => match args.get(1) {
-            Some(f) => std::fs::read_to_string(f).map_err(|e| format!("cannot read {f}: {e}")).and_then(|src| run_code(&src)),
+            Some(f) => std::fs::read_to_string(f).map_err(|e| format!("cannot read {f}: {e}")).and_then(|src| run_file(&src, f)),
             None => Err("usage: numera run <script.nm>".into()),
         },
         Some("notebook") => match (args.get(1).map(String::as_str), args.get(2)) {
@@ -168,7 +168,7 @@ fn main() -> ExitCode {
         }
         Some(f) if f.ends_with(".nsim") || f.ends_with(".nmodel.json") => run_sim(f, flag(&args, "--csv"), flag(&args, "--plot")),
         Some(f) if f.ends_with(".nm") || f.ends_with(".m") => {
-            std::fs::read_to_string(f).map_err(|e| format!("cannot read {f}: {e}")).and_then(|src| run_code(&src))
+            std::fs::read_to_string(f).map_err(|e| format!("cannot read {f}: {e}")).and_then(|src| run_file(&src, f))
         }
         Some(other) => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     };
@@ -182,7 +182,17 @@ fn main() -> ExitCode {
 }
 
 fn run_code(src: &str) -> Result<(), String> {
+    run_in(new_interp(), src)
+}
+
+/// Run the text of the script file `path` (so `mfilename` names it).
+fn run_file(src: &str, path: &str) -> Result<(), String> {
     let mut it = new_interp();
+    it.set_script_path(Path::new(path));
+    run_in(it, src)
+}
+
+fn run_in(mut it: Interpreter, src: &str) -> Result<(), String> {
     print_as_it_runs(&mut it);
     let (out, err) = it.run(src);
     print!("{out}");
