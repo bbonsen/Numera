@@ -224,7 +224,13 @@ the operators, and a <code>disp</code> method how the object is shown. Also supp
 <code>lh = addlistener(obj, 'Changed', @(src, evt) disp(evt.EventName))</code> calls the function each
 time a method runs <code>notify(obj, 'Changed')</code>. A class may have several superclasses
 (<code>classdef Box &lt; Named &amp; Sized</code>). <code>save</code> keeps objects in MAT files and
-<code>load</code> gives them back (MATLAB reads them as structs).</p>
+<code>load</code> gives them back (MATLAB reads them as structs); a class's <code>saveobj</code> and
+static <code>loadobj</code> methods are called on the way. A <code>properties (SetObservable)</code> property fires
+<code>PreSet</code> and <code>PostSet</code>: <code>addlistener(obj, 'level', 'PostSet', @(src, evt) …)</code>.
+<code>delete(obj)</code> runs the class's <code>delete</code> method and ends the object (<code>isvalid(obj)</code> is then false).
+Also: <code>copy(obj)</code> for <code>matlab.mixin.Copyable</code>, <code>properties (Hidden)</code>,
+<code>classdef (Abstract)</code> and <code>methods (Abstract)</code>, <code>addprop</code> for <code>dynamicprops</code>,
+and <code>metaclass(obj)</code>.</p>
 <pre>classdef Point
   properties
     x = 0

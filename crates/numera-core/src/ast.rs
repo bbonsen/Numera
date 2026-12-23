@@ -126,6 +126,10 @@ pub struct ClassDef {
     pub declared_static: Vec<String>,
     /// The names in `events` blocks.
     pub events: Vec<String>,
+    /// `classdef (Abstract) Name`: no objects of it, only of subclasses.
+    pub abstract_class: bool,
+    /// Methods declared in a `methods (Abstract)` block: a subclass must define them.
+    pub abstract_methods: Vec<String>,
 }
 
 /// Who may get or set a property, or call a method.
@@ -157,6 +161,12 @@ pub struct PropDef {
     pub class: Option<String>,
     /// `{mustBePositive, mustBeLessThan(x, 10)}`
     pub validators: Vec<Expr>,
+    /// `SetObservable`: setting it fires `PreSet` and `PostSet` (handle classes).
+    pub set_observable: bool,
+    /// `GetObservable`: reading it fires `PreGet` and `PostGet` (handle classes).
+    pub get_observable: bool,
+    /// `Hidden`: not listed by `properties`, `fieldnames` or the display, but usable.
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

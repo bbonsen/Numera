@@ -135,7 +135,10 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "properties" | "methods" => 1,
         "ismethod" | "isprop" => 2,
         "enumeration" => 1,
-        "addlistener" | "listener" | "notify" => 3,
+        "addlistener" | "listener" => 4,
+        "notify" => 3,
+        "isvalid" | "copy" | "metaclass" => 1,
+        "addprop" => 2,
         // delete(lh) of a listener
         "delete" => 1,
         // units: unit("km/h"), convert(x, "m/s"), unitof(x), isquantity(x)
