@@ -1452,8 +1452,11 @@ mod tests {
         let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok()) else { return };
         let d = std::env::temp_dir().join(format!("numera_busq_{}", std::process::id()));
         crate::generate(&model).unwrap().write_to(&d).unwrap();
-        let body = std::fs::read_to_string(d.join("busq.c")).unwrap()
-            + &c
+        // (with codegen.rs's hook the model's C has the functions already)
+        let model_c = std::fs::read_to_string(d.join("busq.c")).unwrap();
+        let has = model_c.contains("static void fx_fx_in1(");
+        let body = model_c
+            + if has { "" } else { &c }
             + "int busq_round_trip(void);\nint busq_round_trip(void)\n{\n    Pair p = { 1.25, 7 }, q = { 0.0, 0 };\n    fx_fx_in1(&p);\n    fx_fx_S[4] = fx_fx_S[0];\n    fx_fx_S[5] = fx_fx_S[1];\n    fx_fx_out1(&q);\n    return q.a == 1.25 && q.n == 7;\n}\n";
         std::fs::write(d.join("busq.c"), body).unwrap();
         std::fs::write(d.join("t.c"), "#include <stdio.h>\nint busq_round_trip(void);\nint main(void) { printf(\"%d\\n\", busq_round_trip()); return 0; }\n").unwrap();
