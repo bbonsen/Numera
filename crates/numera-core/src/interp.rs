@@ -50,6 +50,8 @@ pub(crate) struct Frame {
     /// `nargin` and `nargout` of a user function call, made into values only when read.
     counts: Option<[usize; 2]>,
     count_vals: [std::cell::OnceCell<Box<Value>>; 2],
+    /// For a function that uses `inputname`: the variable name of each argument.
+    arg_names: Option<Vec<Option<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +140,11 @@ pub struct Interpreter {
     /// For a builtin in [`WANTS_INPUT_NAMES`]: the variable name of each argument (None when
     /// it is not a plain variable), as MATLAB's `inputname`. Empty otherwise.
     input_names: Vec<Option<String>>,
+    /// The file the next `run` runs (see [`Interpreter::set_script_path`]).
+    script_path: Option<Rc<std::path::Path>>,
+    /// The argument names of the user function about to be called, for `inputname`:
+    /// (function name, names). The function keeps them only if it uses `inputname`.
+    pending_arg_names: Option<(String, Vec<Option<String>>)>,
 }
 
 /// Builtins that see the variable names of their arguments (`table(id, g)` names its
@@ -183,6 +190,8 @@ impl Interpreter {
             assumptions: Default::default(),
             assumptions_active: false,
             input_names: Vec::new(),
+            script_path: None,
+            pending_arg_names: None,
         };
         // a new session shows numbers in the default format again
         crate::value::set_num_format(crate::value::NumFormat::Short);
@@ -276,7 +285,7 @@ impl Interpreter {
         self.interrupt.store(false, std::sync::atomic::Ordering::Relaxed);
         let _installed = crate::interrupt::install(&self.interrupt);
         self.refresh_path();
-        let origin = Rc::new(Origin { text: src.into(), file: None });
+        let origin = Rc::new(Origin { text: src.into(), file: None, path: self.script_path.take() });
         let res = self.with_assumptions(|it| parse(src).and_then(|stmts| it.with_origin(origin, |it| it.exec_stmts(&stmts))));
         self.frames.truncate(1);
         self.depth = 0;
@@ -292,9 +301,40 @@ impl Interpreter {
         if !self.assumptions_active {
             return self.with_assumptions(|it| it.exec_source(src));
         }
+        self.exec_source_at(src, None)
+    }
+
+    /// [`Interpreter::exec_source`] for the text of the file `path` (`run("script.m")`), so
+    /// that `mfilename` names it.
+    pub fn exec_source_at(&mut self, src: &str, path: Option<&std::path::Path>) -> Result<()> {
+        if !self.assumptions_active {
+            return self.with_assumptions(|it| it.exec_source_at(src, path));
+        }
         let stmts = parse(src).map_err(|e| e.with_source(src))?;
-        let origin = Rc::new(Origin { text: src.into(), file: None });
+        let path = path.map(|p| Rc::from(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).as_path()));
+        let origin = Rc::new(Origin { text: src.into(), file: None, path });
         self.with_origin(origin, |it| it.exec_stmts(&stmts))
+    }
+
+    /// Say which file the next [`Interpreter::run`] runs the text of (`numera script.m`), so
+    /// that `mfilename` names it.
+    pub fn set_script_path(&mut self, path: &std::path::Path) {
+        self.script_path = Some(Rc::from(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).as_path()));
+    }
+
+    /// The file of the code running now (a function file, or a script run from a file).
+    pub(crate) fn running_file(&self) -> Option<Rc<std::path::Path>> {
+        self.origins.iter().rev().find_map(|o| o.path.clone())
+    }
+
+    /// Run `f` with printed text collected apart and given back (`evalc`).
+    pub(crate) fn capture_output<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, String) {
+        let sink = self.sink.take();
+        let saved = std::mem::take(&mut self.output);
+        let r = f(self);
+        let out = std::mem::replace(&mut self.output, saved);
+        self.sink = sink;
+        (r, out)
     }
 
     /// Run `f` with this interpreter's assumptions as the thread's table, so that every entry
@@ -1256,8 +1296,9 @@ impl Interpreter {
                                 self.call_anon_operand(&f, a)?
                             }
                             Some(_) => Operand::from(self.eval_expr(e)?),
-                            // builtins that see their arguments' names take the general path
-                            None if WANTS_INPUT_NAMES.contains(&name.as_str()) => Operand::from(self.eval_expr(e)?),
+                            // builtins that see their arguments' names, and user functions (which may
+                            // ask inputname), take the general path
+                            None if WANTS_INPUT_NAMES.contains(&name.as_str()) || !self.has_builtin(name) => Operand::from(self.eval_expr(e)?),
                             None => {
                                 let a = self.eval_args(args)?;
                                 let mut out = self.call_named(name, a, 1)?;
@@ -1460,6 +1501,18 @@ impl Interpreter {
                         self.input_names = names;
                         let out = self.call_named(name, a, nargout);
                         self.input_names.clear();
+                        return out;
+                    }
+                    // a user function (not a builtin) may ask inputname for these names
+                    if !self.has_builtin(name) {
+                        let names = if a.len() == args.len() {
+                            args.iter().map(|e| if let Expr::Ident(n) = e.strip() { Some(n.clone()) } else { None }).collect()
+                        } else {
+                            vec![None; a.len()]
+                        };
+                        let saved = self.pending_arg_names.replace((name.clone(), names));
+                        let out = self.call_named(name, a, nargout);
+                        self.pending_arg_names = saved;
                         return out;
                     }
                     return self.call_named(name, a, nargout);
@@ -1773,6 +1826,14 @@ fn concat_numeric(evaluated: Vec<Vec<Value>>) -> Result<Value> {
 impl Interpreter {
     // ---------------- calls ----------------
 
+    /// `inputname(k)` in the running user function: the variable name its caller gave as
+    /// argument `k` (from 1); None when it was not a plain variable.
+    pub(crate) fn caller_arg_name(&self, k: usize) -> Option<Option<String>> {
+        let f = self.frames.last()?;
+        f.func.as_ref()?;
+        Some(f.arg_names.as_ref().and_then(|n| n.get(k.checked_sub(1)?).cloned().flatten()))
+    }
+
     /// The variable name of argument `k` (from 0) of the running builtin, for those in
     /// `WANTS_INPUT_NAMES`; None when it was not a plain variable.
     pub fn input_name(&self, k: usize) -> Option<&str> {
@@ -1886,7 +1947,7 @@ impl Interpreter {
     /// values are wanted, evaluate one expression.
     pub(crate) fn eval_text(&mut self, code: &str, nargout: usize) -> Result<Vec<Value>> {
         let stmts = parse(code).map_err(|e| e.with_source(code))?;
-        let origin = Rc::new(Origin { text: code.into(), file: None });
+        let origin = Rc::new(Origin { text: code.into(), file: None, path: None });
         if nargout > 0 {
             return match stmts.as_slice() {
                 [Stmt { kind: StmtKind::Expr(e), .. }] => self.with_origin(origin, |it| it.eval_multi(e, nargout)),
@@ -2003,7 +2064,14 @@ impl Interpreter {
         if let Some((n, v)) = preset {
             vars.insert(n, v);
         }
-        self.push_frame(Frame { vars, func: Some(f.clone()), counts: Some([given, nargout]), ..Default::default() })?;
+        let arg_names = match self.pending_arg_names.take() {
+            Some((n, names)) if f.uses_inputname && n == f.name => Some(names),
+            other => {
+                self.pending_arg_names = other;
+                None
+            }
+        };
+        self.push_frame(Frame { vars, func: Some(f.clone()), counts: Some([given, nargout]), arg_names, ..Default::default() })?;
         let r = self.exec_block(&f.body);
         let mut frame = self.frames.pop().unwrap();
         self.depth -= 1;

@@ -428,6 +428,7 @@ impl Parser {
         // a function file may leave its functions open: each then ends at the next
         // `function` or at the end of the file
         let mut body = Vec::new();
+        let start = self.pos;
         loop {
             self.skip_separators();
             match self.peek_ident() {
@@ -441,7 +442,8 @@ impl Parser {
                 _ => body.push(self.statement()?),
             }
         }
-        Ok(FuncDef { name, params, outputs, body })
+        let uses_inputname = self.toks[start..self.pos].iter().any(|t| matches!(&t.tok, Tok::Ident(n) if n == "inputname"));
+        Ok(FuncDef { name, params, outputs, body, uses_inputname })
     }
 
     /// `classdef Name < handle`, then `properties`, `methods` and `methods (Static)` blocks,

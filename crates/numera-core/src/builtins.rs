@@ -930,6 +930,7 @@ pub fn register_all(it: &mut Interpreter) {
     );
     it.register("disp", "disp(x) — print a value without its name", |it, a, _| {
         let s = match arg(&a, 0)? {
+            Value::Str(s) if crate::strings::is_missing(s) => "<missing>\n".to_string(),
             Value::Str(s) | Value::Char(s) => format!("{s}\n"),
             Value::CharMat(m) => crate::value::char_rows(m).iter().map(|r| format!("{r}\n")).collect(),
             Value::Strs(a) => crate::strings::grid(a, ""),
@@ -1150,7 +1151,7 @@ pub fn register_all(it: &mut Interpreter) {
     it.register("run", "run(\"script.nm\") — run a script file in the current workspace", |it, a, _| {
         let path = arg(&a, 0)?.as_str()?.to_string();
         let src = std::fs::read_to_string(&path).map_err(|e| Error::msg(format!("cannot read `{path}`: {e}")))?;
-        it.exec_source(&src).map_err(|e| Error { message: format!("in {path}: {}", e.message), ..e })?;
+        it.exec_source_at(&src, Some(std::path::Path::new(&path))).map_err(|e| Error { message: format!("in {path}: {}", e.message), ..e })?;
         Ok(vec![])
     });
     it.register("pwd", "pwd — the current folder (relative file paths start here)", |it, _, nargout| {
@@ -1271,7 +1272,10 @@ pub fn sprintf(a: &[Value]) -> Result<String> {
         match v {
             // characters stay text for %s and %c, and become their codes for a number
             // conversion (`sprintf('%d', 'a')` is 97): see below
+            Value::Str(s) if crate::strings::is_missing(s) => vals.push(Value::Str("<missing>".into())),
             Value::Str(_) | Value::Char(_) => vals.push(v.clone()),
+            // each string of a string array is one argument
+            Value::Strs(x) => vals.extend(x.data.iter().map(|s| Value::Str(if crate::strings::is_missing(s) { "<missing>".into() } else { s.clone() }))),
             Value::CharMat(_) => vals.push(Value::Char(v.to_matrix()?.data.iter().map(|&x| char::from_u32(x as u32).unwrap_or('?')).collect())),
             // int64/uint64 elements stay exact for the integer conversions
             Value::Typed(t) if t.class.is_wide() => {

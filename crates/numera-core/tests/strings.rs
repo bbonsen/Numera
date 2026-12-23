@@ -16,7 +16,7 @@ fn err(src: &str) -> numera_core::error::Error {
 
 #[test]
 fn literals_index_and_assign() {
-    let out = run("s = [\"apple\" \"banana\"]; disp(size(s)); disp(s(2)); s(4) = \"date\"; disp(numel(s)); disp(s(3) == \"\")");
+    let out = run("s = [\"apple\" \"banana\"]; disp(size(s)); disp(s(2)); s(4) = \"date\"; disp(numel(s)); disp(ismissing(s(3)))");
     assert_eq!(out, "   1   2\nbanana\n4\n1\n");
     // a 2×2 string array, and its transpose
     let out = run("m = [\"a\" \"b\"; \"c\" \"d\"]; t = m'; disp(t(1, 2))");

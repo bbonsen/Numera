@@ -26,6 +26,23 @@ impl StrArray {
     }
 }
 
+/// A missing string (`<missing>`, from `string(NaN)` or `string(missing)`): a text no one
+/// types, so string arrays need no other kind of element.
+pub const MISSING: &str = "\u{FFFF}<missing>\u{FFFF}";
+
+/// True for the missing string.
+pub fn is_missing(s: &str) -> bool {
+    s == MISSING
+}
+
+/// Strings for a string-array result: like [`to_strings`], but NaN gives a missing string.
+pub(crate) fn strings_of(v: &Value) -> Result<(usize, usize, Vec<String>)> {
+    if let Value::Num(m) = v {
+        return Ok((m.rows, m.cols, m.data.iter().map(|&x| if x.is_nan() { MISSING.to_string() } else { short_num(x) }).collect()));
+    }
+    to_strings(v)
+}
+
 /// A string-array value; 1×1 becomes a plain string.
 pub fn value(rows: usize, cols: usize, data: Vec<String>) -> Value {
     debug_assert_eq!(rows * cols, data.len());
@@ -107,7 +124,7 @@ pub fn display(a: &StrArray, name: &str) -> String {
 
 /// The strings in quotes, one line per row, columns aligned.
 pub fn grid(a: &StrArray, indent: &str) -> String {
-    let cells: Vec<String> = a.data.iter().map(|x| format!("\"{x}\"")).collect();
+    let cells: Vec<String> = a.data.iter().map(|x| if is_missing(x) { "<missing>".to_string() } else { format!("\"{x}\"") }).collect();
     let mut s = String::new();
     for r in 0..a.rows {
         let row: Vec<String> = (0..a.cols)
@@ -179,13 +196,16 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
     // "total: " + 6 joins the number as text, as string(6) gives it
     let number = |v: &Value| matches!(v, Value::Num(_) | Value::Bool(_));
     let joins_number = op == BinOp::Add && ((matches!(a, Value::Str(_)) && number(b)) || (number(a) && matches!(b, Value::Str(_))));
+    // s == missing: NaN stands for a missing string
+    let nan = |v: &Value| matches!(v, Value::Num(m) if m.data.len() == 1 && m.data[0].is_nan());
+    let both_text = both_text || (matches!(op, BinOp::Eq | BinOp::Ne) && ((matches!(a, Value::Str(_)) && nan(b)) || (nan(a) && matches!(b, Value::Str(_)))));
     if !matches!(a, Value::Strs(_)) && !matches!(b, Value::Strs(_)) && !both_text && !joins_number {
         return None;
     }
     // a logical joins as "true" or "false"
     let texts = |v: &Value| match v {
         Value::Bool(m) => Ok((m.rows, m.cols, m.data.iter().map(|&x| if x != 0.0 { "true" } else { "false" }.to_string()).collect())),
-        other => to_strings(other),
+        other => strings_of(other),
     };
     Some((|| {
         let (ar, ac, ad) = texts(a)?;
@@ -200,11 +220,25 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
         let n = rows * cols;
         let pick = |d: &Vec<String>, k: usize| if d.len() == 1 { d[0].clone() } else { d[k].clone() };
         match op {
+            // a missing string equals nothing, not even another missing string
             BinOp::Eq | BinOp::Ne => {
                 let eq = op == BinOp::Eq;
-                Ok(Value::Bool(Matrix::new(rows, cols, (0..n).map(|k| ((pick(&ad, k) == pick(&bd, k)) == eq) as u8 as f64).collect())))
+                let same = |k| {
+                    let (x, y) = (pick(&ad, k), pick(&bd, k));
+                    !is_missing(&x) && x == y
+                };
+                Ok(Value::Bool(Matrix::new(rows, cols, (0..n).map(|k| (same(k) == eq) as u8 as f64).collect())))
             }
-            BinOp::Add => Ok(value(rows, cols, (0..n).map(|k| pick(&ad, k) + &pick(&bd, k)).collect())),
+            BinOp::Add => Ok(value(
+                rows,
+                cols,
+                (0..n)
+                    .map(|k| {
+                        let (x, y) = (pick(&ad, k), pick(&bd, k));
+                        if is_missing(&x) || is_missing(&y) { MISSING.to_string() } else { x + &y }
+                    })
+                    .collect(),
+            )),
             _ => Err(Error::msg("This operator does not work on string arrays").hint("strings support ==, ~= and + (joining)")),
         }
     })())
@@ -220,7 +254,7 @@ impl Interpreter {
 
     /// `s(idx) = "x"` on a string array (or a new variable): assign element positions.
     pub(crate) fn assign_strings(&mut self, cur: Option<&StrArray>, args: &[Expr], rhs: &Value) -> Result<Value> {
-        let (rr, rc, rd) = to_strings(rhs)?;
+        let (rr, rc, rd) = strings_of(rhs)?;
         let old: Vec<String> = cur.map(|a| a.data.clone()).unwrap_or_default();
         let (r, c) = cur.map_or((0, 0), |a| (a.rows, a.cols));
         // positions: k + 1 = old element k, -(j + 1) = new element j, 0 = grown and empty
@@ -230,7 +264,7 @@ impl Interpreter {
         let data = pos
             .data
             .iter()
-            .map(|&p| if p > 0.0 { old[p as usize - 1].clone() } else if p < 0.0 { rd[(-p) as usize - 1].clone() } else { String::new() })
+            .map(|&p| if p > 0.0 { old[p as usize - 1].clone() } else if p < 0.0 { rd[(-p) as usize - 1].clone() } else { MISSING.to_string() })
             .collect();
         Ok(value(pos.rows, pos.cols, data))
     }
@@ -349,13 +383,14 @@ fn text(a: &[Value], i: usize, what: &str) -> Result<String> {
 /// Apply `f` to every string of argument 0, keeping the shape.
 fn map_strings(a: &[Value], f: impl Fn(&str) -> String) -> Result<Vec<Value>> {
     let (r, c, d) = to_strings(arg(a, 0)?)?;
-    Ok(vec![value(r, c, d.iter().map(|s| f(s)).collect())])
+    // a missing string stays missing
+    Ok(vec![value(r, c, d.iter().map(|s| if is_missing(s) { s.clone() } else { f(s) }).collect())])
 }
 
 /// Apply a test to every string of argument 0, giving a logical array.
 fn test_strings(a: &[Value], f: impl Fn(&str) -> bool) -> Result<Vec<Value>> {
     let (r, c, d) = to_strings(arg(a, 0)?)?;
-    Ok(vec![Value::Bool(Matrix::new(r, c, d.iter().map(|s| f(s) as u8 as f64).collect()))])
+    Ok(vec![Value::Bool(Matrix::new(r, c, d.iter().map(|s| (!is_missing(s) && f(s)) as u8 as f64).collect()))])
 }
 
 /// The patterns of argument `i`: one string or a string array (any of them matches).
@@ -377,7 +412,7 @@ fn ignore_case(a: &[Value], from: usize) -> Result<bool> {
 
 pub fn register(it: &mut Interpreter) {
     it.register("string", "string(x) — numbers or text as a string array of the same shape, e.g. string([1 2 3])", |_, a, _| {
-        let (r, c, d) = to_strings(arg(&a, 0)?)?;
+        let (r, c, d) = strings_of(arg(&a, 0)?)?;
         Ok(vec![value(r, c, d)])
     });
     it.register("strings", "strings(n) / strings(r, c) — a string array of empty strings", |_, a, _| {
@@ -481,7 +516,7 @@ pub fn register(it: &mut Interpreter) {
     it.register("strtrim", "strtrim(s) — remove leading and trailing white space", |_, a, _| map_strings(&a, |s| s.trim().to_string()));
     it.register("strlength", "strlength(s) — number of characters of each string", |_, a, _| {
         let (r, c, d) = to_strings(arg(&a, 0)?)?;
-        Ok(vec![Value::Num(Matrix::new(r, c, d.iter().map(|s| s.chars().count() as f64).collect()))])
+        Ok(vec![Value::Num(Matrix::new(r, c, d.iter().map(|s| if is_missing(s) { f64::NAN } else { s.chars().count() as f64 }).collect()))])
     });
     it.register(
         "contains",

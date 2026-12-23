@@ -8,14 +8,14 @@
   "use strict";
 
   const GROUPS = [
-    ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error rethrow lasterr feval run cd pwd mkdir rmdir isfolder isfile filesep pathsep addpath rmpath path which"],
+    ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error rethrow lasterr feval run cd pwd mkdir rmdir isfolder isfile filesep pathsep dir ls copyfile movefile delete type tempname what fileattrib addpath rmpath path which"],
     ["Constants", "pi e eps Inf inf NaN nan true false"],
-    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double char ischar cellstr compose textscan extractBefore extractAfter extractBetween insertBefore insertAfter splitlines newline isStringScalar convertStringsToChars convertCharsToStrings"],
+    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double char ischar cellstr compose textscan extractBefore extractAfter extractBetween insertBefore insertAfter splitlines newline isStringScalar convertStringsToChars convertCharsToStrings count reverse validatestring missing"],
     ["Sets", "unique ismember union intersect setdiff setxor"],
     ["Regular expressions & padding", "regexp regexpi regexprep pad strip"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid ndgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],
     ["Structs & cells", "struct fieldnames isfield rmfield getfield setfield isstruct struct2cell cell iscell iscellstr cellfun arrayfun num2cell cell2mat deal"],
-    ["Workspaces & evaluation", "global persistent eval evalin assignin narginchk nargoutchk nargin nargout"],
+    ["Workspaces & evaluation", "global persistent eval evalc evalin assignin inputname mfilename narginchk nargoutchk nargin nargout"],
     ["Maps & argument parsing", "containers.Map keys values isKey remove inputParser addRequired addOptional addParameter addParamValue parse"],
     ["Type checks & validators", "isnumeric islogical isfloat isinteger isscalar isvector isrow iscolumn ismatrix isobject isa mustBeNumeric mustBeNumericOrLogical mustBePositive mustBeNonnegative mustBeInteger mustBeFinite mustBeNonempty mustBeText mustBeTextScalar mustBeNonzeroLengthText mustBeFile mustBeFolder mustBeMember"],
     ["Complex numbers", "i j complex real imag conj angle isreal iscomplex"],

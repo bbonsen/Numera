@@ -1576,7 +1576,7 @@ pub(crate) fn register(it: &mut Interpreter) {
     });
     it.register(
         "findobj",
-        "h = findobj(objs, \"Prop\", value, …) — the handle objects of objs whose property Prop equals value (every pair must match)\n  findobj(objs, \"-property\", \"Prop\") — those that have the property; findobj(objs) — all of them, as a column",
+        "h = findobj(objs, \"Prop\", value, …) — the handle objects of objs whose property Prop equals value (every pair must match)\n  findobj(objs, \"-property\", \"Prop\") — those that have the property; findobj(objs, \"-regexp\", \"Prop\", pattern) — whose text matches;\n  join tests with \"-and\" (the default), \"-or\" and \"-xor\", and put \"-not\" before one to turn it round. findobj(objs) gives all of them, as a column",
         |it, a, _| {
             let Some(v) = a.first() else { return Err(Error::msg("findobj needs handle objects")) };
             let elems = match handle_elems(v) {
@@ -1584,47 +1584,91 @@ pub(crate) fn register(it: &mut Interpreter) {
                 None if is_user_handle(v) => vec![v.clone()],
                 None => return Err(Error::msg("findobj needs handle objects (of a class derived from handle)")),
             };
-            // the tests: (name, Some(value)) for "Prop", value; (name, None) for "-property", name
-            let mut tests: Vec<(String, Option<Value>)> = Vec::new();
+            // the tests, each joined to the ones before by -and, -or or -xor, and maybe negated
+            enum Test {
+                Equals(String, Value),
+                Has(String),
+                Matches(String, Value),
+            }
+            #[derive(Clone, Copy)]
+            enum Join {
+                And,
+                Or,
+                Xor,
+            }
+            let mut tests: Vec<(Join, bool, Test)> = Vec::new();
+            let (mut join, mut not) = (Join::And, false);
             let mut rest = a[1..].iter();
             while let Some(k) = rest.next() {
                 let key = k.text().ok_or_else(|| Error::msg("findobj: give property names and values in pairs"))?;
-                match key.to_ascii_lowercase().as_str() {
-                    "-and" => {}
-                    "-property" => {
-                        let n = rest.next().and_then(Value::text).ok_or_else(|| Error::msg("findobj: \"-property\" needs a property name"))?;
-                        tests.push((n.to_string(), None));
+                let name = |rest: &mut std::slice::Iter<Value>, what: &str| rest.next().and_then(Value::text).map(str::to_string).ok_or_else(|| Error::msg(format!("findobj: \"{what}\" needs a property name")));
+                let test = match key.to_ascii_lowercase().as_str() {
+                    "-and" => {
+                        join = Join::And;
+                        continue;
                     }
-                    o if o.starts_with('-') => return Err(Error::msg(format!("findobj: the option `{key}` is not supported here")).hint("use \"Prop\", value pairs and \"-property\", \"Prop\"")),
+                    "-or" => {
+                        join = Join::Or;
+                        continue;
+                    }
+                    "-xor" => {
+                        join = Join::Xor;
+                        continue;
+                    }
+                    "-not" => {
+                        not = !not;
+                        continue;
+                    }
+                    "-property" => Test::Has(name(&mut rest, "-property")?),
+                    "-regexp" => {
+                        let n = name(&mut rest, "-regexp")?;
+                        let pat = rest.next().ok_or_else(|| Error::msg("findobj: \"-regexp\" needs a property name and a pattern"))?;
+                        Test::Matches(n, pat.clone())
+                    }
+                    o if o.starts_with('-') => return Err(Error::msg(format!("findobj: the option `{key}` is not supported here")).hint("use \"Prop\", value pairs, \"-property\", \"-regexp\", \"-and\", \"-or\", \"-xor\" and \"-not\"")),
                     _ => {
                         let val = rest.next().ok_or_else(|| Error::msg(format!("findobj: the property `{key}` needs a value")))?;
-                        tests.push((key.to_string(), Some(val.clone())));
+                        Test::Equals(key.to_string(), val.clone())
                     }
-                }
+                };
+                tests.push((join, not, test));
+                (join, not) = (Join::And, false);
             }
             let mut found = Vec::new();
             for e in elems {
                 if deleted_in(&e).is_some() {
                     continue;
                 }
-                let mut ok = true;
-                for (n, want) in &tests {
-                    // a property the caller may not read counts as missing
-                    let got = match it.object_get(&e, n) {
-                        Ok(Some(v)) => v.into_iter().next(),
-                        Ok(None) => stored(&e, n),
-                        Err(_) => None,
-                    };
-                    ok = match (got, want) {
-                        (None, _) => false,
-                        (Some(_), None) => true,
-                        (Some(g), Some(w)) => it.call_named("isequal", vec![g, w.clone()], 1)?.first().is_some_and(Value::is_true),
-                    };
-                    if !ok {
-                        break;
-                    }
+                // a property the caller may not read counts as missing
+                let get = |it: &mut Interpreter, n: &str| match it.object_get(&e, n) {
+                    Ok(Some(v)) => v.into_iter().next(),
+                    Ok(None) => stored(&e, n),
+                    Err(_) => None,
+                };
+                let mut acc: Option<bool> = None;
+                for (join, not, test) in &tests {
+                    let r = match test {
+                        Test::Has(n) => get(it, n).is_some(),
+                        Test::Equals(n, w) => match get(it, n) {
+                            Some(g) => it.call_named("isequal", vec![g, w.clone()], 1)?.first().is_some_and(Value::is_true),
+                            None => false,
+                        },
+                        Test::Matches(n, pat) => match get(it, n) {
+                            Some(g) if g.text().is_some() => {
+                                let m = it.call_named("regexp", vec![g, pat.clone(), Value::Char("once".into())], 1)?;
+                                m.first().is_some_and(|v| { let (r, c) = v.size(); r * c > 0 })
+                            }
+                            _ => false,
+                        },
+                    } != *not;
+                    acc = Some(match (acc, join) {
+                        (None, _) => r,
+                        (Some(x), Join::And) => x && r,
+                        (Some(x), Join::Or) => x || r,
+                        (Some(x), Join::Xor) => x != r,
+                    });
                 }
-                if ok {
+                if acc.unwrap_or(true) {
                     found.push(e);
                 }
             }
