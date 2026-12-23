@@ -1336,6 +1336,9 @@ static int parse_numbers(const char *s, double *x, unsigned n)
 /* Takes the characters that arrived. Returns 1 and the numbers of the newest complete line, if
  * there was a valid one. The text before the first line end is skipped: it can be the rest of a
  * line that began before the program did. */
+#ifndef SERIAL_ONE_LINE
+#define SERIAL_ONE_LINE 0  /* the newest line; a desktop program in lock-step takes one at a time */
+#endif
 static int serial_receive(double *x, unsigned n)
 {
     static char line[256];
@@ -1355,6 +1358,7 @@ static int serial_receive(double *x, unsigned n)
             }
             used = 0;
             skip = 0;
+            if (got && SERIAL_ONE_LINE) break;  /* the others for the next steps */
         } else if (used < sizeof line - 1) {
             line[used++] = (char)c;
         } else {

@@ -25,10 +25,12 @@ Usage:
   numera codegen <model.nsim> [-o <dir>]
   numera codegen <model.nsim> --fixed <subsystem> [--word 16] [-o <dir>]   fixed-point C of a subsystem
                                       Generate C code for a microcontroller
-  numera hil <model.nsim> --dut <subsystem> [-o <dir>]
+  numera hil <model.nsim> --dut <subsystem> [-o <dir>] [--lockstep] [--link serial|can]
+             [--can-ids <to>,<from>] [--scale <signal>=<step>]...
                                       Test bench: the subsystem as firmware for the model's board,
                                       the rest as a real-time program on this computer, linked
-                                      over the serial port
+                                      over the serial port or CAN; --lockstep: the bench follows
+                                      the board's steps
   numera fmu <model.nsim> [-o <out.fmu>] [--fmi 2|3] [--me] [--no-binary]
                                       Export the model as an FMU (Co-Simulation; --me adds
                                       Model Exchange) with its C sources and a binary for
@@ -132,8 +134,8 @@ fn main() -> ExitCode {
             None => Err("usage: numera codegen <model.nsim> [-o <dir>]".into()),
         },
         Some("hil") => match (args.get(1).filter(|f| !f.starts_with("-")), flag(&args, "--dut")) {
-            (Some(f), Some(dut)) => run_hil(f, &dut, flag(&args, "-o").unwrap_or_else(|| "bench".into())),
-            _ => Err("usage: numera hil <model.nsim> --dut <subsystem> [-o <dir>]".into()),
+            (Some(f), Some(dut)) => run_hil(f, &dut, &args),
+            _ => Err("usage: numera hil <model.nsim> --dut <subsystem> [-o <dir>] [--lockstep] [--link serial|can] [--can-ids <to>,<from>] [--scale <signal>=<step>]...".into()),
         },
         Some("fmu") => match args.get(1).filter(|f| !f.starts_with("--")) {
             Some(f) => run_fmu(f, &args),
@@ -512,11 +514,45 @@ fn run_codegen(path: &str, dir: String) -> Result<(), String> {
 }
 
 /// A test bench: the device under test for the board, the rest for this computer.
-fn run_hil(path: &str, dut: &str, dir: String) -> Result<(), String> {
-    use numera_sim::firmware::hil::{generate_rig, split};
+fn run_hil(path: &str, dut: &str, args: &[String]) -> Result<(), String> {
+    use numera_sim::firmware::hil::{generate_rig, split_with, HilOptions, Link};
+    let dir = flag(args, "-o").unwrap_or_else(|| "bench".into());
+    let number = |s: &str| -> Result<u32, String> {
+        let s = s.trim();
+        let n = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(h) => u32::from_str_radix(h, 16),
+            None => s.parse(),
+        };
+        n.map_err(|_| format!("`{s}` is not a CAN message number"))
+    };
+    let mut options = HilOptions { lockstep: args.iter().any(|a| a == "--lockstep"), ..HilOptions::default() };
+    let scales: Vec<(String, f64)> = args
+        .windows(2)
+        .filter(|w| w[0] == "--scale")
+        .map(|w| {
+            let (n, v) = w[1].split_once('=').ok_or_else(|| format!("--scale takes NAME=STEP, not `{}`", w[1]))?;
+            Ok((n.to_string(), v.parse::<f64>().map_err(|_| format!("`{v}` is not a number"))?))
+        })
+        .collect::<Result<_, String>>()?;
+    match flag(args, "--link").as_deref() {
+        None | Some("serial") if scales.is_empty() && flag(args, "--can-ids").is_none() => {}
+        None | Some("serial") => return Err("--scale and --can-ids are for --link can".into()),
+        Some("can") => {
+            let mut link = Link::can();
+            if let Link::Can { to_board, from_board, scales: s } = &mut link {
+                if let Some(ids) = flag(args, "--can-ids") {
+                    let (a, b) = ids.split_once(',').ok_or("--can-ids takes TO,FROM, such as 0x600,0x680")?;
+                    (*to_board, *from_board) = (number(a)?, number(b)?);
+                }
+                *s = scales;
+            }
+            options.link = link;
+        }
+        Some(other) => return Err(format!("--link is serial or can, not `{other}`")),
+    }
     warn_unknown_keys(path);
     let model = numera_sim::load_model(path)?;
-    let rig = split(&model, dut)?;
+    let rig = split_with(&model, dut, &options)?;
     let code = generate_rig(&rig)?;
     for p in code.write_to(Path::new(&dir))? {
         println!("wrote {}", p.display());
@@ -525,8 +561,10 @@ fn run_hil(path: &str, dut: &str, dir: String) -> Result<(), String> {
         println!("note: {n}");
     }
     let bench = numera_sim::codegen::c_name(&rig.bench);
+    let lock = if options.lockstep { " --lockstep" } else { "" };
+    let port = if options.link == Link::Serial { "--serial DEVICE" } else { "--can can0" };
     println!(
-        "\nFlash the board from {dir}/board, then build and run the bench (see {dir}/README.md):\n  make -C {dir}/bench && {dir}/bench/{bench} --serial DEVICE --log run.csv\nand compare with:\n  numera sim {dir}/expected.nsim --csv expected.csv"
+        "\nFlash the board from {dir}/board, then build and run the bench (see {dir}/README.md):\n  make -C {dir}/bench && {dir}/bench/{bench}{lock} {port} --log run.csv\nand compare with:\n  numera sim {dir}/expected.nsim --csv expected.csv"
     );
     Ok(())
 }

@@ -2,7 +2,7 @@
 //! desktop program that talk over the serial port. Without a board, both halves run here as
 //! desktop programs, joined by a null modem made of two pseudo-terminals.
 
-use numera_sim::firmware::hil::{generate_rig, split};
+use numera_sim::firmware::hil::{generate_rig, split, split_with, HilOptions, Link};
 use numera_sim::model::BlockKind;
 use numera_sim::{simulate, Model};
 use std::io::{BufRead, BufReader};
@@ -72,9 +72,16 @@ fn a_model_splits_into_board_bench_and_expectation() {
 #[test]
 fn the_board_half_builds_for_the_boards() {
     let Some(cc) = host_cc() else { return };
-    for board in ["nucleo_f446re", "stm32f4discovery", "raspberry_pi_pico"] {
-        let d = temp(board);
-        let rig = split(&motor(board), "control").unwrap();
+    let can = HilOptions { link: Link::can(), lockstep: false };
+    for (board, options) in [
+        ("nucleo_f446re", HilOptions::default()),
+        ("stm32f4discovery", HilOptions::default()),
+        ("raspberry_pi_pico", HilOptions::default()),
+        ("nucleo_f446re", can.clone()),
+        ("stm32f4discovery", can.clone()),
+    ] {
+        let d = temp(&format!("{board}_{}", matches!(options.link, Link::Can { .. })));
+        let rig = split_with(&motor(board), "control", &options).unwrap();
         generate_rig(&rig).unwrap().write_to(&d).unwrap();
         let src = d.join("board/src");
         // the registers on fake memory, as the firmware tests build it for this computer
@@ -106,6 +113,19 @@ fn what_cannot_be_a_device_under_test() {
     assert!(err("control", &serial).contains("uses the serial port (tx)"));
     let pins = numera_sim::load_model(&format!("{}/../../examples/tutorial/motor_pi_board.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
     assert!(err("control", &pins).contains("is outside `control`, but the bench is a computer without pins"), "{}", err("control", &pins));
+    // a CAN link
+    let can = |scales: Vec<(String, f64)>, to_board: u32, from_board: u32| HilOptions { link: Link::Can { to_board, from_board, scales }, lockstep: false };
+    let e = split_with(&m, "control", &can(vec![("nothing".into(), 1.0)], 0x600, 0x680)).unwrap_err();
+    assert!(e.contains("a scale for `nothing`"), "{e}");
+    assert!(split_with(&m, "control", &can(vec![("duty".into(), 0.0)], 0x600, 0x680)).unwrap_err().contains("must be above 0"));
+    assert!(split_with(&m, "control", &can(vec![], 0x600, 0x600)).unwrap_err().contains("overlap"));
+    assert!(split_with(&m, "control", &can(vec![], 0x7FF, 0x680)).is_ok(), "two inputs fit one message");
+    assert!(split_with(&m, "control", &can(vec![], 0x800, 0x680)).unwrap_err().contains("past 0x7FF"));
+    let mut taken = m.clone();
+    taken.blocks.push(numera_sim::model::Block::new("other", BlockKind::CanTransmit { message: 0x680, extended: false, signals: vec![], period: None, bytes: None }));
+    assert!(split_with(&taken, "control", &can(vec![], 0x600, 0x680)).unwrap_err().contains("other uses CAN message 0x680"));
+    // the Pico has no CAN
+    assert!(generate_rig(&split_with(&motor("raspberry_pi_pico"), "control", &HilOptions { link: Link::can(), lockstep: false }).unwrap()).is_err());
     let mut fast = m.clone();
     fast.dt = 0.001;
     let rig = split(&fast, "control").unwrap();
@@ -115,7 +135,11 @@ fn what_cannot_be_a_device_under_test() {
 
 /// Two pseudo-terminals whose bytes cross over, like a null-modem cable.
 const NULL_MODEM: &str = r#"
+/* posix_openpt and friends are XSI; cfmakeraw is BSD: glibc hides it unless _DEFAULT_SOURCE
+   (_BSD_SOURCE before 2.19), macOS unless _DARWIN_C_SOURCE */
 #define _XOPEN_SOURCE 600
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
 #define _DARWIN_C_SOURCE
 #include <fcntl.h>
 #include <poll.h>
@@ -173,29 +197,71 @@ fn read_csv(path: &Path) -> (Vec<String>, Vec<Vec<f64>>) {
     (header, text.lines().skip(1).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect())
 }
 
-#[test]
-fn the_bench_runs_the_plant_against_the_device_under_test() {
+/// Builds both halves of a test bench of the motor here, runs them for 3 s, and returns the
+/// rig and the bench's log. `link` gives each side's arguments for the link.
+/// The board's and the bench's arguments for the link, and what must run for it meanwhile.
+type LinkArgs = (Vec<String>, Vec<String>, Option<Kill>);
+/// The rig, and the bench's log: its columns and rows.
+type Logged = (numera_sim::firmware::hil::Rig, Vec<String>, Vec<Vec<f64>>);
+
+fn run_bench(tag: &str, options: &HilOptions, link: &dyn Fn(&Path) -> LinkArgs) -> Option<Logged> {
     if cfg!(windows) {
-        return;
+        return None;
     }
-    let Some(cc) = host_cc() else { return };
-    let m = motor("desktop");
-    let rig = split(&m, "control").unwrap();
-    let d = temp("motor");
+    let cc = host_cc()?;
+    let rig = split_with(&motor("desktop"), "control", options).unwrap();
+    let d = temp(tag);
     generate_rig(&rig).unwrap().write_to(&d).unwrap();
     for side in ["board", "bench"] {
         run(Command::new("make").arg("-C").arg(d.join(side)).env("CC", cc).env("CFLAGS", "-O2 -Wall -Wextra -Werror"));
     }
+    let (board_args, bench_args, _modem) = link(&d);
+    // the board starts first: until the bench's first message its inputs hold their start values
+    // in lock-step the bench's answer must arrive before the board's next step: at half speed
+    // there is time for that on a busy computer too
+    let speed = if options.lockstep { "0.5" } else { "1" };
+    let _board = Kill(Command::new(d.join("board/motor_pi_control")).args(["--quiet", "--speed", speed]).args(&board_args).spawn().unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut bench = Command::new(d.join("bench/motor_pi_bench"));
+    // live tuning stays off: the tests run at the same time
+    bench.args(["--quiet", "--tuning", "0", "--duration", if options.lockstep { "2" } else { "3" }, "--log"]).arg(d.join("run.csv")).args(&bench_args);
+    if options.lockstep {
+        bench.arg("--lockstep");
+    }
+    run(&mut bench);
+    let (names, rows) = read_csv(&d.join("run.csv"));
+    std::fs::remove_dir_all(&d).unwrap();
+    Some((rig, names, rows))
+}
+
+/// Two pseudo-terminals joined as by a null-modem cable: the board's and the bench's arguments.
+fn null_modem(d: &Path) -> LinkArgs {
     std::fs::write(d.join("null_modem.c"), NULL_MODEM).unwrap();
-    run(Command::new(cc).arg("-o").arg(d.join("null_modem")).arg(d.join("null_modem.c")));
+    run(Command::new(host_cc().unwrap()).args(["-std=c99", "-Wall", "-Werror", "-o"]).arg(d.join("null_modem")).arg(d.join("null_modem.c")));
     let mut modem = Kill(Command::new(d.join("null_modem")).stdout(Stdio::piped()).spawn().unwrap());
     let mut lines = BufReader::new(modem.0.stdout.take().unwrap()).lines();
     let (a, b) = (lines.next().unwrap().unwrap(), lines.next().unwrap().unwrap());
-    // the board waits for the bench (its numbers hold until the first line)
-    let _board = Kill(Command::new(d.join("board/motor_pi_control")).args(["--quiet", "--serial", &a]).spawn().unwrap());
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    run(Command::new(d.join("bench/motor_pi_bench")).args(["--quiet", "--duration", "3", "--log"]).arg(d.join("run.csv")).args(["--serial", &b]));
-    let (names, rows) = read_csv(&d.join("run.csv"));
+    (vec!["--serial".into(), a], vec!["--serial".into(), b], Some(modem))
+}
+
+/// A UDP port no one uses now.
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// In lock-step the bench's log is the expected model's, up to the resolution of the link.
+fn same_as_expected(rig: &numera_sim::firmware::hil::Rig, rows: &[Vec<f64>], tolerance: f64) {
+    let sim = simulate(&rig.expected).unwrap();
+    assert_eq!(rows.len(), 200);
+    let worst = rows.iter().zip(&sim.signals["duty"]).map(|(r, v)| (r[1] - v).abs()).fold(0.0, f64::max);
+    eprintln!("lock-step: worst {worst}");
+    assert!(rows[50][1] > 0.1 && rows[150][1] > rows[50][1], "{:?} {:?}", rows[50], rows[150]);
+    assert!(worst < tolerance, "worst {worst}");
+}
+
+#[test]
+fn the_bench_runs_the_plant_against_the_device_under_test() {
+    let Some((rig, names, rows)) = run_bench("motor", &HilOptions::default(), &null_modem) else { return };
     // the outputs, then what the bench sends to the board
     assert_eq!(names, ["t", "duty", "to_control/sp", "to_control/speed"]);
     let sim = simulate(&rig.expected).unwrap();
@@ -210,7 +276,31 @@ fn the_bench_runs_the_plant_against_the_device_under_test() {
     }
     // the setpoint steps at 1 s, and the board's controller follows it
     assert!(rows[50][1] > 0.1 && rows[150][1] > rows[50][1], "{:?} {:?}", rows[50], rows[150]);
-    eprintln!("worst {worst}, mean {}", sum / rows.len() as f64);
     assert!(worst < 0.08 && sum / (rows.len() as f64) < 0.02, "worst {worst}, mean {}", sum / rows.len() as f64);
-    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn in_lock_step_the_bench_follows_the_board_over_the_serial_port() {
+    let options = HilOptions { lockstep: true, ..HilOptions::default() };
+    let Some((rig, _, rows)) = run_bench("lock_serial", &options, &null_modem) else { return };
+    // numbers of 7 digits
+    same_as_expected(&rig, &rows, 1e-5);
+}
+
+#[test]
+fn in_lock_step_the_bench_follows_the_board_over_can() {
+    let mut options = HilOptions { lockstep: true, link: Link::can() };
+    if let Link::Can { scales, .. } = &mut options.link {
+        scales.push(("duty".into(), 1e-6));
+    }
+    let link = |_: &Path| {
+        // free ports, so test runs at the same time do not meet
+        let (a, b) = (free_port().to_string(), free_port().to_string());
+        // live tuning stays off: on both it would want the same UDP port
+        (vec!["--tuning".into(), "0".into(), "--can-udp".into(), a.clone(), format!("127.0.0.1:{b}")], vec!["--can-udp".into(), b, format!("127.0.0.1:{a}")], None)
+    };
+    let Some((rig, names, rows)) = run_bench("lock_can", &options, &link) else { return };
+    assert_eq!(names, ["t", "duty", "to_control/sp", "to_control/speed"]);
+    // steps of 0.0001 for the speed, 0.000001 for the duty cycle
+    same_as_expected(&rig, &rows, 2e-4);
 }
