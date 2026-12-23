@@ -1470,7 +1470,8 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let run = std::process::Command::new(d.join("t")).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&run.stdout), "1\n");
+        // (Windows ends the line with \r\n)
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "1");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
