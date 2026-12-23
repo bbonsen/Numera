@@ -132,6 +132,17 @@ const LIBRARY: &[Mapping] = &[
     // k / (T s + 1), from rest
     m("Blocks.Continuous.FirstOrder", "transfer_fn", &[("k", "k"), ("T", "T")], &["u"], &["y"]),
     m("Blocks.Continuous.Integrator", "integrator", &[("y_start", "x0")], &["u"], &["y"]),
+    // k w^2 / (s^2 + 2 D w s + w^2), k s / (T s + 1), b(s) / a(s): from rest
+    m("Blocks.Continuous.SecondOrder", "transfer_fn", &[("k", "k"), ("w", "w"), ("D", "D")], &["u"], &["y"]),
+    m("Blocks.Continuous.Derivative", "transfer_fn", &[("k", "k"), ("T", "T")], &["u"], &["y"]),
+    m("Blocks.Continuous.TransferFunction", "transfer_fn", &[], &["u"], &["y"]),
+    // k (u + 1/T ∫u); k (u + 1/Ti ∫u + Td s / (1 + s Td/Nd) u)
+    m("Blocks.Continuous.PI", "pid", &[("k", "k"), ("T", "T")], &["u"], &["y"]),
+    m("Blocks.Continuous.PID", "pid", &[("k", "k"), ("Ti", "Ti"), ("Td", "Td"), ("Nd", "Nd")], &["u"], &["y"]),
+    m("Blocks.Math.Abs", "abs", &[], &["u"], &["y"]),
+    m("Blocks.Math.Sign", "sign", &[], &["u"], &["y"]),
+    m("Blocks.Nonlinear.DeadZone", "dead_zone", &[("uMax", "end"), ("uMin", "start")], &["u"], &["y"]),
+    m("Blocks.Sources.Pulse", "pulse", &[("amplitude", "amplitude"), ("period", "period"), ("startTime", "delay")], &[], &["y"]),
 ];
 
 // ---------------------------------------------------------------- tokens
@@ -206,6 +217,10 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             let text: String = cs[st..i].iter().collect();
             let v = text.parse().map_err(|_| format!("line {line}: cannot read the number `{text}`"))?;
             out.push((Tok::Num(v, text), line));
+        } else if c == '.' && cs.get(i + 1).is_some_and(|n| matches!(n, '*' | '/' | '^' | '+' | '-')) && cs[i + 2..].iter().find(|c| !c.is_whitespace()) != Some(&';') {
+            // element-wise `.*` (not `import P.*;`): the arrays are used element by element,
+            // so it is `*`
+            i += 1;
         } else {
             out.push((Tok::Sym(c), line));
             i += 1;
@@ -303,6 +318,28 @@ fn value(toks: &[Tok]) -> J {
         [Tok::Sym('-'), Tok::Num(v, _)] => json!(-v),
         _ => J::String(text(toks)),
     }
+}
+
+/// The elements of `{a, b, …}` (or a single value), split at the top-level commas.
+fn split_list(toks: &[Tok]) -> Vec<&[Tok]> {
+    let inner = match toks {
+        [Tok::Sym('{'), inner @ .., Tok::Sym('}')] => inner,
+        t => t,
+    };
+    let (mut out, mut depth, mut st) = (Vec::new(), 0i32, 0);
+    for (k, t) in inner.iter().enumerate() {
+        match t {
+            Tok::Sym('(' | '{' | '[') => depth += 1,
+            Tok::Sym(')' | '}' | ']') => depth -= 1,
+            Tok::Sym(',') if depth == 0 => {
+                out.push(&inner[st..k]);
+                st = k + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&inner[st..]);
+    out
 }
 
 /// `name = value, sub(start = value), …` → (path, value tokens), e.g. ("v.start", [1.5]).
@@ -756,8 +793,14 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
             let mut val = None;
             if lx.is_sym('=') {
                 lx.pos += 1;
-                let st = lx.pos;
-                while !lx.is_sym(';') && !lx.is_sym(',') && !matches!(lx.peek(), Some(Tok::Str(_))) && !lx.is_name("annotation") && lx.peek().is_some() {
+                let (st, mut depth) = (lx.pos, 0i32);
+                // up to the `;` or the `,` of the next declaration (not those of `{1, 2}`)
+                while !(depth == 0 && (lx.is_sym(';') || lx.is_sym(','))) && !matches!(lx.peek(), Some(Tok::Str(_))) && !lx.is_name("annotation") && lx.peek().is_some() {
+                    match lx.peek() {
+                        Some(Tok::Sym('(' | '{' | '[')) => depth += 1,
+                        Some(Tok::Sym(')' | '}' | ']')) => depth -= 1,
+                        _ => {}
+                    }
                     lx.pos += 1;
                 }
                 val = Some(lx.toks[st..lx.pos].iter().map(|t| t.0.clone()).collect::<Vec<_>>());
@@ -1224,9 +1267,22 @@ fn statements(lx: &mut Lexer, c: &Class, vals: &mut Vec<(Vec<Tok>, Vec<Tok>, usi
             }
             continue;
         }
-        for w in ["for", "while", "when", "reinit", "assert", "terminate", "return", "break"] {
+        if lx.is_name("for") {
+            // unrolled: the body once for each value of its variable, in order
+            lx.pos += 1;
+            let (var, from, to, body) = for_loop(lx, c, line)?;
+            for k in from..=to {
+                let mut sub = Lexer { toks: with_index(&body, &var, k), pos: 0 };
+                statements(&mut sub, c, vals, early)?;
+                if sub.peek().is_some() {
+                    return sub.err("unexpected in the `for` loop");
+                }
+            }
+            continue;
+        }
+        for w in ["while", "when", "reinit", "assert", "terminate", "return", "break"] {
             if lx.is_name(w) {
-                return lx.err(format!("`{w}` in an algorithm is not in the subset (assignments `x := …;` and `if … then … end if;`)"));
+                return lx.err(format!("`{w}` in an algorithm is not in the subset (assignments `x := …;`, `if … then … end if;` and `for i in a:b loop … end for;`)"));
             }
         }
         let (mut stmt, mut depth) = (Vec::new(), 0i32);
@@ -1247,11 +1303,17 @@ fn statements(lx: &mut Lexer, c: &Class, vals: &mut Vec<(Vec<Tok>, Vec<Tok>, usi
         let Some(at) = at.filter(|&a| a > 0 && a + 2 < stmt.len()) else {
             return Err(format!("line {line}: a statement of an algorithm is `x := expression;`"));
         };
-        let lhs = collapse(&stmt[..at], &|n| const_of(c, n));
-        let rhs = subst(&collapse(&stmt[at + 2..], &|n| const_of(c, n)), vals, early, line);
-        match vals.iter_mut().find(|o| o.0 == lhs) {
-            Some(o) => o.1 = rhs,
-            None => vals.push((lhs, rhs, line)),
+        let (lhs, rhs) = (collapse(&stmt[..at], &|n| const_of(c, n)), collapse(&stmt[at + 2..], &|n| const_of(c, n)));
+        if lhs.iter().chain(&rhs).any(|t| *t == Tok::Sym('[')) {
+            return Err(format!("line {line}: `{} := …`: an index must be a number, a parameter of the model or a `for` loop's variable", text(&lhs)));
+        }
+        // a whole array is assigned element by element, all from the values before
+        let parts: Vec<_> = expand_arrays(c, &lhs, &rhs, line)?.into_iter().map(|(l, r)| (l, subst(&r, vals, early, line))).collect();
+        for (lhs, rhs) in parts {
+            match vals.iter_mut().find(|o| o.0 == lhs) {
+                Some(o) => o.1 = rhs,
+                None => vals.push((lhs, rhs, line)),
+            }
         }
     }
     Ok(())
@@ -1391,60 +1453,9 @@ fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String>
         }
         if lx.is_name("for") {
             lx.pos += 1;
-            let var = lx.name()?;
-            if !lx.is_name("in") {
-                return lx.err("a `for` loop is `for i in 1:n loop … end for;`");
-            }
-            lx.pos += 1;
-            let mut range = Vec::new();
-            while !lx.is_name("loop") && lx.peek().is_some() {
-                range.push(lx.next().unwrap());
-            }
-            lx.pos += 1;
-            // numbers, and parameters of the model whose values are numbers (`n - 1`)
-            let bound = |t: &[Tok]| -> Option<i64> {
-                let t: Option<Vec<Tok>> = t.iter().map(|x| match x {
-                    Tok::Name(p) => const_of(c, p).map(|v| Tok::Num(v, v.to_string())),
-                    x => Some(x.clone()),
-                }).collect();
-                const_int(&t?)
-            };
-            let parts: Vec<&[Tok]> = range.split(|t| *t == Tok::Sym(':')).collect();
-            let (from, to) = match parts.as_slice() {
-                [a, b] => (bound(a), bound(b)),
-                _ => (None, None),
-            };
-            let (Some(from), Some(to)) = (from, to) else {
-                return Err(format!("line {line}: `for {var} in {}`: the range is `a:b` with numbers or parameters of the model that are numbers", text(&range)));
-            };
-            // the body, up to the matching `end for;`
-            let (st, mut depth) = (lx.pos, 1);
-            loop {
-                match (lx.peek(), lx.toks.get(lx.pos + 1).map(|t| &t.0)) {
-                    (None, _) => return Err(format!("line {line}: the `for` loop has no `end for;`")),
-                    (Some(Tok::Name(e)), Some(Tok::Name(f))) if e == "end" && f == "for" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                        lx.pos += 2;
-                    }
-                    (Some(Tok::Name(f)), _) if f == "for" => {
-                        depth += 1;
-                        lx.pos += 1;
-                    }
-                    _ => lx.pos += 1,
-                }
-            }
-            let body: Vec<(Tok, usize)> = lx.toks[st..lx.pos].to_vec();
-            lx.pos += 2;
-            lx.sym(';')?;
-            if to - from > 10_000 {
-                return Err(format!("line {line}: the `for` loop is too long"));
-            }
+            let (var, from, to, body) = for_loop(lx, c, line)?;
             for k in from..=to {
-                let toks = body.iter().map(|(t, l)| (if *t == Tok::Name(var.clone()) { Tok::Num(k as f64, k.to_string()) } else { t.clone() }, *l)).collect();
-                let mut sub = Lexer { toks, pos: 0 };
+                let mut sub = Lexer { toks: with_index(&body, &var, k), pos: 0 };
                 equations(&mut sub, c, initial)?;
                 if sub.peek().is_some() {
                     return sub.err("unexpected in the `for` loop");
@@ -1570,15 +1581,178 @@ fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String>
         }
         let (lhs, rhs) = (collapse(&lhs, &|n| const_of(c, n)), collapse(&rhs, &|n| const_of(c, n)));
         if lhs.iter().chain(&rhs).any(|t| *t == Tok::Sym('[')) {
-            return Err(format!("line {line}: `{} = …`: arrays are used element by element (`x[2]`, or `x[i]` in a `for` loop)", text(&lhs)));
+            return Err(format!("line {line}: `{} = …`: an index must be a number, a parameter of the model or a `for` loop's variable", text(&lhs)));
         }
-        if initial {
-            c.init_eqs.push((lhs, rhs, line));
-        } else {
-            c.eqs.push(Equation::Plain(lhs, rhs, line));
+        for (lhs, rhs) in expand_arrays(c, &lhs, &rhs, line)? {
+            if initial {
+                c.init_eqs.push((lhs, rhs, line));
+            } else {
+                c.eqs.push(Equation::Plain(lhs, rhs, line));
+            }
         }
     }
     Ok(())
+}
+
+/// A loop's variable, first and last values, and body.
+type ForLoop = (String, i64, i64, Vec<(Tok, usize)>);
+/// The two sides of an equation or an assignment.
+type Sides = (Vec<Tok>, Vec<Tok>);
+
+/// A `for i in a:b loop … end for;` after the `for`: the variable, the range and the body's
+/// tokens (`a` and `b` are numbers or parameters of the model that are numbers).
+fn for_loop(lx: &mut Lexer, c: &Class, line: usize) -> Result<ForLoop, String> {
+    let var = lx.name()?;
+    if !lx.is_name("in") {
+        return lx.err("a `for` loop is `for i in 1:n loop … end for;`");
+    }
+    lx.pos += 1;
+    let mut range = Vec::new();
+    while !lx.is_name("loop") && lx.peek().is_some() {
+        range.push(lx.next().unwrap());
+    }
+    lx.pos += 1;
+    // numbers, and parameters of the model whose values are numbers (`n - 1`)
+    let bound = |t: &[Tok]| -> Option<i64> {
+        let t: Option<Vec<Tok>> = t.iter().map(|x| match x {
+            Tok::Name(p) => const_of(c, p).map(|v| Tok::Num(v, v.to_string())),
+            x => Some(x.clone()),
+        }).collect();
+        const_int(&t?)
+    };
+    let parts: Vec<&[Tok]> = range.split(|t| *t == Tok::Sym(':')).collect();
+    let (from, to) = match parts.as_slice() {
+        [a, b] => (bound(a), bound(b)),
+        _ => (None, None),
+    };
+    let (Some(from), Some(to)) = (from, to) else {
+        return Err(format!("line {line}: `for {var} in {}`: the range is `a:b` with numbers or parameters of the model that are numbers", text(&range)));
+    };
+    // the body, up to the matching `end for;`
+    let (st, mut depth) = (lx.pos, 1);
+    loop {
+        match (lx.peek(), lx.toks.get(lx.pos + 1).map(|t| &t.0)) {
+            (None, _) => return Err(format!("line {line}: the `for` loop has no `end for;`")),
+            (Some(Tok::Name(e)), Some(Tok::Name(f))) if e == "end" && f == "for" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                lx.pos += 2;
+            }
+            (Some(Tok::Name(f)), _) if f == "for" => {
+                depth += 1;
+                lx.pos += 1;
+            }
+            _ => lx.pos += 1,
+        }
+    }
+    let body: Vec<(Tok, usize)> = lx.toks[st..lx.pos].to_vec();
+    lx.pos += 2;
+    lx.sym(';')?;
+    if to - from > 10_000 {
+        return Err(format!("line {line}: the `for` loop is too long"));
+    }
+    Ok((var, from, to, body))
+}
+
+/// The tokens of a loop body with its variable replaced by `k`.
+fn with_index(body: &[(Tok, usize)], var: &str, k: i64) -> Vec<(Tok, usize)> {
+    body.iter().map(|(t, l)| (if matches!(t, Tok::Name(n) if n == var) { Tok::Num(k as f64, k.to_string()) } else { t.clone() }, *l)).collect()
+}
+
+/// The length of `name` if it is an array of numbers of the class (`Real x[3]` declares
+/// x_1 … x_3).
+fn array_len(c: &Class, name: &str) -> Option<usize> {
+    let has = |id: &str| c.items.iter().any(|it| matches!(it, Item::Var { id: v, .. } | Item::Param { id: v, .. } if v == id));
+    if has(name) || !has(&format!("{name}_1")) {
+        return None;
+    }
+    Some((1..).take_while(|k| has(&format!("{name}_{k}"))).count())
+}
+
+/// Whole arrays in an equation or an assignment, element by element: `der(x) = -k * x` with
+/// `Real x[3]` is three equations, `{1, 2, 3}` gives its k-th element and `sum(x)` is
+/// `x_1 + x_2 + x_3`. The sides, unchanged, when there are no arrays.
+fn expand_arrays(c: &Class, lhs: &[Tok], rhs: &[Tok], line: usize) -> Result<Vec<Sides>, String> {
+    // sum(x)
+    let sums = |t: &[Tok]| -> Vec<Tok> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < t.len() {
+            if let (Some(Tok::Name(f)), Some(Tok::Sym('(')), Some(Tok::Name(x)), Some(Tok::Sym(')'))) = (t.get(i), t.get(i + 1), t.get(i + 2), t.get(i + 3)) {
+                if let (true, Some(n)) = (f == "sum", array_len(c, x)) {
+                    out.push(Tok::Sym('('));
+                    for k in 1..=n {
+                        if k > 1 {
+                            out.push(Tok::Sym('+'));
+                        }
+                        out.push(Tok::Name(format!("{x}_{k}")));
+                    }
+                    out.push(Tok::Sym(')'));
+                    i += 4;
+                    continue;
+                }
+            }
+            out.push(t[i].clone());
+            i += 1;
+        }
+        out
+    };
+    let (lhs, rhs) = (sums(lhs), sums(rhs));
+    let mut size: Option<(usize, String)> = None;
+    for (k, t) in lhs.iter().chain(&rhs).enumerate() {
+        let Tok::Name(n) = t else { continue };
+        let next = if k < lhs.len() { lhs.get(k + 1) } else { rhs.get(k - lhs.len() + 1) };
+        if next == Some(&Tok::Sym('(')) {
+            continue;
+        }
+        if let Some(len) = array_len(c, n) {
+            match &size {
+                Some((m, other)) if *m != len => {
+                    return Err(format!("line {line}: `{} = {}`: the arrays `{other}` and `{n}` have {m} and {len} elements", text(&lhs), text(&rhs)));
+                }
+                _ => size = Some((len, n.clone())),
+            }
+        }
+    }
+    let Some((n, _)) = size else {
+        return Ok(vec![(lhs, rhs)]);
+    };
+    let el = |t: &[Tok], k: usize| -> Vec<Tok> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < t.len() {
+            match &t[i] {
+                Tok::Name(x) if t.get(i + 1) != Some(&Tok::Sym('(')) && array_len(c, x).is_some() => out.push(Tok::Name(format!("{x}_{}", k + 1))),
+                Tok::Sym('{') => {
+                    // the literal up to its matching `}`
+                    let (mut j, mut depth) = (i, 0);
+                    while j < t.len() {
+                        match t[j] {
+                            Tok::Sym('{') => depth += 1,
+                            Tok::Sym('}') => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    out.push(Tok::Sym('('));
+                    out.extend(element(&t[i..=j.min(t.len() - 1)], k));
+                    out.push(Tok::Sym(')'));
+                    i = j;
+                }
+                x => out.push(x.clone()),
+            }
+            i += 1;
+        }
+        out
+    };
+    Ok((0..n).map(|k| (el(&lhs, k), el(&rhs, k))).collect())
 }
 
 /// Apply modifiers `(path, value)` to a flattened class: parameters, start values and the
@@ -2008,8 +2182,27 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
                 ("ramp", "height" | "duration" | "offset" | "startTime") => {
                     return Err(format!("line {line}: `{id}`: a ramp is imported only with its defaults; set {path} in Numera"));
                 }
-                ("transfer_fn", "y_start" | "initType") => {
-                    return Err(format!("line {line}: `{id}`: a first-order block is imported starting from rest; set {path} in Numera"));
+                ("transfer_fn" | "pid", "y_start" | "initType" | "x_start" | "xi_start" | "xd_start") => {
+                    return Err(format!("line {line}: `{id}`: a continuous block is imported starting from rest; set {path} in Numera"));
+                }
+                ("transfer_fn", "b" | "a") if map.msl.ends_with("TransferFunction") => {
+                    let mut xs = Vec::new();
+                    for part in split_list(&v) {
+                        match value(part) {
+                            J::Number(x) => xs.push(x),
+                            _ => return Err(format!("line {line}: `{id}`: the coefficients {path} must be numbers here")),
+                        }
+                    }
+                    b.insert(if path == "b" { "num" } else { "den" }.into(), json!(xs));
+                }
+                ("pulse", "width") => match value(&v) {
+                    J::Number(w) => {
+                        b.insert("duty".into(), json!(w.as_f64().unwrap_or(50.0) / 100.0));
+                    }
+                    _ => return Err(format!("line {line}: `{id}`: the pulse's width must be a number here")),
+                },
+                ("pulse", "offset" | "nperiod") if !matches!((path.as_str(), value(&v)), ("offset", J::Number(x)) if x.as_f64() == Some(0.0)) && !matches!((path.as_str(), value(&v)), ("nperiod", J::Number(x)) if x.as_f64() == Some(-1.0)) => {
+                    return Err(format!("line {line}: `{id}`: a pulse is imported without an offset and repeating for ever; set {path} in Numera"));
                 }
                 _ => match map.params.iter().find(|(m, _)| *m == path) {
                     Some((_, n)) if n.starts_with("1/") => {
@@ -2031,14 +2224,57 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
         for (k, v) in map.fixed {
             b.insert((*k).into(), serde_json::from_str(v).unwrap_or(J::Null));
         }
-        if map.numera == "transfer_fn" {
-            // FirstOrder: k / (T s + 1), with MSL's defaults k = 1, T = 1
-            let (k, t) = (b.remove("k").unwrap_or(json!(1.0)), b.remove("T").unwrap_or(json!(1.0)));
-            if !(k.is_number() && t.is_number()) {
-                return Err(format!("line {line}: `{id}`: a first-order block's k and T must be numbers here"));
+        // the parameters of the continuous blocks, with MSL's defaults
+        let num = |b: &mut Map<String, J>, k: &str, d: f64| -> Result<f64, String> {
+            match b.remove(k) {
+                None => Ok(d),
+                Some(J::Number(x)) => Ok(x.as_f64().unwrap_or(d)),
+                Some(_) => Err(format!("line {line}: `{id}`: its {k} must be a number here")),
             }
-            b.insert("num".into(), json!([k]));
-            b.insert("den".into(), json!([t, 1.0]));
+        };
+        let class_name = map.msl.rsplit('.').next().unwrap_or("");
+        match class_name {
+            "FirstOrder" => {
+                let (k, t) = (num(&mut b, "k", 1.0)?, num(&mut b, "T", 1.0)?);
+                b.insert("num".into(), json!([k]));
+                b.insert("den".into(), json!([t, 1.0]));
+            }
+            "SecondOrder" => {
+                let (k, w, d) = (num(&mut b, "k", 1.0)?, num(&mut b, "w", 1.0)?, num(&mut b, "D", 1.0)?);
+                b.insert("num".into(), json!([k * w * w]));
+                b.insert("den".into(), json!([1.0, 2.0 * d * w, w * w]));
+            }
+            "Derivative" => {
+                let (k, t) = (num(&mut b, "k", 1.0)?, num(&mut b, "T", 0.01)?);
+                if t <= 0.0 {
+                    return Err(format!("line {line}: `{id}`: a derivative block needs T > 0 here (an ideal derivative is not imported)"));
+                }
+                b.insert("num".into(), json!([k, 0.0]));
+                b.insert("den".into(), json!([t, 1.0]));
+            }
+            "TransferFunction" => {
+                b.entry("num").or_insert(json!([1.0]));
+                b.entry("den").or_insert(json!([1.0]));
+            }
+            "PI" => {
+                let (k, t) = (num(&mut b, "k", 1.0)?, num(&mut b, "T", 1.0)?);
+                b.insert("kp".into(), json!(k));
+                b.insert("ki".into(), json!(k / t));
+            }
+            "PID" => {
+                let (k, ti, td, nd) = (num(&mut b, "k", 1.0)?, num(&mut b, "Ti", 0.5)?, num(&mut b, "Td", 0.1)?, num(&mut b, "Nd", 10.0)?);
+                b.insert("kp".into(), json!(k));
+                b.insert("ki".into(), json!(k / ti));
+                b.insert("kd".into(), json!(k * td));
+                b.insert("n".into(), json!(nd / td));
+            }
+            "DeadZone" => {
+                let hi = num(&mut b, "end", 1.0)?;
+                let lo = num(&mut b, "start", -hi)?;
+                b.insert("end".into(), json!(hi));
+                b.insert("start".into(), json!(lo));
+            }
+            _ => {}
         }
         if map.numera == "step" {
             let after = match (&height, &offset) {

@@ -500,7 +500,7 @@
     RotationalDamper: "friction", Torque: "torque", AngleSensor: "angle", AngularSpeedSensor: "speed", TorqueSensor: "tsensor",
     Diode: "D", IdealSwitch: "S", VariableResistor: "Rv", IdealOpAmp: "op", IdealTransformer: "T", SpeedSource: "drive", AngularSpeedSource: "drive", HardStop: "stop", Friction: "friction", IdealGear: "gear", RackPinion: "rack",
     Tank: "tank", SignalPressure: "supply", SignalFlow: "flow", Pump: "pump", Pipe: "pipe", Orifice: "orifice", Valve: "valve", ProportionalValve: "valve",
-    Cylinder: "cylinder", Accumulator: "acc", PressureSensor: "pressure", FlowSensor: "flow", HeatCapacitor: "mass", ThermalConductor: "wall",
+    Cylinder: "cylinder", DoubleActingCylinder: "cylinder", DirectionalValve: "valve", Accumulator: "acc", PressureSensor: "pressure", FlowSensor: "flow", HeatCapacitor: "mass", ThermalConductor: "wall",
     Convection: "conv", Radiation: "rad", FixedTemperature: "outside", PrescribedTemperature: "temp", Heater: "heater", HeatingResistor: "Rh",
     TemperatureSensor: "T", HeatFlowSensor: "heatflow", PlanarFixed: "world", Body: "body", FixedTranslation: "bar", Revolute: "joint", Prismatic: "slide",
     PlanarSpringDamper: "spring", PlanarDamper: "damper", RollingWheel: "wheel", WorldForce: "force", FrameSensor: "frame", FrameSpeedSensor: "velocity" };

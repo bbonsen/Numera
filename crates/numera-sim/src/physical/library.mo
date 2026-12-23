@@ -616,6 +616,53 @@ equation
   annotation(icon = "cylinder", label = A, domain = "hydraulic");
 end Cylinder;
 
+model DirectionalValve "4/3 proportional directional valve, closed centre: u from 0 to 1 opens P to A and B to T, from 0 to -1 opens P to B and A to T"
+  FluidPort P, T, A, B;
+  input Real u "Spool position, -1 to 1";
+  parameter Real A_max(unit = "m2") = 1e-5 "Area of each path when fully open";
+  parameter Real A_leak(unit = "m2") = 1e-10 "Area of each path when closed";
+  parameter Real Cd = 0.7 "Discharge coefficient";
+  parameter Real rho(unit = "kg/m3") = 850 "Density of the liquid";
+  parameter Real dp_tr(unit = "Pa") = 1e4 "Pressure drop where the flow turns laminar";
+  Real q_pa(unit = "m3/s") "Flow P to A";
+  Real q_bt(unit = "m3/s") "Flow B to T";
+  Real q_pb(unit = "m3/s") "Flow P to B";
+  Real q_at(unit = "m3/s") "Flow A to T";
+equation
+  q_pa = Cd * (A_max * (u + abs(u)) / 2 + A_leak) * (P.p - A.p) * sqrt(2 / (rho * sqrt((P.p - A.p) ^ 2 + dp_tr ^ 2)));
+  q_bt = Cd * (A_max * (u + abs(u)) / 2 + A_leak) * (B.p - T.p) * sqrt(2 / (rho * sqrt((B.p - T.p) ^ 2 + dp_tr ^ 2)));
+  q_pb = Cd * (A_max * (abs(u) - u) / 2 + A_leak) * (P.p - B.p) * sqrt(2 / (rho * sqrt((P.p - B.p) ^ 2 + dp_tr ^ 2)));
+  q_at = Cd * (A_max * (abs(u) - u) / 2 + A_leak) * (A.p - T.p) * sqrt(2 / (rho * sqrt((A.p - T.p) ^ 2 + dp_tr ^ 2)));
+  P.q = q_pa + q_pb;
+  T.q = -(q_bt + q_at);
+  A.q = q_at - q_pa;
+  B.q = q_bt - q_pb;
+  annotation(icon = "directional_valve", domain = "hydraulic");
+end DirectionalValve;
+
+model DoubleActingCylinder "Double-acting cylinder: chamber A pushes the rod (flange) out with p_a A_a, chamber B on the rod side pushes it in with p_b A_b"
+  FluidPort port_a, port_b;
+  Flange flange;
+  parameter Real A_a(unit = "m2") = 1e-3 "Piston area (chamber A)";
+  parameter Real A_b(unit = "m2") = 5e-4 "Annulus area (chamber B, the rod side)";
+  parameter Real L(unit = "m") = 0.2 "Stroke: chamber B is empty but for V0 at s = L";
+  parameter Real V0(unit = "m3") = 1e-5 "Dead volume of each chamber";
+  parameter Real beta(unit = "Pa") = 1e9 "Bulk modulus of the liquid";
+  parameter Real p_a0(unit = "Pa") = 0 "Initial pressure in chamber A";
+  parameter Real p_b0(unit = "Pa") = 0 "Initial pressure in chamber B";
+  Real p_a(unit = "Pa", start = p_a0) "Pressure in chamber A";
+  Real p_b(unit = "Pa", start = p_b0) "Pressure in chamber B";
+  Real s(unit = "m") "Rod position";
+equation
+  s = flange.s;
+  p_a = port_a.p;
+  p_b = port_b.p;
+  (V0 + A_a * s) / beta * der(p_a) = port_a.q - A_a * der(s);
+  (V0 + A_b * (L - s)) / beta * der(p_b) = port_b.q + A_b * der(s);
+  flange.f = p_b * A_b - p_a * A_a;
+  annotation(icon = "double_cylinder", label = A_a, domain = "hydraulic");
+end DoubleActingCylinder;
+
 model Accumulator "Accumulator: stores volume C per pascal (a spring- or gas-loaded piston)"
   FluidPort port;
   parameter Real C(unit = "m3/Pa") = 1e-10 "Capacitance";

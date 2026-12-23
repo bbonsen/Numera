@@ -1278,3 +1278,39 @@ fn connection_port_mistakes_are_explained() {
     let e = sim_err(&m.replace(r#"{"id":"C1","type":"Capacitor","C":1}"#, r#"{"id":"C1","type":"Mass","m":1}"#));
     assert!(e.contains("plant/cap/C1 has no port `p`") && !e.contains("__"), "{e}");
 }
+
+/// A double-acting cylinder held by a spring: with 10 bar in chamber A and 4 bar in B, the
+/// rod settles where the spring takes p_a A_a - p_b A_b = 1000 - 200 = 800 N (s = 0.08 m).
+#[test]
+fn a_double_acting_cylinder_balances_its_two_chambers() {
+    let r = sim(r#"{"name":"dcyl","dt":0.001,"t_end":3,"solver":"rodas4",
+      "blocks":[{"id":"pa","type":"constant","value":1e6},{"id":"pb","type":"constant","value":4e5},{"id":"T","type":"Tank"},
+        {"id":"SA","type":"SignalPressure"},{"id":"SB","type":"SignalPressure"},{"id":"RA","type":"Pipe","R":1e9},{"id":"RB","type":"Pipe","R":1e9},
+        {"id":"C","type":"DoubleActingCylinder","A_a":1e-3,"A_b":5e-4,"L":0.2},{"id":"M","type":"Mass","m":10},
+        {"id":"K","type":"Spring","c":1e4},{"id":"D","type":"Damper","d":2000},{"id":"F","type":"Fixed"},{"id":"PS","type":"PositionSensor"},{"id":"s","type":"scope"}],
+      "connections":[["pa","SA"],["pb","SB"],["PS","s"]],
+      "links":[["T.port","SA.port_a"],["T.port","SB.port_a"],["SA.port_b","RA.port_a"],["SB.port_b","RB.port_a"],["RA.port_b","C.port_a"],["RB.port_b","C.port_b"],
+        ["C.flange","M.flange_a"],["M.flange_b","K.flange_a"],["K.flange_b","F.flange"],["M.flange_b","D.flange_a"],["D.flange_b","F.flange"],["PS.flange","M.flange_a"]]}"#);
+    let last = *r.signals["s"].last().unwrap();
+    assert!((last - 0.08).abs() < 1e-4, "{last}");
+}
+
+/// A 4/3 valve drives a double-acting cylinder both ways: u = +1 opens P to A and B to T,
+/// so the rod goes out; u = -1 then brings it back in, and at u = 0 (closed centre) it stops.
+#[test]
+fn a_directional_valve_moves_a_cylinder_out_and_in() {
+    let r = sim(r#"{"name":"dv","dt":0.001,"t_end":3,"solver":"rodas4",
+      "blocks":[{"id":"u","type":"signal_builder","time":[0,0.999,1,1.999,2,3],"values":[1,1,-1,-1,0,0]},{"id":"ps","type":"constant","value":1e7},{"id":"T","type":"Tank"},
+        {"id":"S","type":"SignalPressure"},{"id":"V","type":"DirectionalValve","A_max":1e-6},
+        {"id":"C","type":"DoubleActingCylinder","A_a":1e-3,"A_b":5e-4,"L":1},{"id":"M","type":"Mass","m":10},{"id":"D","type":"Damper","d":1e3},{"id":"F","type":"Fixed"},
+        {"id":"PS","type":"PositionSensor"},{"id":"s","type":"scope"}],
+      "connections":[["ps","S"],["u","V"],["PS","s"]],
+      "links":[["T.port","S.port_a"],["S.port_b","V.P"],["V.T","T.port"],["V.A","C.port_a"],["V.B","C.port_b"],
+        ["C.flange","M.flange_a"],["M.flange_b","D.flange_a"],["D.flange_b","F.flange"],["PS.flange","M.flange_a"]]}"#);
+    let at = |t: f64| r.signals["s"][r.t.iter().position(|&x| x >= t).unwrap()];
+    let (s1, s2, s3) = (at(1.0), at(2.0), at(3.0));
+    // out: about Cd A_max sqrt(2 p_s / rho) / A_a = 0.107 m/s (the damper needs little)
+    assert!(s1 > 0.095 && s1 < 0.108, "out: {s1}");
+    assert!(s2 < s1 - 0.005, "back in: {s1} -> {s2}");
+    assert!((s3 - s2).abs() < 0.1 * (s1 - s2), "stops: {s2} -> {s3}");
+}

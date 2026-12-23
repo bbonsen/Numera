@@ -1712,7 +1712,9 @@ SignalPressure, SignalFlow, Pump (a shaft turns it: <code>D</code> m³ per radia
 (turbulent, <code>q = Cd A √(2|dp|/ρ)</code>, laminar below <code>dp_tr</code>), Valve (an orifice opened by a signal 0…1),
 ProportionalValve (three ports: <code>u</code> from 0 to 1 opens P to A, from 0 to −1 opens A to T), Cylinder (single-acting: the
 chamber's pressure pushes the rod with <code>p A</code>; the oil in it is compressed by its bulk modulus <code>beta</code>),
-Accumulator, PressureSensor and FlowSensor.</li>
+DoubleActingCylinder (chambers A and B: the rod is pushed out with <code>p_a A_a − p_b A_b</code>; chamber B is empty at the
+stroke <code>L</code>), DirectionalValve (a 4/3 valve, closed centre: <code>u</code> from 0 to 1 opens P to A and B to T, from 0 to −1
+P to B and A to T), Accumulator, PressureSensor and FlowSensor.</li>
 <li><b>Thermal</b> (temperatures in kelvin, heat flows in W): HeatCapacitor (a thermal mass, starting at <code>T0</code>),
 ThermalConductor, Convection (<code>h A</code>), Radiation (<code>σ ε A (T_a⁴ − T_b⁴)</code>), FixedTemperature (the surroundings),
 PrescribedTemperature, Heater (a heat flow from a signal), HeatingResistor (an electrical resistor whose power heats its heat port),
@@ -1806,10 +1808,13 @@ An equation linear in one unknown is solved for it: <code>C*der(v) = i</code>, <
 <code>y1 + y2 + y3 = 1</code>; equations linear in several unknowns (also an algebraic loop) are solved together.
 If-expressions (<code>u = if time &lt; 1 then 1 else 0</code>, with <code>elseif</code>, <code>and</code>, <code>or</code>, <code>not</code>),
 <code>if</code> equations whose branches give the same variables, and <code>algorithm</code> sections of assignments
-(<code>y := 0; if c then y := 1; end if;</code>) work; they switch without events. <code>when</code> conditions may join comparisons
+(<code>y := 0; if c then y := 1; end if;</code>, and <code>for i in 1:n loop s := s + x[i]; end for;</code>) work; they switch without events.
+Whole arrays work in equations and assignments, element by element: <code>der(x) = -k .* x</code>, <code>v = {1, 2, 3} + x</code>,
+<code>total = sum(x)</code>. Of <code>Modelica.Blocks</code>: the sources Constant, Step, Sine, Ramp and Pulse, Gain, Add, Feedback, Product,
+Abs, Sign, Limiter, DeadZone, and FirstOrder, SecondOrder, TransferFunction, Derivative, PI, PID and Integrator (from rest). <code>when</code> conditions may join comparisons
 with <code>and</code>, <code>or</code> and <code>not</code>, with <code>elsewhen</code> branches. <code>record</code>s group parameters and variables (<code>parameter Data d(R = 200)</code>,
 <code>d.R</code>). What is not in this subset is refused with its line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
-<p>Not yet: live tuning of component parameters; in imported Modelica, whole-array equations, nonlinear systems of equations and <code>for</code> loops in algorithms.
+<p>Not yet: live tuning of component parameters; in imported Modelica, nonlinear systems of equations, <code>while</code> loops, matrices and user-defined connectors.
 The design is in <code>docs/PHYSICAL-MODELLING.md</code>.</p>`,
     },
     {

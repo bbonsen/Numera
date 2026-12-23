@@ -511,8 +511,9 @@ with a constant and a driven source, `initial equation` and `fixed = true`.
   in both directions (Newton), a pump loading its shaft, a gear and a rack reflecting inertia,
   a cylinder against a spring, links between domains refused, both examples, and both
   examples in C against the simulation (RK4 and ROS2, bit for bit).
-- Not yet: a double-acting cylinder and a directional (4/3) valve, fluid properties that
-  depend on pressure or temperature, cavitation, thermal–hydraulic coupling, °C in parameters.
+- Not yet (then; round 11 added the double-acting cylinder and the 4/3 valve): fluid
+  properties that depend on pressure or temperature, cavitation, thermal–hydraulic coupling,
+  °C in parameters.
 
 ### M8 as built
 
@@ -799,7 +800,10 @@ in the repository.
   against the equations: Dahlquist e^(−t) to 1e-8, Van der Pol against a fine RK4 to 1e-6, the
   bouncing ball against its flights (h to 1e-6, v to 1e-5, the ball coming to rest); Stair,
   Feedthrough and Resource equal the shipped results.
-- **Refused by name**: StateSpace (FMI 3 array variables) and Clocks (Scheduled Execution only).
+- **Refused by name**: StateSpace (FMI 3 array variables). Clocks (Scheduled Execution) was
+  refused here until round 10; since then the FMU block runs it (the sim session's FMI 3
+  clocks), and `tests/fmu_clocks.rs` checks its partitions' final counts exactly, so
+  `reference_fmus.rs` no longer expects it refused.
   Roberts is compared since round 4 (see below).
 - **Fixed**: an FMI 2 FMU for Apple silicon keeps its binary in `binaries/aarch64-darwin`, not
   FMI 2's `darwin64`: both are looked in. An FMU that asks to end the simulation
@@ -952,8 +956,41 @@ in the repository.
   - the errors.
   The generated C of a model with an if-expression and a system matches the simulation step
   by step, and its FMU passes the checker.
-- Not yet: whole-array equations (`der(x) = -x`), nonlinear systems, `for` and `while` in
-  algorithms, events at the switching of if-expressions, user-defined connectors.
+- Not yet (then; round 11 added whole-array equations and `for` in algorithms): nonlinear
+  systems, `while` in algorithms, events at the switching of if-expressions, user-defined
+  connectors.
+
+### Round 11 as built: arrays, more blocks, two hydraulic components
+
+- **Whole arrays** (`expand_arrays`): an equation or an assignment that names arrays of the
+  model without an index is one per element: `der(x) = -k .* x` with `Real x[3]` and
+  `parameter Real k[3]` is `der(x_i) = -k_i * x_i`. An array literal `{10, 20, 30}` gives its
+  i-th element, and `sum(x)` is `x_1 + x_2 + x_3`. The element-wise operators `.*`, `./`,
+  `.^`, `.+` and `.-` are the plain ones, since everything is used element by element.
+  Arrays of different lengths in one equation are refused, naming both. Matrices and `*` of
+  two vectors (a dot product in Modelica) are not in the subset. The arrays known are the
+  model's own declarations, not inherited ones.
+- **`for` in algorithms**: unrolled in order, like `for` in equations (the header and body
+  are read by `for_loop`), so `s := s + i * x[i]` sums as it goes. `while` is still refused.
+- **A fix**: a declaration's value with commas, `parameter Real k[3] = {1, 2, 4};`, was cut
+  at its first comma.
+- **More of `Modelica.Blocks`**: `SecondOrder` (`k w² / (s² + 2 D w s + w²)`), `Derivative`
+  (`k s / (T s + 1)`; T = 0 is refused), `TransferFunction` (`b`, `a`), `PI` and `PID` (as
+  Numera's pid: `kp = k`, `ki = k/Ti`, `kd = k Td`, filter `N = Nd/Td`), `Abs`, `Sign`,
+  `DeadZone` and `Pulse` (`width` in percent; an offset or a limited `nperiod` is refused).
+  All of these start from rest, as Numera's blocks do; a start value is refused by name.
+- **Hydraulic**: `DoubleActingCylinder` has two compressible chambers:
+  `(V0 + A_a s)/β ṗ_a = q_a − A_a ṡ`, `(V0 + A_b (L − s))/β ṗ_b = q_b + A_b ṡ`, and the force
+  `p_b A_b − p_a A_a` on the flange. `DirectionalValve` is a 4/3 valve with a closed centre,
+  four turbulent paths whose areas follow `(u + |u|)/2` and `(|u| − u)/2`, with a leak. Both
+  have editor symbols.
+- **Tests**:
+  - `tests/modelica.rs`: three exponentials, their sum, an algorithm's running sum and
+    product, and arrays of different lengths, against the exact values (1e-8). Every new
+    block is checked against its exact step or sine response.
+  - `tests/physical.rs`: a double-acting cylinder at the force balance of its two chambers
+    against a spring (0.08 m), and a 4/3 valve driving one out at the orifice limit
+    (≈ 0.107 m/s), back in, and stopping at the closed centre.
 
 ### Networks across subsystems as built
 
