@@ -379,6 +379,7 @@ struct ClockIn {
     ask: bool,
     /// A countdown clock in Co-Simulation: it ticks once for each interval the FMU gives.
     once: bool,
+    name: String,
 }
 
 impl ClockIn {
@@ -433,20 +434,7 @@ fn clock_plan(fmu: &Fmu, iface: Iface, event_mode: bool, set: &[(u32, f64)], t0:
     }
     let names = clocks.iter().take(3).map(|v| format!("`{}`", v.name)).collect::<Vec<_>>().join(", ");
     let se = iface == Iface::Se;
-    if iface == Iface::Me {
-        let mut use_ = Vec::new();
-        if fmu.has(false) && fmu.desc.cs.as_ref().is_some_and(|c| c.has_event_mode) {
-            use_.push("\"cs\"");
-        }
-        if fmu.se_lib.is_some() {
-            use_.push("\"se\"");
-        }
-        return Err(format!(
-            "the FMU has clocks ({names}), which Numera runs in Co-Simulation with event mode and in Scheduled Execution, not with Model Exchange{}",
-            if use_.is_empty() { String::new() } else { format!(": use interface {}", use_.join(" or ")) }
-        ));
-    }
-    if !se && !event_mode {
+    if iface == Iface::Cs && !event_mode {
         return Err(format!("the FMU has clocks ({names}), but its Co-Simulation interface has no event mode (hasEventMode), which Numera needs to tick them"));
     }
     for &(vr, i) in set {
@@ -466,12 +454,12 @@ fn clock_plan(fmu: &Fmu, iface: Iface, event_mode: bool, set: &[(u32, f64)], t0:
                 let given = set.iter().find(|s| s.0 == v.vr).map(|s| s.1);
                 let ask = matches!(c.variability.as_str(), "tunable" | "changing");
                 if let Some(interval) = given.or_else(|| c.periodic().map(|p| p.0)) {
-                    plan.periodic.push(ClockIn { vr: v.vr, interval: Some(interval), base: t0 + c.shift, k: 0, priority: c.priority, ask, once: false });
+                    plan.periodic.push(ClockIn { vr: v.vr, interval: Some(interval), base: t0 + c.shift, k: 0, priority: c.priority, ask, once: false, name: v.name.clone() });
                     continue;
                 }
                 if c.variability == "changing" {
                     // ticks first at its shift, then when the FMU says
-                    plan.periodic.push(ClockIn { vr: v.vr, interval: None, base: t0 + c.shift, k: 0, priority: c.priority, ask, once: false });
+                    plan.periodic.push(ClockIn { vr: v.vr, interval: None, base: t0 + c.shift, k: 0, priority: c.priority, ask, once: false, name: v.name.clone() });
                     continue;
                 }
                 let port = fmu.inputs.iter().position(|&i| fmu.desc.vars[i].vr == v.vr);
@@ -479,18 +467,19 @@ fn clock_plan(fmu: &Fmu, iface: Iface, event_mode: bool, set: &[(u32, f64)], t0:
                     ("triggered", Some(port)) if se => plan.triggered.push(Triggered { vr: v.vr, port, priority: c.priority, before: 0.0 }),
                     ("countdown", _) if se => plan.countdown.push(Countdown { vr: v.vr, priority: c.priority, at: None }),
                     // Co-Simulation: no tick until the FMU gives an interval (asked in each event mode)
-                    ("countdown", _) => plan.periodic.push(ClockIn { vr: v.vr, interval: None, base: t0, k: 1, priority: c.priority, ask: true, once: true }),
+                    ("countdown", _) => plan.periodic.push(ClockIn { vr: v.vr, interval: None, base: t0, k: 1, priority: c.priority, ask: true, once: true, name: v.name.clone() }),
                     (var, _) => {
                         if matches!(var, "fixed" | "tunable") {
                             return Err(format!("input clock `{}` has a {var} interval not given in the description: give it as a parameter of the block (`{} = seconds`)", v.name, v.name));
                         }
                         let why = if var == "constant" { "a constant interval not given in the description".to_string() } else { format!("a {} interval", if var.is_empty() { "missing" } else { var }) };
+                        let in_ = if iface == Iface::Me { "with Model Exchange" } else { "in Co-Simulation" };
                         let what = if se {
-                            "Numera ticks time-based input clocks (constant, fixed, tunable and changing), triggered ones (from an input of the block) and countdown ones"
+                            "Numera ticks time-based input clocks (constant, fixed, tunable and changing), triggered ones (from an input of the block) and countdown ones".to_string()
                         } else if fmu.se_lib.is_some() {
-                            "in Co-Simulation Numera ticks time-based input clocks (constant, fixed, tunable, changing and countdown): use interface \"se\" (Scheduled Execution) for triggered clocks"
+                            format!("{in_} Numera ticks time-based input clocks (constant, fixed, tunable, changing and countdown): use interface \"se\" (Scheduled Execution) for triggered clocks")
                         } else {
-                            "in Co-Simulation Numera ticks time-based input clocks (constant, fixed, tunable, changing and countdown); triggered input clocks need Scheduled Execution, which this FMU does not have"
+                            format!("{in_} Numera ticks time-based input clocks (constant, fixed, tunable, changing and countdown); triggered input clocks need Scheduled Execution, which this FMU does not have")
                         };
                         return Err(format!("input clock `{}` has {why}: {what}", v.name));
                     }
@@ -985,6 +974,7 @@ impl Instance {
         if due.is_empty() {
             return Ok(due);
         }
+
         unsafe {
             let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *const bool) -> c_int>("fmi3SetClock")?;
             let on = vec![true; due.len()];
@@ -1108,7 +1098,8 @@ impl Instance {
 
     /// Set the inputs that change only at events (`discrete`) or the others.
     fn set_inputs_of(&mut self, u: &[f64], discrete: bool) -> Result<(), String> {
-        let vars: Vec<(Kind, u32)> = self.ins.iter().zip(&self.ins_discrete).map(|(&(k, r), &d)| if d == discrete { (k, r) } else { (Kind::Other, r) }).collect();
+        // a clocked input goes to the FMU only when its clock ticks
+        let vars: Vec<(Kind, u32)> = (0..self.ins.len()).map(|k| if self.ins_discrete[k] == discrete && self.ins_clocks[k].is_empty() { self.ins[k] } else { (Kind::Other, self.ins[k].1) }).collect();
         self.set_vars(&vars, u, &[Kind::Real, Kind::Integer, Kind::Boolean])
     }
 
@@ -1235,10 +1226,22 @@ impl Instance {
     /// an event indicator changed sign, the time event is reached, the FMU asks for an event
     /// after the step, or a discrete input changed, run the event: the discrete inputs are set,
     /// the FMU updates its discrete states, and states it changed are written into `x`.
-    /// Whether `x` changed.
+    /// Whether an event ran (its outputs may have changed, clocked ones at a tick, without its
+    /// states changing: the model is evaluated again).
     pub fn major_point(&mut self, x: &mut [f64], u: &[f64]) -> Result<bool, String> {
         if self.ended.is_some() {
             return Ok(false);
+        }
+        // a fixed-step solver handles events at the end of its steps only: a tick inside a step
+        // would come late
+        let late = 1e-9 * self.time.abs().max(1.0);
+        if let Some(c) = self.clocks_in.iter().find(|c| c.next() < self.time - late) {
+            return Err(format!(
+                "input clock `{}` ticks at {}, inside a step of the solver (to {}): with Model Exchange its ticks are time events, which an adaptive solver stops at; with a fixed-step one, use a step size dt that its times are whole multiples of",
+                c.name,
+                c.next(),
+                self.time
+            ));
         }
         let enter;
         unsafe {
@@ -1267,7 +1270,8 @@ impl Instance {
         }
         let g = self.indicators()?;
         let crossed = g.iter().zip(&self.prev_ind).any(|(&now, &before)| (before > 0.0 && now <= 0.0) || (before < 0.0 && now >= 0.0));
-        let timed = self.next_time.is_some_and(|te| self.time >= te - 1e-12 * te.abs().max(1.0));
+        // the FMU's time events and the ticks of its input clocks
+        let timed = self.next_event().is_some_and(|te| self.time >= te - 1e-12 * te.abs().max(1.0));
         let disc = self.discrete_inputs(u);
         if !(enter || crossed || timed || disc != self.discrete_u) {
             self.prev_ind = g;
@@ -1279,6 +1283,7 @@ impl Instance {
             self.check(f(self.comp), name)?;
         }
         self.set_inputs_of(u, true)?;
+        self.last_u = u.to_vec();
         self.discrete_u = disc;
         let changed = self.event_iteration()?;
         if changed && self.nx > 0 && self.ended.is_none() {
@@ -1286,14 +1291,14 @@ impl Instance {
             x.copy_from_slice(&s);
         }
         self.prev_ind = self.indicators()?;
-        Ok(changed)
+        Ok(true)
     }
 
-    /// Model Exchange: the event indicators and the next time event as zero-crossing
-    /// functions (the time one is `t - next`, or -1 without one).
+    /// Model Exchange: the event indicators and the next time event (or tick of an input
+    /// clock) as zero-crossing functions (the time one is `t - next`, or -1 without one).
     pub fn crossing_values(&mut self, t: f64) -> Result<Vec<f64>, String> {
         let mut g = self.indicators()?;
-        g.push(self.next_time.map_or(-1.0, |te| t - te));
+        g.push(self.next_event().map_or(-1.0, |te| t - te));
         Ok(g)
     }
 

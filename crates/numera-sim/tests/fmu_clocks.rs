@@ -5,6 +5,8 @@
 //! - Scheduled Execution (`tests/fmu_clocked/scheduled.c`): periodic, triggered and countdown
 //!   input clocks and an output clock. The FMU refuses partitions out of time or priority
 //!   order, ticks at the wrong time or missed, and clocks read without its clockUpdate.
+//! - Model Exchange (`tests/fmu_clocked/clocked_me.c`): a periodic and a countdown input clock,
+//!   ticked at time events located by the solver.
 //!
 //! So a run that passes follows the protocol. With `NUMERA_REFERENCE_FMUS` set, the Reference
 //! FMU `Clocks` (Scheduled Execution) runs too.
@@ -138,11 +140,6 @@ fn clocks_numera_cannot_tick_are_refused_by_name() {
         let e = r.err().unwrap_or_else(|| panic!("{tag}: no error"));
         assert!(e.contains(says), "{tag}: {e}");
     }
-    // a Model Exchange interface with clocks
-    let me = clocked("me", |s| s.replace("<CoSimulation", r#"<ModelExchange modelIdentifier="clocked"/>
-<CoSimulation"#));
-    let e = run(&me, "rk4", r#","interface":"me""#).err().unwrap();
-    assert!(e.contains("which Numera runs in Co-Simulation with event mode and in Scheduled Execution, not with Model Exchange: use interface \"cs\""), "{e}");
 }
 
 /// The Scheduled Execution FMU, its description changed by `tweak`.
@@ -287,4 +284,85 @@ fn the_reference_fmu_clocks_runs_its_partitions() {
     // inClock3 ticked at 4 (shown from the next sample)
     assert_eq!(at(&r, "c3", 4.0), 0.0);
     assert_eq!(at(&r, "c3", 4.5), 1.0);
+}
+
+/// The Model Exchange FMU with clocks.
+fn clocked_me() -> std::path::PathBuf {
+    let desc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<fmiModelDescription fmiVersion="3.0" modelName="clocked_me" instantiationToken="{clocked-me-3}">
+<ModelExchange modelIdentifier="clocked_me"/>
+<ModelVariables>
+<Float64 name="time" valueReference="9" causality="independent" variability="continuous"/>
+<Clock name="tick" valueReference="10" causality="input" intervalVariability="constant" intervalDecimal="0.25"/>
+<Clock name="later" valueReference="11" causality="input" intervalVariability="countdown"/>
+<Float64 name="u" valueReference="0" causality="input" variability="discrete" start="0" clocks="10"/>
+<Int32 name="n" valueReference="1" causality="output" variability="discrete" clocks="10"/>
+<Float64 name="s" valueReference="2" causality="output" variability="discrete" clocks="10"/>
+<Float64 name="y" valueReference="3" causality="output" variability="continuous"/>
+<Float64 name="l" valueReference="4" causality="output" variability="discrete" clocks="11"/>
+<Float64 name="x" valueReference="20" causality="local" variability="continuous" initial="exact" start="0"/>
+<Float64 name="der_x" valueReference="21" causality="local" variability="continuous" derivative="20"/>
+</ModelVariables>
+<ModelStructure>
+<Output valueReference="1" dependencies="10"/>
+<Output valueReference="2" dependencies="0"/>
+<Output valueReference="3" dependencies="20"/>
+<Output valueReference="4" dependencies="11"/>
+<ContinuousStateDerivative valueReference="21"/>
+</ModelStructure>
+</fmiModelDescription>"#;
+    let d = std::env::temp_dir().join(format!("numera_fmu_clocks_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("clocked_me.fmu");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+    let o = zip::write::SimpleFileOptions::default();
+    z.start_file("modelDescription.xml", o).unwrap();
+    z.write_all(desc.as_bytes()).unwrap();
+    z.start_file("sources/clocked_me.c", o).unwrap();
+    z.write_all(include_str!("fmu_clocked/clocked_me.c").as_bytes()).unwrap();
+    z.start_file("sources/buildDescription.xml", o).unwrap();
+    z.write_all(br#"<fmiBuildDescription fmiVersion="3.0"><BuildConfiguration modelIdentifier="clocked_me"><SourceFileSet><SourceFile name="clocked_me.c"/></SourceFileSet></BuildConfiguration></fmiBuildDescription>"#).unwrap();
+    z.finish().unwrap();
+    p
+}
+
+#[test]
+fn model_exchange_ticks_input_clocks_at_time_events() {
+    if numera_sim::fmu::export::c_compiler().is_none() {
+        return;
+    }
+    let p = clocked_me();
+    let run_me = |solver: &str, dt: f64| {
+        let json = format!(
+            r#"{{"name":"host","dt":{dt},"t_end":1.5,"solver":"{solver}",
+      "blocks":[{{"id":"u","type":"ramp","slope":1}},{{"id":"F","type":"fmu","file":{:?}}},
+        {{"id":"n","type":"outport"}},{{"id":"s","type":"outport"}},{{"id":"y","type":"outport"}},{{"id":"l","type":"outport"}}],
+      "connections":[["u","F"],["F:1","n"],["F:2","s"],["F:3","y"],["F:4","l"]]}}"#,
+            p.to_string_lossy()
+        );
+        simulate(&parse_model(&json).unwrap())
+    };
+    for (solver, dt) in [("rk4", 0.01), ("dopri45", 0.01), ("dopri45", 0.03)] {
+        let r = run_me(solver, dt).unwrap_or_else(|e| panic!("{solver} {dt}: {e}"));
+        for (k, &t) in r.t.iter().enumerate() {
+            // the last point at a time is after its events
+            if r.t.get(k + 1).is_some_and(|&t2| (t2 - t).abs() < 1e-12) {
+                continue;
+            }
+            // an event shows at its own time (an adaptive solver records a point before it too)
+            let seen = |a: f64| a <= t + 1e-9;
+            let ticks: Vec<f64> = (0..7).map(|j| 0.25 * j as f64).filter(|&a| seen(a)).collect();
+            assert_eq!(r.signals["n"][k], ticks.len() as f64, "{solver} {dt}: n at {t}");
+            // u (the time) at the last tick
+            let s = ticks.last().copied().unwrap_or(0.0);
+            assert!((r.signals["s"][k] - s).abs() < 1e-9, "{solver} {dt}: s at {t} = {}", r.signals["s"][k]);
+            // `later`: 0.1 s after the odd ticks (0, 0.5, 1.0)
+            let l = [0.1, 0.6, 1.1].iter().copied().rfind(|&a| seen(a)).unwrap_or(0.0);
+            assert!((r.signals["l"][k] - l).abs() < 1e-9, "{solver} {dt}: l at {t} = {}", r.signals["l"][k]);
+            assert!((r.signals["y"][k] - t).abs() < 1e-6, "{solver} {dt}: y at {t}");
+        }
+    }
+    // a fixed-step solver whose steps do not stop at the ticks says so
+    let e = run_me("rk4", 0.03).err().unwrap();
+    assert!(e.contains("input clock `later` ticks at 0.1, inside a step of the solver (to 0.12)") && e.contains("an adaptive solver stops at"), "{e}");
 }
