@@ -1195,6 +1195,11 @@ fn register_plots(it: &mut Interpreter) {
         "pdeplot",
         "pdeplot(model, \"XYData\", u) — the solution coloured over the mesh (u = results.NodalSolution, one value per node);\n  \"ZData\", u for a 3-D surface, \"Contour\", \"on\" for contour lines (\"Levels\", n or a vector), \"Mesh\", \"on\" for the triangles,\n  \"ColorMap\", name, \"Title\", text. Also pdeplot(results.Mesh, …) and pdeplot(p, e, t, …).",
         |it, a, _| {
+            if let Some(fig) = crate::plot_cmds::solid_plot(&a, "pdeplot") {
+                // a 3-D model, results or mesh: drawn by the plots of solids
+                it.push_figure(fig?);
+                return Ok(vec![]);
+            }
             let (m, start) = plot_mesh(&a, "pdeplot")?;
             let o = name_values(&a[start..], &["XYData", "ZData", "Contour", "Mesh", "ColorMap", "ColorBar", "Title", "Levels", "XYStyle", "FaceAlpha", "View"])?;
             let mut fig = Figure { axis_equal: true, ..Default::default() };
@@ -1281,6 +1286,11 @@ fn register_plots(it: &mut Interpreter) {
         "pdemesh",
         "pdemesh(model) — draw the mesh; pdemesh(results.Mesh), pdemesh(p, e, t), pdemesh(nodes, elements).\n  \"NodeLabels\", \"on\" / \"ElementLabels\", \"on\" number the nodes / elements.",
         |it, a, _| {
+            if let Some(fig) = crate::plot_cmds::solid_plot(&a, "pdemesh") {
+                // a 3-D model, results or mesh: drawn by the plots of solids
+                it.push_figure(fig?);
+                return Ok(vec![]);
+            }
             let (m, start) = plot_mesh(&a, "pdemesh")?;
             let o = name_values(&a[start..], &["NodeLabels", "ElementLabels", "Title"])?;
             let mut fig = Figure { axis_equal: true, ..Default::default() };
@@ -1307,6 +1317,11 @@ fn register_plots(it: &mut Interpreter) {
         "pdegplot",
         "pdegplot(model) / pdegplot(dl) — draw the geometry's edges; \"EdgeLabels\", \"on\" numbers them (E1, E2, …) and\n  \"FaceLabels\", \"on\" the faces (F1, …), as applyBoundaryCondition and specifyCoefficients use them.",
         |it, a, _| {
+            if let Some(fig) = crate::plot_cmds::solid_plot(&a, "pdegplot") {
+                // a 3-D model: its faces, drawn by the plots of solids
+                it.push_figure(fig?);
+                return Ok(vec![]);
+            }
             let first = a.first().ok_or_else(|| Error::msg("pdegplot needs a model or a decomposed geometry matrix"))?;
             let g = match object_ref::<PdeModel>(first) {
                 Some(m) => m.0.borrow().geom.clone().ok_or_else(|| Error::msg("the model has no geometry yet"))?,

@@ -9,13 +9,21 @@ use super::layer::{Curve3, Surface};
 use super::style::{dash_attr, marker_svg};
 use super::{fmt_tick, ticks, Dash, Figure, Marker, PALETTE};
 use crate::tex::{svg_label, Anchor};
+use std::collections::HashMap;
 use std::fmt::Write;
+
+/// `#rrggbb` scaled toward black by `f` (1: unchanged).
+fn shade(hex: &str, f: f64) -> String {
+    let h = hex.trim_start_matches('#');
+    let ch = |i: usize| u8::from_str_radix(h.get(i..i + 2).unwrap_or("9c"), 16).unwrap_or(0x9c) as f64;
+    format!("#{:02x}{:02x}{:02x}", (ch(0) * f).round() as u8, (ch(2) * f).round() as u8, (ch(4) * f).round() as u8)
+}
 
 /// Something to draw, kept with its closeness to the viewer so that everything is painted
 /// far to near: faces, line pieces and markers of all the 3-D layers together.
 enum Prim {
     /// A face (clipped to the box): screen corners and its place on the colour scale, 0–1.
-    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool },
+    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool, fill: Option<String>, dark: Vec<[(f64, f64); 2]> },
     /// A piece of a `plot3` line: curve index, two screen points.
     Seg { curve: usize, k: usize, a: (f64, f64), b: (f64, f64) },
     /// A marker: curve index, point index, screen point.
@@ -45,7 +53,8 @@ fn range<'a>(v: impl Iterator<Item = &'a f64>) -> (f64, f64) {
     let (a, b) = v.filter(|x| x.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
     if !a.is_finite() {
         (0.0, 1.0)
-    } else if b - a < 1e-300 {
+    } else if b - a <= a.abs().max(b.abs()) * 1e-12 {
+        // one value (a slice plane), give or take rounding
         (a - 0.5, b + 0.5)
     } else {
         (a, b)
@@ -147,11 +156,19 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     let by = |y: f64| 2.0 * (y - y0) / (y1 - y0) - 1.0;
     let bz = |z: f64| zb * (2.0 * (z - z0) / (z1 - z0) - 1.0);
     let view = View::new(first.az, first.el);
+    // `axis equal`: the box as long along each axis as the data are, else a fixed shape
+    let stretch = if fig.axis_equal {
+        let m = (x1 - x0).max(y1 - y0).max(z1 - z0);
+        [(x1 - x0) / m, (y1 - y0) / m, (z1 - z0) / m / zb]
+    } else {
+        [1.0; 3]
+    };
+    let project = |x: f64, y: f64, z: f64| view.project(x * stretch[0], y * stretch[1], z * stretch[2]);
     // a colour scale for filled surfaces, or for scatter3 points coloured by value
     // (faces take their colour from their height, `clim` fixes the ends of the scale)
     let (vlo, vhi) = colour_range(fig, layers);
     let fscale = fig.clim.filter(|(a, b)| b > a).unwrap_or((z0, z1));
-    let shows_scale = grids.iter().any(|g| !g.mesh) || curves.iter().any(|c| !c.values.is_empty());
+    let shows_scale = grids.iter().any(|g| !g.mesh && g.fill.is_none()) || curves.iter().any(|c| !c.values.is_empty());
     let scale = (shows_scale && !fig.colorbar_off).then_some((vlo, vhi));
 
     // fit the projected box into the drawing area
@@ -161,7 +178,7 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     let corners: Vec<(f64, f64, f64)> = [-1.0, 1.0]
         .iter()
         .flat_map(|&x| [-1.0, 1.0].into_iter().flat_map(move |y| [-zb, zb].into_iter().map(move |z| (x, y, z))))
-        .map(|(x, y, z)| view.project(x, y, z))
+        .map(|(x, y, z)| project(x, y, z))
         .collect();
     let (mut ux0, mut ux1, mut uy0, mut uy1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for c in &corners {
@@ -170,10 +187,10 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     let k = (aw / (ux1 - ux0)).min(ah / (uy1 - uy0));
     let (ox, oy) = (50.0 + aw / 2.0 - k * (ux0 + ux1) / 2.0, top + head + 10.0 + ah / 2.0 + k * (uy0 + uy1) / 2.0);
     let scr = |p: (f64, f64, f64)| (ox + k * p.0, oy - k * p.1);
-    let pt = |x: f64, y: f64, z: f64| scr(view.project(x, y, z));
+    let pt = |x: f64, y: f64, z: f64| scr(project(x, y, z));
     // a point in data units: (screen point, closeness)
     let place = |p: [f64; 3]| {
-        let q = view.project(bx(p[0]), by(p[1]), bz(p[2]));
+        let q = project(bx(p[0]), by(p[1]), bz(p[2]));
         (scr(q), q.2)
     };
 
@@ -214,6 +231,17 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     // faces of every surface, cut to the box
     let mut prims: Vec<(f64, Prim)> = Vec::new();
     for sf in grids.iter().filter(|g| !g.tri.is_empty()) {
+        // edges between regions (a solid's faces) and on the rim of the surface
+        let mut region_of: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        if !sf.regions.is_empty() {
+            for (i, t) in sf.tri.iter().enumerate() {
+                for e in 0..3 {
+                    let (a, b) = (t[e], t[(e + 1) % 3]);
+                    region_of.entry((a.min(b), a.max(b))).or_default().push(sf.regions.get(i).copied().unwrap_or(0));
+                }
+            }
+        }
+        let is_dark = |a: usize, b: usize| region_of.get(&(a.min(b), a.max(b))).is_some_and(|r| r.len() != 2 || r[0] != r[1]);
         for t in &sf.tri {
             let Some(c) = t.iter().map(|&k| Some([*sf.x.get(k)?, *sf.y.get(k)?, *sf.z.get(k)?])).collect::<Option<Vec<[f64; 3]>>>() else { continue };
             if c.iter().any(|q| !q.iter().all(|v| v.is_finite())) {
@@ -229,9 +257,25 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
             } else {
                 (t.iter().map(|&k| sf.cdata.get(k).copied().unwrap_or(f64::NAN)).sum::<f64>() / 3.0 - vlo) / (vhi - vlo)
             };
+            // one colour, lighter where the face turns to the viewer
+            let fill = sf.fill.as_deref().map(|base| {
+                let b3: Vec<[f64; 3]> = c.iter().map(|q| [bx(q[0]) * stretch[0], by(q[1]) * stretch[1], bz(q[2]) * stretch[2]]).collect();
+                let pr: Vec<(f64, f64, f64)> = b3.iter().map(|q| view.project(q[0], q[1], q[2])).collect();
+                let (u, v) = ([b3[1][0] - b3[0][0], b3[1][1] - b3[0][1], b3[1][2] - b3[0][2]], [b3[2][0] - b3[0][0], b3[2][1] - b3[0][1], b3[2][2] - b3[0][2]]);
+                let n3 = ((u[1] * v[2] - u[2] * v[1]).powi(2) + (u[2] * v[0] - u[0] * v[2]).powi(2) + (u[0] * v[1] - u[1] * v[0]).powi(2)).sqrt();
+                let n2 = ((pr[1].0 - pr[0].0) * (pr[2].1 - pr[0].1) - (pr[1].1 - pr[0].1) * (pr[2].0 - pr[0].0)).abs();
+                let facing = if n3 > 0.0 { (n2 / n3).min(1.0) } else { 1.0 };
+                shade(base, 0.55 + 0.45 * facing)
+            });
             let placed: Vec<((f64, f64), f64)> = c.iter().map(|&q| place(q)).collect();
             let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
-            prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc, mesh: sf.mesh, smooth: sf.smooth }));
+            // dark edges, when the triangle was not cut by the box
+            let dark = if sf.regions.is_empty() || c.len() != 3 {
+                vec![]
+            } else {
+                (0..3).filter(|&e| is_dark(t[e], t[(e + 1) % 3])).map(|e| [placed[e].0, placed[(e + 1) % 3].0]).collect()
+            };
+            prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc, mesh: sf.mesh, smooth: sf.smooth, fill, dark }));
         }
     }
     for sf in grids.iter().filter(|g| g.tri.is_empty()) {
@@ -251,7 +295,7 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                 let tc = (c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64 - fscale.0) / (fscale.1 - fscale.0);
                 let placed: Vec<((f64, f64), f64)> = c.iter().map(|&q| place(q)).collect();
                 let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
-                prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc, mesh: sf.mesh, smooth: sf.smooth }));
+                prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc, mesh: sf.mesh, smooth: sf.smooth, fill: None, dark: vec![] }));
             }
         }
     }
@@ -324,14 +368,22 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     }
     for (_, p) in &prims {
         match p {
-            Prim::Face { pts, tc, mesh, smooth } => {
-                let col = if tc.is_finite() { fig.colormap.hex(tc.clamp(0.0, 1.0)) } else { "#9ca3af".to_string() };
+            Prim::Face { pts, tc, mesh, smooth, fill, dark } => {
+                let col = match fill {
+                    Some(f) => f.clone(),
+                    None if tc.is_finite() => fig.colormap.hex(tc.clamp(0.0, 1.0)),
+                    None => "#9ca3af".to_string(),
+                };
                 if *mesh {
                     let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg" stroke="{col}" stroke-width="0.9"/>"##, poly(pts));
                 } else if dense || *smooth {
                     let _ = write!(s, r#"<path class="face" d="{}" fill="{col}" stroke="{col}" stroke-width="0.4"/>"#, poly(pts));
                 } else {
                     let _ = write!(s, r##"<path class="face" d="{}" fill="{col}" stroke="#000000" stroke-opacity="0.25" stroke-width="0.5"/>"##, poly(pts));
+                }
+                if !dark.is_empty() {
+                    let d: String = dark.iter().map(|[a, b]| format!("M{:.1},{:.1}L{:.1},{:.1}", a.0, a.1, b.0, b.1)).collect();
+                    let _ = write!(s, r##"<path class="edge3" d="{d}" stroke="#1f2937" stroke-width="1.1" stroke-linecap="round" fill="none"/>"##);
                 }
             }
             Prim::Seg { curve, a, b, .. } if !whole_lines => {
@@ -358,6 +410,23 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                 } else {
                     marker_svg(s, m, p.0, p.1, r, &col);
                 }
+            }
+        }
+    }
+    // text at points (face labels), on top of everything
+    for sf in layers {
+        for (p, n, text) in &sf.labels {
+            // the normal in the box's units (its axes are scaled to the box), toward the viewer?
+            let nb = [n[0] * (x1 - x0) / stretch[0], n[1] * (y1 - y0) / stretch[1], n[2] * (z1 - z0) / zb / stretch[2]];
+            let turned_away = view.project(nb[0], nb[1], nb[2]).2 < -1e-9 * (nb[0].abs() + nb[1].abs() + nb[2].abs());
+            if p.iter().all(|v| v.is_finite()) && !turned_away {
+                let ((x, y), _) = place(*p);
+                let _ = write!(
+                    s,
+                    r##"<text class="label3" x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:ink" stroke="nm:bg" stroke-width="3" paint-order="stroke" font-size="12" font-weight="600">{}</text>"##,
+                    y + 4.0,
+                    super::esc(text)
+                );
             }
         }
     }
