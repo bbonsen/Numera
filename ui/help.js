@@ -55,6 +55,16 @@
   const isMac = navigator.platform.toUpperCase().includes("MAC");
   const MOD = isMac ? "⌘" : "Ctrl";
 
+  // The tutorial: worked examples from start to finish, one part per file in ui/help/tutorial/
+  // (each pushes { order, id, title, html } to window.NUMERA_TUTORIAL; parts with no html are left out).
+  function tutorialHtml() {
+    const parts = (window.NUMERA_TUTORIAL || []).filter((p) => p && p.html && p.html.trim()).sort((a, b) => a.order - b.order);
+    if (!parts.length) return `<p>The tutorial is being written.</p>`;
+    return `<p>Worked examples, each one complete: type or run the code as you read.</p><ul>` +
+      parts.map((p) => `<li><a href="#tut-${p.id}">${p.title}</a></li>`).join("") + `</ul>` +
+      parts.map((p) => `<h3 id="tut-${p.id}">${p.title}</h3>${p.html}`).join("");
+  }
+
   // Guides: short, task-oriented pages. Code in <pre class="ex"> gets a "Run in console" button.
   const GUIDES = [
     {
@@ -105,6 +115,12 @@ needs an administrator's password to update (the system asks for it); if no pass
 new package and install it with your package manager. A copy built from source, or installed some other way, cannot
 update itself; <b>Settings</b> &rsaquo; Updates says which kind you have. The command-line tool updates with
 <code>numera update</code>.</p>`,
+    },
+    {
+      id: "tutorial",
+      title: "Tutorial",
+      // its parts are in ui/help/tutorial/*.js, one file per part, shown in `order`
+      html: tutorialHtml(),
     },
     {
       id: "language",
@@ -2051,15 +2067,24 @@ citation-style: ieee
     );
   }
 
-  // Examples of single functions, from the galleries in the guides (data-fig="fn-name").
+  // Examples of single functions: from the galleries in the guides and from ui/help/examples/*.js.
+  // An example written data-fig="fn-…" draws a picture, one written data-fn="…" does not;
+  // a <pre class="out"> right after one shows what it prints. A function may have several.
   let fnExamples = null;
   function fnExample(name) {
     if (!fnExamples) {
       fnExamples = new Map();
-      for (const g of GUIDES) for (const m of g.html.matchAll(/<pre class="ex" data-fig="fn-(\w+)">[\s\S]*?<\/pre>/g)) fnExamples.set(m[1], m[0]);
+      const sources = GUIDES.map((g) => g.html).concat(window.NUMERA_FN_EXAMPLES || []);
+      const re = /<pre class="ex" data-(?:fig="fn-([\w-]+)"|fn="([\w.]+)")>[\s\S]*?<\/pre>(?:\s*<pre class="out">[\s\S]*?<\/pre>)?/g;
+      for (const html of sources)
+        for (const m of String(html).matchAll(re)) {
+          const fn = m[1] || m[2];
+          if (!fnExamples.has(fn)) fnExamples.set(fn, []);
+          fnExamples.get(fn).push(m[0].replace(/ data-fn="[\w.]+"/, ""));
+        }
     }
     const ex = fnExamples.get(name);
-    return ex ? `<h3>Example</h3>${exampleBlocks(ex)}` : "";
+    return ex ? `<h3>${ex.length > 1 ? "Examples" : "Example"}</h3>${ex.map(exampleBlocks).join("")}` : "";
   }
 
   function fnCard(f, full) {
