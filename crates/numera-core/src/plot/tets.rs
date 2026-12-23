@@ -23,6 +23,20 @@ pub fn boundary(t: &[[usize; 4]]) -> Vec<[usize; 3]> {
     out
 }
 
+/// 10-node (quadratic) tetrahedra as eight linear ones each, so that values at the midside
+/// nodes show. Node order as in MATLAB: corners 1–4, then the midsides of edges 12, 23, 13,
+/// 14, 24, 34.
+pub fn split_quadratic(t: &[[usize; 10]]) -> Vec<[usize; 4]> {
+    let mut out = Vec::with_capacity(8 * t.len());
+    for e in t {
+        let [a, b, c, d, ab, bc, ac, ad, bd, cd] = *e;
+        // the corners, then the octahedron left in the middle cut along ac–bd
+        out.extend([[a, ab, ac, ad], [ab, b, bc, bd], [ac, bc, c, cd], [ad, bd, cd, d]]);
+        out.extend([[ac, bd, ab, bc], [ac, bd, bc, cd], [ac, bd, cd, ad], [ac, bd, ad, ab]]);
+    }
+    out
+}
+
 fn layer(x: Vec<f64>, y: Vec<f64>, z: Vec<f64>, tri: Vec<[usize; 3]>, c: Vec<f64>) -> Surface {
     Surface { x, y, z, tri, cdata: c, az: -37.5, el: 30.0, ..Default::default() }
 }
@@ -52,7 +66,8 @@ pub fn slice(p: &[[f64; 3]], t: &[[usize; 4]], c: &[f64], axis: usize, at: f64) 
                 }
                 let (da, db) = (p[a][axis] - at, p[b][axis] - at);
                 let s = if da == db { 0.0 } else { da / (da - db) };
-                let q = [0, 1, 2].map(|k| p[a][k] + s * (p[b][k] - p[a][k]));
+                // on the plane exactly, not off it by rounding
+                let q = [0, 1, 2].map(|k| if k == axis { at } else { p[a][k] + s * (p[b][k] - p[a][k]) });
                 cut.push((q, value(a) + s * (value(b) - value(a))));
             }
         }
@@ -83,6 +98,27 @@ pub fn slice(p: &[[f64; 3]], t: &[[usize; 4]], c: &[f64], axis: usize, at: f64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quadratic_tetrahedron_is_eight_that_fill_it() {
+        let p: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mid = |i: usize, j: usize| [(p[i][0] + p[j][0]) / 2.0, (p[i][1] + p[j][1]) / 2.0, (p[i][2] + p[j][2]) / 2.0];
+        let mut all = p.to_vec();
+        all.extend([mid(0, 1), mid(1, 2), mid(0, 2), mid(0, 3), mid(1, 3), mid(2, 3)]);
+        let parts = split_quadratic(&[[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]);
+        let vol = |t: &[usize; 4]| {
+            let (a, b, c, d) = (all[t[0]], all[t[1]], all[t[2]], all[t[3]]);
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let w = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+            (u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0])).abs() / 6.0
+        };
+        assert_eq!(parts.len(), 8);
+        assert!(parts.iter().all(|t| vol(t) > 1e-12));
+        assert!((parts.iter().map(vol).sum::<f64>() - 1.0 / 6.0).abs() < 1e-12);
+        // the outside is the four faces, four triangles each
+        assert_eq!(boundary(&parts).len(), 16);
+    }
 
     /// The unit cube split into six tetrahedra around the diagonal (0,0,0)–(1,1,1).
     fn cube() -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {

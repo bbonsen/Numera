@@ -149,6 +149,10 @@ window.NUMERA_HELP_FIGURES = {
  "fem-system": [
   "fem-system.svg"
  ],
+ "pde-3d": [
+  "pde-3d.svg",
+  "pde-3d-2.svg"
+ ],
  "heat": [
   "heat.svg"
  ],

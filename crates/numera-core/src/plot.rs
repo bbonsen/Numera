@@ -246,12 +246,18 @@ pub(crate) fn ticks(lo: f64, hi: f64, target: usize) -> Vec<f64> {
     let raw = span / target as f64;
     let mag = 10f64.powf(raw.log10().floor());
     let step = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| span / s <= target as f64).unwrap_or(10.0 * mag);
+    // a span below the precision of its numbers has one tick (adding the step would not move)
+    if !step.is_finite() || step <= lo.abs().max(hi.abs()) * 1e-13 {
+        return vec![(lo + hi) / 2.0];
+    }
     let start = (lo / step).ceil() * step;
     let mut v = Vec::new();
-    let mut t = start;
-    while t <= hi + step * 1e-9 {
+    for k in 0..=4 * target.max(1) {
+        let t = start + k as f64 * step;
+        if t > hi + step * 1e-9 {
+            break;
+        }
         v.push(if t.abs() < step * 1e-9 { 0.0 } else { t });
-        t += step;
     }
     v
 }
@@ -389,7 +395,7 @@ impl Figure {
     /// Does the plot show values through the colormap (so `clim` means something)?
     pub fn has_colour_scale(&self) -> bool {
         self.layers.iter().any(|l| match l {
-            Layer::Surface(s) => (s.has_grid() || !s.tri.is_empty()) && !s.mesh || s.curves.iter().any(|c| !c.values.is_empty()),
+            Layer::Surface(s) => (s.has_grid() || !s.tri.is_empty()) && !s.mesh && s.fill.is_none() || s.curves.iter().any(|c| !c.values.is_empty()),
             l => l.colorbar(&self.colormap).is_some(),
         })
     }
@@ -1122,6 +1128,13 @@ pub(crate) fn header(s: &mut String, w: f64, h: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticks_of_a_span_below_rounding_end() {
+        // 0.5 give or take one ulp: a step this small does not move 0.5, so counting must stop
+        assert_eq!(ticks(0.49999999999999994, 0.5000000000000001, 5).len(), 1);
+        assert_eq!(ticks(0.0, 1.0, 5), vec![0.0, 0.2, 0.4, 0.6000000000000001, 0.8, 1.0]);
+    }
 
     #[test]
     fn log_axis_and_panels_render() {

@@ -1,5 +1,6 @@
 //! Triangle plots (`triplot`, `trisurf`, `trimesh`), `quiver3`, `contour3`, colour limits
-//! (`clim`, `caxis`), the colorbar's label, and `scatter3` with one RGB row per point.
+//! (`clim`, `caxis`), the colorbar's label, `scatter3` with one RGB row per point, and plots of
+//! solids (`tetramesh`, `pdeplot3D`, `pdegplot`/`pdemesh` of a 3-D model).
 
 use numera_core::plot::{Colormap, Layer};
 use numera_core::Interpreter;
@@ -199,4 +200,96 @@ fn tetramesh_slices_cut_through_the_mesh() {
     let svg = last_svg(&it);
     assert!(count(&svg, r#"class="face""#) >= 6);
     assert!(err(&format!("{CUBE} tetramesh(T, X, \"SliceX\", 0.5)")).contains("slices show values"));
+}
+
+fn surfaces(it: &Interpreter) -> Vec<numera_core::plot::Surface> {
+    let f = it.figures.last().expect("a figure");
+    f.layers.iter().filter_map(|l| if let Layer::Surface(s) = l { Some(s.clone()) } else { None }).collect()
+}
+
+/// A unit cube from the PDE session's mesher, quadratic unless `order` says otherwise.
+fn cube_model(order: &str) -> String {
+    format!("model = createpde(); model.Geometry = multicuboid(1, 1, 1); generateMesh(model, \"Hmax\", 0.5, \"GeometricOrder\", \"{order}\");")
+}
+
+#[test]
+fn tetramesh_takes_quadratic_elements() {
+    // 10-node elements become eight linear ones each, so the midside nodes show on the outside
+    let it = it_after(&format!("{} N = model.Mesh.Nodes'; E = model.Mesh.Elements'; tetramesh(E, N, N(:, 3));", cube_model("quadratic")));
+    let s = &surfaces(&it)[0];
+    let linear = it_after(&format!("{} N = model.Mesh.Nodes'; E = model.Mesh.Elements'; tetramesh(E, N);", cube_model("linear")));
+    assert_eq!(s.tri.len(), 4 * surfaces(&linear)[0].tri.len());
+    let used: std::collections::HashSet<usize> = s.tri.iter().flatten().copied().collect();
+    let corners: std::collections::HashSet<usize> = surfaces(&linear)[0].tri.iter().flatten().copied().collect();
+    assert!(used.len() > corners.len());
+    assert!(err("tetramesh([1 2 3 4 5], [0 0 0; 1 0 0; 0 1 0; 0 0 1; 1 1 1])").contains("m×10"));
+}
+
+#[test]
+fn one_slice_plane_saves() {
+    // a single SliceX has no width in x; the ticks of such a span used to never end
+    let it = it_after("rng(1); P = rand(60, 3); T = delaunayn(P); tetramesh(T, P, P(:, 3), \"SliceX\", 0.5)");
+    let s = &surfaces(&it)[0];
+    assert!(s.x.iter().all(|&x| x == 0.5));
+    assert!(count(&last_svg(&it), r#"class="face""#) > 10);
+}
+
+#[test]
+fn pdeplot3d_colours_the_outside_and_cuts_slices() {
+    let solve = format!(
+        "{} applyBoundaryCondition(model, \"dirichlet\", \"Face\", 1:6, \"u\", 0); specifyCoefficients(model, \"m\", 0, \"d\", 0, \"c\", 1, \"a\", 0, \"f\", 1); r = solvepde(model);",
+        cube_model("quadratic")
+    );
+    let it = it_after(&format!("{solve} pdeplot3D(model, \"ColorMapData\", r.NodalSolution)"));
+    let s = &surfaces(&it)[0];
+    assert_eq!(s.cdata.len(), s.x.len());
+    assert!(s.smooth && s.fill.is_none());
+    // the results' mesh, and nodes and elements, the same way; slices carry the solution inside
+    let it = it_after(&format!("{solve} pdeplot3D(r.Mesh, \"ColorMapData\", r.NodalSolution, \"SliceZ\", 0.5, \"Mesh\", \"on\")"));
+    let s = &surfaces(&it)[0];
+    assert!(s.z.iter().all(|&z| z == 0.5));
+    assert!(s.cdata.iter().cloned().fold(0.0, f64::max) > 0.04);
+    let it = it_after(&format!("{solve} pdeplot3D(r.Mesh.Nodes, r.Mesh.Elements, \"ColorMapData\", r.NodalSolution)"));
+    assert!(!surfaces(&it)[0].tri.is_empty());
+    assert!(err(&format!("{solve} pdeplot3D(model, \"ColorMapData\", [1 2 3])")).contains("one value per node"));
+    assert!(err(&format!("{solve} pdeplot3D(model, \"SliceX\", 0)")).contains("slices show values"));
+    assert!(err("model = createpde(); model.Geometry = multicuboid(1, 1, 1); pdeplot3D(model)").contains("no mesh"));
+}
+
+#[test]
+fn pdegplot_and_pdemesh_draw_a_solid() {
+    let it = it_after(&format!("{} pdegplot(model, \"FaceLabels\", \"on\")", cube_model("linear")));
+    let s = &surfaces(&it)[0];
+    assert!(s.fill.is_some() && s.cdata.is_empty());
+    let mut names: Vec<&str> = s.labels.iter().map(|l| l.2.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["F1", "F2", "F3", "F4", "F5", "F6"]);
+    let svg = last_svg(&it);
+    // the three faces toward the default view keep their labels; the edges of the cube are dark
+    assert_eq!(count(&svg, r#"class="label3""#), 3);
+    assert!(count(&svg, r#"class="edge3""#) > 0);
+    assert!(!svg.contains("<svg class=\"colorbar\"") && !it.figures.last().unwrap().has_colour_scale());
+    let it = it_after(&format!("{} pdemesh(model)", cube_model("linear")));
+    let s = &surfaces(&it)[0];
+    assert!(s.fill.is_some() && !s.smooth && s.labels.is_empty());
+    // 2-D models still go to the 2-D drawings
+    let it = it_after("model = createpde(); geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]', \"R1\", 'R1')); generateMesh(model); pdegplot(model); pdemesh(model)");
+    assert!(surfaces(&it).is_empty());
+}
+
+#[test]
+fn axis_equal_gives_a_3d_box_its_proportions() {
+    // a line along x, 2 long, in a box 2 × 1 × 1: with axis equal the x axis is drawn longer
+    let src = "plot3([0 2 2 0], [0 0 1 1], [0 0 1 1]);";
+    let width = |svg: &str| {
+        let xs: Vec<f64> = svg.split("<text x=\"").skip(1).filter_map(|t| t.split('"').next()?.parse().ok()).collect();
+        xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - xs.iter().cloned().fold(f64::INFINITY, f64::min)
+    };
+    let plain = last_svg(&it_after(src));
+    let equal = last_svg(&it_after(&format!("{src} axis equal")));
+    assert_ne!(plain, equal);
+    assert!(width(&equal) > 0.0 && width(&plain) > 0.0);
+    // solids are drawn with equal axes
+    let it = it_after("model = createpde(); model.Geometry = multicuboid(2, 1, 1); generateMesh(model, \"Hmax\", 0.5); pdegplot(model)");
+    assert!(it.figures.last().unwrap().axis_equal);
 }

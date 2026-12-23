@@ -50,6 +50,15 @@ pub struct Surface {
     pub cdata: Vec<f64>,
     /// Faces without outlines (slices through a mesh, whose cut triangles mean nothing).
     pub smooth: bool,
+    /// With `tri`: one colour for every face ("#rrggbb"), shaded by how it faces the viewer,
+    /// instead of the colour scale (the geometry or mesh of a solid, `pdegplot`/`pdemesh`).
+    pub fill: Option<String>,
+    /// With `tri`: a region number per triangle (a solid's geometry faces); edges between
+    /// regions, and edges of the surface, are drawn dark.
+    pub regions: Vec<usize>,
+    /// Text at points in space (face labels "F1", …), drawn on top: point, the outward normal
+    /// of the face it names (hidden when the face is turned away; zero: always shown), text.
+    pub labels: Vec<([f64; 3], [f64; 3], String)>,
 }
 
 impl Surface {

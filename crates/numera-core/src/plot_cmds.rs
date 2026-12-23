@@ -1815,69 +1815,253 @@ fn tetramesh(a: Vec<Value>) -> Result<Figure> {
         [t, x, c] => (t, x, Some(c)),
         _ => return Err(Error::msg("give tetramesh(T, X) or tetramesh(T, X, c)").hint("T: m×4 point numbers, X: n×3 points, c: one value per point")),
     };
-    if x.cols != 3 || t.cols != 4 {
-        return Err(Error::msg(format!("tetramesh needs T as m×4 point numbers and X as n×3 points, got {}×{} and {}×{}", t.rows, t.cols, x.rows, x.cols)));
+    if x.cols != 3 || (t.cols != 4 && t.cols != 10) {
+        return Err(Error::msg(format!("tetramesh needs T as m×4 (or m×10) point numbers and X as n×3 points, got {}×{} and {}×{}", t.rows, t.cols, x.rows, x.cols)));
     }
     let n = x.rows;
     let p: Vec<[f64; 3]> = (0..n).map(|r| [x.get(r, 0), x.get(r, 1), x.get(r, 2)]).collect();
-    let tets: Vec<[usize; 4]> = (0..t.rows)
-        .map(|r| {
-            let k = |c: usize| -> Result<usize> {
-                let v = t.get(r, c);
-                if v.fract() != 0.0 || v < 1.0 || v > n as f64 {
-                    return Err(Error::msg(format!("tetrahedron {} names point {}, but there are {n} points", r + 1, crate::value::fmt_num(v))));
-                }
-                Ok(v as usize - 1)
-            };
-            Ok([k(0)?, k(1)?, k(2)?, k(3)?])
-        })
-        .collect::<Result<_>>()?;
+    let rows: Vec<Vec<f64>> = (0..t.rows).map(|r| (0..t.cols).map(|c| t.get(r, c)).collect()).collect();
+    let (tets, per) = tets_of(&rows, n, "tetrahedron")?;
     let c: Vec<f64> = match c {
         None => vec![],
         Some(c) if c.numel() == n => c.data.clone(),
-        Some(c) if c.numel() == tets.len() => {
+        Some(c) if c.numel() == t.rows => {
             // one value per tetrahedron: the mean over those at each point
             let (mut sum, mut cnt) = (vec![0.0; n], vec![0usize; n]);
-            for (e, v) in tets.iter().zip(&c.data) {
-                for &k in e {
-                    sum[k] += v;
-                    cnt[k] += 1;
+            for (k, e) in tets.iter().enumerate() {
+                for &q in e {
+                    sum[q] += c.data[k / per];
+                    cnt[q] += 1;
                 }
             }
             sum.iter().zip(&cnt).map(|(s, &k)| if k > 0 { s / k as f64 } else { f64::NAN }).collect()
         }
-        Some(c) => return Err(Error::msg(format!("give one value per point ({n}) or per tetrahedron ({}), got {}", tets.len(), c.numel()))),
+        Some(c) => return Err(Error::msg(format!("give one value per point ({n}) or per tetrahedron ({}), got {}", t.rows, c.numel()))),
     };
-    let mut slices: Vec<(usize, f64)> = Vec::new();
-    let mut view = (-37.5, 30.0);
     let mut fig = Figure { grid: true, ..Default::default() };
-    apply_options(&mut fig, &a[split..], |_, key, val| {
-        let axis = match key {
-            "slicex" => 0,
-            "slicey" => 1,
-            "slicez" => 2,
-            "view" => {
-                view = pair(val, "view")?;
-                return Ok(true);
-            }
-            _ => return Ok(false),
-        };
-        slices.extend(val.to_matrix()?.data.iter().map(|&v| (axis, v)));
-        Ok(true)
-    })?;
-    let layers: Vec<Surface> = if slices.is_empty() {
-        vec![crate::plot::tets::surface(&p, &tets, &c)]
-    } else {
-        if c.is_empty() {
-            return Err(Error::msg("slices show values: give tetramesh(T, X, c, \"SliceX\", x0)"));
-        }
-        slices.iter().map(|&(axis, at)| crate::plot::tets::slice(&p, &tets, &c, axis, at)).collect()
-    };
-    for mut sf in layers {
-        (sf.az, sf.el) = view;
-        fig.layers.push(Layer::Surface(sf));
+    let mut parts = SolidParts::default();
+    apply_options(&mut fig, &a[split..], |_, key, val| parts.option(key, val))?;
+    if !parts.slices.is_empty() && c.is_empty() {
+        return Err(Error::msg("slices show values: give tetramesh(T, X, c, \"SliceX\", x0)"));
     }
+    parts.draw(&mut fig, &p, &tets, &c, None);
     Ok(fig)
+}
+
+type P3 = [f64; 3];
+/// A point and a normal.
+type PointNormal = (P3, P3);
+/// Points, and elements as rows of 1-based point numbers.
+type MeshRows = (Vec<P3>, Vec<Vec<f64>>);
+
+/// Elements as rows of 1-based point numbers, 4 (linear) or 10 (quadratic) per element, as
+/// linear tetrahedra (0-based) and how many of those each element became.
+fn tets_of(rows: &[Vec<f64>], n: usize, what: &str) -> Result<(Vec<[usize; 4]>, usize)> {
+    let mut lin = Vec::new();
+    let mut quad = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        let k = |v: f64| -> Result<usize> {
+            if v.fract() != 0.0 || v < 1.0 || v > n as f64 {
+                return Err(Error::msg(format!("{what} {} names point {}, but there are {n} points", r + 1, crate::value::fmt_num(v))));
+            }
+            Ok(v as usize - 1)
+        };
+        let ks: Vec<usize> = row.iter().map(|&v| k(v)).collect::<Result<_>>()?;
+        match ks.len() {
+            4 => lin.push([ks[0], ks[1], ks[2], ks[3]]),
+            10 => quad.push(std::array::from_fn::<usize, 10, _>(|i| ks[i])),
+            m => return Err(Error::msg(format!("a tetrahedron has 4 (or 10) points, not {m}"))),
+        }
+    }
+    if quad.is_empty() {
+        Ok((lin, 1))
+    } else {
+        Ok((crate::plot::tets::split_quadratic(&quad), 8))
+    }
+}
+
+/// The options of the plots of solids (`tetramesh`, `pdeplot3D`, `pdegplot`, `pdemesh`): slice
+/// planes, the view, outlines of the mesh and labels of the faces.
+#[derive(Default)]
+struct SolidParts {
+    slices: Vec<(usize, f64)>,
+    view: Option<(f64, f64)>,
+    mesh: Option<bool>,
+    face_labels: bool,
+    data: Option<Value>,
+}
+
+impl SolidParts {
+    fn option(&mut self, key: &str, val: &Value) -> Result<bool> {
+        let on = |v: &Value| -> Result<bool> {
+            match v.text().map(|t| t.to_lowercase()) {
+                Some(t) if t == "on" => Ok(true),
+                Some(t) if t == "off" => Ok(false),
+                _ => v.as_scalar().map(|x| x != 0.0).map_err(|_| Error::msg(format!("\"{key}\" is \"on\" or \"off\""))),
+            }
+        };
+        match key {
+            "slicex" | "slicey" | "slicez" => {
+                let axis = (key.as_bytes()[5] - b'x') as usize;
+                self.slices.extend(val.to_matrix()?.data.iter().map(|&v| (axis, v)));
+            }
+            "view" => self.view = Some(pair(val, "view")?),
+            "mesh" => self.mesh = Some(on(val)?),
+            "facelabels" => self.face_labels = on(val)?,
+            "colormapdata" => self.data = Some(val.clone()),
+            // accepted as in MATLAB; faces are drawn opaque
+            "facealpha" | "edgelabels" | "celllabels" | "vertexlabels" => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The outside coloured by `c` (or slices through the mesh), or with no values one shaded
+    /// grey with the faces' `regions` outlined.
+    fn draw(&self, fig: &mut Figure, p: &[[f64; 3]], tets: &[[usize; 4]], c: &[f64], outside: Option<(&[[usize; 3]], &[usize])>) {
+        let mut layers: Vec<Surface> = if self.slices.is_empty() {
+            let mut sf = crate::plot::tets::surface(p, tets, c);
+            if let Some((tri, regions)) = outside {
+                sf.tri = tri.to_vec();
+                sf.regions = regions.to_vec();
+            }
+            if c.is_empty() {
+                sf.fill = Some("#b8c2cc".into());
+                if sf.regions.is_empty() {
+                    sf.regions = vec![0; sf.tri.len()];
+                }
+            }
+            sf.smooth = self.mesh == Some(false) || (self.mesh.is_none() && !c.is_empty());
+            vec![sf]
+        } else {
+            self.slices.iter().map(|&(axis, at)| crate::plot::tets::slice(p, tets, c, axis, at)).collect()
+        };
+        if self.face_labels {
+            if let (Some((tri, regions)), Some(first)) = (outside, layers.first_mut()) {
+                // each face's label at the middle of its triangle nearest the face's centre (on a
+                // curved face the centre itself lies inside the solid)
+                // per face: area, area-weighted centre, and each triangle's middle and normal
+                let mut acc: std::collections::BTreeMap<usize, (f64, P3, Vec<PointNormal>)> = std::collections::BTreeMap::new();
+                for (t, &f) in tri.iter().zip(regions) {
+                    let (a, b, cc) = (p[t[0]], p[t[1]], p[t[2]]);
+                    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let v = [cc[0] - a[0], cc[1] - a[1], cc[2] - a[2]];
+                    let area = ((u[1] * v[2] - u[2] * v[1]).powi(2) + (u[2] * v[0] - u[0] * v[2]).powi(2) + (u[0] * v[1] - u[1] * v[0]).powi(2)).sqrt();
+                    let mid = [(a[0] + b[0] + cc[0]) / 3.0, (a[1] + b[1] + cc[1]) / 3.0, (a[2] + b[2] + cc[2]) / 3.0];
+                    let e = acc.entry(f).or_insert((0.0, [0.0; 3], vec![]));
+                    e.0 += area;
+                    (0..3).for_each(|k| e.1[k] += area * mid[k]);
+                    e.2.push((mid, [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]));
+                }
+                let faces: Vec<(usize, PointNormal)> = acc
+                    .into_iter()
+                    .filter(|(f, e)| *f > 0 && e.0 > 0.0)
+                    .map(|(f, (w, sum, mids))| {
+                        let centre = sum.map(|v| v / w);
+                        let d = |q: &[f64; 3]| (0..3).map(|k| (q[k] - centre[k]).powi(2)).sum::<f64>();
+                        let at = mids.into_iter().min_by(|a, b| d(&a.0).total_cmp(&d(&b.0))).unwrap_or((centre, [0.0; 3]));
+                        (f, at)
+                    })
+                    .collect();
+                first.labels = faces.into_iter().map(|(f, (at, normal))| (at, normal, format!("F{f}"))).collect();
+            }
+        }
+        for sf in &mut layers {
+            (sf.az, sf.el) = self.view.unwrap_or((-37.5, 30.0));
+        }
+        fig.layers.extend(layers.into_iter().map(Layer::Surface));
+    }
+}
+
+/// The mesh of a 3-D PDE model, of its results, or a mesh struct (Nodes 3×Np, Elements 4×Ne
+/// or 10×Ne): points and element rows. None when the value holds no 3-D mesh.
+fn solid_mesh(v: &Value) -> Option<Result<MeshRows>> {
+    let mesh = match v {
+        Value::Struct(s) => s.get(0, "Mesh").cloned().unwrap_or_else(|| v.clone()),
+        Value::Handle(h) => match &*h.borrow() {
+            crate::handles::Handle::Object(o) => o.0.property("Mesh")?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Value::Struct(ms) = &mesh else { return None };
+    let nodes = ms.get(0, "Nodes")?.to_matrix().ok()?;
+    if nodes.rows != 3 {
+        return None;
+    }
+    Some((|| {
+        let el = ms.get(0, "Elements").ok_or_else(|| Error::msg("the mesh has no Elements"))?.to_matrix()?;
+        let p = (0..nodes.cols).map(|c| [nodes.get(0, c), nodes.get(1, c), nodes.get(2, c)]).collect();
+        let rows = (0..el.cols).map(|c| (0..el.rows).map(|r| el.get(r, c)).collect()).collect();
+        Ok((p, rows))
+    })())
+}
+
+/// `pdeplot3D(model or results or mesh, "ColorMapData", u)` and `pdeplot3D(nodes, elements, …)`;
+/// also `pdegplot` and `pdemesh` of a 3-D model (`which`). None when the first argument is no
+/// 3-D model, results or mesh, so the 2-D functions go on.
+pub(crate) fn solid_plot(a: &[Value], which: &str) -> Option<Result<Figure>> {
+    let first = a.first()?;
+    let (p, rows, start) = match solid_mesh(first) {
+        Some(Ok((p, rows))) => (p, rows, 1),
+        Some(Err(e)) => return Some(Err(e)),
+        None => {
+            // a model with 3-D geometry but no mesh yet
+            if let Some(Err(e)) = crate::pde::boundary_surface(first) {
+                return Some(Err(e));
+            }
+            if which != "pdeplot3D" {
+                return None;
+            }
+            // pdeplot3D(nodes, elements, …), 3×Np and 4×Ne or 10×Ne as in MATLAB
+            let (Some(Ok(nodes)), Some(Ok(el))) = (a.first().map(|v| v.to_matrix()), a.get(1).map(|v| v.to_matrix())) else {
+                return Some(Err(Error::msg("give pdeplot3D(model, …), pdeplot3D(results.Mesh, …) or pdeplot3D(nodes, elements, …)")));
+            };
+            if nodes.rows != 3 {
+                return Some(Err(Error::msg(format!("pdeplot3D(nodes, elements): nodes are 3×Np, got {}×{}", nodes.rows, nodes.cols))));
+            }
+            let p = (0..nodes.cols).map(|c| [nodes.get(0, c), nodes.get(1, c), nodes.get(2, c)]).collect();
+            let rows = (0..el.cols).map(|c| (0..el.rows).map(|r| el.get(r, c)).collect()).collect();
+            (p, rows, 2)
+        }
+    };
+    Some((|| {
+        let n = p.len();
+        let (tets, _) = tets_of(&rows, n, "element")?;
+        let mut fig = Figure { grid: true, axis_equal: true, ..Default::default() };
+        let mut parts = SolidParts::default();
+        apply_options(&mut fig, &a[start..], |_, key, val| parts.option(key, val))?;
+        if which != "pdeplot3D" && parts.data.is_some() {
+            return Err(Error::msg(format!("{which} draws the geometry or mesh; values go to pdeplot3D(…, \"ColorMapData\", u)")));
+        }
+        let c: Vec<f64> = match &parts.data {
+            None => vec![],
+            Some(u) => {
+                let u = u.to_matrix()?;
+                if u.numel() != n {
+                    return Err(Error::msg(format!("ColorMapData needs one value per node ({n}), got {}", u.numel())).hint("results.NodalSolution(:, i) for equation i of a system"));
+                }
+                u.data
+            }
+        };
+        if !parts.slices.is_empty() && c.is_empty() {
+            return Err(Error::msg(format!("slices show values: give {which}(…, \"ColorMapData\", u, \"SliceZ\", z0)")));
+        }
+        // the faces of the geometry, from the model (pdegplot's labels, outlines between faces)
+        let surf = crate::pde::boundary_surface(first).and_then(|s| s.ok());
+        let geometry = surf.as_ref().filter(|s| s.face.iter().any(|&f| f > 0));
+        if which == "pdemesh" {
+            parts.mesh = Some(true);
+        } else if which == "pdegplot" {
+            parts.mesh = Some(false);
+        }
+        if parts.face_labels && geometry.is_none() {
+            return Err(Error::msg("FaceLabels need the model (its geometry numbers the faces)"));
+        }
+        let outside = geometry.filter(|_| which != "pdemesh" && c.is_empty()).map(|s| (s.tris.as_slice(), s.face.as_slice()));
+        parts.draw(&mut fig, &p, &tets, &c, outside);
+        Ok(fig)
+    })())
 }
 
 /// `quiver3(x, y, z, u, v, w[, scale], spec, options)`: arrows in space, as one line of
@@ -2243,10 +2427,19 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "tetramesh",
-        "tetramesh(T, X) / tetramesh(T, X, c) — the outside of a mesh of tetrahedra (T: m×4 point numbers, X: n×3 points), coloured\n  by c (one value per point, or per tetrahedron) through the colormap, else by height. \"SliceX\", x0 (also \"SliceY\", \"SliceZ\",\n  one value or several) draws the cuts through the mesh at those planes instead, with c on them; \"view\", [az el]",
+        "tetramesh(T, X) / tetramesh(T, X, c) — the outside of a mesh of tetrahedra (T: m×4 point numbers, or m×10 for quadratic ones; X: n×3 points), coloured\n  by c (one value per point, or per tetrahedron) through the colormap, else by height. \"SliceX\", x0 (also \"SliceY\", \"SliceZ\",\n  one value or several) draws the cuts through the mesh at those planes instead, with c on them; \"view\", [az el]",
         |it, a, _| {
             let fig = tetramesh(a)?;
             it.check_hold_units(&fig)?;
+            it.push_figure(fig);
+            none()
+        },
+    );
+    it.register(
+        "pdeplot3D",
+        "pdeplot3D(model) / pdeplot3D(results.Mesh) — the outside of a 3-D PDE mesh; pdeplot3D(model, \"ColorMapData\", u) colours it by a\n  value per node (u = results.NodalSolution, or a column of it). Also pdeplot3D(nodes, elements, …) with Nodes 3×Np and Elements\n  4×Ne or 10×Ne. \"Mesh\", \"on\" outlines the triangles; \"SliceX\", x0 (\"SliceY\", \"SliceZ\", one value or several) draws cuts through\n  the solid with u on them instead; \"view\", [az el]. pdegplot(model) and pdemesh(model) draw a 3-D model's faces and mesh.",
+        |it, a, _| {
+            let fig = solid_plot(&a, "pdeplot3D").unwrap_or_else(|| Err(Error::msg("pdeplot3D needs a model, results or mesh, or nodes and elements")))?;
             it.push_figure(fig);
             none()
         },
