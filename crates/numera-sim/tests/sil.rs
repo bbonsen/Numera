@@ -370,6 +370,7 @@ fn generated_c_matches_simulation_state_charts() {
             ("table_events", STATE_TABLE_EVENTS.replace("SOLVER", solver)),
             ("before_fast", BEFORE.replace("SOLVER", solver).replace("SLOPE", "1")),
             ("before_slow", BEFORE.replace("SOLVER", solver).replace("SLOPE", "0.4")),
+            ("count", COUNT.replace("SOLVER", solver)),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }

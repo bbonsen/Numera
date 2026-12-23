@@ -1522,7 +1522,8 @@ other regions starting over), and a <b>history</b> junction (H: resume the last 
 <code>send(name)</code> a <b>local</b> event, taken by the other states in the same step, or an <b>output</b> event, an output port that
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
 fires instead of the next sample. A transition's <b>after</b> waits until its state has been active that long, <b>before</b>
-allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically. After a simulation the chart shows the active states; the bar at its top plays the run.
+allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically, and
+<b>count</b> n (with an event) waits for the n-th time the event comes while the state is active. After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
 and the path is taken only when it reaches a state. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
@@ -1578,11 +1579,13 @@ As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its o
 and its outputs are those of its last step; with <b>Model Exchange</b> the model's solver integrates the FMU's states, so it
 matches the FMU's model as closely as the solver allows (its state and time events included). An FMI 3.0 co-simulation with
 an <b>event mode</b> (<code>hasEventMode</code>) runs in it: its steps stop at the FMU's time events, and the events it asks for at
-the end of a step are handled before the next. Set its parameters by
+the end of a step are handled before the next. Its <b>clocks</b> run there too: periodic input clocks (an interval in the
+description) tick at their times with their clocked inputs, and clocked outputs change only when their clock ticks; triggered
+and countdown input clocks are not supported. Set its parameters by
 name under <b>parameters</b>. The FMU's binary for this computer is used, or its C sources are compiled (cc, gcc or clang). An FMU runs
 its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized. When the FMU
 ends the simulation (terminateSimulation), it is not called again and its outputs hold. FMUs with array variables and FMI 3's
-Scheduled Execution (clocks) are not supported.</p>
+Scheduled Execution interface are not supported.</p>
 <p><b>Exporting an FMU.</b> <code>numera fmu model.nsim -o model.fmu</code> (or <code>fmuexport("model.nsim", "model.fmu")</code> in code)
 makes an FMU of a model from its generated C: its inports are the FMU's inputs, its outports its outputs, its step size <b>dt</b>.
 <code>--fmi 3</code> (<code>"FMI", 3</code>) for FMI 3.0, <code>--me</code> (<code>"ModelExchange", true</code>) adds Model Exchange for

@@ -3751,7 +3751,7 @@
     const parts = [];
     const from = c.transitions.filter((x) => x.from === t.from);
     if (from.length > 1) parts.push(`${from.indexOf(t) + 1}:`);
-    if (t.event) parts.push(t.event);
+    if (t.event) parts.push(t.count > 1 ? `${t.event}×${t.count}` : t.event);
     if (t.guard) parts.push(`[${t.guard}]`);
     if (t.after !== undefined) parts.push(`after(${t.after})`);
     if (t.before !== undefined) parts.push(`before(${t.before})`);
@@ -4090,6 +4090,11 @@
       if (!segment) {
         num("after", "only after the state has been active this long");
         num("before", "only while the state has been active less than this long (with an event: a press within 0.5 s)");
+        field(box, "count", t.count ?? "", (v) => {
+          const n = v.trim() === "" ? undefined : Number(v);
+          if (n !== undefined && !(Number.isInteger(n) && n >= 1)) throw new Error("a whole number ≥ 1");
+          mutate(() => setOrDelete(t, "count", n));
+        }, { hint: "with an event: taken the n-th time the event comes while the state is active" });
         num("every", "periodically; a self-transition with every keeps the state (an \"on every\" action)");
       }
       field(box, "Action", t.action || "", (v) => mutate(() => setOrDelete(t, "action", v.trim() ? v : undefined)), { textarea: 2, hint: segment ? (c.fn ? "runs when the function goes along this segment" : "runs (after the actions before it on the path) when the whole path is taken") : "runs when the transition is taken" });

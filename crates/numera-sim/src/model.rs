@@ -829,6 +829,10 @@ pub struct Transition {
     pub before: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every: Option<f64>,
+    /// With an `event`: enabled once the event has come this many times since its state was
+    /// entered (`after(n, event)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
 }

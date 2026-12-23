@@ -91,14 +91,15 @@ fn clocks_numera_cannot_tick_are_refused_by_name() {
     if numera_sim::fmu::export::c_compiler().is_none() {
         return;
     }
-    let cases: [(&str, Box<dyn Fn(String) -> String>, &str, &str); 4] = [
-        ("triggered", Box::new(|s: String| s.replace(r#"intervalVariability="constant" intervalDecimal="0.3" shiftDecimal="0.1""#, r#"intervalVariability="triggered""#)), "", "input clock `tick` has a triggered interval"),
-        ("countdown", Box::new(|s: String| s.replace(r#"intervalVariability="constant" intervalDecimal="0.3" shiftDecimal="0.1""#, r#"intervalVariability="countdown""#)), "", "triggered, countdown and changing input clocks are not supported"),
-        ("noint", Box::new(|s: String| s.replace(r#" intervalDecimal="0.3""#, "")), "", "a constant interval not given in the description"),
-        ("noevent", Box::new(|s: String| s.replace(r#" hasEventMode="true""#, "")), "", "has no event mode (hasEventMode)"),
+    let tick = r#"intervalVariability="constant" intervalDecimal="0.3" shiftDecimal="0.1""#;
+    let cases = [
+        ("triggered", tick, r#"intervalVariability="triggered""#, "input clock `tick` has a triggered interval"),
+        ("countdown", tick, r#"intervalVariability="countdown""#, "triggered, countdown and changing input clocks are not supported"),
+        ("noint", r#" intervalDecimal="0.3""#, "", "a constant interval not given in the description"),
+        ("noevent", r#" hasEventMode="true""#, "", "has no event mode (hasEventMode)"),
     ];
-    for (tag, tweak, extra, says) in cases {
-        let e = run(&clocked(tag, tweak), "rk4", extra).err().unwrap_or_else(|| panic!("{tag}: no error"));
+    for (tag, from, to, says) in cases {
+        let e = run(&clocked(tag, |s| s.replace(from, to)), "rk4", "").err().unwrap_or_else(|| panic!("{tag}: no error"));
         assert!(e.contains(says), "{tag}: {e}");
     }
     // a Model Exchange interface with clocks

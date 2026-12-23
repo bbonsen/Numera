@@ -17,7 +17,9 @@
 //!      enabled when its `event`, if any, is present; the state has been active for at least
 //!      `after` seconds, if given, and for less than `before` seconds, if given; for `every`,
 //!      another period has passed since the state was entered (or the transition last fired);
-//!      and its `guard`, if any, is nonzero.
+//!      with `count` n, its event has come n times since the state was entered (counted each
+//!      time the state executes with the event present and no earlier transition fired); and
+//!      its `guard`, if any, is nonzero.
 //!    * The first enabled transition fires: the states it leaves are exited (innermost first,
 //!      running `exit` actions), its `action` runs, and the target is entered (outermost first,
 //!      running `entry` actions, then down to the default substates, or to the remembered ones
@@ -81,7 +83,9 @@ pub struct Tr {
     /// Enabled only while its state has been active for less than this.
     pub before: Option<f64>,
     pub every: Option<f64>,
-    /// Counter slot of an `every` transition.
+    /// Enabled from the count-th time its event comes (in the state).
+    pub count: Option<u32>,
+    /// Counter slot of an `every` or `count` transition.
     pub slot: Option<usize>,
     /// The guards of the segments, in order: all must be true.
     pub guards: Vec<String>,
@@ -543,8 +547,8 @@ impl ChartInfo {
             let mut segs = vec![Vec::new(); jn.len()];
             for (k, t) in f.transitions.iter().enumerate() {
                 let what = format!("graphical function `{}`, transition {} ({} → {})", f.name, k + 1, t.from, t.to);
-                if t.event.as_deref().is_some_and(|s| !s.trim().is_empty()) || t.after.is_some() || t.before.is_some() || t.every.is_some() {
-                    return Err(e(format!("{what}: only a guard and an action (no event, after, before or every) in a graphical function")));
+                if t.event.as_deref().is_some_and(|s| !s.trim().is_empty()) || t.after.is_some() || t.before.is_some() || t.every.is_some() || t.count.is_some() {
+                    return Err(e(format!("{what}: only a guard and an action (no event, after, before, every or count) in a graphical function")));
                 }
                 let code_of = |c: &str, w: &str| -> Result<String, String> {
                     if let Some(g) = d.functions.iter().skip(fi).find(|g| mentions(c, &g.name)) {
@@ -617,15 +621,26 @@ impl ChartInfo {
                     }
                 }
             }
-            if from > n && (event.is_some() || t.after.is_some() || t.before.is_some() || t.every.is_some()) {
-                return Err(e(format!("{what}: a segment leaving a junction has only a guard and an action (the event, after, before or every go on the segment leaving the state)")));
+            if from > n && (event.is_some() || t.after.is_some() || t.before.is_some() || t.every.is_some() || t.count.is_some()) {
+                return Err(e(format!("{what}: a segment leaving a junction has only a guard and an action (the event, after, before, every or count go on the segment leaving the state)")));
+            }
+            if let Some(c) = t.count {
+                if c == 0 {
+                    return Err(e(format!("{what}: `count` must be at least 1")));
+                }
+                if event.is_none() {
+                    return Err(e(format!("{what}: `count` counts its event: give the transition an event")));
+                }
+                if t.every.is_some() {
+                    return Err(e(format!("{what}: `count` and `every` cannot be on one transition")));
+                }
             }
             let guard = match t.guard.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
                 Some(g) => Some(check_guard_code(g, format!("the guard of {what}"))?),
                 None => None,
             };
             let action = check_code(t.action.as_deref().unwrap_or(""), format!("the action of {what}"))?;
-            let slot = t.every.map(|_| {
+            let slot = (t.every.is_some() || t.count.is_some()).then(|| {
                 n_every += 1;
                 n_every - 1
             });
@@ -690,10 +705,10 @@ impl ChartInfo {
                     (exit, path) = below(lca);
                 }
             }
-            let internal = first.slot.is_some() && from == to && p.len() == 1;
+            let internal = transitions[p[0]].every.is_some() && from == to && p.len() == 1;
             let guards = p.iter().filter_map(|&k| segs[k].guard.clone()).collect();
             let action = p.iter().map(|&k| segs[k].action.as_str()).filter(|a| !a.trim().is_empty()).collect::<Vec<_>>().join("\n");
-            trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, before: transitions[p[0]].before, every: transitions[p[0]].every, slot: first.slot, guards, action, label, exit, path, internal, whole });
+            trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, before: transitions[p[0]].before, every: transitions[p[0]].every, count: transitions[p[0]].count, slot: first.slot, guards, action, label, exit, path, internal, whole });
         }
         let in_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Input).collect();
         let out_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Output).collect();
@@ -1111,7 +1126,17 @@ impl Exec<'_> {
         let tr = &info.trans[j];
         let tin = self.t - self.st[info.off_tin(tr.from)];
         let eps = time_eps(self.t);
-        if tr.event.is_some_and(|ev| !self.present[ev]) || tr.after.is_some_and(|a| tin < a - eps) || tr.before.is_some_and(|b| tin >= b - eps) {
+        if tr.event.is_some_and(|ev| !self.present[ev]) {
+            return Ok(false);
+        }
+        // the event came: count it
+        if let (Some(n), Some(slot)) = (tr.count, tr.slot) {
+            self.st[info.off_counter(slot)] += 1.0;
+            if self.st[info.off_counter(slot)] < n as f64 - 0.5 {
+                return Ok(false);
+            }
+        }
+        if tr.after.is_some_and(|a| tin < a - eps) || tr.before.is_some_and(|b| tin >= b - eps) {
             return Ok(false);
         }
         if let (Some(p), Some(slot)) = (tr.every, tr.slot) {
@@ -1541,6 +1566,12 @@ impl Emit<'_> {
             }
             if let (Some(pd), Some(slot)) = (t.every, t.slot) {
                 conds.push(format!("{tin} >= (XD[{}] + 1.0) * {} - eps", p + info.off_counter(slot), crate::codegen::c_num(pd)));
+            }
+            // count the event when the transition is looked at with it present
+            if let (Some(n), Some(slot), Some(ev)) = (t.count, t.slot, t.event) {
+                let cnt = format!("XD[{}]", p + info.off_counter(slot));
+                let _ = writeln!(s, "{pad}if (!{done} && e_{}) {cnt} += 1.0;", info.events[ev].name);
+                conds.push(format!("{cnt} >= {} - 0.5", crate::codegen::c_num(n as f64)));
             }
             let _ = j;
             let what = t.label.replace('→', "->");
