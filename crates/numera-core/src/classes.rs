@@ -236,13 +236,23 @@ impl HandleObj {
 #[derive(Debug)]
 pub(crate) struct ListenerObj {
     event: String,
-    /// For `PreSet`/`PostSet`/`PreGet`/`PostGet`: the property it listens to.
-    property: Option<String>,
+    /// For `PreSet`/`PostSet`/`PreGet`/`PostGet`: the properties it listens to (empty for
+    /// other events).
+    properties: Vec<String>,
     callback: Value,
     enabled: std::cell::Cell<bool>,
     /// Set by `delete(lh)` and by deleting its object.
     ended: std::cell::Cell<bool>,
-    source: std::rc::Weak<dyn Object>,
+    /// The objects it listens to (`addlistener(objs, …)` on an object array gives one
+    /// listener for all of them).
+    sources: Vec<std::rc::Weak<dyn Object>>,
+}
+
+impl ListenerObj {
+    /// Whether any of its objects is still there and not deleted.
+    fn has_live_source(&self) -> bool {
+        self.sources.iter().filter_map(std::rc::Weak::upgrade).any(|o| o.as_any().downcast_ref::<HandleObj>().is_none_or(|h| !h.deleted.get()))
+    }
 }
 
 impl Object for ListenerObj {
@@ -251,9 +261,11 @@ impl Object for ListenerObj {
     }
     fn display(&self, name: &str) -> String {
         let mut out = if name.is_empty() { String::new() } else { format!("{name} =\n") };
-        match &self.property {
-            Some(p) => out.push_str(&format!("  listener for `{}` of property `{p}` (Enabled: {})\n", self.event, self.enabled.get())),
-            None => out.push_str(&format!("  listener for event `{}` (Enabled: {})\n", self.event, self.enabled.get())),
+        let objs = if self.sources.len() > 1 { format!(" on {} objects", self.sources.len()) } else { String::new() };
+        match self.properties.as_slice() {
+            [] => out.push_str(&format!("  listener for event `{}`{objs} (Enabled: {})\n", self.event, self.enabled.get())),
+            [p] => out.push_str(&format!("  listener for `{}` of property `{p}`{objs} (Enabled: {})\n", self.event, self.enabled.get())),
+            ps => out.push_str(&format!("  listener for `{}` of properties {}{objs} (Enabled: {})\n", self.event, ps.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", "), self.enabled.get())),
         }
         out
     }
@@ -265,7 +277,14 @@ impl Object for ListenerObj {
             "EventName" => Value::Char(self.event.clone()),
             "Enabled" => Value::boolean(self.enabled.get()),
             "Callback" => self.callback.clone(),
-            "Source" => self.source.upgrade().map(|o| handle_val(Handle::Object(ObjRef(o)))).unwrap_or_else(crate::containers::empty),
+            "Source" => {
+                let objs: Vec<Value> = self.sources.iter().filter_map(std::rc::Weak::upgrade).map(|o| handle_val(Handle::Object(ObjRef(o)))).collect();
+                match objs.len() {
+                    0 => crate::containers::empty(),
+                    1 => objs.into_iter().next().unwrap_or_else(crate::containers::empty),
+                    _ => crate::containers::cell_val(crate::containers::CellArray::column(objs)),
+                }
+            }
             _ => return None,
         })
     }
@@ -455,6 +474,15 @@ impl Interpreter {
                 "event.EventData" => handle = true,
                 other => {
                     let p = self.class_info(other)?.ok_or_else(|| Error::msg(format!("{}: superclass `{other}` is not defined", def.name)))?;
+                    if p.def.sealed {
+                        return Err(Error::msg(format!("`{}` cannot derive from `{other}`: that class is Sealed", def.name)));
+                    }
+                    let own = def.methods.iter().map(|f| f.name.as_str()).chain(extra.iter().map(|e| e.0.name.as_str()));
+                    for m in own {
+                        if let Some(c) = p.lineage().into_iter().find(|c| c.def.sealed_methods.iter().any(|s| s == m)) {
+                            return Err(Error::msg(format!("`{}` cannot redefine the method `{m}`: it is Sealed in `{}`", def.name, c.def.name)));
+                        }
+                    }
                     handle |= p.handle;
                     parents.push(p);
                 }
@@ -717,6 +745,10 @@ impl Interpreter {
         if let Some(ho) = o.as_any().downcast_ref::<HandleObj>() {
             ho.deleted.set(true);
             for l in ho.listeners.borrow_mut().drain(..) {
+                // a listener on several objects goes on while one of them is there
+                if l.has_live_source() {
+                    continue;
+                }
                 l.enabled.set(false);
                 l.ended.set(true);
             }
@@ -909,7 +941,10 @@ impl Interpreter {
     /// object `o` with `(src, data)`.
     fn fire(&mut self, o: &Rc<dyn Object>, event: &str, prop: Option<&str>, src: Value, data: Value) -> Result<()> {
         let listeners: Vec<Rc<ListenerObj>> = o.as_any().downcast_ref::<HandleObj>().map(|h| h.listeners.borrow().clone()).unwrap_or_default();
-        for l in listeners.iter().filter(|l| l.event == event && l.property.as_deref() == prop && l.enabled.get()) {
+        for l in listeners.iter().filter(|l| l.event == event && l.enabled.get() && match prop {
+            Some(p) => l.properties.iter().any(|q| q == p),
+            None => l.properties.is_empty(),
+        }) {
             if let Value::Func(f) = &l.callback {
                 self.call_function(f, vec![src.clone(), data.clone()], 0)?;
             }
@@ -1318,31 +1353,56 @@ pub(crate) fn register(it: &mut Interpreter) {
     });
     let add = |it: &mut Interpreter, a: Vec<Value>| -> Result<Vec<Value>> {
         // addlistener(obj, "Event", cb) or addlistener(obj, "Prop", "PostSet", cb)
-        let (prop, event, cb) = match (a.get(1).and_then(Value::text), a.get(2), a.get(3)) {
-            (Some(p), Some(e), Some(cb)) if e.text().is_some() => (Some(p.to_string()), e.text().unwrap_or_default().to_string(), cb),
-            (Some(e), Some(cb), None) => (None, e.to_string(), cb),
+        // the property names: one text, or several in a cell array or string array
+        let names = |v: &Value| -> Option<Vec<String>> {
+            match v {
+                Value::Cell(c) => c.data.iter().map(|x| x.text().map(str::to_string)).collect(),
+                Value::Strs(s) => Some(s.data.clone()),
+                v => v.text().map(|t| vec![t.to_string()]),
+            }
+        };
+        let (props, event, cb) = match (a.get(1), a.get(2), a.get(3)) {
+            (Some(p), Some(e), Some(cb)) if e.text().is_some() && names(p).is_some_and(|n| !n.is_empty()) => (names(p).unwrap_or_default(), e.text().unwrap_or_default().to_string(), cb),
+            (Some(e), Some(cb), None) if e.text().is_some() => (Vec::new(), e.text().unwrap_or_default().to_string(), cb),
             _ => {
                 return Err(Error::msg("addlistener needs an object, an event name and a callback")
                     .hint("addlistener(obj, \"Changed\", @(src, evt) …) or addlistener(obj, \"Prop\", \"PostSet\", @(src, evt) …)"))
             }
         };
         let Some(src) = a.first() else { return Err(Error::msg("addlistener needs an object")) };
-        let o = match &prop {
-            None => event_source(it, src, &event)?.0,
-            Some(p) => property_source(it, src, p, &event)?,
-        };
+        // an array of objects: one listener on each of them
+        let srcs = handle_elems(src).unwrap_or_else(|| vec![src.clone()]);
+        if srcs.is_empty() {
+            return Err(Error::msg("addlistener needs at least one object"));
+        }
+        let mut objs = Vec::new();
+        for s in &srcs {
+            if props.is_empty() {
+                objs.push(event_source(it, s, &event)?.0);
+            } else {
+                for p in &props {
+                    let o = property_source(it, s, p, &event)?;
+                    if !objs.iter().any(|x: &Rc<dyn Object>| Rc::ptr_eq(x, &o)) {
+                        objs.push(o);
+                    }
+                }
+            }
+        }
         if !matches!(cb, Value::Func(_)) {
             return Err(Error::msg("The callback must be a function handle, such as @(src, evt) …"));
         }
-        let l = Rc::new(ListenerObj { event, property: prop, callback: cb.clone(), enabled: std::cell::Cell::new(true), ended: std::cell::Cell::new(false), source: Rc::downgrade(&o) });
-        if let Some(h) = o.as_any().downcast_ref::<HandleObj>() {
-            h.listeners.borrow_mut().push(l.clone());
+        let sources = objs.iter().map(Rc::downgrade).collect();
+        let l = Rc::new(ListenerObj { event, properties: props, callback: cb.clone(), enabled: std::cell::Cell::new(true), ended: std::cell::Cell::new(false), sources });
+        for o in &objs {
+            if let Some(h) = o.as_any().downcast_ref::<HandleObj>() {
+                h.listeners.borrow_mut().push(l.clone());
+            }
         }
         Ok(vec![handle_val(Handle::Object(ObjRef(l)))])
     };
     it.register(
         "addlistener",
-        "lh = addlistener(obj, \"Event\", @(src, evt) …) — call the function each time notify(obj, \"Event\") runs; delete(lh) stops it.\n  addlistener(obj, \"Prop\", \"PostSet\", @(src, evt) …) — each time property Prop (SetObservable) is set; also PreSet,\n  and PreGet/PostGet for a GetObservable property. src.Name is the property, evt.AffectedObject the object.\n  Every handle class has the event ObjectBeingDestroyed, which delete(obj) fires.",
+        "lh = addlistener(obj, \"Event\", @(src, evt) …) — call the function each time notify(obj, \"Event\") runs; delete(lh) stops it.\n  addlistener(obj, \"Prop\", \"PostSet\", @(src, evt) …) — each time property Prop (SetObservable) is set; also PreSet,\n  and PreGet/PostGet for a GetObservable property. src.Name is the property, evt.AffectedObject the object.\n  Every handle class has the event ObjectBeingDestroyed, which delete(obj) fires.\n  obj may be an array of objects and Prop a list of names ({\"A\", \"B\"}): one listener for all of them.",
         move |it, a, _| add(it, a),
     );
     it.register("listener", "lh = listener(obj, \"Event\", @(src, evt) …) — the same as addlistener here", move |it, a, _| add(it, a));
@@ -1454,7 +1514,7 @@ pub(crate) fn register(it: &mut Interpreter) {
         let Some(Value::Handle(h)) = a.first() else { return false };
         let Handle::Object(o) = &*h.borrow() else { return false };
         let Some(l) = o.0.as_any().downcast_ref::<ListenerObj>() else { return false };
-        if let Some(src) = l.source.upgrade() {
+        for src in l.sources.iter().filter_map(std::rc::Weak::upgrade) {
             if let Some(ho) = src.as_any().downcast_ref::<HandleObj>() {
                 ho.listeners.borrow_mut().retain(|x| !std::ptr::eq(Rc::as_ptr(x), l));
             }
@@ -1495,6 +1555,86 @@ pub(crate) fn register(it: &mut Interpreter) {
         };
         Ok(vec![Value::boolean(has)])
     });
+    it.register("findprop", "p = findprop(obj, \"name\") — the property's description (p.Name, p.GetAccess, p.SetObservable, p.DefiningClass, …)\n  as in metaclass(obj).PropertyList; [] when the object has no such property", |it, a, _| {
+        let (Some(v), Some(n)) = (a.first(), a.get(1).and_then(Value::text)) else { return Err(Error::msg("findprop needs an object and a property name")) };
+        let Some(info) = class_of(v).and_then(|c| it.classes.get(&c).cloned()) else { return Err(Error::msg("findprop needs an object of a class")) };
+        let Value::Struct(meta) = meta_class(&info) else { return Ok(vec![crate::containers::empty()]) };
+        if let Some(Value::Struct(list)) = meta.get(0, "PropertyList") {
+            if let Some(k) = (0..list.numel()).find(|&k| list.get(k, "Name").and_then(Value::text) == Some(n)) {
+                let mut p = list.element(k);
+                p.class = Some(Rc::from("meta.property"));
+                return Ok(vec![struct_val(p)]);
+            }
+        }
+        // a property added by addprop
+        if handle_obj(v).is_some_and(|o| o.property(n).is_some()) {
+            let mut p = StructArray::scalar(vec![("Name".into(), Value::Char(n.into()))]);
+            p.class = Some(Rc::from("meta.DynamicProperty"));
+            return Ok(vec![struct_val(p)]);
+        }
+        Ok(vec![crate::containers::empty()])
+    });
+    it.register(
+        "findobj",
+        "h = findobj(objs, \"Prop\", value, …) — the handle objects of objs whose property Prop equals value (every pair must match)\n  findobj(objs, \"-property\", \"Prop\") — those that have the property; findobj(objs) — all of them, as a column",
+        |it, a, _| {
+            let Some(v) = a.first() else { return Err(Error::msg("findobj needs handle objects")) };
+            let elems = match handle_elems(v) {
+                Some(hs) => hs,
+                None if is_user_handle(v) => vec![v.clone()],
+                None => return Err(Error::msg("findobj needs handle objects (of a class derived from handle)")),
+            };
+            // the tests: (name, Some(value)) for "Prop", value; (name, None) for "-property", name
+            let mut tests: Vec<(String, Option<Value>)> = Vec::new();
+            let mut rest = a[1..].iter();
+            while let Some(k) = rest.next() {
+                let key = k.text().ok_or_else(|| Error::msg("findobj: give property names and values in pairs"))?;
+                match key.to_ascii_lowercase().as_str() {
+                    "-and" => {}
+                    "-property" => {
+                        let n = rest.next().and_then(Value::text).ok_or_else(|| Error::msg("findobj: \"-property\" needs a property name"))?;
+                        tests.push((n.to_string(), None));
+                    }
+                    o if o.starts_with('-') => return Err(Error::msg(format!("findobj: the option `{key}` is not supported here")).hint("use \"Prop\", value pairs and \"-property\", \"Prop\"")),
+                    _ => {
+                        let val = rest.next().ok_or_else(|| Error::msg(format!("findobj: the property `{key}` needs a value")))?;
+                        tests.push((key.to_string(), Some(val.clone())));
+                    }
+                }
+            }
+            let mut found = Vec::new();
+            for e in elems {
+                if deleted_in(&e).is_some() {
+                    continue;
+                }
+                let mut ok = true;
+                for (n, want) in &tests {
+                    // a property the caller may not read counts as missing
+                    let got = match it.object_get(&e, n) {
+                        Ok(Some(v)) => v.into_iter().next(),
+                        Ok(None) => stored(&e, n),
+                        Err(_) => None,
+                    };
+                    ok = match (got, want) {
+                        (None, _) => false,
+                        (Some(_), None) => true,
+                        (Some(g), Some(w)) => it.call_named("isequal", vec![g, w.clone()], 1)?.first().is_some_and(Value::is_true),
+                    };
+                    if !ok {
+                        break;
+                    }
+                }
+                if ok {
+                    found.push(e);
+                }
+            }
+            let n = found.len();
+            if n == 0 {
+                return Ok(vec![crate::containers::empty()]);
+            }
+            Ok(vec![it.joined_objects(found, &[n, 1])?])
+        },
+    );
 }
 
 /// The object behind `src` and its class, when the class (or one above) declares `event`.
@@ -1567,6 +1707,7 @@ fn meta_class(info: &Rc<ClassInfo>) -> Value {
                 ("Name".into(), text(&n)),
                 ("Static".into(), Value::boolean(is_static)),
                 ("Abstract".into(), Value::boolean(c.def.abstract_methods.contains(&n))),
+                ("Sealed".into(), Value::boolean(c.def.sealed_methods.contains(&n))),
                 ("Access".into(), text(visibility_name(access))),
                 ("DefiningClass".into(), text(&c.def.name)),
             ]);
@@ -1582,6 +1723,7 @@ fn meta_class(info: &Rc<ClassInfo>) -> Value {
     let st = StructArray::scalar(vec![
         ("Name".into(), text(&info.def.name)),
         ("Abstract".into(), Value::boolean(info.def.abstract_class || !info.abstract_missing().is_empty())),
+        ("Sealed".into(), Value::boolean(info.def.sealed)),
         ("Handle".into(), Value::boolean(info.handle)),
         ("Enumeration".into(), Value::boolean(!info.def.enums.is_empty())),
         ("SuperclassList".into(), crate::containers::cell_val(crate::containers::CellArray::column(supers))),

@@ -598,7 +598,8 @@ pub fn register(it: &mut Interpreter) {
                     continue;
                 }
                 // several folders may come in one string, separated like PATH
-                for d in std::env::split_paths(s) {
+                // (an empty entry, as at the end of a genpath list, is skipped)
+                for d in std::env::split_paths(s).filter(|d| !d.as_os_str().is_empty()) {
                     if !d.is_dir() {
                         return Err(Error::msg(format!("`{}` is not a folder", d.display())).hint(format!("relative folders start at the current folder, {}", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default())));
                     }
@@ -621,7 +622,7 @@ pub fn register(it: &mut Interpreter) {
     it.register("rmpath", "rmpath(\"folder\") — stop looking for function files in that folder (several may be given, or one genpath string)", |it, a, _| {
         it.refresh_path();
         for v in &a {
-            for d in std::env::split_paths(v.as_str()?) {
+            for d in std::env::split_paths(v.as_str()?).filter(|d| !d.as_os_str().is_empty()) {
                 let d = canonical(&d).unwrap_or(d);
                 it.search_path.retain(|p| *p != d);
             }
@@ -636,15 +637,17 @@ pub fn register(it: &mut Interpreter) {
         }
         Ok(vec![Value::Str(joined(&it.search_path))])
     });
-    it.register("genpath", "genpath(\"folder\") — the folder and all its subfolders, as one path string for addpath\n  Hidden folders, private folders and +namespace / @class folders are left out.", |_, a, _| {
+    it.register("genpath", "genpath(\"folder\") — the folder and all its subfolders, as one path text for addpath\n  Each folder ends with pathsep, as in MATLAB. Hidden folders, private folders and +namespace / @class folders are left out.", |_, a, _| {
         let d = a.first().ok_or_else(|| Error::msg("missing argument 1"))?.as_str()?;
         let d = PathBuf::from(d);
         if !d.is_dir() {
-            return Ok(vec![Value::Str(String::new())]);
+            return Ok(vec![Value::Char(String::new())]);
         }
         let mut out = Vec::new();
         genpath(&canonical(&d).unwrap_or(d), &mut out);
-        Ok(vec![Value::Str(joined(&out))])
+        let mut s = joined(&out);
+        s.push(if cfg!(windows) { ';' } else { ':' });
+        Ok(vec![Value::Char(s)])
     });
     it.register("userpath", "userpath — your library folder: function files there can be called by name from anywhere\n  It is ~/Numera/lib (or $NUMERA_HOME/lib) and is always on the path.", |it, _, nargout| {
         let d = crate::locations::lib_dir().display().to_string();

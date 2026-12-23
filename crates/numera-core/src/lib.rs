@@ -26,6 +26,7 @@ mod everyday;
 mod everyday_numeric;
 mod everyday_data;
 mod everyday_more;
+mod everyday_text;
 pub mod delaunay3;
 mod deltri;
 mod scattered;

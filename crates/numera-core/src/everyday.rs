@@ -102,7 +102,7 @@ const SPECS: &[Spec] = &[
     spec("input", Some(2), "x = input(prompt) — ask for a value in the console and evaluate it; input(prompt, 's') gives the text", input),
     spec("pause", Some(1), "pause(n) — wait n seconds (Stop interrupts it); pause with no argument does not wait", pause),
     spec("format", Some(1), "format long — show 16 significant digits; format short (the default), shortG, longG, shortE, longE; format alone goes back to short", format),
-    spec("display", Some(2), "display(x) — show a value with its name, as a statement without a semicolon does", display),
+    spec("display", Some(2), "display(x) — show a value with its name, as a statement without a semicolon does; display(x, name) with another name", display),
     spec("fileread", Some(1), "fileread(name) — the whole text of a file", fileread),
     spec("tempdir", Some(0), "tempdir — the folder for temporary files", tempdir),
 ];
@@ -1145,9 +1145,10 @@ fn format(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
 
 fn display(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     let v = arg(&a, 0)?;
+    // display(x) shows the variable's name; an expression shows as ans
     let name = match a.get(1) {
         Some(_) => text(&a, 1)?,
-        None => "ans".to_string(),
+        None => it.input_name(0).unwrap_or("ans").to_string(),
     };
     let s = v.display(&name);
     it.print(&s);
@@ -1180,6 +1181,7 @@ mod tests {
         let names = it.builtin_names();
         let lists: &[(&str, &[&str])] = &[
             ("strings::RAW_CHAR", crate::strings::RAW_CHAR),
+            ("everyday_text::RAW_TEXT", crate::everyday_text::RAW_TEXT),
             ("strings::RAW_FIRST", crate::strings::RAW_FIRST),
             ("strings::STRING_OUT", crate::strings::STRING_OUT),
             ("strings::CHAR_OUT", crate::strings::CHAR_OUT),
