@@ -86,6 +86,6 @@ fn sums_in_closed_form() {
     }
     let s = shown(&mut it, "symsum(x^k/factorial(k), k, 0, Inf)");
     assert!(s.contains("exp(x)"), "{s}");
-    // no closed form here: the sum stays as it is
-    assert!(shown(&mut it, "symsum(1/k, k, 1, n)").contains("symsum"));
+    // no closed form here: the sum stays as it is (Σ 1/k is harmonic(n) since round 10)
+    assert!(shown(&mut it, "symsum(1/k^3, k, 1, n)").contains("symsum"));
 }

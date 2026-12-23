@@ -47,7 +47,7 @@
     ["Files", "fopen fclose fgetl fgets feof frewind ftell fseek fprintf textscan fullfile fileparts jsondecode jsonencode"],
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars renamevars addvars movevars stack unstack retime synchronize parquetread parquetinfo scantable lazytable where select gather explain save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
-    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
+    ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac symsum harmonic pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
     ["Simulation", "simulate findop trim linearize frestimate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
@@ -1042,7 +1042,9 @@ int(exp(x)*log(x) + exp(x)/x, x), int(1/(2 + cos(x)), x, 0, 2*pi)</pre>
 <p>With an initial condition (and a velocity for the wave equation) <code>pdsolve</code> gives the
 whole solution: a finite sum when the data are modes, otherwise a Fourier series written with
 <code>symsum</code>, which <code>double</code> adds up. <code>symsum</code> gives closed forms for polynomial and
-geometric terms (<code>symsum(k*2^k, k, 0, n)</code>), rational terms that telescope, <code>x^k/factorial(k)</code>
+geometric terms (<code>symsum(k*2^k, k, 0, n)</code>), rational terms (they telescope, or give
+<code>harmonic(n)</code> for <code>1/k</code>), terms with <code>factorial</code> and <code>nchoosek</code> by Gosper's algorithm
+(<code>symsum(k*factorial(k), k, 0, n)</code> is <code>factorial(n + 1) - 1</code>), <code>x^k/factorial(k)</code>
 (<code>exp(x)</code>) and <code>1/k^2</code>, <code>1/k^4</code>, … (<code>pi^2/6</code>). <code>int</code> says when an integral such as
 <code>exp(x)/x</code> has no elementary antiderivative.</p>
 <p>For integrands built from <code>exp</code>, <code>log</code> and <code>atan</code> (nested to any depth, with
@@ -1062,7 +1064,8 @@ proved not elementary) and <code>asin(x^2)</code>-type arguments. Other radicals
 the algebraic Risch algorithm: <code>int(1/(x*sqrt(x^3 + 1)))</code> gives a logarithm,
 <code>int(x^(1/3)/(x + 1))</code> and <code>int(sqrt((x + 1)/(x - 1)))</code> are rational after a substitution, and
 elliptic integrals such as <code>int(1/sqrt(x^3 + 1))</code> or <code>int(sqrt(1 - x^4))</code> are proved not
-elementary. Two different radicals, nested radicals, radicals mixed with <code>exp</code>/<code>log</code>, and
+elementary. Square roots of two or three different bases are split into parts with one root each
+(<code>int(1/(sqrt(x) + sqrt(x + 1)))</code>). Nested radicals, radicals mixed with <code>exp</code>/<code>log</code>, and
 logarithms of cube and higher roots are outside it.</p>
 <pre class="ex">syms x
 int(x^x*(log(x) + 1), x), int((exp(x) + 1)/(exp(x) + x), x)
