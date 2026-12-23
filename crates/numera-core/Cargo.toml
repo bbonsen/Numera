@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 faer = "0.24.4"
-fancy-regex = "0.16"
+fancy-regex = "0.21"
 flate2 = "1"
 numera-sym.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
