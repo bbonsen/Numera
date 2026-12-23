@@ -192,3 +192,26 @@ fn copy_hidden_abstract_dynamic_and_metaclass() {
     assert!(err_in(&mut it, "addprop(Tank(), 'w');").contains("dynamicprops"));
     assert!(err_in(&mut it, "addprop(z, 'w');").contains("already has"));
 }
+
+#[test]
+fn fixes_found_by_the_help_examples() {
+    let mut it = Interpreter::new();
+    // a string plus a number joins the number as text
+    run_in(&mut it, "a = \"total: \" + 6; b = 2 + \"x\"; c = \"v\" + [1 2]; d = \"n=\" + true; e = \"p\" + 2.5;");
+    assert_eq!(text(&it, "a"), "total: 6");
+    assert_eq!(text(&it, "b"), "2x");
+    assert_eq!(text(&it, "d"), "n=true");
+    assert_eq!(text(&it, "e"), "p2.5");
+    assert!(matches!(it.get_var("c"), Some(Value::Strs(s)) if s.data == ["v1", "v2"]));
+    // mat2str writes each number as it is, not with four decimals
+    run_in(&mut it, "m = mat2str([1 2; 3 4.5]); m2 = mat2str([1/3 -0.1 1e-7]);");
+    assert_eq!(text(&it, "m"), "[1 2;3 4.5]");
+    assert_eq!(text(&it, "m2"), "[0.333333333333333 -0.1 1e-7]");
+    // strcat with a cell array gives a cell array
+    run_in(&mut it, "s = strcat({'a', 'b'}, '.m');");
+    let Some(Value::Cell(c)) = it.get_var("s") else { panic!("strcat gave no cell") };
+    assert_eq!(c.data, [Value::Char("a.m".into()), Value::Char("b.m".into())]);
+    // a script's functions can come after the code that calls them
+    run_in(&mut it, "r = twice(21);\nfunction y = twice(x)\n  y = 2 * x;\nend");
+    assert_eq!(num(&it, "r"), [42.0]);
+}

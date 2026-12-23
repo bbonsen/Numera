@@ -312,6 +312,16 @@ impl Interpreter {
     }
 
     pub(crate) fn exec_stmts(&mut self, stmts: &[Stmt]) -> Result<()> {
+        // the functions of a script are known from its first line, so they can come after
+        // the code that calls them (where MATLAB wants them)
+        for s in stmts {
+            if let StmtKind::Function(f) = &s.kind {
+                self.functions.insert(f.name.clone(), f.clone());
+                if let Some(o) = self.origins.last() {
+                    self.func_origins.insert(f.name.clone(), o.clone());
+                }
+            }
+        }
         self.exec_block(stmts).map(|_| ())
     }
 

@@ -996,7 +996,17 @@ pub fn register_all(it: &mut Interpreter) {
     });
     it.register("mat2str", "mat2str(A) — matrix to its literal, e.g. \"[1 2;3 4]\"", |_, a, _| {
         let m = mat(&a, 0)?;
-        let rows: Vec<String> = (0..m.rows).map(|r| (0..m.cols).map(|c| fmt_num(m.get(r, c))).collect::<Vec<_>>().join(" ")).collect();
+        // each number as written, up to 15 significant digits, as MATLAB does: 4.5, not 4.5000
+        let lit = |x: f64| {
+            if x.is_nan() || x.is_infinite() || (x == x.trunc() && x.abs() < 1e15) {
+                return fmt_num(x);
+            }
+            let s = format!("{x:.14e}");
+            let v: f64 = s.parse().unwrap_or(x);
+            let t = if v.abs() < 1e-4 || v.abs() >= 1e15 { format!("{v:e}") } else { format!("{v}") };
+            if t.len() <= 18 { t } else { s }
+        };
+        let rows: Vec<String> = (0..m.rows).map(|r| (0..m.cols).map(|c| lit(m.get(r, c))).collect::<Vec<_>>().join(" ")).collect();
         one(Value::Str(if m.is_scalar() { rows[0].clone() } else { format!("[{}]", rows.join(";")) }))
     });
     it.register("str2num", "str2num(s) — the number or matrix written in s, e.g. str2num(\"[1 2 3]\")", |it, a, _| {
