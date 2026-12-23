@@ -385,6 +385,9 @@ names the version; the app checks it against its built-in public key before inst
   `.key` file, or the password secret does not match. Keys made by Tauri CLI 2.9.3 to 2.10.0
   without a password are broken; make a new one.
 
+- **"… is only partly set up" warnings** (the *Create the release* job, and its summary): a
+  kind of signing switches on only when all of its secrets exist, so one added without the rest
+  is skipped. The warning names the missing secrets; add them, or remove the stray one.
 - **"No Apple signing secrets" in the log although they are set**: all three of
   `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD` and `APPLE_SIGNING_IDENTITY` must exist, and
   the identity must match the certificate's name exactly.
@@ -399,6 +402,9 @@ names the version; the app checks it against its built-in public key before inst
 
 - Automatic updates have not been tried end to end: that needs the key, a signed release and
   a newer signed release. Try it with two pre-release tags before relying on it.
+- Releases up to 0.7.0 cannot update themselves: 0.6.0 and earlier have no updater, and 0.7.0
+  was built with an empty `plugins.updater.pubkey`. Their users install the first release made
+  with the key by hand; from there on updates are automatic.
 
 - With Azure Trusted Signing the Windows jobs run `cargo install trusted-signing-cli --locked`
   without a version, so they take whatever version is newest. Pin it (`--version x.y.z`) once

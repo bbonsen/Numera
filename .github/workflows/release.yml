@@ -83,6 +83,50 @@ jobs:
             exit 1
           fi
           echo "Signing secrets are present for every platform."
+      # A kind of signing switches on only when all of its secrets exist, so one added without
+      # the rest is skipped silently; say so. Only whether each secret is set is passed here.
+      - name: Signing secrets that are only partly set
+        env:
+          S_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          S_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          S_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+          S_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          S_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          S_APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY != '' }}
+          S_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          S_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD != '' }}
+          S_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+          S_WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
+          S_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+          S_AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID != '' }}
+          S_AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET != '' }}
+          S_AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID != '' }}
+          S_AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT != '' }}
+          S_AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT != '' }}
+          S_AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE != '' }}
+          S_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          S_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD != '' }}
+        run: |
+          partial() { # partial <what> <secret>...: warn when some but not all are set
+            local what=$1 have=() lack=() v; shift
+            for n in "$@"; do v="S_$n"; if [[ "${!v}" == true ]]; then have+=("$n"); else lack+=("$n"); fi; done
+            if (( ${#have[@]} && ${#lack[@]} )); then
+              echo "::warning::$what is only partly set up: ${have[*]} set, ${lack[*]} missing, so it is skipped (docs/RELEASING.md)."
+              echo "- $what: partly set up, missing ${lack[*]}" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          partial "macOS signing" APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY
+          # either way of notarizing is enough, so only warn when neither is complete
+          if ! [[ "$S_APPLE_API_ISSUER$S_APPLE_API_KEY$S_APPLE_API_PRIVATE_KEY" == truetruetrue || "$S_APPLE_ID$S_APPLE_PASSWORD$S_APPLE_TEAM_ID" == truetruetrue ]]; then
+            partial "Notarization (App Store Connect API key)" APPLE_API_ISSUER APPLE_API_KEY APPLE_API_PRIVATE_KEY
+            partial "Notarization (Apple ID)" APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          partial "Windows signing (PFX)" WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD
+          partial "Windows signing (Azure Trusted Signing)" AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_TENANT_ID AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE
+          # the update key may have no password, so only a password without its key is partial
+          if [[ "$S_TAURI_SIGNING_PRIVATE_KEY_PASSWORD" == true && "$S_TAURI_SIGNING_PRIVATE_KEY" != true ]]; then
+            partial "Update signing" TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          fi
       - name: Create it as a draft unless it exists
         id: create
         env:
