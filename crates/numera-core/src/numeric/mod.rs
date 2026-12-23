@@ -7,7 +7,7 @@
 pub(crate) mod interp1d;
 mod interpn;
 mod poly;
-mod quad;
+pub(crate) mod quad;
 
 use crate::error::{Error, Result};
 use crate::matrix::Matrix;

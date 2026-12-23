@@ -445,7 +445,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "scatteredInterpolant",
-        "F = scatteredInterpolant(x, y, v) — an interpolant of values v at scattered points (x, y); F(xq, yq) gives values.\n  scatteredInterpolant(P, v) with an n×2 matrix of points; scatteredInterpolant(..., method, extrapolation):\n  method \"linear\" (default), \"natural\" (natural neighbours) or \"nearest\"; extrapolation outside the convex hull \"linear\"\n  (default for linear and natural: the plane of the triangle on the nearest hull edge), \"nearest\" or \"none\" (NaN).\n  F(xq, yq) with arrays of the same size, F(Pq) with an m×2 matrix, F({xg, yg}) on the grid ndgrid(xg, yg).\n  F.Points, F.Values, F.Method and F.ExtrapolationMethod can be read and set (setting Values keeps the triangulation).\n  Repeated points are merged and their values averaged. Copies of F share one object.\n  3-D: scatteredInterpolant(x, y, z, v) or (P, v) with an n×3 P, method \"linear\" or \"nearest\"; F(xq, yq, zq), F(Pq), F({xg, yg, zg}).",
+        "F = scatteredInterpolant(x, y, v) — an interpolant of values v at scattered points (x, y); F(xq, yq) gives values.\n  scatteredInterpolant(P, v) with an n×2 matrix of points; scatteredInterpolant(..., method, extrapolation):\n  method \"linear\" (default), \"natural\" (natural neighbours) or \"nearest\"; extrapolation outside the convex hull \"linear\"\n  (default for linear and natural: the plane of the triangle on the nearest hull edge), \"nearest\" or \"none\" (NaN).\n  F(xq, yq) with arrays of the same size, F(Pq) with an m×2 matrix, F({xg, yg}) on the grid ndgrid(xg, yg).\n  F.Points, F.Values, F.Method and F.ExtrapolationMethod can be read and set (setting Values keeps the triangulation).\n  Repeated points are merged and their values averaged. Copies of F share one object.\n  3-D: scatteredInterpolant(x, y, z, v) or (P, v) with an n×3 P, method \"linear\", \"natural\" or \"nearest\"; F(xq, yq, zq), F(Pq),\n  F({xg, yg, zg}). 3-D natural neighbours use Sibson's volumes (linear on the boundary of the hull).",
         scattered_interpolant,
     );
 }
@@ -577,9 +577,6 @@ fn scattered_interpolant(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result
         (x, y, None, v, used + 1)
     };
     let method = a.get(rest).map_or(Ok("linear".to_string()), |m| method_of(m, "method", &METHODS))?;
-    if z.is_some() && method == "natural" {
-        return Err(Error::msg("scatteredInterpolant: \"natural\" works in two dimensions only so far").hint("use \"linear\" or \"nearest\" for 3-D points"));
-    }
     let extrap = match a.get(rest + 1) {
         Some(e) => method_of(e, "extrapolation method", &EXTRAPS)?,
         None if method == "nearest" => "nearest".into(),
@@ -713,9 +710,6 @@ impl Object for Scattered {
                     if p.cols != 2 && p.cols != 3 {
                         return Err(Error::msg("Points must be an n×2 or n×3 matrix"));
                     }
-                    if p.cols == 3 && d.method == "natural" {
-                        return Err(Error::msg("scatteredInterpolant: \"natural\" works in two dimensions only so far"));
-                    }
                     let n = p.rows;
                     if n != d.v.len() && !d.v.is_empty() {
                         // MATLAB lets Points and Values change one after the other
@@ -738,9 +732,6 @@ impl Object for Scattered {
                 }
                 "Method" => {
                     let m = method_of(v, "method", &METHODS)?;
-                    if d.z.is_some() && m == "natural" {
-                        return Err(Error::msg("scatteredInterpolant: \"natural\" works in two dimensions only so far"));
-                    }
                     d.method = m;
                 }
                 "ExtrapolationMethod" => d.extrap = method_of(v, "extrapolation method", &EXTRAPS)?,

@@ -3,6 +3,13 @@
 //!
 //! - **linear**: the affine function through the corners of the tetrahedron that holds the
 //!   point (barycentric weights);
+//! - **natural**: Sibson's natural neighbour interpolation. Inserting the point q into the
+//!   Delaunay tetrahedralization removes the tetrahedra whose circumspheres hold it (the
+//!   cavity); the new Voronoi cell of q takes a convex piece of the cell of each vertex i of
+//!   the cavity. That piece has as corners the circumcentres of the cavity tetrahedra at i
+//!   and of the new tetrahedra on the edge q–i (Ledoux and Gold), so its volume is the
+//!   volume of their convex hull. The weights are these volumes over their sum. Points on
+//!   the boundary of the convex hull, where the cells are unbounded, use "linear";
 //! - **nearest**: the value of the nearest point, found by a greedy walk on the Delaunay
 //!   graph (on a Delaunay triangulation, a vertex no neighbour of which is closer is the
 //!   nearest one).
@@ -10,7 +17,7 @@
 //! Outside the convex hull these give NaN, or, for extrapolation, the affine function of the
 //! tetrahedron on the nearest hull face ("linear") or the nearest value ("nearest").
 
-use crate::delaunay3::{tetrahedralize, Tet3, NONE};
+use crate::delaunay3::{circumcenter, insphere_sign, orient, orient_sign, tetrahedralize, Tet3, NONE};
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -130,7 +137,70 @@ impl Interp3 {
         (0..4).map(|i| b[i] * v[m.t[k][i]]).sum()
     }
 
-    /// Values at the query points: `method` "linear" or "nearest"; `extrap` "none",
+    /// Sibson's natural neighbour interpolation at q inside tetrahedron k0; None on the
+    /// boundary of the hull or in a degenerate cavity (the caller then uses "linear").
+    fn natural(&self, m: &Tet3, k0: usize, v: &[f64], q: [f64; 3]) -> Option<f64> {
+        if let Some(&i) = m.t[k0].iter().find(|&&i| m.p[i] == q) {
+            return Some(v[i]);
+        }
+        let conflicts = |k: usize| {
+            let t = m.t[k];
+            insphere_sign(m.p[t[0]], m.p[t[1]], m.p[t[2]], m.p[t[3]], q) > 0.0
+        };
+        // the cavity, grown from the tetrahedron that holds q
+        let mut cav = vec![k0];
+        let mut stack = vec![k0];
+        // the faces of the cavity's boundary: those whose other tetrahedron does not conflict
+        let mut faces: Vec<[usize; 3]> = Vec::new();
+        while let Some(k) = stack.pop() {
+            let t = m.t[k];
+            for f in 0..4 {
+                let n = m.nb[k][f];
+                let face = [t[(f + 1) % 4], t[(f + 2) % 4], t[(f + 3) % 4]];
+                if n == NONE {
+                    // on the plane of a hull face the cell of q is unbounded
+                    let o = orient_sign(m.p[t[0]], m.p[t[1]], m.p[t[2]], m.p[t[3]]);
+                    let mut c = t;
+                    c[f] = usize::MAX;
+                    let pts: Vec<[f64; 3]> = c.iter().map(|&i| if i == usize::MAX { q } else { m.p[i] }).collect();
+                    if orient_sign(pts[0], pts[1], pts[2], pts[3]) * o <= 0.0 {
+                        return None;
+                    }
+                    faces.push(face);
+                } else if cav.contains(&n) {
+                    // a face inside the cavity
+                    continue;
+                } else if conflicts(n) {
+                    cav.push(n);
+                    stack.push(n);
+                } else {
+                    faces.push(face);
+                }
+            }
+        }
+        let old: Vec<[f64; 3]> = cav.iter().map(|&k| {
+            let t = m.t[k];
+            circumcenter(m.p[t[0]], m.p[t[1]], m.p[t[2]], m.p[t[3]])
+        }).collect::<Option<_>>()?;
+        let new: Vec<[f64; 3]> = faces.iter().map(|f| circumcenter(q, m.p[f[0]], m.p[f[1]], m.p[f[2]])).collect::<Option<_>>()?;
+        let mut nbrs: Vec<usize> = cav.iter().flat_map(|&k| m.t[k]).collect();
+        nbrs.sort_unstable();
+        nbrs.dedup();
+        let (mut num, mut den) = (0.0, 0.0);
+        for &i in &nbrs {
+            let mut pts: Vec<[f64; 3]> = cav.iter().zip(&old).filter(|(k, _)| m.t[**k].contains(&i)).map(|(_, c)| *c).collect();
+            pts.extend(faces.iter().zip(&new).filter(|(f, _)| f.contains(&i)).map(|(_, c)| *c));
+            let vol = match tetrahedralize(&pts) {
+                Ok(h) => h.t.iter().map(|t| orient(pts[t[0]], pts[t[1]], pts[t[2]], pts[t[3]]).abs()).sum::<f64>() / 6.0,
+                Err(_) => 0.0,
+            };
+            num += vol * v[i];
+            den += vol;
+        }
+        (den > 0.0 && num.is_finite()).then(|| num / den)
+    }
+
+    /// Values at the query points: `method` "linear", "natural" or "nearest"; `extrap` "none",
     /// "linear" or "nearest" outside the convex hull.
     pub(crate) fn eval(&self, v: &[f64], method: &str, extrap: &str, q: &[[f64; 3]]) -> Vec<f64> {
         let (mut th, mut vh) = (0usize, 0usize);
@@ -142,6 +212,7 @@ impl Interp3 {
                 let inside = self.m.as_ref().filter(|m| !m.t.is_empty()).and_then(|m| m.locate(x, &mut th).map(|(k, b)| (m, k, b)));
                 match (inside, method) {
                     (Some(_), "nearest") => self.nearest(x, &mut vh).map_or(f64::NAN, |i| v[i]),
+                    (Some((m, k, b)), "natural") => self.natural(m, k, v, x).unwrap_or_else(|| (0..4).map(|i| b[i] * v[m.t[k][i]]).sum()),
                     (Some((m, k, b)), _) => (0..4).map(|i| b[i] * v[m.t[k][i]]).sum(),
                     (None, _) => match extrap {
                         "nearest" => self.nearest(x, &mut vh).map_or(f64::NAN, |i| v[i]),
@@ -225,6 +296,42 @@ mod tests {
             let w = it.nearest(q, &mut hint).unwrap();
             let s = (0..p.len()).min_by(|&a, &b| d2(p[a], q).total_cmp(&d2(p[b], q))).unwrap();
             assert_eq!(d2(p[w], q), d2(p[s], q));
+        }
+    }
+
+    /// Sibson's coordinates reproduce affine functions (which wrong volumes would not), on
+    /// random points and on a grid full of cospherical points; data points get their values,
+    /// and a query near a data point is close to its value (continuity).
+    #[test]
+    fn natural_neighbours_reproduce_affine_functions() {
+        let mut seed: u64 = 11;
+        let mut r = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let f = |q: [f64; 3]| 1.0 + 2.0 * q[0] - q[1] + 0.5 * q[2];
+        let random: Vec<[f64; 3]> = (0..80).map(|_| [r(), r(), r()]).collect();
+        let grid: Vec<[f64; 3]> = (0..64).map(|i| [(i % 4) as f64, (i / 4 % 4) as f64, (i / 16) as f64]).collect();
+        for (p, scale) in [(random, 1.0), (grid, 3.0)] {
+            let v: Vec<f64> = p.iter().map(|&q| f(q)).collect();
+            let it = Interp3::new(p.clone());
+            let qs: Vec<[f64; 3]> = (0..100).map(|_| [scale * (0.15 + 0.7 * r()), scale * (0.15 + 0.7 * r()), scale * (0.15 + 0.7 * r())]).collect();
+            let lin = it.eval(&v, "linear", "none", &qs);
+            let mut inside = 0;
+            for ((q, y), l) in qs.iter().zip(it.eval(&v, "natural", "none", &qs)).zip(lin) {
+                // outside the hull both give NaN
+                if l.is_nan() {
+                    assert!(y.is_nan());
+                    continue;
+                }
+                inside += 1;
+                assert!((y - f(*q)).abs() < 1e-9, "{q:?}: {y} {}", f(*q));
+            }
+            assert!(inside > 80);
+            let w: Vec<f64> = (0..p.len()).map(|i| (i % 7) as f64).collect();
+            assert_eq!(it.eval(&w, "natural", "none", &p[20..21])[0], w[20]);
+            let near = [p[20][0] + 1e-7, p[20][1] - 1e-7, p[20][2] + 1e-7];
+            assert!((it.eval(&w, "natural", "none", &[near])[0] - w[20]).abs() < 1e-3);
         }
     }
 }

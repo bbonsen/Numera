@@ -113,6 +113,14 @@ pub(super) struct Quad {
     pub warning: Option<&'static str>,
 }
 
+/// The integral of a function of one variable from a to b (either may be infinite), to a
+/// relative tolerance of 1e-10, for Rust callers; NaN when it fails.
+pub(crate) fn integrate(f: impl Fn(f64) -> f64, a: f64, b: f64, waypoints: &[f64]) -> f64 {
+    let mut batch = |t: &[f64]| -> Result<Vec<Vec<f64>>> { Ok(t.iter().map(|&x| vec![f(x)]).collect()) };
+    let o = QuadOpts { abstol: 0.0, reltol: 1e-10, max_intervals: 2000 };
+    adapt(&mut batch, a, b, waypoints, &o).map_or(f64::NAN, |r| r.q[0])
+}
+
 /// Integrate from a to b (either may be infinite), splitting at the waypoints.
 pub(super) fn adapt(f: &mut Batch, a: f64, b: f64, waypoints: &[f64], o: &QuadOpts) -> Result<Quad> {
     if a.is_nan() || b.is_nan() {

@@ -214,6 +214,12 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = smoothdata([1 2; 3 4; 5 9], 'movmean', 3);", "x", S(&[3, 2], &[2.0, 3.0, 4.0, 3.0, 5.0, 6.5])),
     ("x = smoothdata([1 2 3 4 5], 'sgolay', 5);", "x", N(&[1.0, 2.0, 3.0, 4.0, 5.0])),
     ("x = smoothdata([1 4 9 16 25 36], 'loess', 5);", "x", N(&[1.0, 4.0, 9.0, 16.0, 25.0, 36.0])),
+    // the default window removes a quarter of the energy: for a cosine at f = 0.1 the 4-point
+    // mean keeps (sin(0.4π) / (4 sin(0.1π)))² = 0.59 of it, the 3-point mean 0.76
+    ("[~, x] = smoothdata(cos(2*pi*(0:99)/10));", "x", N(&[4.0])),
+    ("[~, x] = smoothdata(cos(2*pi*(0:99)/10), 'SmoothingFactor', 0);", "x", N(&[1.0])),
+    ("[~, x] = smoothdata([1 2 3], 'movmean', [1 0]);", "x", N(&[1.0, 0.0])),
+    ("x = smoothdata([1 4 9 16 25], 'sgolay', 5, 'Degree', 1);", "x", N(&[2.0 / 3.0, 5.0, 11.0, 17.0, 74.0 / 3.0])),
     ("[tf, l, u, c] = isoutlier([1 2 3 2 50]); x = [tf l u c];", "x", N(&[0.0, 0.0, 0.0, 0.0, 1.0, 2.0 - 3.0 * 1.482602218505602, 2.0 + 3.0 * 1.482602218505602, 2.0])),
     ("x = isoutlier([1 2 3 2 50], 'quartiles');", "x", B(&[0.0, 0.0, 0.0, 0.0, 1.0])),
     ("x = isoutlier([1 2 3 2 9], 'mean', 'ThresholdFactor', 1.5);", "x", B(&[0.0, 0.0, 0.0, 0.0, 1.0])),
@@ -250,6 +256,10 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x0 = [0 1 0 1 0.3 0.7 0.45 0.2 0.85]; y0 = [0 0 1 1 0.4 0.2 0.75 0.9 0.6]; x = griddata(x0, y0, sin(3*x0) + y0.^2, [0.5 0.1 5], [0.5 0.8 5], 'cubic');", "x", N(&[1.1352658336400807, 1.0769578809010314, NAN])),
     ("x0 = [0 1 0 1 0.3 0.7]; y0 = [0 0 1 1 0.4 0.2]; x = griddata(x0, y0, 2 + 3*x0 - y0, [0.5 0.2], [0.5 0.7], 'natural');", "x", N(&[3.0, 1.9])),
     ("x = griddata([0 1 0 1], [0 0 1 1], [1 2 3 4], 0.5, 0.5, 'natural');", "x", N(&[2.5])),
+    // 3-D natural neighbours: by symmetry the centre of a cube takes the mean of its corners;
+    // Sibson's coordinates reproduce affine functions
+    ("[x0, y0, z0] = ndgrid([0 1]); x = griddata(x0(:), y0(:), z0(:), (1:8)', 0.5, 0.5, 0.5, 'natural');", "x", N(&[4.5])),
+    ("rng(2); P = rand(50, 3); F = scatteredInterpolant(P, P*[2; -1; 3] + 1, 'natural'); q = [0.5 0.5 0.5; 0.4 0.55 0.6]; x = round((F(q) - (q*[2; -1; 3] + 1))' * 1e9);", "x", N(&[0.0, 0.0])),
     ("F = scatteredInterpolant([0 1 0 1 0.4]', [0 0 1 1 0.6]', [0 1 1 2 1.2]'); x = F([0.5 2], [0.5 0.5]);", "x", N(&[7.0 / 6.0, 13.0 / 6.0])),
     ("F = scatteredInterpolant([0 1 0 1 0.4]', [0 0 1 1 0.6]', [0 1 1 2 1.2]', 'linear', 'none'); x = F(2, 0.5);", "x", N(&[NAN])),
     ("F = scatteredInterpolant([0 0; 1 0; 0 1; 1 1], [1 2 3 4]', 'nearest'); x = F([0.1 0.2; 5 5]);", "x", S(&[2, 1], &[1.0, 4.0])),
@@ -295,6 +305,19 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = [0.8 1.9 2.4 3.1 4.7 1.2 2.2]; [p, c] = raylfit(x); x = [p c'];", "x", N(&[1.8514473103108129, 1.355493796084783, 2.9199157244729825])),
     ("p = binofit([7; 0], 20); q = binofit(3, [10 20 30]); x = [size(p) size(q) q];", "x", N(&[2.0, 1.0, 1.0, 3.0, 0.3, 0.15, 0.1])),
     ("[p, c] = binofit([7 0 20], 20); x = [p c(:)'];", "x", N(&[0.35, 0.0, 1.0, 0.15390920478454118, 0.0, 0.8315665290169146, 0.5921885345328282, 0.16843347098308528, 1.0])),
+    // censored fits with frequencies: SciPy's optimizer on the same likelihood (to 7 digits, 6 for the
+    // Weibull fit, where Numera solves the likelihood equation and SciPy stops earlier);
+    // the exponential and Rayleigh fits are closed forms: sum(f.*x)/r and sqrt(sum(f.*x.^2)/(2r))
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; [m, s] = normfit(x, 0.05, c, f); x = round([m s] * 1e7) / 1e7;", "x", N(&[4.3788825, 2.0328853])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; p = lognfit(x, 0.05, c, f); x = round(p * 1e7) / 1e7;", "x", N(&[1.4049544, 0.5049105])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; p = wblfit(x, 0.05, c, f); x = round(p * 1e6) / 1e6;", "x", N(&[5.069303, 2.156358])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; p = gamfit(x, 0.05, c, f); x = round(p * 1e7) / 1e7;", "x", N(&[4.4154404, 1.0232192])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; [p, ci] = expfit(x, 0.05, c, f); x = [p ci'];", "x", N(&[5.38, 3.148997303538253, 11.2191114024585])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; x = raylfit(x, 0.05, c, f);", "x", N(&[3.5814801409473147])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; pd = fitdist(x', 'Weibull', 'Censoring', c', 'Frequency', f'); x = round([pd.A pd.B] * 1e6) / 1e6;", "x", N(&[5.069303, 2.156358])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; p = mle(x, 'Distribution', 'Normal', 'Censoring', c, 'Frequency', f); x = round(p * 1e7) / 1e7;", "x", N(&[4.3788825, 2.0328853])),
+    // frequencies alone repeat the values
+    ("[m, s] = normfit([1 2 4], 0.05, [], [2 1 3]); [m2, s2] = normfit([1 1 2 4 4 4]); x = [m - m2, s - s2];", "x", N(&[0.0, 0.0])),
     ("x = [0.8 1.9 2.4 3.1 4.7 1.2 2.2]; [p, c] = lognfit(x); [m, s] = normfit(log(x)); x = [p - [m s]];", "x", N(&[0.0, 0.0])),
     ("x = [0.8 1.9 2.4 3.1 4.7 1.2 2.2]; p = mle(x); q = mle(x, 'Distribution', 'Gamma'); x = [p q];", "x", N(&[2.328571428571428, 1.1972758194146835, 3.7561685698282425, 0.6199326215750499])),
     ("[m, s] = normfit([1 2; 3 5; 4 9]); x = [m s];", "x", N(&[8.0 / 3.0, 16.0 / 3.0, 1.5275252316519468, 3.5118845842842465])),

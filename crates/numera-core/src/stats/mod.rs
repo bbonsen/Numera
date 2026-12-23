@@ -55,9 +55,12 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
         "anova1" | "kruskalwallis" => 3,
         // distribution objects (fitdist.rs)
         "makedist" | "fitdist" | "pdf" | "cdf" | "icdf" | "random" | "mle" => return Some(None),
-        "normfit" | "lognfit" | "expfit" | "poissfit" | "raylfit" | "gamfit" | "wblfit" | "betafit" => return Some(Some(2)),
+        "normfit" | "lognfit" | "expfit" | "raylfit" => return Some(Some(4)),
+        "gamfit" | "wblfit" => return Some(Some(5)),
+        "poissfit" | "betafit" => return Some(Some(2)),
         "binofit" => return Some(Some(3)),
         "paramci" => 3,
+        "truncate" => 3,
         "negloglik" => 1,
         "accumarray" => 6,
         "ttest" | "ttest2" | "ranksum" | "signrank" | "anovan" => return Some(None),

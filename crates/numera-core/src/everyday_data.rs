@@ -49,7 +49,7 @@ const SPECS: &[Spec] = &[
     spec(
         "smoothdata",
         None,
-        "B = smoothdata(A) — A smoothed along the first dimension that is not 1 (each column of a matrix); smoothdata(A, dim) along dim.\n  smoothdata(A, method, window): \"movmean\" (default), \"movmedian\", \"gaussian\" (weights with standard deviation window/5),\n  \"lowess\" (local straight lines, tricube weights), \"loess\" (local quadratics), \"rlowess\"/\"rloess\" (robust: 5 rounds of\n  bisquare weights, zero beyond 6 median absolute residuals, as MATLAB's smooth), \"sgolay\" (local quadratics, equal weights);\n  the window is a length k (centred) or [before after], and shrinks at the ends. NaN is skipped (\"includenan\" keeps it).\n  [B, window] = smoothdata(...) also gives the window. Without a window Numera uses max(3, round(n/10)) points: MATLAB's\n  default comes from its own heuristic, so give a window to get the same result. Example: smoothdata([1 5 3], \"movmean\", 3) gives [3 3 4].",
+        "B = smoothdata(A) — A smoothed along the first dimension that is not 1 (each column of a matrix); smoothdata(A, dim) along dim.\n  smoothdata(A, method, window): \"movmean\" (default), \"movmedian\", \"gaussian\" (weights with standard deviation window/5),\n  \"lowess\" (local straight lines, tricube weights), \"loess\" (local quadratics), \"rlowess\"/\"rloess\" (robust: 5 rounds of\n  bisquare weights, zero beyond 6 median absolute residuals, as MATLAB's smooth), \"sgolay\" (local quadratics, equal weights);\n  the window is a length k (centred) or [before after], and shrinks at the ends. NaN is skipped (\"includenan\" keeps it).\n  \"sgolay\" fits quadratics unless \"Degree\", d is given. [B, window] = smoothdata(...) also gives the window.\n  Without a window, the window is the shortest moving mean that removes a quarter of the energy of the data about\n  its mean; \"SmoothingFactor\", f (0 to 1) removes the fraction f instead, so larger f smooths more. MATLAB documents\n  the same aim but not its formula, so its default window can differ: give a window to get the same result. Example: smoothdata([1 5 3], \"movmean\", 3) gives [3 3 4].",
         smoothdata,
     ),
     spec(
@@ -91,7 +91,7 @@ const SPECS: &[Spec] = &[
     spec(
         "griddata",
         Some(8),
-        "vq = griddata(x, y, v, xq, yq) — the surface through the scattered points (x(i), y(i), v(i)), evaluated at (xq, yq) (same shape as xq).\n  griddata(..., method): \"linear\" (default: on a Delaunay triangulation), \"natural\" (natural neighbours, Sibson),\n  \"cubic\" (Clough–Tocher, C¹, as SciPy: close to MATLAB's cubic but not the same), \"nearest\" (the value of the nearest point);\n  these give NaN outside the convex hull of the points. \"v4\" (the biharmonic spline of Sandwell) gives values everywhere.\n  Repeated points have their values averaged. scatteredInterpolant keeps the triangulation for repeated use.\n  griddata(x, y, z, v, xq, yq, zq) interpolates in 3-D on a Delaunay tetrahedralization, method \"linear\" or \"nearest\".\n  Example: griddata([0 1 0 1], [0 0 1 1], [0 1 1 2], 0.5, 0.25) gives 0.75.",
+        "vq = griddata(x, y, v, xq, yq) — the surface through the scattered points (x(i), y(i), v(i)), evaluated at (xq, yq) (same shape as xq).\n  griddata(..., method): \"linear\" (default: on a Delaunay triangulation), \"natural\" (natural neighbours, Sibson),\n  \"cubic\" (Clough–Tocher, C¹, as SciPy: close to MATLAB's cubic but not the same), \"nearest\" (the value of the nearest point);\n  these give NaN outside the convex hull of the points. \"v4\" (the biharmonic spline of Sandwell) gives values everywhere.\n  Repeated points have their values averaged. scatteredInterpolant keeps the triangulation for repeated use.\n  griddata(x, y, z, v, xq, yq, zq) interpolates in 3-D on a Delaunay tetrahedralization, method \"linear\", \"natural\"\n  (Sibson's volumes) or \"nearest\".\n  Example: griddata([0 1 0 1], [0 0 1 1], [0 1 1 2], 0.5, 0.25) gives 0.75.",
         griddata,
     ),
     spec(
@@ -469,6 +469,52 @@ fn findpeaks(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<V
 
 // ---------------------------------------------------------------- smoothdata
 
+/// The window length smoothdata uses when none is given: the shortest moving mean that
+/// removes a fraction `tau` (the SmoothingFactor, 0.25 by default) of the energy of the
+/// data about its mean, as MATLAB documents its own choice. The energy left by a centred
+/// moving mean of length k at frequency f is |sin(πkf) / (k sin(πf))|² times the
+/// periodogram there; the periodograms of all lines along dim are added, so a matrix gets
+/// one window. NaN counts as the line's mean.
+fn default_window(m: &Matrix, dim: usize, len: usize, tau: f64) -> usize {
+    use crate::control::poly::C;
+    use std::f64::consts::PI;
+    if len < 2 {
+        return 1;
+    }
+    let mut power = vec![0.0; len];
+    map_lines(m, dim, len, |v| {
+        let ok = not_nan(v);
+        let mu = if ok.is_empty() { 0.0 } else { mean(&ok) };
+        let x: Vec<C> = v.iter().map(|&t| C { re: if t.is_nan() { 0.0 } else { t - mu }, im: 0.0 }).collect();
+        for (p, z) in power.iter_mut().zip(crate::signal::fft::transform(&x, false)) {
+            *p += z.re * z.re + z.im * z.im;
+        }
+        v.to_vec()
+    });
+    let total: f64 = power[1..].iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return 1;
+    }
+    let removed = |k: usize| -> f64 {
+        let kf = k as f64;
+        let left: f64 = (1..len)
+            .map(|j| {
+                let f = j as f64 / len as f64;
+                let g = (PI * kf * f).sin() / (kf * (PI * f).sin());
+                g * g * power[j]
+            })
+            .sum();
+        1.0 - left / total
+    };
+    // removed(1) = 0 and removed(len) = 1; the energy removed grows with k, so bisect
+    let (mut lo, mut hi) = (1, len);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if removed(mid) >= tau { hi = mid } else { lo = mid }
+    }
+    if tau <= 0.0 { 1 } else { hi }
+}
+
 /// Weighted least-squares polynomial of `degree` through (t, v) with weights w, at t = 0.
 fn local_poly(t: &[f64], v: &[f64], w: &[f64], degree: usize) -> f64 {
     let k = degree.min(t.len().saturating_sub(1)) + 1;
@@ -503,6 +549,9 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     let mut window: Option<(usize, usize)> = None;
     let mut dim = None;
     let mut omitnan = true;
+    let mut factor = None;
+    let mut degree = None;
+    let mut given: Option<Value> = None;
     let mut i = 1;
     while i < a.len() {
         match lower_text(&a[i]) {
@@ -512,14 +561,31 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                     if let Some(v) = a.get(i + 1) {
                         if v.text().is_none() {
                             window = Some(window_of(v)?);
+                            given = Some(v.clone());
                             i += 1;
                         }
                     }
                 }
                 "omitnan" | "omitmissing" => omitnan = true,
                 "includenan" | "includemissing" => omitnan = false,
-                "smoothingfactor" | "degree" | "samplepoints" => {
-                    return Err(Error::msg(format!("smoothdata: the option \"{s}\" is not supported yet")).hint("give a window instead"));
+                "smoothingfactor" => {
+                    let f = arg(&a, i + 1).map_err(|_| Error::msg("smoothdata: SmoothingFactor needs a value"))?.as_scalar()?;
+                    if !(0.0..=1.0).contains(&f) {
+                        return Err(Error::msg("smoothdata: SmoothingFactor must be between 0 and 1"));
+                    }
+                    factor = Some(f);
+                    i += 1;
+                }
+                "degree" => {
+                    let d = arg(&a, i + 1).map_err(|_| Error::msg("smoothdata: Degree needs a value"))?.as_scalar()?;
+                    if !(d >= 0.0 && d.fract() == 0.0) {
+                        return Err(Error::msg("smoothdata: Degree must be a whole number, 0 or more"));
+                    }
+                    degree = Some(d as usize);
+                    i += 1;
+                }
+                "samplepoints" => {
+                    return Err(Error::msg("smoothdata: the option \"samplepoints\" is not supported yet").hint("resample the data to equal steps first"));
                 }
                 other => return Err(Error::msg(format!("unknown smoothdata method or option \"{other}\""))),
             },
@@ -529,10 +595,24 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     }
     let dim = dim.unwrap_or_else(|| crate::nd::default_dim(&m));
     let len = m.dims().get(dim).copied().unwrap_or(1);
-    let (before, after) = window.unwrap_or_else(|| {
-        let k = ((len as f64 / 10.0).round() as usize).max(3);
-        if k % 2 == 1 { (k / 2, k / 2) } else { (k / 2, k / 2 - 1) }
-    });
+    if window.is_some() && factor.is_some() {
+        return Err(Error::msg("smoothdata: give a window or a SmoothingFactor, not both"));
+    }
+    if degree.is_some() && method != "sgolay" {
+        return Err(Error::msg("smoothdata: Degree is only for the \"sgolay\" method"));
+    }
+    let (before, after) = match window {
+        Some(w) => w,
+        None => {
+            let k = default_window(&m, dim, len, factor.unwrap_or(0.25));
+            given = Some(Value::scalar(k as f64));
+            if k % 2 == 1 { (k / 2, k / 2) } else { (k / 2, k / 2 - 1) }
+        }
+    };
+    let degree = degree.unwrap_or(2);
+    if method == "sgolay" && degree > before + after {
+        return Err(Error::msg(format!("smoothdata: Degree must be less than the window length {}", before + after + 1)));
+    }
     let size = before + after + 1;
     // one pass over a line; rw are robustness weights (1 for the plain methods)
     let pass = |v: &[f64], rw: &[f64]| -> Vec<f64> {
@@ -566,7 +646,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                         let g: Vec<f64> = t.iter().map(|d| (-d * d / (2.0 * s * s)).exp()).collect();
                         w.iter().zip(&g).map(|(a, b)| a * b).sum::<f64>() / g.iter().sum::<f64>()
                     }
-                    "sgolay" => local_poly(&t, &w, &vec![1.0; t.len()], 2),
+                    "sgolay" => local_poly(&t, &w, &vec![1.0; t.len()], degree),
                     _ => {
                         // tricube weights over the distance to the farthest point of the window, + 1
                         let d = t.iter().fold(0.0_f64, |m, x| m.max(x.abs())) + 1.0;
@@ -600,10 +680,8 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     });
     let mut res = vec![num(out)];
     if nargout > 1 {
-        res.push(Value::scalar(if before == after { size as f64 } else { f64::NAN }));
-        if before != after {
-            res[1] = num(Matrix::row_vec(vec![before as f64, after as f64]));
-        }
+        // the window as given, or the default length
+        res.push(given.unwrap_or_else(|| Value::scalar(size as f64)));
     }
     Ok(res)
 }
@@ -1321,12 +1399,12 @@ fn griddata3(a: &[Value]) -> Result<Vec<Value>> {
         None => "linear".to_string(),
         Some(m) => lower_text(m).ok_or_else(|| Error::msg("griddata: the method is text"))?,
     };
-    if !matches!(method.as_str(), "linear" | "nearest") {
-        return Err(Error::msg(format!("griddata: the method \"{method}\" works in two dimensions only so far")).hint("use \"linear\" or \"nearest\" for 3-D points"));
+    if !matches!(method.as_str(), "linear" | "natural" | "nearest") {
+        return Err(Error::msg(format!("griddata: the method \"{method}\" works in two dimensions only so far")).hint("use \"linear\", \"natural\" or \"nearest\" for 3-D points"));
     }
     let (p, pv) = crate::scattered3::unique_points3(&c[0].data, &c[1].data, &c[2].data, &c[3].data);
     let it = crate::scattered3::Interp3::new(p);
-    if !it.has_tets() && method == "linear" {
+    if !it.has_tets() && method != "nearest" {
         return Err(Error::msg("griddata: the points must not all lie in one plane (or there are fewer than four)"));
     }
     let q: Vec<[f64; 3]> = (0..xq.numel()).map(|i| [xq.data[i], yq.data[i], zq.data[i]]).collect();
