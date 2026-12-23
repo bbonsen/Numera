@@ -179,3 +179,38 @@ fn threshold_incomplete_factorizations() {
     assert_eq!(scalar(&it, "unitl"), 1.0);
     assert_eq!(scalar(&it, "pid"), 1.0);
 }
+
+/// The largest eigenvalues of a large tridiagonal [1 2 1] lie close together (gaps of about
+/// 3(π/n)² against a spread of 4). faer's symmetric Krylov–Schur never finished from n ≈ 1000
+/// (its re-orthogonalization could loop forever); restarted Lanczos alone needs about n steps.
+/// Each case here must be exact and quick (the limit is for a debug build; a release build
+/// takes about 0.02 s, and 0.8 s for n = 100000).
+#[test]
+fn eigs_on_clustered_ends_is_exact_and_quick() {
+    for n in [2000usize] {
+        let t0 = std::time::Instant::now();
+        let it = run(&format!(
+            "n = {n}; e = ones(n, 1); A = spdiags([e 2*e e], -1:1, n, n);
+             d = eigs(A, 3)'; dr = eigs(A, 3, \"largestreal\")'; ds = eigs(A, 3, \"smallestreal\")';
+             [V, D] = eigs(A, 3); res = norm(A*V - V*D);"
+        ));
+        let secs = t0.elapsed().as_secs_f64();
+        let top: Vec<f64> = (1..=3).map(|j| 2.0 + 2.0 * (j as f64 * std::f64::consts::PI / (n + 1) as f64).cos()).collect();
+        let bottom: Vec<f64> = (1..=3).map(|j| 2.0 - 2.0 * (j as f64 * std::f64::consts::PI / (n + 1) as f64).cos()).collect();
+        close(&num(&it, "d"), &top, 1e-12);
+        close(&num(&it, "dr"), &top, 1e-12);
+        let ds = num(&it, "ds");
+        for (x, y) in ds.iter().zip(&bottom) {
+            assert!((x - y).abs() < 1e-12, "{ds:?} vs {bottom:?}");
+        }
+        assert!(scalar(&it, "res") < 1e-10, "residual {}", scalar(&it, "res"));
+        assert!(secs < 30.0, "n = {n}: {secs:.1} s");
+    }
+    // repeated eigenvalues (the 2-D grid Laplacian) still come out with their multiplicity
+    let it = run(
+        "A = delsq(numgrid(\"S\", 35)); d = eigs(A, 6)'; f = sort(eig(full(A)), \"descend\")'; f = f(1:6);
+         s = eigs(A, 5, \"smallestreal\")'; g = sort(eig(full(A)))'; g = g(1:5);",
+    );
+    close(&num(&it, "d"), &num(&it, "f"), 1e-10);
+    close(&num(&it, "s"), &num(&it, "g"), 1e-10);
+}

@@ -13,7 +13,6 @@
 //!   quadratic elements.
 //! - [`fem`]: assembly, boundary conditions, static/transient solvers, interpolation.
 
-pub mod delaunay3;
 pub mod fem;
 pub mod fem3;
 pub mod geom;

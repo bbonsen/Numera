@@ -725,20 +725,18 @@ running line without leaving the session (if a long built-in does not notice, a 
 
 ### 3-D Delaunay: what the tetrahedral mesher needs
 
-There are two 3-D Delaunay codes: `numera_core::delaunay3` (numerics: `delaunay(x, y, z)`,
-`delaunayn`, `delaunayTriangulation`) and `numera_core::pde::delaunay3` (the PDE mesher,
-`pde/mesh3.rs`). Whichever one stays, the mesher needs from it:
+The tetrahedral mesher (`pde/mesh3.rs`) uses `numera_core::delaunay3`, which numerics owns; its
+own copy, `pde/delaunay3.rs`, was removed in round 10 (see the proposal below). What the mesher
+needs from it, so changes to it keep these:
 
-- **Exact predicates.** `orient` and `insphere` must have the right sign on every input
-  (`numera_core::predicates`: Shewchuk's filter with an exact expansion fallback). The
+- **Exact predicates.** `orient` and `insphere` must have the right sign on every input. The
   mesher's points are degenerate by construction: lattices of exactly coplanar points on
   each planar STL facet, cocircular quad corners on tori and cylinders, a near-cospherical
   BCC lattice inside. With floating-point predicates, both codes failed on an STL torus
   (64×24 quads, read back in single precision): the triangulation folded (total volume 5.27
   and 7.71 against a hull of 3.57), and `crate::delaunay3` also panicked (`delaunay3.rs:175`,
   a missing neighbour in the walk: the torus at Hmax 0.15 and an icosphere(3) at Hmax 0.06).
-  With exact predicates both meshed. A patch that makes `crate::delaunay3` exact (all
-  numera-core tests pass with it) is in the PDE session's shared notes.
+  With exact predicates both meshed (`mesh3::tests::a_torus_from_stl` keeps this case).
 - **No panics and no broken adjacency.** When a cavity cannot be filled consistently, undo
   it and retry the point later, or return an error.
 - **The hull filled exactly once, with no holes.** Tets must be positively oriented. Flat
@@ -802,6 +800,8 @@ The change in `pde/mesh3.rs` is small: `tetrahedralize(pts)?` becomes
 `crate::delaunay3::tetrahedralize(pts).map_err(Error::msg)?.t`, with the `skipped` check, and
 `circumcenter` comes from `crate::delaunay3`. With that change made locally, the 13 tests
 in `tests/fem3d.rs` pass. The PDE session should make the change, since it owns `pde/`.
+Done in round 10: `inside_tets` calls `crate::delaunay3::tetrahedralize` and treats a non-empty
+`skipped` as an internal error; the quality survey gives the same meshes as before.
 
 ## License
 

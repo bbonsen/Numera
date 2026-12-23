@@ -4,7 +4,7 @@
 //!    inside each triangle) and fill the inside with a body-centred cubic lattice of
 //!    spacing h, keeping only lattice points at least 0.5·h inside. (The BCC lattice has a
 //!    unique Delaunay triangulation of well-shaped tetrahedra.)
-//! 2. Delaunay-tetrahedralize all points ([`delaunay3::tetrahedralize`], exact predicates)
+//! 2. Delaunay-tetrahedralize all points ([`crate::delaunay3::tetrahedralize`], exact predicates)
 //!    and keep the
 //!    tetrahedra whose centroids are inside.
 //! 3. Check the boundary: every boundary triangle of the kept set must join surface
@@ -22,7 +22,7 @@
 //!
 //! Boundary triangles get the face of the nearest surface triangle.
 
-use super::delaunay3::{circumcenter, tetrahedralize};
+use crate::delaunay3::circumcenter;
 use super::solid::{finish_with, TetMesh, P3};
 use super::surface::TriSurface;
 use crate::error::{Error, Result};
@@ -71,7 +71,11 @@ impl Hash {
 /// longest edge: a flat cap of four (nearly) coplanar surface points lying on the surface,
 /// such as the corners of a planar quad of the STL, stays out.
 fn inside_tets(s: &TriSurface, pts: &[P3], h: f64) -> Result<Vec<[usize; 4]>> {
-    let all = tetrahedralize(pts)?;
+    let d = crate::delaunay3::tetrahedralize(pts).map_err(|e| Error::msg(format!("generateMesh: {e}")))?;
+    if let Some(&i) = d.skipped.first() {
+        return Err(Error::msg(format!("generateMesh: internal error: point {i} repeated ({:?})", pts[i])));
+    }
+    let all = d.t;
     Ok(all
         .into_iter()
         .filter(|t| {
