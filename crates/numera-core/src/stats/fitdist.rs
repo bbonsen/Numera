@@ -548,18 +548,25 @@ fn intervals(d: &Dist, x: &[f64], alpha: f64) -> Matrix {
 
 // ---------------------------------------------------------------- censored data and frequencies
 
-/// Data with right-censoring flags (true: the value is a lower bound, such as the time of a
-/// unit still working when the test ended) and frequencies (how often each value occurs).
+/// Data with censoring codes and frequencies (how often each value occurs). The code c is
+/// 0 for an exact value x, 1 for a right-censored one (x is a lower bound, such as the time
+/// of a unit still working when the test ended), −1 for a left-censored one (x is an upper
+/// bound) and 2 for an interval [x, u]; u is x except for intervals.
 #[derive(Clone, Debug)]
 struct Sample {
     x: Vec<f64>,
-    c: Vec<bool>,
+    c: Vec<i8>,
+    u: Vec<f64>,
     f: Vec<f64>,
 }
 
 impl Sample {
     fn censored(&self) -> bool {
-        self.c.iter().any(|&c| c)
+        self.c.iter().any(|&c| c != 0)
+    }
+    /// Only exact and right-censored values (the closed forms hold).
+    fn right_only(&self) -> bool {
+        self.c.iter().all(|&c| c == 0 || c == 1)
     }
     /// The values repeated by their frequencies (for data without censoring).
     fn expand(&self) -> Vec<f64> {
@@ -567,7 +574,7 @@ impl Sample {
     }
     /// The number of uncensored values.
     fn observed(&self) -> f64 {
-        self.c.iter().zip(&self.f).filter(|(c, _)| !**c).map(|(_, f)| f).sum()
+        self.c.iter().zip(&self.f).filter(|(c, _)| **c == 0).map(|(_, f)| f).sum()
     }
     /// Σ f·g(x) over all values.
     fn sum(&self, g: impl Fn(f64) -> f64) -> f64 {
@@ -575,13 +582,28 @@ impl Sample {
     }
     /// Σ f·g(x) over the uncensored values.
     fn sum_observed(&self, g: impl Fn(f64) -> f64) -> f64 {
-        self.x.iter().zip(&self.f).zip(&self.c).filter(|(_, c)| !**c).map(|((&x, &f), _)| f * g(x)).sum()
+        self.x.iter().zip(&self.f).zip(&self.c).filter(|(_, c)| **c == 0).map(|((&x, &f), _)| f * g(x)).sum()
     }
 }
 
 /// The sample of a fit: the values of x with their censoring flags and frequencies (each
-/// empty or missing for none). NaN values and zero frequencies are left out.
+/// empty or missing for none). NaN values and zero frequencies are left out. A flag is
+/// right-censoring when not 0; with `left`, −1 is left-censoring (mle).
 fn sample(x: &[f64], cens: Option<&Value>, freq: Option<&Value>, fname: &str) -> Result<Sample> {
+    sample_coded(x, None, cens, freq, fname, false)
+}
+
+/// The sample of mle: x a vector with censoring −1, 0 or 1, or an n×2 matrix of intervals
+/// [lower upper] (equal for an exact value, −Inf for left- and Inf for right-censoring).
+fn sample_mle(m: &Matrix, cens: Option<&Value>, freq: Option<&Value>) -> Result<Sample> {
+    if m.cols == 2 && m.rows > 1 {
+        let (lo, hi) = m.data.split_at(m.rows);
+        return sample_coded(lo, Some(hi), None, freq, "mle", true);
+    }
+    sample_coded(&m.data, None, cens, freq, "mle", true)
+}
+
+fn sample_coded(x: &[f64], upper: Option<&[f64]>, cens: Option<&Value>, freq: Option<&Value>, fname: &str, left: bool) -> Result<Sample> {
     let flags = |v: Option<&Value>, what: &str| -> Result<Option<Vec<f64>>> {
         match v {
             None => Ok(None),
@@ -604,14 +626,35 @@ fn sample(x: &[f64], cens: Option<&Value>, freq: Option<&Value>, fname: &str) ->
             return Err(Error::msg(format!("{fname}: the frequencies must be whole numbers, 0 or more")));
         }
     }
-    let mut s = Sample { x: Vec::new(), c: Vec::new(), f: Vec::new() };
+    if left {
+        if let Some(c) = &c {
+            if c.iter().any(|&v| v != 0.0 && v != 1.0 && v != -1.0) {
+                return Err(Error::msg(format!("{fname}: censoring values are 0 (exact), 1 (right-censored) or -1 (left-censored)")).hint("give intervals as an n×2 matrix [lower upper] of data"));
+            }
+        }
+    }
+    let mut s = Sample { x: Vec::new(), c: Vec::new(), u: Vec::new(), f: Vec::new() };
     for (i, &v) in x.iter().enumerate() {
         let fi = f.as_ref().map_or(1.0, |f| f[i]);
-        if v.is_nan() || fi == 0.0 {
+        let hi = upper.map_or(v, |u| u[i]);
+        if v.is_nan() || hi.is_nan() || fi == 0.0 {
             continue;
         }
-        s.x.push(v);
-        s.c.push(c.as_ref().is_some_and(|c| c[i] != 0.0));
+        let (x, code, u) = match upper {
+            Some(_) => {
+                if v > hi || (v.is_infinite() && v == hi) {
+                    return Err(Error::msg(format!("{fname}: each interval needs lower ≤ upper, not both infinite")));
+                }
+                if v == hi { (v, 0, v) } else if v == f64::NEG_INFINITY { (hi, -1, hi) } else if hi == f64::INFINITY { (v, 1, v) } else { (v, 2, hi) }
+            }
+            None => {
+                let ci = c.as_ref().map_or(0.0, |c| c[i]);
+                (v, if ci == 0.0 { 0 } else if left && ci < 0.0 { -1 } else { 1 }, v)
+            }
+        };
+        s.x.push(x);
+        s.c.push(code);
+        s.u.push(u);
         s.f.push(fi);
     }
     Ok(s)
@@ -651,9 +694,50 @@ impl Dist {
         }
     }
 
+    /// The logarithm of cdf(x), accurate in the lower tail.
+    fn log_cdf(&self, x: f64) -> f64 {
+        let p = &self.p;
+        if !self.valid() {
+            return f64::NAN;
+        }
+        match self.fam {
+            Fam::Normal => normcdf((x - p[0]) / p[1], 0.0, 1.0).ln(),
+            Fam::Lognormal => if x <= 0.0 { f64::NEG_INFINITY } else { normcdf((x.ln() - p[0]) / p[1], 0.0, 1.0).ln() },
+            Fam::Exponential => (-(-x / p[0]).exp_m1()).ln(),
+            Fam::Weibull => (-(-(x / p[0]).powf(p[1])).exp_m1()).ln(),
+            Fam::Rayleigh => (-(-x * x / (2.0 * p[0] * p[0])).exp_m1()).ln(),
+            _ => self.cdf(x).ln(),
+        }
+    }
+
+    /// The logarithm of the probability of [l, u], from the tail where it is accurate.
+    fn log_between(&self, l: f64, u: f64) -> f64 {
+        let m = self.icdf(0.5);
+        if l >= m {
+            // both in the upper tail: sf(l) − sf(u) = sf(l)·(1 − e^{log sf(u) − log sf(l)})
+            let (a, b) = (self.log_sf(l), self.log_sf(u));
+            a + (-(b - a).exp_m1()).ln()
+        } else if u <= m {
+            let (a, b) = (self.log_cdf(u), self.log_cdf(l));
+            a + (-(b - a).exp_m1()).ln()
+        } else {
+            (1.0 - self.cdf(l) - (1.0 - self.cdf(u)).max(0.0)).ln()
+        }
+    }
+
     /// The negative log-likelihood of censored data with frequencies.
     fn nll_censored(&self, s: &Sample) -> f64 {
-        -s.x.iter().zip(&s.c).zip(&s.f).map(|((&x, &c), &f)| f * if c { self.log_sf(x) } else { self.log_pdf(x) }).sum::<f64>()
+        (0..s.x.len())
+            .map(|i| {
+                let x = s.x[i];
+                -s.f[i] * match s.c[i] {
+                    0 => self.log_pdf(x),
+                    1 => self.log_sf(x),
+                    -1 => self.log_cdf(x),
+                    _ => self.log_between(x, s.u[i]),
+                }
+            })
+            .sum()
     }
 }
 
@@ -704,15 +788,29 @@ fn fit_censored(fam: Fam, s: &Sample) -> Result<Vec<f64>> {
         return Err(Error::msg(format!("censored data cannot be fitted with the {name} distribution")));
     }
     let r = s.observed();
-    if r < 1.0 {
+    if s.right_only() && r < 1.0 {
         return Err(Error::msg("a censored fit needs at least one value that is not censored"));
     }
+    if s.c.iter().all(|&c| c == 1) || s.c.iter().all(|&c| c == -1) {
+        return Err(Error::msg("a censored fit needs values that are not all censored on one side"));
+    }
     let positive = !matches!(fam, Fam::Normal);
-    if positive && s.x.iter().any(|&v| v <= 0.0 && !(fam == Fam::Exponential && v == 0.0)) {
+    // interval and left-censored bounds may be 0 for the positive families
+    let bad = |i: usize| {
+        let v = s.x[i];
+        match s.c[i] {
+            0 | 1 => v <= 0.0 && !(fam == Fam::Exponential && v == 0.0),
+            _ => v < 0.0 || s.u[i] <= 0.0,
+        }
+    };
+    if positive && (0..s.x.len()).any(bad) {
         return Err(Error::msg(format!("the {name} distribution needs positive data")));
     }
-    if fam == Fam::Beta && s.x.iter().any(|&v| v >= 1.0) {
+    if fam == Fam::Beta && s.u.iter().any(|&v| v >= 1.0) {
         return Err(Error::msg("the beta distribution needs data between 0 and 1"));
+    }
+    if !s.right_only() {
+        return Ok(fit_by_newton(fam, s));
     }
     Ok(match fam {
         Fam::Exponential => vec![s.sum(|x| x) / r],
@@ -725,22 +823,36 @@ fn fit_censored(fam: Fam, s: &Sample) -> Result<Vec<f64>> {
             let b = root_log(g, 1.0);
             vec![(s.sum(|x| (x / mx).powf(b)) / r).powf(1.0 / b) * mx, b]
         }
-        _ => {
-            // start from the fit that takes every value as observed
-            let all = s.expand();
-            let start = fit(fam, &all, f64::NAN).unwrap_or_else(|_| fam.info().3.to_vec());
-            let start = if fam == Fam::Normal && (start[1].is_nan() || start[1] <= 0.0) { vec![start[0], 1.0] } else { start };
-            let to = |p: &[f64]| -> Vec<f64> { if fam == Fam::Normal || fam == Fam::Lognormal { vec![p[0], p[1].ln()] } else { p.iter().map(|v| v.ln()).collect() } };
-            let from = |t: &[f64]| -> Vec<f64> { if fam == Fam::Normal || fam == Fam::Lognormal { vec![t[0], t[1].exp()] } else { t.iter().map(|v| v.exp()).collect() } };
-            let t = minimise(|t| Dist { fam, p: from(t) }.nll_censored(s), to(&start));
-            from(&t)
-        }
+        _ => fit_by_newton(fam, s),
     })
+}
+
+/// The censored fit by Newton's method on the log-likelihood (on the log of the positive
+/// parameters), from the fit that takes each value at a representative point as exact: the
+/// value, the finite end of a one-sided bound, or the middle of an interval.
+fn fit_by_newton(fam: Fam, s: &Sample) -> Vec<f64> {
+    let rep: Vec<f64> = (0..s.x.len())
+        .flat_map(|i| {
+            let v = match s.c[i] {
+                2 if fam == Fam::Normal || s.x[i] <= 0.0 => (s.x[i] + s.u[i]) / 2.0,
+                2 => (s.x[i] * s.u[i]).sqrt(),
+                -1 if fam != Fam::Normal => s.x[i] / 2.0,
+                _ => s.x[i],
+            };
+            std::iter::repeat_n(v, s.f[i] as usize)
+        })
+        .collect();
+    let start = fit(fam, &rep, f64::NAN).unwrap_or_else(|_| fam.info().3.to_vec());
+    let start = if fam == Fam::Normal && (start[1].is_nan() || start[1] <= 0.0) { vec![start[0], 1.0] } else { start };
+    let shift = fam == Fam::Normal || fam == Fam::Lognormal;
+    let to = |p: &[f64]| -> Vec<f64> { if shift { vec![p[0], p[1].ln()] } else { p.iter().map(|v| v.ln()).collect() } };
+    let from = |t: &[f64]| -> Vec<f64> { if shift { vec![t[0], t[1].exp()] } else { t.iter().map(|v| v.exp()).collect() } };
+    from(&minimise(|t| Dist { fam, p: from(t) }.nll_censored(s), to(&start)))
 }
 
 /// The covariance of censored estimates: the inverse of the observed information.
 fn covariance_censored(d: &Dist, s: &Sample) -> Matrix {
-    if d.fam == Fam::Exponential {
+    if d.fam == Fam::Exponential && s.right_only() {
         return Matrix::new(1, 1, vec![d.p[0] * d.p[0] / s.observed()]);
     }
     hessian_inverse(&d.p, |q| Dist { fam: d.fam, p: q.to_vec() }.nll_censored(s))
@@ -751,11 +863,11 @@ fn covariance_censored(d: &Dist, s: &Sample) -> Matrix {
 /// log scale for the positive parameters (all but the normal and lognormal mu).
 fn intervals_censored(d: &Dist, s: &Sample, alpha: f64) -> Matrix {
     let p = &d.p;
-    if d.fam == Fam::Exponential {
+    if d.fam == Fam::Exponential && s.right_only() {
         let (t, r) = (2.0 * s.sum(|x| x), s.observed());
         return Matrix::new(2, 1, vec![t / chi2inv(1.0 - alpha / 2.0, 2.0 * r), t / chi2inv(alpha / 2.0, 2.0 * r)]);
     }
-    if d.fam == Fam::Rayleigh {
+    if d.fam == Fam::Rayleigh && s.right_only() {
         // x² is exponential with mean 2B²
         let (t, r) = (s.sum(|x| x * x), s.observed());
         return Matrix::new(2, 1, vec![(t / chi2inv(1.0 - alpha / 2.0, 2.0 * r)).sqrt(), (t / chi2inv(alpha / 2.0, 2.0 * r)).sqrt()]);
@@ -934,7 +1046,7 @@ impl Object for ProbDist {
             "InputData" => match (&pd.s, &pd.x) {
                 (Some(s), _) => crate::containers::struct_val(StructArray::scalar(vec![
                     ("data".into(), Value::Num(Matrix::col_vec(s.x.clone()))),
-                    ("cens".into(), Value::Num(Matrix::col_vec(s.c.iter().map(|&c| c as i32 as f64).collect()))),
+                    ("cens".into(), Value::Num(Matrix::col_vec(s.c.iter().map(|&c| c as f64).collect()))),
                     ("freq".into(), Value::Num(Matrix::col_vec(s.f.clone()))),
                 ])),
                 (None, Some(x)) => crate::containers::struct_val(StructArray::scalar(vec![
@@ -1020,6 +1132,101 @@ fn fit_kernel(x: &Matrix, opts: &[Value]) -> Result<Value> {
     let mut pd = PdData::new(Dist { fam: Fam::Normal, p: vec![0.0, 1.0] }, None, None);
     pd.kernel = Some(Rc::new(k));
     Ok(object_val(ProbDist(Rc::new(RefCell::new(pd)))))
+}
+
+/// [f, xi, bw] = ksdensity(x, pts, …): a kernel estimate of the pdf (or cdf, icdf,
+/// survivor function, cumulative hazard) at pts; without outputs it plots it.
+fn ksdensity(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    let x = a.first().ok_or_else(|| Error::msg("ksdensity(x) needs the data"))?.to_matrix()?;
+    if !x.is_vector() && !x.is_empty() {
+        return Err(Error::msg("ksdensity: the data must be a vector"));
+    }
+    let mut i = 1;
+    let pts = match a.get(1) {
+        Some(v) if v.text().is_none() => {
+            i = 2;
+            Some(v.to_matrix()?)
+        }
+        _ => None,
+    };
+    let (mut shape, mut bw, mut support, mut weights, mut func, mut npts) = (Shape::Normal, None, (f64::NEG_INFINITY, f64::INFINITY), None, "pdf".to_string(), 100usize);
+    while i < a.len() {
+        let opt = a[i].text().ok_or_else(|| Error::msg(format!("ksdensity: argument {} should be an option name", i + 1)))?.to_lowercase();
+        let val = a.get(i + 1).ok_or_else(|| Error::msg(format!("ksdensity: option \"{opt}\" needs a value")))?;
+        match opt.as_str() {
+            "kernel" => shape = Shape::parse(val.text().ok_or_else(|| Error::msg("ksdensity: \"Kernel\" needs a kernel name"))?)?,
+            "bandwidth" => bw = Some(val.as_scalar()?),
+            "support" => {
+                support = match val.text().map(str::to_lowercase).as_deref() {
+                    Some("unbounded") => (f64::NEG_INFINITY, f64::INFINITY),
+                    Some("positive") => (0.0, f64::INFINITY),
+                    Some(other) => return Err(Error::msg(format!("ksdensity: unknown support \"{other}\"")).hint("\"unbounded\", \"positive\" or [lower upper]")),
+                    None => match val.to_matrix()?.data.as_slice() {
+                        [l, u] if l < u => (*l, *u),
+                        _ => return Err(Error::msg("ksdensity: the support must be \"unbounded\", \"positive\" or [lower upper] with lower < upper")),
+                    },
+                }
+            }
+            "weights" => {
+                let w = val.to_matrix()?;
+                if w.numel() != x.numel() || w.data.iter().any(|v| v.is_nan() || *v < 0.0) {
+                    return Err(Error::msg("ksdensity: the weights must be one number (0 or more) for each data value"));
+                }
+                weights = Some(w.data);
+            }
+            "function" => {
+                func = val.text().ok_or_else(|| Error::msg("ksdensity: \"Function\" needs a name"))?.to_lowercase();
+                if !matches!(func.as_str(), "pdf" | "cdf" | "icdf" | "survivor" | "cumhazard") {
+                    return Err(Error::msg(format!("ksdensity: unknown function \"{func}\"")).hint("\"pdf\", \"cdf\", \"icdf\", \"survivor\" or \"cumhazard\""));
+                }
+            }
+            "numpoints" => {
+                let n = val.as_scalar()?;
+                if !(n >= 1.0 && n.fract() == 0.0) {
+                    return Err(Error::msg("ksdensity: NumPoints must be a positive whole number"));
+                }
+                npts = n as usize;
+            }
+            "boundarycorrection" => {
+                if !val.text().is_some_and(|t| t.eq_ignore_ascii_case("log")) {
+                    return Err(Error::msg("ksdensity: only the \"log\" boundary correction is supported"));
+                }
+            }
+            "censoring" => {
+                if !val.to_matrix().is_ok_and(|m| m.is_empty() || m.data.iter().all(|&c| c == 0.0)) {
+                    return Err(Error::msg("ksdensity: censored data are not supported"));
+                }
+            }
+            other => return Err(Error::msg(format!("ksdensity: unknown option \"{other}\"")).hint("options: \"Bandwidth\", \"Kernel\", \"Support\", \"Function\", \"Weights\", \"NumPoints\"")),
+        }
+        i += 2;
+    }
+    let (xs, ws): (Vec<f64>, Vec<f64>) = x.data.iter().enumerate().filter(|(_, v)| !v.is_nan()).map(|(k, &v)| (v, weights.as_ref().map_or(1.0, |w| w[k]))).filter(|(_, w)| *w > 0.0).unzip();
+    let k = Kernel::weighted(xs, ws, shape, bw, support, false).map_err(|e| Error::msg(e.to_string().replace("fitdist", "ksdensity")))?;
+    let law = Law { base: Base::Kernel(Rc::new(k)), trunc: None };
+    let Base::Kernel(k) = &law.base else { unreachable!() };
+    let xi = match &pts {
+        Some(p) => p.clone(),
+        None if func == "icdf" => Matrix::row_vec((0..npts).map(|i| if npts == 1 { 0.5 } else { 0.01 + 0.98 * i as f64 / (npts - 1) as f64 }).collect()),
+        None => Matrix::row_vec(k.default_points(npts)),
+    };
+    let mut f = xi.clone();
+    for v in f.data.iter_mut() {
+        *v = match func.as_str() {
+            "pdf" => law.pdf(*v),
+            "cdf" => law.cdf(*v),
+            "icdf" => law.icdf(*v),
+            "survivor" => 1.0 - law.cdf(*v),
+            _ => -(1.0 - law.cdf(*v)).ln(),
+        };
+    }
+    let h = k.h;
+    if nargout == 0 {
+        let (px, py) = if func == "icdf" { (f.clone(), xi.clone()) } else { (xi.clone(), f.clone()) };
+        it.call_named("plot", vec![num(px), num(py)], 0)?;
+        return Ok(vec![]);
+    }
+    Ok(vec![num(f), num(xi), Value::scalar(h)].into_iter().take(nargout).collect())
 }
 
 /// truncate(pd, lower, upper): the distribution restricted to [lower, upper].
@@ -1374,7 +1581,9 @@ fn binofit(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
 }
 
 fn mle(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let sets = fit_data(&a, "mle", false)?;
+    let data = a.first().ok_or_else(|| Error::msg("mle(x) needs the data"))?.to_matrix()?;
+    // an n×2 matrix holds intervals [lower upper]
+    let intervals = data.cols == 2 && data.rows > 1;
     let (mut fam, mut alpha, mut ntrials) = (Fam::Normal, 0.05, f64::NAN);
     let (mut cens, mut freq) = (None, None);
     let mut i = 1;
@@ -1395,15 +1604,15 @@ fn mle(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>>
     if !(alpha > 0.0 && alpha < 1.0) {
         return Err(Error::msg("mle: \"Alpha\" must be between 0 and 1"));
     }
-    if cens.is_some() || freq.is_some() {
-        let s = sample(&a[0].to_matrix()?.data, cens, freq, "mle")?;
+    if intervals || cens.is_some() || freq.is_some() {
+        let s = sample_mle(&data, cens, freq)?;
         if s.censored() {
             let (p, ci) = fit_sample(fam, &s, alpha, "mle")?;
             return Ok(vec![num(Matrix::row_vec(p)), num(ci)].into_iter().take(nargout.max(1)).collect());
         }
         return mle_of(fam, &s.expand(), ntrials, alpha, nargout);
     }
-    mle_of(fam, &sets[0], ntrials, alpha, nargout)
+    mle_of(fam, &fit_data(&a, "mle", false)?[0], ntrials, alpha, nargout)
 }
 
 /// mle of data without censoring.
@@ -1433,7 +1642,7 @@ pub fn register(it: &mut Interpreter) {
     it.register("wblfit", "[parmhat, parmci] = wblfit(x) — the Weibull fit by maximum likelihood: parmhat = [A B] (scale, shape), parmci 95% intervals\n  on the log scale, as MATLAB. wblfit(x, alpha) for 100(1 − alpha)%.\n  wblfit(x, alpha, censoring, freq) for right-censored data (as normfit); the likelihood equation is solved exactly.", |_, a, n| two_params(Fam::Weibull, &a, "wblfit", n));
     it.register("betafit", "[phat, pci] = betafit(x) — the beta fit by maximum likelihood (data between 0 and 1): phat = [a b], pci 95% intervals\n  on the log scale. betafit(x, alpha) for 100(1 − alpha)%.", |_, a, n| two_params(Fam::Beta, &a, "betafit", n));
     it.register("binofit", "[phat, pci] = binofit(x, n) — the binomial probability x/n for each count x of n trials and its exact (Clopper–Pearson) 95%\n  interval, one row [lower upper] per count. binofit(x, n, alpha) for 100(1 − alpha)%. Example: binofit(7, 20).", binofit);
-    it.register("mle", "[phat, pci] = mle(x) — maximum-likelihood estimates of the normal distribution (sigma with n, not n − 1) and 95% intervals;\n  mle(x, \"Distribution\", name) for the distributions of fitdist (\"Binomial\" with \"NTrials\"), mle(..., \"Alpha\", a),\n  mle(..., \"Censoring\", c, \"Frequency\", f) for right-censored data and counts. Custom pdfs are not supported.", mle);
+    it.register("mle", "[phat, pci] = mle(x) — maximum-likelihood estimates of the normal distribution (sigma with n, not n − 1) and 95% intervals;\n  mle(x, \"Distribution\", name) for the distributions of fitdist (\"Binomial\" with \"NTrials\"), mle(..., \"Alpha\", a),\n  mle(..., \"Censoring\", c, \"Frequency\", f) for censored data (c: 1 right-censored, -1 left-censored, 0 exact) and counts;\n  mle(X) with an n×2 matrix X of intervals [lower upper]: equal ends for an exact value, -Inf or Inf for a one-sided bound.\n  Custom pdfs are not supported.", mle);
     it.register(
         "fitdist",
         "pd = fitdist(x, name) — fit a probability distribution to the data x (NaN left out) by maximum likelihood:\n  \"Normal\" (mu, sigma), \"Lognormal\" (mu, sigma), \"Exponential\" (mu), \"Gamma\" (a, b), \"Weibull\" (A, B), \"Beta\" (a, b),\n  \"Rayleigh\" (B), \"Poisson\" (lambda), \"Binomial\" (N, p; with \"NTrials\", N). The normal and lognormal sigma use n − 1, as MATLAB.\n  pd.mu etc. give the parameters; pd.ParameterValues, ParameterNames, ParameterCovariance, DistributionName, InputData.\n  Use pdf(pd, x), cdf, icdf, random(pd, m, n), mean, median, std, var, iqr, paramci(pd) and negloglik(pd).\n  Gamma, Weibull and beta fits solve the likelihood equations exactly; MATLAB's iterations agree to about 6 digits.\n  fitdist(x, name, \"Censoring\", c, \"Frequency\", f) for right-censored data (c is 1 for values that are lower bounds) and counts.\n  fitdist(x, \"Kernel\") is a kernel density: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", all with unit variance),\n  \"Bandwidth\" (default: Silverman's rule with MAD/0.6745, as ksdensity), \"Support\" (\"unbounded\", \"positive\" or [L U],\n  through a log transform). truncate(pd, lower, upper) restricts any distribution to an interval.\n  Example: pd = fitdist([4.1 5.2 6.3 5.0], \"Normal\"); pd.mu gives 5.15.",
@@ -1482,6 +1691,11 @@ pub fn register(it: &mut Interpreter) {
             let ci = pd.0.borrow().intervals(alpha).ok_or_else(|| Error::msg("paramci needs a distribution fitted to data (fitdist)"))?;
             Ok(vec![num(ci)])
         },
+    );
+    it.register(
+        "ksdensity",
+        "[f, xi, bw] = ksdensity(x) — a kernel estimate of the density of the data x at 100 points xi from 3 bandwidths below\n  the data to 3 above; bw is the bandwidth (Silverman's rule with MAD/0.6745 by default, as MATLAB). ksdensity(x, pts) at\n  the points pts. Options: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", unit variance), \"Bandwidth\",\n  \"Support\" (\"unbounded\", \"positive\" or [L U], by a log transform), \"Function\" (\"pdf\", \"cdf\", \"icdf\" at probabilities,\n  default 0.01 to 0.99, \"survivor\", \"cumhazard\"), \"Weights\", \"NumPoints\". Without outputs it plots the estimate.\n  Example: f = ksdensity([1 2 2 3], 2, \"Bandwidth\", 1) gives 0.3205.",
+        ksdensity,
     );
     it.register(
         "truncate",

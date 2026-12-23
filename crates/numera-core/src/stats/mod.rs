@@ -61,6 +61,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
         "binofit" => return Some(Some(3)),
         "paramci" => 3,
         "truncate" => 3,
+        "ksdensity" => return Some(None),
         "negloglik" => 1,
         "accumarray" => 6,
         "ttest" | "ttest2" | "ranksum" | "signrank" | "anovan" => return Some(None),

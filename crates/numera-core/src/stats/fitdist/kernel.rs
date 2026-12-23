@@ -115,6 +115,12 @@ pub(super) struct Kernel {
 impl Kernel {
     /// The kernel density of x (with frequencies f), the bandwidth given or by Silverman's rule.
     pub(super) fn new(x: Vec<f64>, f: Vec<f64>, shape: Shape, bandwidth: Option<f64>, support: (f64, f64)) -> Result<Kernel> {
+        Kernel::weighted(x, f, shape, bandwidth, support, true)
+    }
+
+    /// As [`Kernel::new`]; with `counts` false, f are weights (any non-negative numbers) and
+    /// the default bandwidth comes from the data alone, n being their number (ksdensity).
+    pub(super) fn weighted(x: Vec<f64>, f: Vec<f64>, shape: Shape, bandwidth: Option<f64>, support: (f64, f64), counts: bool) -> Result<Kernel> {
         let (lo, hi) = support;
         if x.is_empty() {
             return Err(Error::msg("fitdist: a kernel distribution needs data"));
@@ -125,12 +131,16 @@ impl Kernel {
         let mut k = Kernel { x, f, y: Vec::new(), w: Vec::new(), h: 1.0, shape, support };
         k.y = k.x.iter().map(|&v| k.x_to_y(v)).collect();
         let total: f64 = k.f.iter().sum();
+        if total.is_nan() || total <= 0.0 {
+            return Err(Error::msg("the weights must not all be zero"));
+        }
         k.w = k.f.iter().map(|v| v / total).collect();
+        let n = if counts { total } else { k.y.len() as f64 };
         k.h = match bandwidth {
             Some(b) if b > 0.0 && b.is_finite() => b,
             Some(_) => return Err(Error::msg("fitdist: the bandwidth must be a positive number")),
             None => {
-                let all: Vec<f64> = k.y.iter().zip(&k.f).flat_map(|(&y, &f)| std::iter::repeat_n(y, f as usize)).collect();
+                let all: Vec<f64> = if counts { k.y.iter().zip(&k.f).flat_map(|(&y, &f)| std::iter::repeat_n(y, f as usize)).collect() } else { k.y.clone() };
                 let med = |v: &mut Vec<f64>| {
                     v.sort_by(f64::total_cmp);
                     let n = v.len();
@@ -143,7 +153,7 @@ impl Kernel {
                     let (a, b) = all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
                     sig = if b > a { b - a } else { 1.0 };
                 }
-                sig * (4.0 / (3.0 * total)).powf(0.2)
+                sig * (4.0 / (3.0 * n)).powf(0.2)
             }
         };
         Ok(k)
@@ -246,6 +256,14 @@ impl Kernel {
         }
         self.y_to_x(self.y[i] + self.h * self.shape.sample(it))
     }
+    /// n points from 3 bandwidths below the data to 3 above, on the kernels' scale (so
+    /// inside a bounded support), as ksdensity's default.
+    pub(super) fn default_points(&self, n: usize) -> Vec<f64> {
+        let (a, b) = self.y.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+        let (a, b) = (a - 3.0 * self.h, b + 3.0 * self.h);
+        (0..n).map(|i| self.y_to_x(if n == 1 { (a + b) / 2.0 } else { a + (b - a) * i as f64 / (n - 1) as f64 })).collect()
+    }
+
     /// The interval where the density is not zero, for integration.
     fn range(&self) -> (f64, f64) {
         let bounded = self.support.0.is_finite() || self.support.1.is_finite();
