@@ -171,11 +171,17 @@ fn matlab_table(it: &Interpreter, a: &[Value]) -> Result<Option<Table>> {
             Value::Cell(c) if c.rows == 1 || c.cols == 1 => Column::Str(
                 c.data.iter().map(|v| v.text().map(String::from).ok_or_else(|| Error::msg(format!("column `{name}`: a cell column must hold text")))).collect::<Result<_>>()?,
             ),
+            // a quantity keeps its unit: table(id, speed)
+            Value::Quantity(q) => to_column(&Value::Num(q.value.clone())).map_err(|e| Error { message: format!("column `{name}`: {}", e.message), ..e })?,
             v => to_column(v).map_err(|e| Error { message: format!("column `{name}`: {}", e.message), ..e })?,
         });
     }
     let mut t = Table::new(names, cols)?;
     t.zones = t.names.iter().zip(values).filter_map(|(n, v)| Some((n.clone(), zone_of(v)?))).collect();
+    t.units = t.names.iter().zip(values).filter_map(|(n, v)| match v {
+        Value::Quantity(q) if !q.unit.is_none() => Some((n.clone(), q.unit.clone())),
+        _ => None,
+    }).collect();
     Ok(Some(t))
 }
 
