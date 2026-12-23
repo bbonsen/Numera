@@ -484,11 +484,28 @@ numera sim rig/expected.nsim --csv expected.csv
 `rig/bench` is the rest of the model as a desktop program that runs it in real time. They exchange the
 subsystem's inputs and outputs as lines of numbers on the board's serial port, once a step each way,
 and each side takes the newest line. `rig/expected.nsim` is the whole model with one step of delay each
-way on the link, to compare the log with; `board.nsim` and `bench.nsim` are the two halves. The link
-takes the board's serial port, so live tuning is off on the board and serial blocks inside the
-subsystem are refused; hardware blocks outside it are refused too (the bench has no pins). A link too
-slow for the step is refused with the shortest period it allows: raise `serial_baud` (both ends use
-it) or the step size. Tested with both halves as desktop programs joined by two pseudo-terminals; the
+way on the link, to compare the log with; `board.nsim` and `bench.nsim` are the two halves. A serial
+link takes the board's serial port, so live tuning is off on the board and serial blocks are refused;
+hardware blocks outside the subsystem are refused too (the bench has no pins). A link too slow for the
+step is refused with the shortest period it allows: raise `serial_baud` (both ends use it) or the
+step size.
+
+`--link can` sends the numbers in CAN messages instead (on the STM32 boards, the ESP32 and the Pi):
+two signed 32-bit signals in each, from message 0x600 to the board and from 0x680 back
+(`--can-ids 0x300,0x380` to move them). A signal is a count times its scale, 0.0001 unless
+`--scale duty=1e-6` says otherwise, so the scale decides both the resolution and the range. The
+bench uses SocketCAN on Linux (`--can can0`) or CAN frames in UDP datagrams. Live tuning keeps the
+serial port.
+
+`--lockstep` makes the board's timer the only clock: the bench (run with `--lockstep`) takes a step
+whenever the board's outputs of a step have arrived, and answers at once, so the board's next step
+has its numbers. Then the delay is exactly one step, on the subsystem's inputs, and `expected.nsim`
+has only those delays: the log follows it up to the resolution of the link (7 digits, or the CAN
+scales). The bench stops with exit code 4 when the board sends nothing for 1 s. Any desktop program
+with a serial or CAN receive block takes `--lockstep`.
+
+Tested with both halves as desktop programs: free-running and in lock-step over two pseudo-terminals,
+and in lock-step over CAN in UDP datagrams (the log within 3·10⁻⁷ and 2·10⁻⁵ of `expected.nsim`). The
 board's half is compiled for the STM32 boards and the Pico, but no test bench has run against a real
 board yet.
 

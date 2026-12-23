@@ -1655,7 +1655,9 @@ inputs and outputs over the board's serial port, one line each way every step. F
 <code>bench/bench/NAME --serial DEVICE --log run.csv</code>, and compare the log with <code>numera sim bench/expected.nsim</code>: the
 whole model with a step of delay each way on the link, as the two clocks are not in step. Hardware blocks belong inside the subsystem;
 live tuning is off on the board, whose serial port carries the link. If the link is too slow, raise the target's <b>serial baud</b>
-or the step size.</p>
+or the step size. <code>--link can</code> uses CAN messages instead (two 32-bit signals each, a count times a scale:
+<code>--scale duty=1e-6</code>). With <code>--lockstep</code> the board's timer paces both: run the bench with <code>--lockstep</code> and it takes
+a step whenever the board's outputs arrive, so its log follows <code>expected.nsim</code> up to the resolution of the link.</p>
 <p><b>Real time.</b> Press <b>Real time</b> next to Simulate to run a fixed-step model paced to the clock, at the speed chosen next to it,
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.

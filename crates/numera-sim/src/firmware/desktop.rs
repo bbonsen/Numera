@@ -167,7 +167,7 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
         add("src/link.c", head.clone() + LINK_C);
     }
     if plan.has_serial {
-        let init = "/* Returns 0, or -1 after printing what is wrong. */\nint serial_init(const char *device);";
+        let init = "/* Returns 0, or -1 after printing what is wrong. What arrived before is dropped. */\nint serial_init(const char *device);\n/* Whether a whole line has arrived and waits to be read (for --lockstep). */\nint serial_line_waiting(void);";
         add("src/serial.h", head.clone() + &SERIAL_H.replace("@init@", init));
         add("src/serial.c", head.clone() + &SERIAL_C.replace("@baud@", &plan.target.serial_baud.to_string()));
     }
@@ -201,7 +201,17 @@ fn main_c(model: &Model, name: &str, plan: &Plan, c: &crate::Compiled) -> String
             can,
             "        else if (strcmp(a, \"--can\") == 0 && i + 1 < argc) can = argv[++i];\n        else if (strcmp(a, \"--can-udp\") == 0 && i + 2 < argc) {\n            can = NULL;\n            can_port = (unsigned)atoi(argv[++i]);\n            can_to = argv[++i];\n        }\n",
         );
-    let usage = String::new() + when(tuning, " [--tuning PORT]") + when(serial, " [--serial DEVICE]") + when(can, " [--can INTERFACE | --can-udp PORT HOST:PORT]");
+    let serial_rx = plan.ios.iter().any(|io| matches!(io.kind, BlockKind::SerialReceive { .. }));
+    let can_rx = plan.ios.iter().any(|io| matches!(io.kind, BlockKind::CanReceive { .. }));
+    let lock = serial_rx || can_rx;
+    let ready = match (serial_rx, can_rx) {
+        (true, true) => "serial_line_waiting() && can_all_waiting()",
+        (true, false) => "serial_line_waiting()",
+        _ => "can_all_waiting()",
+    };
+    let lockwait = if lock { LOCKWAIT.replace("@ready@", ready) } else { String::new() };
+    let options = options + when(lock, "        else if (strcmp(a, \"--lockstep\") == 0) lockstep = 1;\n");
+    let usage = String::new() + when(lock, " [--lockstep]") + when(tuning, " [--tuning PORT]") + when(serial, " [--serial DEVICE]") + when(can, " [--can INTERFACE | --can-udp PORT HOST:PORT]");
     let vars = String::new()
         + when(tuning, TUNING_VAR)
         + when(serial, "    const char *serial = SERIAL_DEVICE;\n")
@@ -212,6 +222,7 @@ fn main_c(model: &Model, name: &str, plan: &Plan, c: &crate::Compiled) -> String
         + when(can, "    if (can_init(can, can_port, can_to, any) != 0) return 1;\n");
     MAIN_C
         .replace("@include@", &(String::new() + when(can, "#include \"can.h\"\n") + when(serial, "#include \"serial.h\"\n") + when(tuning, "#include \"link.h\"\n#include \"tuning.h\"\n")))
+        .replace("@lockwait@", &lockwait)
         .replace("@period@", &format!("{}LL", (model.dt * 1e9).round() as i64))
         .replace("@dt@", &c_num(model.dt))
         .replace("@tables@", &io_tables)
@@ -344,6 +355,9 @@ fn readme(model: &Model, name: &str, plan: &Plan, c: &crate::Compiled) -> String
             }
         );
     }
+    if plan.ios.iter().any(|io| matches!(io.kind, BlockKind::SerialReceive { .. } | BlockKind::CanReceive { .. })) {
+        s += "\n## Lock-step\n\n`--lockstep` takes a step when a new line (ending in a line feed) or a new frame of every received CAN message\nhas arrived, instead of on the clock: the other side's steps then pace this program, as on a test bench\n(`numera hil`). It takes one line at a time, and stops with exit code 4 when nothing comes for 1 s (10 s\nbefore the first step).\n";
+    }
     if plan.target.tuning {
         let _ = write!(s, "{}", TUNING_README.replace("@tuning_port@", &TUNING_PORT.to_string()));
     }
@@ -441,6 +455,21 @@ numera tune MODEL.nsim --port udp://127.0.0.1:@tuning_port@
 Changed parameters last until the program ends; generate and build again to make them permanent.
 "#;
 
+/// The wait of a step in lock-step: for every receive block's message, at most 10 s for the
+/// first and 1 s for the others.
+const LOCKWAIT: &str = r#"        if (lockstep) {
+            const int64_t since = pf_now_ns(), most_wait = steps == 0u ? 10000000000LL : 1000000000LL;
+            while (!stop && !(@ready@)) {
+                if (pf_now_ns() - since > most_wait) {
+                    fprintf(stderr, "@name@: no message for %g s in lock-step; stopped\n", (double)most_wait * 1e-9);
+                    stop = 2;
+                }
+                pf_sleep_until(pf_now_ns() + 50000);
+            }
+            if (stop) break;
+        }
+"#;
+
 const MAIN_C: &str = r#"/* The model in a real-time loop, with its inputs and outputs. */
 #include "@name@.h"
 #include "platform.h"
@@ -463,6 +492,8 @@ const MAIN_C: &str = r#"/* The model in a real-time loop, with its inputs and ou
 #else
 #define SERIAL_DEVICE "/dev/cu.usbserial"
 #endif
+static int lockstep;  /* --lockstep: a step when the messages have arrived, not on the clock */
+#define SERIAL_ONE_LINE lockstep
 @tables@
 @buses@@ports@
 uint64_t steps;     /* steps done */
@@ -608,7 +639,7 @@ int main(int argc, char **argv)
         const int64_t began = pf_now_ns();
         const double t = (double)steps * @NAME@_DT;
         int64_t now;
-@tune@        receive_inputs();
+@lockwait@@tune@        receive_inputs();
         if (!@name@_fault) {
             read_inputs();
             ports_in();
@@ -634,7 +665,7 @@ int main(int argc, char **argv)
         user_idle();
         now = pf_now_ns();
         if (now - began > longest) longest = now - began;
-        if (fast) continue;
+        if (fast || lockstep) continue;
         next += period;
         if (now > next) {
             ++overruns;
@@ -650,7 +681,7 @@ int main(int argc, char **argv)
         printf("@name@: %llu steps, %llu overruns (latest %.3f ms), longest step %.3f ms\n", (unsigned long long)steps,
                (unsigned long long)overruns, (double)latest * 1e-6, (double)longest * 1e-6);
     }
-    return @name@_fault ? 3 : 0;
+    return @name@_fault ? 3 : (stop == 2 ? 4 : 0);
 }
 "#;
 
@@ -1057,6 +1088,14 @@ const SERIAL_C: &str = r#"/* The serial port: @baud@ bit/s, 8 data bits, no pari
 
 volatile uint32_t serial_lost;
 
+/* An empty line first: the other side skips what comes before its first line end, which
+ * could be the rest of a line, so this program's first line arrives whole. */
+static int started(void)
+{
+    serial_write("\n", 1u);
+    return 0;
+}
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1089,25 +1128,17 @@ int serial_init(const char *device)
             dcb.fInX = FALSE;
             dcb.fDtrControl = DTR_CONTROL_ENABLE;
             dcb.fRtsControl = RTS_CONTROL_ENABLE;
-            if (SetCommState(port, &dcb) && SetCommTimeouts(port, &timeouts)) return 0;
+            if (SetCommState(port, &dcb) && SetCommTimeouts(port, &timeouts) && PurgeComm(port, PURGE_RXCLEAR)) return started();
         }
     }
     fprintf(stderr, "serial port %s: cannot use it (error %lu; see README.md)\n", device, (unsigned long)GetLastError());
     return -1;
 }
 
-int serial_read(void)
+static size_t take(unsigned char *to, size_t most)
 {
-    static unsigned char buffer[256];
-    static DWORD have, next;
-    if (next >= have) {
-        next = 0;
-        if (!ReadFile(port, buffer, sizeof buffer, &have, NULL) || have == 0) {
-            have = 0;
-            return -1;
-        }
-    }
-    return buffer[next++];
+    DWORD n = 0;
+    return ReadFile(port, to, (DWORD)most, &n, NULL) ? (size_t)n : 0u;
 }
 
 void serial_write(const char *text, unsigned n)
@@ -1139,29 +1170,20 @@ int serial_init(const char *device)
         {
             /* any speed: set after the other settings (a pseudo-terminal has none to set) */
             speed_t speed = @baud@;
-            if (tcsetattr(fd, TCSANOW, &t) == 0 && (ioctl(fd, IOSSIOSPEED, &speed) == 0 || errno == ENOTTY)) return 0;
+            if (tcsetattr(fd, TCSANOW, &t) == 0 && (ioctl(fd, IOSSIOSPEED, &speed) == 0 || errno == ENOTTY) && tcflush(fd, TCIFLUSH) == 0) return started();
         }
 #else
-        if (cfsetispeed(&t, B@baud@) == 0 && cfsetospeed(&t, B@baud@) == 0 && tcsetattr(fd, TCSANOW, &t) == 0) return 0;
+        if (cfsetispeed(&t, B@baud@) == 0 && cfsetospeed(&t, B@baud@) == 0 && tcsetattr(fd, TCSANOW, &t) == 0 && tcflush(fd, TCIFLUSH) == 0) return started();
 #endif
     }
     fprintf(stderr, "serial port %s: %s (see README.md)\n", device, strerror(errno));
     return -1;
 }
 
-int serial_read(void)
+static size_t take(unsigned char *to, size_t most)
 {
-    static unsigned char buffer[256];
-    static ssize_t have, next;
-    if (next >= have) {
-        next = 0;
-        have = read(fd, buffer, sizeof buffer);
-        if (have <= 0) {
-            have = 0;
-            return -1;
-        }
-    }
-    return buffer[next++];
+    const ssize_t n = read(fd, to, most);
+    return n > 0 ? (size_t)n : 0u;
 }
 
 void serial_write(const char *text, unsigned n)
@@ -1186,6 +1208,34 @@ void serial_write(const char *text, unsigned n)
     memcpy(rest, text + sent, waiting);
 }
 #endif
+
+/* What arrived and is not read yet: buffer[next] to buffer[have - 1]. */
+static unsigned char buffer[1024];
+static size_t have, next;
+
+static void fill(void)
+{
+    if (next == have) {
+        next = have = 0;
+    } else if (have == sizeof buffer && next > 0) {
+        memmove(buffer, buffer + next, have - next);
+        have -= next;
+        next = 0;
+    }
+    if (have < sizeof buffer) have += take(buffer + have, sizeof buffer - have);
+}
+
+int serial_read(void)
+{
+    if (next >= have) fill();
+    return next < have ? buffer[next++] : -1;
+}
+
+int serial_line_waiting(void)
+{
+    fill();
+    return memchr(buffer + next, '\n', have - next) != NULL;
+}
 "#;
 
 const CAN_H: &str = r#"#ifndef CAN_H
@@ -1200,6 +1250,8 @@ const CAN_H: &str = r#"#ifndef CAN_H
 int can_init(const char *interface, unsigned port, const char *address, int any);
 /* Copies the data of receive message k and returns 1 if it arrived since the last call. */
 int can_receive(uint32_t k, uint8_t *data);
+/* Whether a new frame of every received message waits to be read (for --lockstep). */
+int can_all_waiting(void);
 /* Sends transmit message k. */
 void can_send(uint32_t k, const uint8_t *data);
 
@@ -1302,9 +1354,9 @@ static void take(uint32_t id, unsigned length, const uint8_t *data)
     }
 }
 
-int can_receive(uint32_t k, uint8_t *data)
+/* Takes the frames that arrived. */
+static void drain(void)
 {
-    int was;
 #if defined(__linux__)
     if (fd >= 0) {
         struct canfd_frame f;  /* a classic frame has the same layout up to its 8 bytes */
@@ -1325,6 +1377,22 @@ int can_receive(uint32_t k, uint8_t *data)
             }
         }
     }
+}
+
+int can_all_waiting(void)
+{
+    uint32_t j;
+    drain();
+    for (j = 0; j != NRX; ++j) {
+        if (!received[j].waiting) return 0;
+    }
+    return 1;
+}
+
+int can_receive(uint32_t k, uint8_t *data)
+{
+    int was;
+    drain();
     was = received[k].waiting;
     received[k].waiting = 0;
     memcpy(data, received[k].data, 64);
