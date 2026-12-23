@@ -241,7 +241,16 @@ fn build(ins: &[&Input], picks: &[(usize, usize)], as_row: bool, rows: bool) -> 
                     }
                 });
             }
-            Value::Table(Rc::new(Table::new(first.names.clone(), cols)?))
+            let mut t = Table::new(first.names.clone(), cols)?;
+            // units, descriptions and zones stay when every table has the same ones
+            let tables: Vec<&Rc<Table>> = ins.iter().filter_map(|i| i.table.as_ref()).collect();
+            if tables.iter().all(|x| x.units == first.units && x.zones == first.zones) {
+                t.units = first.units.clone();
+                t.zones = first.zones.clone();
+                t.descriptions = first.descriptions.clone();
+                t.description = first.description.clone();
+            }
+            Value::Table(Rc::new(t))
         }
         _ if rows => {
             let width = ins.iter().map(|i| i.width).max().unwrap_or(0);

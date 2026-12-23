@@ -633,7 +633,13 @@ pub fn register(it: &mut Interpreter) {
     super::timetable::register(it);
     it.register("removevars", "removevars(T, \"a, b\") — the table without these columns (their units and descriptions go too)", |_, a, _| {
         let t = table_arg(&a, 0, "removevars")?;
-        let cols = t.col_list(str_arg(&a, 1, "the column names")?)?;
+        // "a, b", ["a" "b"] or {'a', 'b'}
+        let list = match a.get(1) {
+            Some(Value::Strs(s)) => s.data.join(", "),
+            Some(Value::Cell(c)) => c.data.iter().map(|v| v.text().map(String::from).ok_or_else(|| Error::msg("removevars: the column names must be text"))).collect::<Result<Vec<_>>>()?.join(", "),
+            _ => str_arg(&a, 1, "the column names")?.to_string(),
+        };
+        let cols = t.col_list(&list)?;
         table_val(t.remove_cols(&cols))
     });
 }

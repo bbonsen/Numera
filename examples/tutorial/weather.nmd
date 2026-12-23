@@ -1,0 +1,41 @@
+---
+title: A week of weather in Oslo and Rome
+author: [Numera tutorial]
+date: March 2024
+abstract: |
+  Readings every three hours at two stations, cleaned, grouped by day and compared.
+---
+
+The logger writes `weather.csv` next to this notebook. Its station names are not written the
+same way every time, one reading is missing, one is the sensor's error code $-99$, and one row
+is there twice.
+
+```numera
+T = readtable("weather.csv");
+T.station = strip(T.station);
+T.station(lower(T.station) == "oslo") = "Oslo";
+T.temp(double(T.temp) < -50) = NaN * unit("°C");
+T = unique(T, "stable");
+T = T(~isnan(double(T.temp)), :);
+S = groupsummary(T, "station", "mean, min, max", "temp")
+```
+
+## Daily means
+
+The mean of the $n$ readings of a day is
+
+$$
+\bar{T} = \frac{1}{n} \sum_{i=1}^{n} T_i .
+$$
+
+```numera
+O = removevars(T(T.station == "Oslo", :), "station");
+R = removevars(T(T.station == "Rome", :), "station");
+D = groupsummary(O, "time", "day", "mean", "temp");
+m = mean(O.temp);
+warmest = max(D.mean_temp);
+plot(O.time, O.temp, ".-", R.time, R.temp, ".-")
+legend("Oslo", "Rome"); ylabel("temperature (°C)")
+```
+
+Over the week Oslo averaged {{m:.1f}}, and its warmest day had a mean of {{warmest:.1f}}.
