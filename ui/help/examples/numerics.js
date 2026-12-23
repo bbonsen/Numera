@@ -456,6 +456,14 @@ x = linspace(-3, 3, 301);
 plot(x, pdf(pd, x), x, pdf(t, x), x, pdf(k, x))
 legend("normal", "truncated to [-1, 2]", "kernel fit of 300 samples")
 title(sprintf("mean of the truncated normal: %.4f", mean(t)))</pre>
+<pre class="ex" data-fig="fn-ksdensity">rng(6);
+x = [randn(150, 1); 3 + 0.5*randn(80, 1)];
+[f, xi, bw] = ksdensity(x);
+histogram(x, 30, "Normalization", "pdf")
+hold on
+plot(xi, f, "LineWidth", 2)
+hold off
+title(sprintf("ksdensity, bandwidth %.3f", bw))</pre>
 <pre class="ex" data-fn="isoutlier">x = [10 11 9 10 52 11 10];
 isoutlier(x)</pre>
 <pre class="out">ans =

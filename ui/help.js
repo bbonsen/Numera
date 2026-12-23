@@ -29,7 +29,7 @@
     ["Spread, scaling & missing data", "range bounds mad rescale normalize vecnorm maxk mink issorted perms ismissing rmmissing fillmissing islocalmax islocalmin detrend discretize pdist pdist2 squareform pagemtimes pagetranspose cbrt sinc polyvalm"],
     ["Random samples", "normrnd unifrnd exprnd binornd poissrnd gamrnd betarnd chi2rnd trnd lognrnd randsample"],
     ["Special functions", "gamma gammaln gammainc beta betaln betainc psi erfinv erfcinv factorial nchoosek besselj bessely besseli besselk"],
-    ["Probability distributions", "fitdist makedist pdf cdf icdf random paramci negloglik truncate mle normfit lognfit expfit gamfit wblfit betafit poissfit raylfit binofit normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
+    ["Probability distributions", "fitdist makedist pdf cdf icdf random paramci negloglik truncate ksdensity mle normfit lognfit expfit gamfit wblfit betafit poissfit raylfit binofit normpdf normcdf norminv tpdf tcdf tinv chi2pdf chi2cdf chi2inv fpdf fcdf finv exppdf expcdf expinv unifpdf unifcdf poisspdf poisscdf binopdf binocdf"],
     ["Linear algebra", "inv det rank trace norm cond eig svd lu qr chol ldl pinv expm logm sqrtm funm schur hess qz ordqz balance ordschur rcond null orth rref subspace givens triu tril kron blkdiag sylvester linsolve lsqminnorm lsqnonneg dot cross"],
     ["Special matrices", "toeplitz hankel vander compan hilb magic pascal circshift"],
     ["Polynomials & fitting", "poly roots polyval polyfit polyder polyint conv deconv residue"],

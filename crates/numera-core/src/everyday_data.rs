@@ -49,7 +49,7 @@ const SPECS: &[Spec] = &[
     spec(
         "smoothdata",
         None,
-        "B = smoothdata(A) — A smoothed along the first dimension that is not 1 (each column of a matrix); smoothdata(A, dim) along dim.\n  smoothdata(A, method, window): \"movmean\" (default), \"movmedian\", \"gaussian\" (weights with standard deviation window/5),\n  \"lowess\" (local straight lines, tricube weights), \"loess\" (local quadratics), \"rlowess\"/\"rloess\" (robust: 5 rounds of\n  bisquare weights, zero beyond 6 median absolute residuals, as MATLAB's smooth), \"sgolay\" (local quadratics, equal weights);\n  the window is a length k (centred) or [before after], and shrinks at the ends. NaN is skipped (\"includenan\" keeps it).\n  \"sgolay\" fits quadratics unless \"Degree\", d is given. [B, window] = smoothdata(...) also gives the window.\n  Without a window, the window is the shortest moving mean that removes a quarter of the energy of the data about\n  its mean; \"SmoothingFactor\", f (0 to 1) removes the fraction f instead, so larger f smooths more. MATLAB documents\n  the same aim but not its formula, so its default window can differ: give a window to get the same result. Example: smoothdata([1 5 3], \"movmean\", 3) gives [3 3 4].",
+        "B = smoothdata(A) — A smoothed along the first dimension that is not 1 (each column of a matrix); smoothdata(A, dim) along dim.\n  smoothdata(A, method, window): \"movmean\" (default), \"movmedian\", \"gaussian\" (weights with standard deviation window/5),\n  \"lowess\" (local straight lines, tricube weights), \"loess\" (local quadratics), \"rlowess\"/\"rloess\" (robust: 5 rounds of\n  bisquare weights, zero beyond 6 median absolute residuals, as MATLAB's smooth), \"sgolay\" (local quadratics, equal weights);\n  the window is a length k (centred) or [before after], and shrinks at the ends. NaN is skipped (\"includenan\" keeps it).\n  \"sgolay\" fits quadratics unless \"Degree\", d is given. [B, window] = smoothdata(...) also gives the window.\n  Without a window, the window is the shortest moving mean that removes a quarter of the energy of the data about\n  its mean; \"SmoothingFactor\", f (0 to 1) removes the fraction f instead. \"SamplePoints\", t (increasing) puts the data at t:\n  a window k then holds the points with t in [t(i) − k/2, t(i) + k/2), [b f] those in [t(i) − b, t(i) + f]; the default\n  length is the default number of points times the mean step, so larger f smooths more. MATLAB documents\n  the same aim but not its formula, so its default window can differ: give a window to get the same result. Example: smoothdata([1 5 3], \"movmean\", 3) gives [3 3 4].",
         smoothdata,
     ),
     spec(
@@ -552,6 +552,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     let mut factor = None;
     let mut degree = None;
     let mut given: Option<Value> = None;
+    let mut points: Option<Vec<f64>> = None;
     let mut i = 1;
     while i < a.len() {
         match lower_text(&a[i]) {
@@ -560,7 +561,6 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                     method = s;
                     if let Some(v) = a.get(i + 1) {
                         if v.text().is_none() {
-                            window = Some(window_of(v)?);
                             given = Some(v.clone());
                             i += 1;
                         }
@@ -585,7 +585,12 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                     i += 1;
                 }
                 "samplepoints" => {
-                    return Err(Error::msg("smoothdata: the option \"samplepoints\" is not supported yet").hint("resample the data to equal steps first"));
+                    let t = arg(&a, i + 1).map_err(|_| Error::msg("smoothdata: SamplePoints needs a vector"))?.to_matrix()?;
+                    if !t.is_vector() || t.data.iter().any(|v| !v.is_finite()) || t.data.windows(2).any(|w| w[1] <= w[0]) {
+                        return Err(Error::msg("smoothdata: the sample points must be finite and increasing"));
+                    }
+                    points = Some(t.data);
+                    i += 1;
                 }
                 other => return Err(Error::msg(format!("unknown smoothdata method or option \"{other}\""))),
             },
@@ -595,32 +600,71 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     }
     let dim = dim.unwrap_or_else(|| crate::nd::default_dim(&m));
     let len = m.dims().get(dim).copied().unwrap_or(1);
-    if window.is_some() && factor.is_some() {
+    if let Some(t) = &points {
+        if t.len() != len {
+            return Err(Error::msg(format!("smoothdata: there are {} sample points for {len} values along the dimension", t.len())));
+        }
+    }
+    // the window in sample-point units: (before, after, whether the upper end is open)
+    let mut span: Option<(f64, f64, bool)> = None;
+    if let Some(v) = &given {
+        if points.is_some() {
+            span = Some(match v.to_matrix()?.data.as_slice() {
+                [k] if *k > 0.0 && k.is_finite() => (k / 2.0, k / 2.0, true),
+                [b, f] if *b >= 0.0 && *f >= 0.0 && b.is_finite() && f.is_finite() => (*b, *f, false),
+                _ => return Err(Error::msg("the window must be a positive length k or [before after]")),
+            });
+        } else {
+            window = Some(window_of(v)?);
+        }
+    }
+    if (window.is_some() || span.is_some()) && factor.is_some() {
         return Err(Error::msg("smoothdata: give a window or a SmoothingFactor, not both"));
     }
     if degree.is_some() && method != "sgolay" {
         return Err(Error::msg("smoothdata: Degree is only for the \"sgolay\" method"));
     }
+    // the mean step between sample points (1 without them)
+    let step = points.as_ref().map_or(1.0, |t| if t.len() > 1 { (t[t.len() - 1] - t[0]) / (t.len() - 1) as f64 } else { 1.0 });
     let (before, after) = match window {
         Some(w) => w,
+        None if span.is_some() => (0, 0),
         None => {
             let k = default_window(&m, dim, len, factor.unwrap_or(0.25));
-            given = Some(Value::scalar(k as f64));
+            if points.is_some() {
+                // the default length in points, as a length in sample-point units
+                let l = k as f64 * step;
+                given = Some(Value::scalar(l));
+                span = Some((l / 2.0, l / 2.0, true));
+            } else {
+                given = Some(Value::scalar(k as f64));
+            }
             if k % 2 == 1 { (k / 2, k / 2) } else { (k / 2, k / 2 - 1) }
         }
     };
     let degree = degree.unwrap_or(2);
-    if method == "sgolay" && degree > before + after {
+    if method == "sgolay" && span.is_none() && degree > before + after {
         return Err(Error::msg(format!("smoothdata: Degree must be less than the window length {}", before + after + 1)));
     }
-    let size = before + after + 1;
+    // the window length, for the gaussian's standard deviation (length / 5)
+    let size = match span {
+        Some((b, f, _)) => b + f,
+        None => (before + after + 1) as f64,
+    };
+    let pos = |k: usize| points.as_ref().map_or(k as f64, |t| t[k]);
     // one pass over a line; rw are robustness weights (1 for the plain methods)
     let pass = |v: &[f64], rw: &[f64]| -> Vec<f64> {
         let n = v.len();
         (0..n)
             .map(|i| {
-                let lo = i.saturating_sub(before);
-                let hi = (i + after).min(n - 1);
+                let (lo, hi) = match (span, &points) {
+                    (Some((b, f, open)), Some(t)) => {
+                        let lo = t.partition_point(|&x| x < t[i] - b);
+                        let end = if open { t.partition_point(|&x| x < t[i] + f) } else { t.partition_point(|&x| x <= t[i] + f) };
+                        (lo, end.max(i + 1) - 1)
+                    }
+                    _ => (i.saturating_sub(before), (i + after).min(n - 1)),
+                };
                 let mut t = Vec::new();
                 let mut w = Vec::new();
                 let mut r = Vec::new();
@@ -631,7 +675,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                         }
                         continue;
                     }
-                    t.push(k as f64 - i as f64);
+                    t.push(pos(k) - pos(i));
                     w.push(vk);
                     r.push(rw[k]);
                 }
@@ -642,14 +686,14 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                     "movmean" => mean(&w),
                     "movmedian" => median(&w),
                     "gaussian" => {
-                        let s = size as f64 / 5.0;
+                        let s = size / 5.0;
                         let g: Vec<f64> = t.iter().map(|d| (-d * d / (2.0 * s * s)).exp()).collect();
                         w.iter().zip(&g).map(|(a, b)| a * b).sum::<f64>() / g.iter().sum::<f64>()
                     }
                     "sgolay" => local_poly(&t, &w, &vec![1.0; t.len()], degree),
                     _ => {
                         // tricube weights over the distance to the farthest point of the window, + 1
-                        let d = t.iter().fold(0.0_f64, |m, x| m.max(x.abs())) + 1.0;
+                        let d = t.iter().fold(0.0_f64, |m, x| m.max(x.abs())) + step;
                         let wt: Vec<f64> = t.iter().zip(&r).map(|(x, rk)| (1.0 - (x.abs() / d).powi(3)).powi(3) * rk).collect();
                         if wt.iter().all(|&x| x == 0.0) {
                             return w[t.iter().position(|&x| x == 0.0).unwrap_or(0)];
@@ -681,7 +725,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     let mut res = vec![num(out)];
     if nargout > 1 {
         // the window as given, or the default length
-        res.push(given.unwrap_or_else(|| Value::scalar(size as f64)));
+        res.push(given.unwrap_or_else(|| Value::scalar(size)));
     }
     Ok(res)
 }

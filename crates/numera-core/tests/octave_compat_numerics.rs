@@ -219,6 +219,10 @@ const CASES: &[(&str, &str, Want)] = &[
     ("[~, x] = smoothdata(cos(2*pi*(0:99)/10));", "x", N(&[4.0])),
     ("[~, x] = smoothdata(cos(2*pi*(0:99)/10), 'SmoothingFactor', 0);", "x", N(&[1.0])),
     ("[~, x] = smoothdata([1 2 3], 'movmean', [1 0]);", "x", N(&[1.0, 0.0])),
+    // SamplePoints: the window [t - k/2, t + k/2) in their units; equal steps give the plain windows
+    ("x = smoothdata([1 5 3 4 2 6 8 7], 'movmean', 2, 'SamplePoints', [0 1 1.5 4 5 5.2 9 10]);", "x", N(&[1.0, 3.0, 4.0, 4.0, 4.0, 4.0, 8.0, 7.5])),
+    ("y = [1 5 3 4 2 6 8 7]; x = max(abs(smoothdata(y, 'loess', 4) - smoothdata(y, 'loess', 8, 'SamplePoints', 2:2:16)));", "x", N(&[0.0])),
+    ("[~, x] = smoothdata([1 5 3 4 2 6 8 7], 'SamplePoints', 2:2:16);", "x", N(&[4.0])),
     ("x = smoothdata([1 4 9 16 25], 'sgolay', 5, 'Degree', 1);", "x", N(&[2.0 / 3.0, 5.0, 11.0, 17.0, 74.0 / 3.0])),
     ("[tf, l, u, c] = isoutlier([1 2 3 2 50]); x = [tf l u c];", "x", N(&[0.0, 0.0, 0.0, 0.0, 1.0, 2.0 - 3.0 * 1.482602218505602, 2.0 + 3.0 * 1.482602218505602, 2.0])),
     ("x = isoutlier([1 2 3 2 50], 'quartiles');", "x", B(&[0.0, 0.0, 0.0, 0.0, 1.0])),
@@ -316,6 +320,19 @@ const CASES: &[(&str, &str, Want)] = &[
     ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; x = raylfit(x, 0.05, c, f);", "x", N(&[3.5814801409473147])),
     ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; pd = fitdist(x', 'Weibull', 'Censoring', c', 'Frequency', f'); x = round([pd.A pd.B] * 1e6) / 1e6;", "x", N(&[5.069303, 2.156358])),
     ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; f = [1 2 1 1 1 1 3 1 1 1]; p = mle(x, 'Distribution', 'Normal', 'Censoring', c, 'Frequency', f); x = round(p * 1e7) / 1e7;", "x", N(&[4.3788825, 2.0328853])),
+    // left censoring (-1) in mle, and intervals [lower upper] as an n×2 matrix: SciPy's
+    // optimizer on the same likelihoods, to 6 digits
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 -1 0 1 0 1 0 -1 1 0]; x = round(mle(x, 'Censoring', c) * 1e6) / 1e6;", "x", N(&[4.404537, 3.196257])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 -1 0 1 0 1 0 -1 1 0]; x = round(mle(x, 'Distribution', 'Weibull', 'Censoring', c) * 1e6) / 1e6;", "x", N(&[5.426233, 1.388929])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 -1 0 1 0 1 0 -1 1 0]; x = round(mle(x, 'Distribution', 'Exponential', 'Censoring', c) * 1e6) / 1e6;", "x", N(&[5.601848])),
+    ("I = [1 2.5; 2 2; -Inf 1.5; 3 Inf; 4.5 6; 0.5 3; 6 Inf]; x = round(mle(I) * 1e6) / 1e6;", "x", N(&[3.340063, 2.592682])),
+    ("I = [1 2.5; 2 2; -Inf 1.5; 3 Inf; 4.5 6; 0.5 3; 6 Inf]; x = round(mle(I, 'Distribution', 'Weibull') * 1e6) / 1e6;", "x", N(&[4.00936, 1.273634])),
+    ("I = [1 2.5; 2 2; -Inf 1.5; 3 Inf; 4.5 6; 0.5 3; 6 Inf]; x = round(mle(I, 'Distribution', 'Exponential') * 1e6) / 1e6;", "x", N(&[4.046684])),
+    // ksdensity: sums of normal kernels (the bandwidth by Silverman's rule with MAD/0.6745)
+    ("x = ksdensity([1 2 2 3], 2, 'Bandwidth', 1);", "x", N(&[0.320456502460288])),
+    ("x = [4.2 5.1 3.9 6.3 5.5 4.8 5.0 7.1 4.4 5.9]; [f, xi, bw] = ksdensity(x); x = round([numel(f) xi(1) bw] * 1e12) / 1e12;", "x", N(&[100.0, 1.670598384869, 0.74313387171])),
+    ("x = [4.2 5.1 3.9 6.3 5.5 4.8 5.0 7.1 4.4 5.9]; x = ksdensity(x, [5 6], 'Function', 'cdf');", "x", N(&[0.4538521136082262, 0.7434572775761861])),
+    ("x = [4.2 5.1 3.9 6.3 5.5 4.8 5.0 7.1 4.4 5.9]; x = ksdensity(x, 5, 'Weights', [1 1 1 1 1 1 1 1 1 3]);", "x", N(&[0.31517332210676113])),
     // frequencies alone repeat the values
     ("[m, s] = normfit([1 2 4], 0.05, [], [2 1 3]); [m2, s2] = normfit([1 1 2 4 4 4]); x = [m - m2, s - s2];", "x", N(&[0.0, 0.0])),
     ("x = [0.8 1.9 2.4 3.1 4.7 1.2 2.2]; [p, c] = lognfit(x); [m, s] = normfit(log(x)); x = [p - [m s]];", "x", N(&[0.0, 0.0])),
