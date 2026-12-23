@@ -8,7 +8,7 @@
 // come from ui/style.css and the icons from ui/index.html. The result is plain files: open
 // out-dir/index.html, or serve the folder anywhere (the Pages workflow publishes it).
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +37,10 @@ mkdirSync(out, { recursive: true });
 cpSync(join(ui, "help"), join(out, "help"), { recursive: true });
 cpSync(join(ui, "help.js"), join(out, "help.js"));
 cpSync(join(ui, "help.css"), join(out, "help.css"));
+// the function examples and tutorial parts (ui/help/examples, ui/help/tutorial), loaded before help.js
+const helpParts = ["examples", "tutorial"]
+  .flatMap((d) => readdirSync(join(ui, "help", d)).filter((f) => f.endsWith(".js")).sort().map((f) => `  <script src="help/${d}/${f}" defer></script>`))
+  .join("\n");
 cpSync(join(root, "crates", "numera-app", "icons", "32x32.png"), join(out, "favicon.png"));
 writeFileSync(join(out, "functions.js"), `window.NUMERA_FUNCTIONS = ${JSON.stringify(functions)};\n`);
 
@@ -94,6 +98,7 @@ writeFileSync(
   <link rel="stylesheet" href="help.css">
   <script src="functions.js" defer></script>
   <script src="help/index.js" defer></script>
+${helpParts}
   <script src="help.js" defer></script>
   <script>
     addEventListener("DOMContentLoaded", () =>
