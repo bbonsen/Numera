@@ -89,6 +89,18 @@ symsum(1/k^2, k, 1, Inf)</pre>
 <pre class="out">ans = n^3/3 + n^2/2 + n/6
 ans = factorial(n + 1) - 1
 ans = pi^2/6</pre>
+<pre class="ex" data-fn="symsum">syms k n
+symsum(nchoosek(n, k), k, 0, n)
+symsum(nchoosek(n, k)^2, k, 0, n)
+symsum(nchoosek(2*k, k)/((k + 1)*4^k), k, 1, Inf)</pre>
+<pre class="out">ans = 2^n
+ans = nchoosek(2*n, n)
+ans = 1</pre>
+<pre class="ex" data-fn="int">syms x
+F = int(1/(x*(x^2 + 1)^(1/3)), x)
+abs(double(subs(diff(F, x) - 1/(x*(x^2 + 1)^(1/3)), x, 2))) &lt; 1e-12</pre>
+<pre class="out">F = -log((x^2 + 1)^(2/3) + (x^2 + 1)^(1/3) + 1)/4 + sqrt(3)*atan(sqrt(3)*(x^2 + 1)^(1/3)/((x^2 + 1)^(1/3) + 2))/2 + log((x^2 + 1)^(1/3) - 1)/2
+ans = 1</pre>
 <pre class="ex" data-fn="harmonic">syms k n
 harmonic(sym(10))
 h = symsum(1/k, k, 1, n)

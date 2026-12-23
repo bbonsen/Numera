@@ -1062,7 +1062,8 @@ whole solution: a finite sum when the data are modes, otherwise a Fourier series
 <code>symsum</code>, which <code>double</code> adds up. <code>symsum</code> gives closed forms for polynomial and
 geometric terms (<code>symsum(k*2^k, k, 0, n)</code>), rational terms (they telescope, or give
 <code>harmonic(n)</code> for <code>1/k</code>), terms with <code>factorial</code> and <code>nchoosek</code> by Gosper's algorithm
-(<code>symsum(k*factorial(k), k, 0, n)</code> is <code>factorial(n + 1) - 1</code>), <code>x^k/factorial(k)</code>
+(<code>symsum(k*factorial(k), k, 0, n)</code> is <code>factorial(n + 1) - 1</code>, also to <code>Inf</code>), definite
+binomial sums by Zeilberger's algorithm (<code>symsum(nchoosek(n, k)^2, k, 0, n)</code> is <code>nchoosek(2*n, n)</code>), <code>x^k/factorial(k)</code>
 (<code>exp(x)</code>) and <code>1/k^2</code>, <code>1/k^4</code>, … (<code>pi^2/6</code>). <code>int</code> says when an integral such as
 <code>exp(x)/x</code> has no elementary antiderivative.</p>
 <p>For integrands built from <code>exp</code>, <code>log</code> and <code>atan</code> (nested to any depth, with
@@ -1083,8 +1084,9 @@ the algebraic Risch algorithm: <code>int(1/(x*sqrt(x^3 + 1)))</code> gives a log
 <code>int(x^(1/3)/(x + 1))</code> and <code>int(sqrt((x + 1)/(x - 1)))</code> are rational after a substitution, and
 elliptic integrals such as <code>int(1/sqrt(x^3 + 1))</code> or <code>int(sqrt(1 - x^4))</code> are proved not
 elementary. Square roots of two or three different bases are split into parts with one root each
-(<code>int(1/(sqrt(x) + sqrt(x + 1)))</code>). Nested radicals, radicals mixed with <code>exp</code>/<code>log</code>, and
-logarithms of cube and higher roots are outside it.</p>
+(<code>int(1/(sqrt(x) + sqrt(x + 1)))</code>). Cube, fourth and sixth roots get logarithms and
+<code>atan</code> terms when the residues sit at rational points (<code>int(1/(x*(x^2 + 1)^(1/3)))</code>). Nested
+radicals and radicals mixed with <code>exp</code>/<code>log</code> are outside it.</p>
 <pre class="ex">syms x
 int(x^x*(log(x) + 1), x), int((exp(x) + 1)/(exp(x) + x), x)
 int(log(log(x))/x, x), int(exp(x)/(1 + exp(2*x)), x)</pre>

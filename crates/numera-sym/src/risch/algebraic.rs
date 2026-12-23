@@ -674,6 +674,22 @@ pub(super) fn algebraic(f: &Expr, x: &Expr, depth: usize) -> Verdict {
                     trace("algebraic: no rational part and no residues");
                     proof = true;
                 }
+                Some(res) if matches!(field.n, 3 | 4 | 6) => match higher_logs(&field, &mut ctx, a, k, &res) {
+                    Some((rem, log_expr)) => match ctx.rde(&r, &rem, 0) {
+                        Yes(b) => {
+                            let mut bv = field.zero();
+                            bv[k] = b;
+                            terms.push(field.expr(&ctx, &bv));
+                            terms.push(log_expr);
+                        }
+                        No if residues(&field, &rem, k).is_some_and(|r| r.is_empty()) => {
+                            trace("algebraic: a logarithmic part (higher root), and the rest is not elementary");
+                            proof = true;
+                        }
+                        _ => unknown = true,
+                    },
+                    None => unknown = true,
+                },
                 Some(res) if k == 1 && field.n == 2 => {
                     let mut cands = literal_candidates(&field, &mut ctx, f);
                     if let Some((_, v)) = log_part(&field, &res) {
@@ -1149,3 +1165,175 @@ fn several_square_roots(f: &Expr, x: &Expr, depth: usize) -> Option<Verdict> {
         Verdict::Unknown
     })
 }
+
+// ------------------------------------------------------------------ logarithms for higher roots
+
+/// A rational `n`-th root of `q`, if there is one.
+fn rat_root(q: &Num, n: usize) -> Option<Num> {
+    let root_int = |v: i128| -> Option<i128> {
+        if v < 0 && n.is_multiple_of(2) {
+            return None;
+        }
+        let guess = (v.unsigned_abs() as f64).powf(1.0 / n as f64).round() as i128;
+        (guess - 1..=guess + 1).map(|g| if v < 0 { -g } else { g }).find(|g| g.checked_pow(n as u32) == Some(v))
+    };
+    let (a, b) = (q.numer().as_integer()?, q.denom().as_integer()?);
+    Some(Num::rat(root_int(a)?, root_int(b)?))
+}
+
+/// `cos(2π·j/n)` and `sin(2π·j/n)` for `n` in 1, 2, 3, 4, 6.
+fn cos_sin(j: i64, n: i64) -> (Expr, Expr) {
+    let g = Num::rat(j.rem_euclid(n) as i128, n as i128);
+    let (p, q) = (g.numer().as_integer().unwrap_or(0), g.denom().as_integer().unwrap_or(1));
+    let half = Expr::num(Num::rat(1, 2));
+    let s3 = Expr::int(3).sqrt() * half.clone();
+    match (p, q) {
+        (0, _) => (Expr::one(), Expr::zero()),
+        (1, 2) => (Expr::int(-1), Expr::zero()),
+        (1, 4) => (Expr::zero(), Expr::one()),
+        (3, 4) => (Expr::zero(), Expr::int(-1)),
+        (1, 3) => (half.neg(), s3),
+        (2, 3) => (half.neg(), s3.neg()),
+        (1, 6) => (half, s3),
+        _ => (half, s3.neg()),
+    }
+}
+
+/// For `n` in 3, 4, 6 and the component `a·Yᵏ` with every residue at a place `(α, β)`
+/// with rational coordinates (and none at infinity, `gcd(deg G, n) = 1`), all of one
+/// sign: residues `c·q_P`, `q_P > 0`. A function `v = Σ pᵢ·Yⁱ` with zeros of order `m·q_P`
+/// at those places (a torsion divisor, searched in a Riemann–Roch space) gives the
+/// logarithmic part `L = c/m·Σⱼ ω^(−j·k)·log σʲ(v)` (`σ: Y ↦ ω·Y`): only its `Yᵏ`
+/// component survives in `L'`, and its residue at `P` is `c·q_P`. Conjugate terms pair
+/// into `log|σʲ v|` and `atan`. Returns the rest of `a` (after `L'`) and `L`.
+fn higher_logs(field: &Field, ctx: &mut Ctx, a: &R, k: usize, res: &[Res]) -> Option<(R, Expr)> {
+    let n = field.n;
+    let (gp, _) = frac(&field.g, XV);
+    let gu = to_upoly(&gp)?;
+    let delta = gu.deg();
+    if gcd_usize(delta, n) != 1 {
+        return None;
+    }
+    let mut places: Vec<(Num, Num, Num)> = Vec::new(); // (α, β, residue)
+    for r in res {
+        let pf = r.p.as_ref()?;
+        if pf.deg() != 1 {
+            return None;
+        }
+        let alpha = pf.0[0].div(&pf.0[1]).neg();
+        let beta = rat_root(&gu.eval(alpha.clone()), n)?;
+        places.push((alpha, beta.clone(), r.v[0].mul(beta.powi(k as i64))));
+    }
+    if places.is_empty() {
+        return None;
+    }
+    let num_g = places.iter().fold(Num::ZERO, |acc, p| acc.gcd(p.2.numer()));
+    let den_l = places.iter().fold(Num::ONE, |acc, p| acc.lcm(p.2.denom()));
+    let mut c = num_g.div(&den_l);
+    if places[0].2.is_negative() {
+        c = c.neg();
+    }
+    let qs: Vec<i64> = places.iter().map(|p| p.2.div(&c).as_integer().map(|v| v as i64)).collect::<Option<_>>()?;
+    if qs.iter().any(|q| *q <= 0) {
+        return None;
+    }
+    for m in 1..=12i64 {
+        let big_m: i64 = qs.iter().map(|q| m * q).sum();
+        if big_m > 48 {
+            break;
+        }
+        // pole order of pᵢ·Yⁱ at the one place over infinity: n·deg pᵢ + i·δ ≤ M
+        let sizes: Vec<usize> = (0..n).map(|i| if big_m >= (i * delta) as i64 { ((big_m as usize - i * delta) / n) + 1 } else { 0 }).collect();
+        let total: usize = sizes.iter().sum();
+        if total == 0 {
+            continue;
+        }
+        let mut rows: Vec<Vec<Num>> = Vec::new();
+        for ((alpha, beta, _), q) in places.iter().zip(&qs) {
+            let order = (m * q) as usize;
+            let lift = |c: &R| c.clone();
+            let gs = shifted(&gp, &R::num(alpha.clone()), &lift);
+            // Yⁱ(α + t) = βⁱ·(G(α + t)/G(α))^(i/n)
+            let ys: Vec<Vec<Num>> = (0..n)
+                .map(|i| {
+                    ser_pow(&gs.0, &Num::rat(i as i128, n as i128), order, &R::zero(), &lift)
+                        .iter()
+                        .map(|c| c.as_num().map(|v| v.mul(beta.powi(i as i64))))
+                        .collect::<Option<Vec<Num>>>()
+                })
+                .collect::<Option<_>>()?;
+            // (α + t)^e
+            let maxe = sizes.iter().copied().max().unwrap_or(0);
+            let mut powers: Vec<Vec<Num>> = Vec::new();
+            let mut cur = vec![Num::ONE];
+            for _ in 0..maxe {
+                powers.push(cur.clone());
+                let mut next = vec![Num::ZERO; cur.len() + 1];
+                for (i, c) in cur.iter().enumerate() {
+                    next[i] = next[i].add(c.mul(alpha));
+                    next[i + 1] = next[i + 1].add(c);
+                }
+                cur = next;
+            }
+            for t in 0..order {
+                let mut row = Vec::with_capacity(total);
+                for (i, &sz) in sizes.iter().enumerate() {
+                    for pe in powers.iter().take(sz) {
+                        row.push((0..=t).fold(Num::ZERO, |acc, j| acc.add(pe.get(j).cloned().unwrap_or(Num::ZERO).mul(&ys[i][t - j]))));
+                    }
+                }
+                rows.push(row);
+            }
+        }
+        let Some(sol) = nullvector(rows, total) else { continue };
+        let mut v = field.zero();
+        let mut at = 0;
+        for (i, &sz) in sizes.iter().enumerate() {
+            let p = Pl::new(sol[at..at + sz].iter().map(|c| R::num(c.clone())).collect::<Vec<_>>());
+            v[i] = from_poly(&p, XV);
+            at += sz;
+        }
+        if v.iter().skip(1).all(|p| p.is_zero()) {
+            continue;
+        }
+        // L' = c/m·n·(v'/v)ₖ·Yᵏ
+        let w = field.mul(&field.d(ctx, &v), &field.inv(&v)?);
+        let cm = c.div(Num::int(m as i128));
+        let rem = a.sub(&w[k].scale(&cm.mul(Num::int(n as i128))));
+        if BROKEN.with(|b| b.get()) {
+            return None;
+        }
+        // the logarithms, real: j and n − j pair up
+        let ni = n as i64;
+        let part = |j: i64| -> (Expr, Expr) {
+            let mut re = Vec::new();
+            let mut im = Vec::new();
+            for (i, p) in v.iter().enumerate() {
+                if p.is_zero() {
+                    continue;
+                }
+                let term = ctx.expr(p) * if i == 0 { Expr::one() } else { field.y_expr(ctx, i as i64) };
+                let (co, si) = cos_sin(j * i as i64, ni);
+                re.push(co * term.clone());
+                im.push(si * term);
+            }
+            (Expr::add(re), Expr::add(im))
+        };
+        let mut logs = vec![part(0).0.log()];
+        for j in 1..ni {
+            let (co, si) = cos_sin(j * k as i64, ni);
+            let (re, im) = part(j);
+            if 2 * j == ni {
+                // σʲ v is real here: log|σʲ v| keeps the answer real
+                logs.push(co * re.powi(2).log() / Expr::int(2));
+            } else if 2 * j < ni {
+                let two = Expr::int(2);
+                logs.push(co * (re.clone().powi(2) + im.clone().powi(2)).log() + two * si * Expr::fun(Func::Atan, im / re));
+            }
+        }
+        trace("algebraic: logarithms for a higher root");
+        return Some((rem, Expr::num(cm) * Expr::add(logs)));
+    }
+    None
+}
+

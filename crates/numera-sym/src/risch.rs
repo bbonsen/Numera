@@ -49,7 +49,7 @@ use std::collections::BTreeMap;
 
 mod algebraic;
 mod gosper;
-pub use gosper::gosper;
+pub use gosper::{gosper, hyper_product, zeilberger};
 
 /// The result of [`risch`].
 #[derive(Debug, Clone)]
@@ -3574,6 +3574,15 @@ mod tests {
         none(s1.clone() + Expr::one() / c.sqrt());
         none(c.sqrt() + (x().powi(3) + Expr::int(2)).sqrt());
         none(s1 * s2 * c.sqrt());
+        // logarithms for cube, fourth and sixth roots (residues at x = 0)
+        let q = x().powi(2) + Expr::one();
+        found(Expr::one() / (x() * r(q.clone(), 3)));
+        found(r(q.clone(), 3) / x());
+        found(Expr::one() / (x() * r(x().powi(3) + Expr::one(), 4)));
+        found(Expr::one() / (x() * r(x().powi(5) + Expr::one(), 6)));
+        // a logarithm, and an integral that is not elementary left over (Chebyshev)
+        none(Expr::one() / (x() * r(q.clone(), 3)) + Expr::one() / r(q.clone(), 3));
+        none(r(q, 3));
     }
 
     #[test]
