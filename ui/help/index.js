@@ -292,6 +292,9 @@ window.NUMERA_HELP_FIGURES = {
  "fn-smoothdata": [
   "fn-smoothdata.svg"
  ],
+ "fn-truncate": [
+  "fn-truncate.svg"
+ ],
  "fn-ecdf": [
   "fn-ecdf.svg"
  ],
@@ -385,6 +388,9 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-tetramesh": [
   "fn-tetramesh.svg"
+ ],
+ "fn-tetramesh-2": [
+  "fn-tetramesh-2.svg"
  ],
  "fn-colormap": [
   "fn-colormap.svg"
@@ -513,6 +519,27 @@ window.NUMERA_HELP_FIGURES = {
  "fn-georefcells": [
   "fn-georefcells.svg"
  ],
+ "fn-xline": [
+  "fn-xline.svg"
+ ],
+ "fn-yline": [
+  "fn-yline.svg"
+ ],
+ "fn-xregion": [
+  "fn-xregion.svg"
+ ],
+ "fn-yregion": [
+  "fn-yregion.svg"
+ ],
+ "fn-text": [
+  "fn-text.svg"
+ ],
+ "fn-subtitle": [
+  "fn-subtitle.svg"
+ ],
+ "fn-sgtitle": [
+  "fn-sgtitle.svg"
+ ],
  "fn-hsvd": [
   "fn-hsvd.svg"
  ],
@@ -593,6 +620,9 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-datetime": [
   "fn-datetime.svg"
+ ],
+ "fn-timetable": [
+  "fn-timetable.svg"
  ],
  "fn-geodensity": [
   "fn-geodensity.svg"
