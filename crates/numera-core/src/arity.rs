@@ -58,7 +58,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "geolimits" | "colorbar" => 2,
         "georasterinfo" => 1,
         "geotiffwrite" => 3,
-        "fill" | "addCustomBasemap" => return Some(None),
+        "fill" | "patch" | "addCustomBasemap" => return Some(None),
         "removeCustomBasemap" | "parquetinfo" => 1,
         "parquetread" | "scantable" | "lazytable" | "featherread" => return Some(None),
         "parquetwrite" | "featherwrite" => 2,
@@ -202,7 +202,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
-        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "tetramesh" | "pdeplot3D" | "xline" | "yline" | "xregion" | "yregion" | "text" | "triangulation" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
+        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "tetramesh" | "pdeplot3D" | "xline" | "yline" | "xregion" | "yregion" | "text" | "annotation" | "triangulation" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
         "compose" | "textscan" => return Some(None),

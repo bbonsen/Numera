@@ -146,6 +146,7 @@ impl Interpreter {
                 *target = Figure {
                     number: target.number,
                     name: target.name.take(),
+                    annotations: std::mem::take(&mut target.annotations),
                     size: target.size.or(size),
                     grid_layout: Some((m, n)),
                     panels: vec![Figure::default(); m * n],
@@ -162,7 +163,8 @@ impl Interpreter {
         } else if hold && !untouched(target) && target.can_merge(&fig) {
             target.merge(fig);
         } else {
-            // a new plot replaces what the figure showed; the window (number, name, size) stays
+            // a new plot replaces what the figure showed; the window (number, name, size) and its annotations stay
+            fig.annotations = std::mem::take(&mut target.annotations);
             fig.number = target.number;
             fig.name = target.name.take();
             fig.size = fig.size.or(target.size).or(size);
@@ -1642,10 +1644,57 @@ fn surface(a: Vec<Value>, mesh: bool) -> Result<Figure> {
             (sf.az, sf.el) = pair(val, "view")?;
             return Ok(true);
         }
+        if key == "facealpha" {
+            sf.alpha = Some(face_alpha(val)?);
+            return Ok(true);
+        }
         Ok(false)
     })?;
     fig.layers.push(Layer::Surface(sf));
     Ok(fig)
+}
+
+/// `fill(x, y, c, options)` (and `patch` in 2-D): filled polygons.
+pub(crate) fn fill_figure(a: &[Value]) -> Result<Figure> {
+    let (Some(x), Some(y)) = (a.first(), a.get(1)) else {
+        return Err(Error::msg("give fill(x, y) or fill(x, y, c)").hint("e.g. fill([0 1 0.5], [0 0 1], \"r\")"));
+    };
+    let (x, y) = (x.to_matrix()?, y.to_matrix()?);
+    if x.rows != y.rows || x.cols != y.cols {
+        return Err(Error::msg(format!("x is {}×{} but y is {}×{}", x.rows, x.cols, y.rows, y.cols)));
+    }
+    let mut rest = &a[2..];
+    let mut face = None;
+    if let Some(c) = rest.first() {
+        let is_key = matches!(c, Value::Str(s) | Value::Char(s) if is_option_key(s) || s.eq_ignore_ascii_case("facealpha") || s.eq_ignore_ascii_case("edgecolor") || s.eq_ignore_ascii_case("facecolor"));
+        if !is_key {
+            face = Some(color_arg(c, "fill's colour")?);
+            rest = &rest[1..];
+        }
+    }
+    let o = polygon_options(rest)?;
+    let shapes = if x.rows == 1 || x.cols == 1 {
+        vec![(x.data, y.data)]
+    } else {
+        (0..x.cols).map(|c| (x.data[c * x.rows..(c + 1) * x.rows].to_vec(), y.data[c * y.rows..(c + 1) * y.rows].to_vec())).collect()
+    };
+    let face = o.face.or(face);
+    let mut fig = Figure { grid: true, ..Default::default() };
+    let alpha = if face.as_deref() == Some("none") { 0.0 } else { o.face_alpha.unwrap_or(1.0) };
+    let edge = o.edge.or_else(|| Some("nm:ink".into()));
+    fig.layers.push(Layer::Polygons(crate::plot::Polygons { shapes, values: None, face_alpha: alpha, edge, label: o.label, colorbar: false }));
+    fig.layer_styles.push(Style { color: face.filter(|c| c != "none"), ..Default::default() });
+    apply_image_options(&mut fig, &o.rest)?;
+    Ok(fig)
+}
+
+/// A `"FaceAlpha"` value: 0 (clear) to 1 (opaque).
+pub(crate) fn face_alpha(v: &Value) -> Result<f64> {
+    let a = v.as_scalar().map_err(|_| Error::msg("FaceAlpha is a number from 0 (clear) to 1 (opaque)"))?;
+    if !(0.0..=1.0).contains(&a) {
+        return Err(Error::msg(format!("FaceAlpha is between 0 and 1, got {}", crate::value::fmt_num(a))));
+    }
+    Ok(a)
 }
 
 /// Triangles `T` (m×3, rows of 1-based point numbers, as `delaunay` gives them) for `n` points.
@@ -1806,6 +1855,10 @@ fn trisurf(a: Vec<Value>, mesh: bool) -> Result<Figure> {
             (sf.az, sf.el) = pair(val, "view")?;
             return Ok(true);
         }
+        if key == "facealpha" {
+            sf.alpha = Some(face_alpha(val)?);
+            return Ok(true);
+        }
         Ok(false)
     })?;
     fig.layers.push(Layer::Surface(sf));
@@ -1890,6 +1943,8 @@ struct SolidParts {
     data: Option<Value>,
     /// `c` holds one value per tetrahedron, each drawn flat.
     flat: bool,
+    /// `"FaceAlpha"`.
+    alpha: Option<f64>,
 }
 
 impl SolidParts {
@@ -1910,8 +1965,9 @@ impl SolidParts {
             "mesh" => self.mesh = Some(on(val)?),
             "facelabels" => self.face_labels = on(val)?,
             "colormapdata" => self.data = Some(val.clone()),
-            // accepted as in MATLAB; faces are drawn opaque
-            "facealpha" | "edgelabels" | "celllabels" | "vertexlabels" => {}
+            "facealpha" => self.alpha = Some(face_alpha(val)?),
+            // accepted as in MATLAB, not drawn
+            "edgelabels" | "celllabels" | "vertexlabels" => {}
             _ => return Ok(false),
         }
         Ok(true)
@@ -1970,6 +2026,7 @@ impl SolidParts {
         }
         for sf in &mut layers {
             (sf.az, sf.el) = self.view.unwrap_or((-37.5, 30.0));
+            sf.alpha = self.alpha;
         }
         fig.layers.extend(layers.into_iter().map(Layer::Surface));
     }
@@ -2008,7 +2065,21 @@ pub(crate) fn solid_plot(a: &[Value], which: &str) -> Option<Result<Figure>> {
         Some(Ok((p, rows))) => (p, rows, 1),
         Some(Err(e)) => return Some(Err(e)),
         None => {
-            // a model with 3-D geometry but no mesh yet
+            // a model with 3-D geometry but no mesh yet: pdegplot draws the geometry's faces
+            if which == "pdegplot" {
+                if let Some(g) = crate::pde::geometry_surface(first) {
+                    return Some(g.and_then(|g| {
+                        let mut fig = Figure { grid: true, axis_equal: true, ..Default::default() };
+                        let mut parts = SolidParts { mesh: Some(false), ..Default::default() };
+                        apply_options(&mut fig, &a[1..], |_, key, val| parts.option(key, val))?;
+                        if parts.data.is_some() || !parts.slices.is_empty() {
+                            return Err(Error::msg("pdegplot draws the geometry; values and slices go to pdeplot3D"));
+                        }
+                        parts.draw(&mut fig, &g.nodes, &[], &[], Some((g.tris.as_slice(), g.face.as_slice())));
+                        Ok(fig)
+                    }));
+                }
+            }
             if let Some(Err(e)) = crate::pde::boundary_surface(first) {
                 return Some(Err(e));
             }
@@ -2245,7 +2316,7 @@ fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: 
 }
 
 /// A figure number argument (from `gcf` or `f = plot(…)`).
-fn figure_number(v: &Value) -> Result<usize> {
+pub(crate) fn figure_number(v: &Value) -> Result<usize> {
     // line handles (h = plot(…)) stand for their figure
     if let Value::Num(m) = v {
         if let Some(n) = m.data.first().and_then(|&h| crate::plot_handles::handle_figure(h)) {
@@ -2342,6 +2413,7 @@ fn register_export(it: &mut Interpreter) {
 pub fn register(it: &mut Interpreter) {
     register_export(it);
     crate::plot_annot::register(it);
+    crate::plot_patch::register(it);
     for (name, kind, help) in [
         ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\").\n  f = plot(...) also gives the figure's number, for figure(f) or saveas(f, \"plot.png\")."),
         ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot.\n  scatter(x, y, s, c) sizes each marker (area in points², 36 is the usual size; one or one per point) and colours it:\n  c is one colour (\"r\", [1 0 0]), one value per point (through the colormap; colorbar shows the scale) or N×3 RGB rows.\n  Then a marker (\"^\", \"s\", \"d\") and \"filled\" for solid markers (outlines otherwise)"),
@@ -2369,35 +2441,7 @@ pub fn register(it: &mut Interpreter) {
         "fill",
         "fill(x, y, c) — a filled polygon with corners (x, y), in colour c (a name, \"r\", [r g b]); x and y matrices fill one\n  polygon per column; NaN separates rings (inner rings are holes). Options \"FaceAlpha\" (0–1), \"EdgeColor\" (\"none\" for no outline),\n  \"DisplayName\"",
         |it, a, _| {
-            let (Some(x), Some(y)) = (a.first(), a.get(1)) else {
-                return Err(Error::msg("give fill(x, y) or fill(x, y, c)").hint("e.g. fill([0 1 0.5], [0 0 1], \"r\")"));
-            };
-            let (x, y) = (x.to_matrix()?, y.to_matrix()?);
-            if x.rows != y.rows || x.cols != y.cols {
-                return Err(Error::msg(format!("x is {}×{} but y is {}×{}", x.rows, x.cols, y.rows, y.cols)));
-            }
-            let mut rest = &a[2..];
-            let mut face = None;
-            if let Some(c) = rest.first() {
-                let is_key = matches!(c, Value::Str(s) | Value::Char(s) if is_option_key(s) || s.eq_ignore_ascii_case("facealpha") || s.eq_ignore_ascii_case("edgecolor") || s.eq_ignore_ascii_case("facecolor"));
-                if !is_key {
-                    face = Some(color_arg(c, "fill's colour")?);
-                    rest = &rest[1..];
-                }
-            }
-            let o = polygon_options(rest)?;
-            let shapes = if x.rows == 1 || x.cols == 1 {
-                vec![(x.data, y.data)]
-            } else {
-                (0..x.cols).map(|c| (x.data[c * x.rows..(c + 1) * x.rows].to_vec(), y.data[c * y.rows..(c + 1) * y.rows].to_vec())).collect()
-            };
-            let face = o.face.or(face);
-            let mut fig = Figure { grid: true, ..Default::default() };
-            let alpha = if face.as_deref() == Some("none") { 0.0 } else { o.face_alpha.unwrap_or(1.0) };
-            let edge = o.edge.or_else(|| Some("nm:ink".into()));
-            fig.layers.push(Layer::Polygons(crate::plot::Polygons { shapes, values: None, face_alpha: alpha, edge, label: o.label, colorbar: false }));
-            fig.layer_styles.push(Style { color: face.filter(|c| c != "none"), ..Default::default() });
-            apply_image_options(&mut fig, &o.rest)?;
+            let fig = fill_figure(&a)?;
             it.push_figure(fig);
             none()
         },

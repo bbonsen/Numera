@@ -494,4 +494,37 @@ xlabel("time (s)"); ylabel("distance (m)")</pre>
 subplot(1, 2, 1); plot(x, sin(x)); title("sin")
 subplot(1, 2, 2); plot(x, cos(x)); title("cos")
 sgtitle("Two waves, a quarter period apart")</pre>
+<pre class="ex" data-fig="fn-annotation">x = linspace(0, 10, 200);
+plot(x, sin(x) ./ (1 + x/3), "LineWidth", 2)
+title("Annotations sit on the figure, not in the axes")
+% positions are 0–1 across the whole figure, from its bottom left
+annotation("textarrow", [0.45 0.27], [0.8 0.78], "String", "first peak")
+annotation("arrow", [0.6 0.75], [0.25 0.4], "Color", "r", "LineWidth", 2)
+annotation("doublearrow", [0.3 0.55], [0.15 0.15])
+annotation("textbox", [0.68 0.62 0.22 0.15], "String", ["damped", "oscillation"], ...
+           "FaceColor", "y", "FaceAlpha", 0.3)
+annotation("ellipse", [0.45 0.35 0.12 0.15], "FaceColor", "g", "FaceAlpha", 0.2)
+annotation("rectangle", [0.12 0.6 0.12 0.3], "Color", "b", "LineStyle", "--")</pre>
+
+<pre class="ex" data-fig="fn-patch">% one polygon per column of X and Y, coloured by a value each
+X = [0 1 0.5; 1 2 1.5; 2 3 2.5]';
+Y = [0 0 1; 0 0 1; 0 0 1]';
+patch(X, Y, [1 2 3], "FaceAlpha", 0.7)
+colorbar
+title("Three triangles")</pre>
+
+<pre class="ex" data-fig="fn-patch-2">% a cube from Faces and Vertices, see-through, around a surface
+V = [0 0 0; 1 0 0; 1 1 0; 0 1 0; 0 0 1; 1 0 1; 1 1 1; 0 1 1];
+F = [1 2 3 4; 5 6 7 8; 1 2 6 5; 2 3 7 6; 3 4 8 7; 4 1 5 8];
+patch("Faces", F, "Vertices", V, "FaceColor", "c", "FaceAlpha", 0.25)
+hold on
+[X, Y] = meshgrid(linspace(0.1, 0.9, 17));
+surf(X, Y, 0.5 + 0.3*sin(2*pi*X).*cos(2*pi*Y))
+title("FaceAlpha: the faces behind show through")</pre>
+
+<pre class="ex" data-fig="fn-pdegplot-2">% a 3-D model's faces, before generateMesh
+model = createpde();
+model.Geometry = multicylinder(1, 2);
+pdegplot(model, "FaceLabels", "on", "FaceAlpha", 0.5)
+title("Face numbers of a cylinder")</pre>
 `);

@@ -40,7 +40,7 @@
     ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot pdeplot3D initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap medfilt1 sgolay sgolayfilt rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text xline yline xregion yregion grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text xline yline xregion yregion annotation grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -611,7 +611,12 @@ back to it, and <code>saveas(h, "plot.png")</code> saves it. <code>sgtitle</code
 <p><code>xline(x)</code> and <code>yline(y)</code> draw a line across the plot at that x or y, with a line spec and a label:
 <code>yline(100, "r--", "limit")</code>. <code>xregion(x1, x2)</code> and <code>yregion(y1, y2)</code> shade a band.
 <code>text(x, y, "peak")</code> writes at a point (<code>$…$</code> is typeset as math; <code>text(x, y, z, …)</code> in a 3-D plot).
-They all add to the current plot without <code>hold on</code>; positions may be datetimes or quantities in the axis's unit.</p>
+They all add to the current plot without <code>hold on</code>; positions may be datetimes or quantities in the axis's unit.
+<code>annotation</code> draws on the figure itself, over every subplot, in figure units (0–1 from the bottom left):
+<code>annotation("arrow", [x1 x2], [y1 y2])</code> (also <code>"line"</code>, <code>"doublearrow"</code>, and <code>"textarrow"</code>
+with its <code>"String"</code> at the tail) and <code>annotation("textbox", [x y w h], "String", "…")</code> (also
+<code>"rectangle"</code> and <code>"ellipse"</code>, with <code>"FaceColor"</code> and <code>"FaceAlpha"</code>). Annotations stay
+when the figure's plot is replaced.</p>
 <h3>Lines and points in 3-D</h3>
 <pre class="ex" data-fig="plots-plot3">t = linspace(0, 6*pi, 300);
 plot3(sin(t), cos(t), t / (2*pi), "LineWidth", 2, "DisplayName", "helix")
@@ -652,7 +657,12 @@ colorbar("Label", "u")</pre>
 its colour, also on slices; <code>pdeplot3D</code>'s <code>"ColorMapData"</code> takes one per element the same way). With
 <code>"SliceX"</code>, <code>"SliceY"</code> or <code>"SliceZ"</code> and one or more positions it draws the cuts through
 the mesh at those planes instead, with <code>c</code> interpolated on them; slices that cross are cut where they meet, so
-each part is drawn in front of or behind the other as it should be (so are two surfaces that cross under <code>hold on</code>). <code>clim</code>, <code>zlim</code> and the
+each part is drawn in front of or behind the other as it should be (so are two surfaces that cross under <code>hold on</code>, and
+faces of one <code>patch</code> or <code>trisurf</code> that pass through each other). <code>"FaceAlpha"</code> (0–1) makes the faces
+see-through, drawn back to front, on <code>tetramesh</code>, <code>surf</code>, <code>trisurf</code>, <code>patch</code> and the PDE solids.
+<code>patch(X, Y, C)</code> draws polygons as <code>fill</code> does, <code>patch(X, Y, Z, C)</code> faces in 3-D, and
+<code>patch("Faces", F, "Vertices", V)</code> faces by vertex number, coloured by <code>"FaceColor"</code> or by
+<code>"FaceVertexCData"</code> (one value per face or per vertex). <code>clim</code>, <code>zlim</code> and the
 Edit dialog work as for any 3-D plot.</p>
 <h3>Numbered figures</h3>
 <p>As in MATLAB, <code>figure(n)</code> makes figure n current, creating it if there is none, and the next
@@ -1342,7 +1352,8 @@ and <code>evaluateGradient</code> (three outputs; <code>ZGradients</code> in the
 <code>pdeplot3D(model, "ColorMapData", u)</code> colours the outside of the solid by a value per node (also
 <code>pdeplot3D(result.Mesh, …)</code>; <code>"SliceX"</code>, <code>"SliceY"</code>, <code>"SliceZ"</code> cut through it instead, as in
 <code>tetramesh</code>; <code>"Mesh", "on"</code> outlines the triangles), <code>pdegplot(model, "FaceLabels", "on")</code> shows the solid with
-its faces numbered (labels of faces turned away are hidden) and <code>pdemesh(model)</code> its mesh.</p>
+its faces numbered (labels of faces turned away are hidden, unless <code>"FaceAlpha"</code> makes them see-through), also
+before <code>generateMesh</code>, and <code>pdemesh(model)</code> its mesh.</p>
 <pre class="ex" data-fig="pde-3d">model = createpde();
 model.Geometry = multicylinder(1, 2);
 generateMesh(model, "Hmax", 0.25);

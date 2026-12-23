@@ -174,6 +174,8 @@ pub struct Figure {
     pub regions: Vec<annot::Region>,
     /// Text placed with `text(x, y, "…")`.
     pub notes: Vec<annot::Note>,
+    /// Arrows, lines, text boxes and shapes in figure units (`annotation`), over everything.
+    pub annotations: Vec<annot::Annotation>,
 }
 
 /// Colours of the axes, grid, text and background.
@@ -388,7 +390,7 @@ pub(crate) enum Glyph {
 impl Figure {
     /// True when there is nothing to draw (an unused `subplot` cell).
     pub fn is_blank(&self) -> bool {
-        self.series.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none() && self.refs.is_empty() && self.regions.is_empty() && self.notes.is_empty()
+        self.series.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none() && self.refs.is_empty() && self.regions.is_empty() && self.notes.is_empty() && self.annotations.is_empty()
     }
 
     /// The style of series `i` (defaults if none was set).
@@ -507,6 +509,7 @@ impl Figure {
         self.refs.extend(other.refs);
         self.regions.extend(other.regions);
         self.notes.extend(other.notes);
+        self.annotations.extend(other.annotations);
         self.subtitle = self.subtitle.take().or(other.subtitle);
         self.title = self.title.take().or(other.title);
         self.xunit = self.xunit.take().or(other.xunit);
@@ -562,6 +565,7 @@ impl Figure {
             return crate::tex::display_svg(m);
         }
         let mut s = String::new();
+        let dims;
         let head = if self.has_heading() { 30.0 + self.subtitle_room() } else { 0.0 };
         if let Some((m, n)) = self.grid_layout {
             let (m, n) = (m.max(1), n.max(1));
@@ -574,6 +578,7 @@ impl Figure {
             let cw = w / n as f64;
             let row_h: Vec<f64> = weight.iter().map(|k| (h - head) * k / total).collect();
             header(&mut s, w, h);
+            dims = (w, h);
             for (k, p) in self.panels.iter().enumerate().take(m * n) {
                 let (r, c) = (k / n, k % n);
                 let y = head + row_h[..r].iter().sum::<f64>();
@@ -585,6 +590,7 @@ impl Figure {
         } else if self.panels.is_empty() {
             let (w, h) = self.size.unwrap_or((640.0, 400.0));
             header(&mut s, w, h);
+            dims = (w, h);
             self.draw_panel(&mut s, 0.0, w, h, 0, "");
         } else {
             let (w, ph) = match self.size {
@@ -593,11 +599,13 @@ impl Figure {
             };
             let h = head + ph * self.panels.len() as f64;
             header(&mut s, w, h);
+            dims = (w, h);
             for (i, p) in self.panels.iter().enumerate() {
                 p.draw_panel(&mut s, head + ph * i as f64, w, ph, i, &i.to_string());
             }
             self.draw_title(&mut s, w);
         }
+        annot::draw_annotations(self, &mut s, dims.0, dims.1);
         s.push_str("</svg>\n");
         s
     }

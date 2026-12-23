@@ -435,6 +435,29 @@ pub struct Surface3 {
     pub face: Vec<usize>,
 }
 
+/// The faces of a 3-D model's geometry, for `pdegplot`: from its mesh when it has one; before
+/// `generateMesh`, an imported surface as it is, or a coarse mesh made only for drawing (the
+/// model keeps no mesh). None when the value is not a 3-D model.
+pub fn geometry_surface(v: &Value) -> Option<Result<Surface3>> {
+    let (s, meshed) = {
+        let m = object_ref::<PdeModel>(v)?;
+        let d = m.0.borrow();
+        (d.solid.clone()?, d.tets.is_some())
+    };
+    if meshed {
+        return boundary_surface(v);
+    }
+    Some((|| {
+        if let Solid::Surface(ts) = &s {
+            return Ok(Surface3 { nodes: ts.p.clone(), tris: ts.t.clone(), face: ts.face.clone() });
+        }
+        let (lo, hi) = s.extent();
+        let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
+        let m = solid::generate(&s, size / 12.0)?;
+        Ok(Surface3 { nodes: m.p, tris: m.tri.iter().map(|(t, _)| *t).collect(), face: m.tri.iter().map(|(_, f)| *f).collect() })
+    })())
+}
+
 /// The boundary surface of a 3-D model (after generateMesh), of solvepde/solvepdeeig
 /// results, or of a mesh struct (Nodes 3×Np, Elements 4×Ne or 10×Ne). None when the value
 /// is none of these in 3-D.

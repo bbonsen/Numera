@@ -4,7 +4,7 @@
 
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
-use crate::plot::annot::{Align, Note, RefLine, Region};
+use crate::plot::annot::{Align, AnnotKind, Annotation, Note, RefLine, Region};
 use crate::plot::{parse_linespec, Dash, Figure};
 use crate::plot_cmds::{color_arg, str_of};
 use crate::units::Unit;
@@ -212,6 +212,93 @@ fn text(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
     Ok(vec![])
 }
 
+/// `annotation(type, x, y, …)` for lines and arrows, `annotation(type, [x y w h], …)` for
+/// text boxes, rectangles and ellipses; positions in figure units (0–1 from the bottom left).
+fn annotation(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
+    let mut a = a;
+    // annotation(f, …): on figure f
+    if let (Some(Value::Num(_)), Some(t)) = (a.first(), a.get(1)) {
+        if t.text().is_some() {
+            let n = crate::plot_cmds::figure_number(&a[0])?;
+            if it.current_figure_number() != Some(n) && !it.bring_to_front(n) {
+                return Err(Error::msg(format!("there is no figure {n}")));
+            }
+            it.plot_state.selected = Some(n);
+            a = &a[1..];
+        }
+    }
+    let usage = || Error::msg("give annotation(\"arrow\", [x1 x2], [y1 y2]) or annotation(\"textbox\", [x y w h], \"String\", \"…\")")
+        .hint("types: line, arrow, doublearrow, textarrow, textbox, rectangle, ellipse; positions are 0–1 across the figure");
+    let kind_name = a.first().and_then(Value::text).ok_or_else(usage)?;
+    let kind = AnnotKind::parse(kind_name).ok_or_else(|| {
+        Error::msg(format!("unknown annotation type \"{kind_name}\"")).hint("types: line, arrow, doublearrow, textarrow, textbox, rectangle, ellipse")
+    })?;
+    let nums = |v: &Value, n: usize, what: &str| -> Result<Vec<f64>> {
+        let m = v.to_matrix()?;
+        if m.numel() != n || m.data.iter().any(|x| !x.is_finite()) {
+            return Err(Error::msg(format!("{what} needs {n} finite numbers, got {}", m.numel())));
+        }
+        Ok(m.data)
+    };
+    let mut k = 1;
+    let at = if kind.is_line() {
+        match (a.get(1), a.get(2)) {
+            (Some(x), Some(y)) if x.text().is_none() => {
+                k = 3;
+                let (x, y) = (nums(x, 2, "x")?, nums(y, 2, "y")?);
+                [x[0], y[0], x[1], y[1]]
+            }
+            _ => [0.3, 0.3, 0.4, 0.4],
+        }
+    } else {
+        match a.get(1) {
+            Some(p) if p.text().is_none() => {
+                k = 2;
+                let p = nums(p, 4, "the position [x y w h]")?;
+                [p[0], p[1], p[2], p[3]]
+            }
+            _ => [0.3, 0.3, 0.1, 0.1],
+        }
+    };
+    let mut an = Annotation::new(kind, at);
+    while k < a.len() {
+        let key = str_of(&a[k], "an option name")?.to_lowercase();
+        let val = a.get(k + 1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?;
+        match key.as_str() {
+            "color" => an.color = Some(color_arg(val, "the annotation")?),
+            "linewidth" => an.width = val.as_scalar()?.max(0.1),
+            "linestyle" => an.dash = crate::plot::parse_dash(&str_of(val, "the line style")?).ok_or_else(|| Error::msg("the line style is \"-\", \"--\", \":\", \"-.\" or \"none\""))?,
+            "string" => an.text = crate::strings::to_strings(val)?.2.iter().flat_map(|l| l.split('\n').map(String::from).collect::<Vec<_>>()).collect(),
+            "fontsize" => an.font_size = val.as_scalar()?.clamp(1.0, 200.0) * 11.0 / 10.0,
+            "fontweight" => an.bold = str_of(val, "FontWeight")?.eq_ignore_ascii_case("bold"),
+            "textcolor" => an.text_color = Some(color_arg(val, "the text")?),
+            "facecolor" | "backgroundcolor" => an.face = Some(color_arg(val, "the inside")?),
+            "facealpha" => an.face_alpha = alpha_of(val, "FaceAlpha")?,
+            "edgecolor" => an.edge = Some(color_arg(val, "the frame")?),
+            "horizontalalignment" => an.halign = align_of(val, "HorizontalAlignment")?,
+            "verticalalignment" => an.valign = align_of(val, "VerticalAlignment")?,
+            "headlength" => an.head.0 = val.as_scalar()?.max(0.0),
+            "headwidth" => an.head.1 = val.as_scalar()?.max(0.0),
+            "units" => {
+                let u = str_of(val, "Units")?;
+                if !u.eq_ignore_ascii_case("normalized") {
+                    return Err(Error::msg(format!("annotation positions are in figure units (\"normalized\"), not \"{u}\"")));
+                }
+            }
+            "headstyle" | "head1style" | "head2style" | "fitboxtotext" | "interpreter" | "fontname" | "margin" | "handlevisibility" => {}
+            _ => {
+                return Err(Error::msg(format!("annotation has no option \"{key}\"")).hint(
+                    "options: Color, LineWidth, LineStyle, String, FontSize, FontWeight, TextColor, FaceColor, FaceAlpha, EdgeColor, HorizontalAlignment, VerticalAlignment, HeadLength, HeadWidth",
+                ))
+            }
+        }
+        k += 2;
+    }
+    target(it)?;
+    it.current_figure()?.annotations.push(an);
+    Ok(vec![])
+}
+
 pub fn register(it: &mut Interpreter) {
     it.register(
         "xline",
@@ -237,6 +324,11 @@ pub fn register(it: &mut Interpreter) {
         "text",
         "text(x, y, \"text\") — write text at the point (x, y) of the current plot, starting just right of it; x and y may be vectors\n  (one string for all, or a string array with one per point). text(x, y, z, \"text\") in a 3-D plot. $…$ is typeset as math.\n  Options \"Color\", \"FontSize\", \"FontWeight\" (\"bold\"), \"HorizontalAlignment\" (left, center, right),\n  \"VerticalAlignment\" (middle, top, bottom), \"Rotation\" (degrees)",
         |it, a, _| text(it, &a),
+    );
+    it.register(
+        "annotation",
+        "annotation(\"arrow\", [x1 x2], [y1 y2]) — an arrow over the figure, from (x1, y1) to (x2, y2) in figure units (0–1 across the\n  whole figure, from its bottom left); also \"line\", \"doublearrow\" and \"textarrow\" (with \"String\" at the tail).\n  annotation(\"textbox\", [x y w h], \"String\", \"text\") — a framed text box; \"rectangle\" and \"ellipse\" take [x y w h] too.\n  Options \"Color\", \"LineWidth\", \"LineStyle\", \"String\" (string array: one line each), \"FontSize\", \"FontWeight\",\n  \"TextColor\", \"FaceColor\", \"FaceAlpha\", \"EdgeColor\" (\"none\" for no frame), \"HorizontalAlignment\", \"VerticalAlignment\",\n  \"HeadLength\", \"HeadWidth\". annotation(f, …) puts it on figure f; it stays when the figure's plot is replaced",
+        |it, a, _| annotation(it, &a),
     );
     it.register("subtitle", "subtitle(\"text\") — a second, smaller line under the title of the current plot", |it, a, _| {
         let s = str_of(a.first().ok_or_else(|| Error::msg("missing the text"))?, "the subtitle")?;
