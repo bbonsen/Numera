@@ -845,11 +845,21 @@ fn parse_class(lx: &mut Lexer, imports: &mut Vec<(String, String)>) -> Result<Cl
         }
         lx.sym(';')?;
     }
-    // equations (`initial equation` sections give start values)
-    while lx.is_name("equation") || (lx.is_name("initial") && matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(n), _)) if n == "equation")) {
-        let initial = lx.is_name("initial");
-        lx.pos += 1 + initial as usize;
-        equations(lx, &mut c, initial)?;
+    // equations (`initial equation` sections give start values) and algorithms
+    loop {
+        let next_is = |w: &str| matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(n), _)) if n == w);
+        if lx.is_name("algorithm") {
+            lx.pos += 1;
+            algorithm(lx, &mut c)?;
+        } else if lx.is_name("initial") && next_is("algorithm") {
+            return lx.err("`initial algorithm` is not in the subset (start values go in an `initial equation` section)");
+        } else if lx.is_name("equation") || (lx.is_name("initial") && next_is("equation")) {
+            let initial = lx.is_name("initial");
+            lx.pos += 1 + initial as usize;
+            equations(lx, &mut c, initial)?;
+        } else {
+            break;
+        }
     }
     end_of(lx, &c.name)?;
     Ok(c)
@@ -1006,8 +1016,360 @@ fn ranges(toks: &[Tok], consts: &dyn Fn(&str) -> Option<f64>) -> Option<Vec<Vec<
 /// An equation section (or a `for` loop's body), up to `end`, `equation`, `initial equation`
 /// or the end of the tokens: connects, `lhs = rhs`, `for` loops (unrolled) and `when` with
 /// `reinit`s.
+/// Equations `(lhs, rhs, line)`, and the branches of an `if`: (condition, `None` for `else`;
+/// its equations or assignments).
+type Eqs = Vec<(Vec<Tok>, Vec<Tok>, usize)>;
+type Branches = Vec<(Option<Vec<Tok>>, Eqs)>;
+
+/// The tokens up to `then` (consumed), with the model's numeric parameters as they are.
+fn condition(lx: &mut Lexer, c: &Class, what: &str) -> Result<Vec<Tok>, String> {
+    let line = lx.line();
+    let mut cond = Vec::new();
+    while !lx.is_name("then") {
+        match lx.next() {
+            Some(t) => cond.push(t),
+            None => return Err(format!("line {line}: the `{what}` has no `then`")),
+        }
+    }
+    lx.pos += 1;
+    if cond.is_empty() {
+        return Err(format!("line {line}: the `{what}` has no condition"));
+    }
+    Ok(collapse(&cond, &|n| const_of(c, n)))
+}
+
+/// `if c1 then (e1) elseif c2 then (e2) else (e3)` as tokens, in parentheses.
+fn if_tokens(branches: &[(Option<Vec<Tok>>, Vec<Tok>)]) -> Vec<Tok> {
+    let mut out = vec![Tok::Sym('(')];
+    for (k, (c, e)) in branches.iter().enumerate() {
+        match c {
+            Some(c) => {
+                out.push(Tok::Name(if k == 0 { "if" } else { "elseif" }.into()));
+                out.push(Tok::Sym('('));
+                out.extend(c.iter().cloned());
+                out.push(Tok::Sym(')'));
+                out.push(Tok::Name("then".into()));
+            }
+            None => out.push(Tok::Name("else".into())),
+        }
+        out.push(Tok::Sym('('));
+        out.extend(e.iter().cloned());
+        out.push(Tok::Sym(')'));
+    }
+    out.push(Tok::Sym(')'));
+    out
+}
+
+/// `expect end <word>;`
+fn end_word(lx: &mut Lexer, word: &str, line: usize) -> Result<(), String> {
+    if !(lx.is_name("end") && matches!(lx.toks.get(lx.pos + 1), Some((Tok::Name(w), _)) if w == word)) {
+        return Err(format!("line {line}: the `{word}` has no `end {word};`"));
+    }
+    lx.pos += 2;
+    lx.sym(';')
+}
+
+/// An `if` equation (after `if`): each branch gives the same variables, and the result is one
+/// equation per variable with an if-expression, `x = if c then a else b`.
+fn if_equation(lx: &mut Lexer, c: &Class, line: usize) -> Result<Eqs, String> {
+    let mut branches: Branches = Vec::new();
+    let mut cond = Some(condition(lx, c, "if")?);
+    loop {
+        let mut sub = c.clone();
+        sub.eqs.clear();
+        equations(lx, &mut sub, false)?;
+        let mut eqs = Vec::new();
+        for e in sub.eqs {
+            match e {
+                Equation::Plain(l, r, ln) => eqs.push((l, r, ln)),
+                _ => return Err(format!("line {line}: inside an `if` equation only equations `x = …;` are in the subset (no `connect` or `when`)")),
+            }
+        }
+        let was_else = cond.is_none();
+        branches.push((cond.take(), eqs));
+        if was_else {
+            break;
+        }
+        if lx.is_name("elseif") {
+            lx.pos += 1;
+            cond = Some(condition(lx, c, "elseif")?);
+        } else if lx.is_name("else") {
+            lx.pos += 1;
+        } else {
+            return Err(format!("line {line}: an `if` equation needs an `else` branch, so that its variables have an equation either way"));
+        }
+    }
+    end_word(lx, "if", line)?;
+    let keys = |eqs: &[(Vec<Tok>, Vec<Tok>, usize)]| {
+        let mut k: Vec<String> = eqs.iter().map(|e| text(&e.0)).collect();
+        k.sort();
+        k
+    };
+    let first = keys(&branches[0].1);
+    for (_, eqs) in &branches {
+        let k = keys(eqs);
+        if k.windows(2).any(|w| w[0] == w[1]) {
+            return Err(format!("line {line}: a branch of the `if` has two equations for the same left side; write each as `x = …`"));
+        }
+        if k != first {
+            return Err(format!("line {line}: the branches of the `if` give different equations ({} in one, {} in another): each branch needs an equation for the same variables", first.join(", "), k.join(", ")));
+        }
+    }
+    let mut out = Vec::new();
+    for (lhs, _, ln) in &branches[0].1 {
+        let parts: Vec<(Option<Vec<Tok>>, Vec<Tok>)> = branches.iter().map(|(c, eqs)| (c.clone(), eqs.iter().find(|e| e.0 == *lhs).unwrap().1.clone())).collect();
+        out.push((lhs.clone(), if_tokens(&parts), *ln));
+    }
+    Ok(out)
+}
+
+/// An `algorithm` section: its assignments run in order, so each variable it assigns gets one
+/// equation, its value at the end (`y := 0; if c then y := 1; end if;` → `y = if c then 1 else 0`).
+fn algorithm(lx: &mut Lexer, c: &mut Class) -> Result<(), String> {
+    let mut vals: Vec<(Vec<Tok>, Vec<Tok>, usize)> = Vec::new();
+    let mut early: Vec<(String, usize)> = Vec::new();
+    statements(lx, c, &mut vals, &mut early)?;
+    for (n, line) in early {
+        if vals.iter().any(|v| v.0 == [Tok::Name(n.clone())]) {
+            return Err(format!("line {line}: `{n}` is used before the algorithm assigns it (an algorithm runs in order: assign it first)"));
+        }
+    }
+    for (l, r, line) in vals {
+        c.eqs.push(Equation::Plain(l, r, line));
+    }
+    Ok(())
+}
+
+/// The statements of an algorithm up to the end of its block, with the values assigned so far
+/// in `vals` (later reads use them) and the names read before any assignment in `early`.
+fn statements(lx: &mut Lexer, c: &Class, vals: &mut Vec<(Vec<Tok>, Vec<Tok>, usize)>, early: &mut Vec<(String, usize)>) -> Result<(), String> {
+    let subst = |toks: &[Tok], vals: &[(Vec<Tok>, Vec<Tok>, usize)], early: &mut Vec<(String, usize)>, line: usize| -> Vec<Tok> {
+        let mut out = Vec::new();
+        for (k, t) in toks.iter().enumerate() {
+            if let Tok::Name(n) = t {
+                if let Some(v) = vals.iter().find(|v| v.0.len() == 1 && v.0[0] == *t) {
+                    out.push(Tok::Sym('('));
+                    out.extend(v.1.iter().cloned());
+                    out.push(Tok::Sym(')'));
+                    continue;
+                }
+                if toks.get(k + 1) != Some(&Tok::Sym('(')) && !early.iter().any(|e| e.0 == *n) {
+                    early.push((n.clone(), line));
+                }
+            }
+            out.push(t.clone());
+        }
+        out
+    };
+    while !["end", "equation", "initial", "algorithm", "else", "elseif", "protected", "public"].iter().any(|w| lx.is_name(w)) && lx.peek().is_some() {
+        let line = lx.line();
+        if lx.is_name("annotation") {
+            lx.pos += 1;
+            lx.group()?;
+            lx.sym(';')?;
+            continue;
+        }
+        if lx.is_name("if") {
+            lx.pos += 1;
+            let mut branches: Branches = Vec::new();
+            let mut cond = Some(subst(&condition(lx, c, "if")?, vals, early, line));
+            loop {
+                let mut bv = vals.clone();
+                statements(lx, c, &mut bv, early)?;
+                let was_else = cond.is_none();
+                branches.push((cond.take(), bv));
+                if was_else {
+                    break;
+                }
+                if lx.is_name("elseif") {
+                    lx.pos += 1;
+                    cond = Some(subst(&condition(lx, c, "elseif")?, vals, early, line));
+                } else if lx.is_name("else") {
+                    lx.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            end_word(lx, "if", line)?;
+            // every variable a branch assigns: its value from each branch, or the one before
+            let mut changed: Vec<Vec<Tok>> = Vec::new();
+            for (_, bv) in &branches {
+                for (k, v, _) in bv {
+                    if !vals.iter().any(|o| o.0 == *k && o.1 == *v) && !changed.contains(k) {
+                        changed.push(k.clone());
+                    }
+                }
+            }
+            for k in changed {
+                let before = vals.iter().find(|o| o.0 == k).map(|o| o.1.clone());
+                let mut parts: Vec<(Option<Vec<Tok>>, Vec<Tok>)> = Vec::new();
+                for (cnd, bv) in &branches {
+                    let v = bv.iter().find(|o| o.0 == k).map(|o| o.1.clone()).or_else(|| before.clone());
+                    let Some(v) = v else {
+                        return Err(format!("line {line}: `{}` is not assigned in every branch of the `if`: give it a value before the `if`", text(&k)));
+                    };
+                    parts.push((cnd.clone(), v));
+                }
+                if parts.last().is_some_and(|p| p.0.is_some()) {
+                    let Some(b) = before.clone() else {
+                        return Err(format!("line {line}: `{}` is assigned in an `if` without `else`: give it a value before the `if`", text(&k)));
+                    };
+                    parts.push((None, b));
+                }
+                let v = if_tokens(&parts);
+                match vals.iter_mut().find(|o| o.0 == k) {
+                    Some(o) => o.1 = v,
+                    None => vals.push((k, v, line)),
+                }
+            }
+            continue;
+        }
+        for w in ["for", "while", "when", "reinit", "assert", "terminate", "return", "break"] {
+            if lx.is_name(w) {
+                return lx.err(format!("`{w}` in an algorithm is not in the subset (assignments `x := …;` and `if … then … end if;`)"));
+            }
+        }
+        let (mut stmt, mut depth) = (Vec::new(), 0i32);
+        while let Some(t) = lx.peek().cloned() {
+            match t {
+                Tok::Sym(';') if depth == 0 => break,
+                Tok::Sym('(' | '[' | '{') => depth += 1,
+                Tok::Sym(')' | ']' | '}') => depth -= 1,
+                _ => {}
+            }
+            lx.pos += 1;
+            if !matches!(t, Tok::Str(_)) {
+                stmt.push(t);
+            }
+        }
+        lx.sym(';')?;
+        let at = stmt.windows(2).position(|w| w == [Tok::Sym(':'), Tok::Sym('=')]);
+        let Some(at) = at.filter(|&a| a > 0 && a + 2 < stmt.len()) else {
+            return Err(format!("line {line}: a statement of an algorithm is `x := expression;`"));
+        };
+        let lhs = collapse(&stmt[..at], &|n| const_of(c, n));
+        let rhs = subst(&collapse(&stmt[at + 2..], &|n| const_of(c, n)), vals, early, line);
+        match vals.iter_mut().find(|o| o.0 == lhs) {
+            Some(o) => o.1 = rhs,
+            None => vals.push((lhs, rhs, line)),
+        }
+    }
+    Ok(())
+}
+
+/// A `when` condition: one comparison `a < b` (its two sides, and whether it fires as
+/// `a - b` rises), or comparisons joined by `and`, `or` and `not`, as one function `g` that
+/// is positive while the condition holds (`min` for `and`, `max` for `or`): it fires as `g`
+/// rises through zero.
+fn when_condition(cond: &[Tok], line: usize) -> Result<(Vec<Tok>, Vec<Tok>, bool), String> {
+    let bad = cond.iter().any(|t| matches!(t, Tok::Name(n) if matches!(n.as_str(), "sample" | "initial" | "terminal" | "change" | "edge")) || matches!(t, Tok::Sym('{')));
+    let compound = cond.iter().any(|t| matches!(t, Tok::Name(n) if matches!(n.as_str(), "and" | "or" | "not")));
+    let msg = || format!("line {line}: `when {}`: the condition is a comparison `a < b`, `a <= b`, `a > b` or `a >= b`, or comparisons joined by `and`, `or` and `not`", text(cond));
+    if bad {
+        return Err(msg());
+    }
+    if !compound {
+        let at = cond.iter().position(|t| matches!(t, Tok::Sym('<' | '>'))).ok_or_else(msg)?;
+        if cond.get(at + 1) == Some(&Tok::Sym('>')) || cond.windows(2).any(|w| w == [Tok::Sym('='), Tok::Sym('=')]) {
+            return Err(msg());
+        }
+        let rising = cond[at] == Tok::Sym('>');
+        let skip = at + 1 + (cond.get(at + 1) == Some(&Tok::Sym('='))) as usize;
+        let (l, r) = (cond[..at].to_vec(), cond[skip..].to_vec());
+        if l.is_empty() || r.is_empty() {
+            return Err(msg());
+        }
+        return Ok((l, r, rising));
+    }
+    let g = guard(cond).ok_or_else(msg)?;
+    Ok((g, vec![Tok::Num(0.0, "0".into())], true))
+}
+
+/// `t` split at the word `w` outside parentheses.
+fn split_word<'a>(t: &'a [Tok], w: &str) -> Vec<&'a [Tok]> {
+    let (mut out, mut depth, mut st) = (Vec::new(), 0i32, 0);
+    for (k, x) in t.iter().enumerate() {
+        match x {
+            Tok::Sym('(') => depth += 1,
+            Tok::Sym(')') => depth -= 1,
+            Tok::Name(n) if depth == 0 && n == w => {
+                out.push(&t[st..k]);
+                st = k + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&t[st..]);
+    out
+}
+
+/// A condition of comparisons, `and`, `or` and `not` as a function positive while it holds.
+fn guard(t: &[Tok]) -> Option<Vec<Tok>> {
+    let call = |f: &str, parts: Vec<Vec<Tok>>| -> Vec<Tok> {
+        parts.into_iter().reduce(|a, b| {
+            let mut out = vec![Tok::Name(f.into()), Tok::Sym('(')];
+            out.extend(a);
+            out.push(Tok::Sym(','));
+            out.extend(b);
+            out.push(Tok::Sym(')'));
+            out
+        }).unwrap()
+    };
+    let ors = split_word(t, "or");
+    if ors.len() > 1 {
+        return Some(call("max", ors.into_iter().map(guard).collect::<Option<_>>()?));
+    }
+    let ands = split_word(t, "and");
+    if ands.len() > 1 {
+        return Some(call("min", ands.into_iter().map(guard).collect::<Option<_>>()?));
+    }
+    if let [Tok::Name(n), rest @ ..] = t {
+        if n == "not" {
+            let mut out = vec![Tok::Sym('-'), Tok::Sym('(')];
+            out.extend(guard(rest)?);
+            out.push(Tok::Sym(')'));
+            return Some(out);
+        }
+    }
+    // a comparison outside parentheses, or a condition in parentheses
+    let mut depth = 0i32;
+    let mut at = None;
+    for (k, x) in t.iter().enumerate() {
+        match x {
+            Tok::Sym('(') => depth += 1,
+            Tok::Sym(')') => depth -= 1,
+            Tok::Sym('<' | '>') if depth == 0 => {
+                at = Some(k);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(at) = at else {
+        return match t {
+            [Tok::Sym('('), inner @ .., Tok::Sym(')')] => guard(inner),
+            _ => None,
+        };
+    };
+    if t.get(at + 1) == Some(&Tok::Sym('>')) {
+        return None;
+    }
+    let skip = at + 1 + (t.get(at + 1) == Some(&Tok::Sym('='))) as usize;
+    let (l, r) = (&t[..at], &t[skip..]);
+    if l.is_empty() || r.is_empty() || r.iter().any(|x| matches!(x, Tok::Sym('<' | '>'))) {
+        return None;
+    }
+    let (a, b) = if t[at] == Tok::Sym('>') { (l, r) } else { (r, l) };
+    let mut out = vec![Tok::Sym('(')];
+    out.extend(a.iter().cloned());
+    out.extend([Tok::Sym(')'), Tok::Sym('-'), Tok::Sym('(')]);
+    out.extend(b.iter().cloned());
+    out.push(Tok::Sym(')'));
+    Some(out)
+}
+
 fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String> {
-    while !lx.is_name("end") && !lx.is_name("equation") && !lx.is_name("initial") && lx.peek().is_some() {
+    while !["end", "equation", "initial", "algorithm", "else", "elseif"].iter().any(|w| lx.is_name(w)) && lx.peek().is_some() {
         if lx.is_name("annotation") {
             lx.pos += 1;
             let a = lx.group()?;
@@ -1017,10 +1379,15 @@ fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String>
             continue;
         }
         let line = lx.line();
-        for word in ["if", "algorithm"] {
-            if lx.is_name(word) {
-                return lx.err(format!("`{word}` is not in the subset (equations are `connect(…)`, `lhs = rhs`, `for` loops and `when … then reinit(…)`)"));
+        if lx.is_name("if") {
+            if initial {
+                return lx.err("`if` in an initial equation");
             }
+            lx.pos += 1;
+            for (l, r, ln) in if_equation(lx, c, line)? {
+                c.eqs.push(Equation::Plain(l, r, ln));
+            }
+            continue;
         }
         if lx.is_name("for") {
             lx.pos += 1;
@@ -1095,23 +1462,26 @@ fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String>
                 cond.push(lx.next().unwrap());
             }
             lx.pos += 1;
-            let cond = collapse(&cond, &|n| const_of(c, n));
-            let at = cond.iter().position(|t| matches!(t, Tok::Sym('<' | '>')));
-            let simple = at.is_some() && !cond.iter().any(|t| matches!(t, Tok::Name(n) if matches!(n.as_str(), "and" | "or" | "not" | "sample" | "initial" | "terminal" | "change" | "edge")) || matches!(t, Tok::Sym('{')));
-            let Some(at) = at.filter(|_| simple) else {
-                return Err(format!("line {line}: `when {}`: the condition is one comparison, `a < b`, `a <= b`, `a > b` or `a >= b`", text(&cond)));
-            };
-            let rising = cond[at] == Tok::Sym('>');
-            let skip = at + 1 + (cond.get(at + 1) == Some(&Tok::Sym('='))) as usize;
-            let (l, r) = (cond[..at].to_vec(), cond[skip..].to_vec());
-            if l.is_empty() || r.is_empty() {
-                return Err(format!("line {line}: `when {}`: the condition is one comparison", text(&cond)));
-            }
+            let (mut l, mut r, mut rising) = when_condition(&collapse(&cond, &|n| const_of(c, n)), line)?;
             let mut reinits = Vec::new();
+            let mut wline = line;
             while !lx.is_name("end") && lx.peek().is_some() {
                 let l2 = lx.line();
                 if lx.is_name("elsewhen") {
-                    return lx.err("`elsewhen` is not in the subset");
+                    // a branch of its own: a `when` of the same block, after this one
+                    if reinits.is_empty() {
+                        return Err(format!("line {wline}: a `when` with nothing to do: inside `when` only `reinit(x, value);` is in the subset"));
+                    }
+                    c.eqs.push(Equation::When { lhs: l.clone(), rhs: r.clone(), rising, reinits: std::mem::take(&mut reinits), line: wline });
+                    lx.pos += 1;
+                    let mut cond = Vec::new();
+                    while !lx.is_name("then") && lx.peek().is_some() {
+                        cond.push(lx.next().unwrap());
+                    }
+                    lx.pos += 1;
+                    (l, r, rising) = when_condition(&collapse(&cond, &|n| const_of(c, n)), l2)?;
+                    wline = l2;
+                    continue;
                 }
                 if !lx.is_name("reinit") {
                     return Err(format!("line {l2}: inside `when` only `reinit(x, value);` is in the subset"));
@@ -1130,11 +1500,11 @@ fn equations(lx: &mut Lexer, c: &mut Class, initial: bool) -> Result<(), String>
                 return lx.err("the `when` has no `end when;`");
             }
             if reinits.is_empty() {
-                return Err(format!("line {line}: a `when` with nothing to do: inside `when` only `reinit(x, value);` is in the subset"));
+                return Err(format!("line {wline}: a `when` with nothing to do: inside `when` only `reinit(x, value);` is in the subset"));
             }
             lx.pos += 2;
             lx.sym(';')?;
-            c.eqs.push(Equation::When { lhs: l, rhs: r, rising, reinits, line });
+            c.eqs.push(Equation::When { lhs: l, rhs: r, rising, reinits, line: wline });
             continue;
         }
         if lx.is_name("connect") {
@@ -1902,6 +2272,8 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
         Der(String),
         Alg(String),
         Input(usize, usize),
+        /// equations linear in several unknowns, solved together
+        System(Vec<String>, Vec<(Ex, Ex)>),
     }
     let is_var = |n: &str| vars.iter().any(|v| v.0 == n);
     fn comp_port<'a>(comps: &[Comp], n: &'a str) -> Option<(usize, &'a str)> {
@@ -1964,9 +2336,10 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
     // the others for their one variable that is neither a state nor given by another equation
     let mut left = algebraic;
     while !left.is_empty() {
-        let known: Vec<String> = solved.iter().filter_map(|(l, _, _)| match l {
-            Lhs::Der(x) | Lhs::Alg(x) => Some(x.clone()),
-            Lhs::Input(..) => None,
+        let known: Vec<String> = solved.iter().flat_map(|(l, _, _)| match l {
+            Lhs::Der(x) | Lhs::Alg(x) => vec![x.clone()],
+            Lhs::System(us, _) => us.clone(),
+            Lhs::Input(..) => vec![],
         }).collect();
         let before = left.len();
         let mut rest = Vec::new();
@@ -1999,20 +2372,46 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
             }
         }
         if rest.len() == before {
-            let (_, _, lhs, line) = &rest[0];
-            return Err(format!("line {line}: `{} = …` and the equations with it are a system in several unknowns, which is not in the subset (each equation is solved for one)", text(lhs)));
+            // a system of equations in several unknowns: linear in them, solved together
+            let line = rest[0].3;
+            let mut us: Vec<String> = Vec::new();
+            for (l, r, _, _) in &rest {
+                let mut names = Vec::new();
+                l.names(&mut names);
+                r.names(&mut names);
+                for n in names {
+                    if is_var(&n) && !known.contains(&n) && !us.contains(&n) {
+                        us.push(n);
+                    }
+                }
+            }
+            if us.len() != rest.len() {
+                return Err(format!("line {line}: `{} = …` and the equations with it are {} equations in {} unknowns ({})", text(rest[0].2), rest.len(), us.len(), us.join(", ")));
+            }
+            let eqs: Vec<(Ex, Ex)> = rest.into_iter().map(|(l, r, _, _)| (l, r)).collect();
+            linear_system(&us, &eqs).map_err(|why| format!("line {line}: the system of {}: {why}", us.join(", ")))?;
+            solved.push((Lhs::System(us, eqs), Vec::new(), line));
+            break;
         }
         left = rest;
     }
     // each variable has one equation
     for (v, _, line) in vars {
-        let n = solved.iter().filter(|(l, _, _)| matches!(l, Lhs::Der(x) | Lhs::Alg(x) if x == v)).count();
+        let n = solved.iter().filter(|(l, _, _)| match l {
+            Lhs::Der(x) | Lhs::Alg(x) => x == v,
+            Lhs::System(us, _) => us.contains(v),
+            Lhs::Input(..) => false,
+        }).count();
         if n != 1 {
             return Err(format!("line {line}: the variable `{v}` has {n} equations (it needs one: `der({v}) = …` or `{v} = …`)"));
         }
     }
     let states: Vec<&str> = solved.iter().filter_map(|(l, _, _)| if let Lhs::Der(x) = l { Some(x.as_str()) } else { None }).collect();
-    let alg: Vec<&str> = solved.iter().filter_map(|(l, _, _)| if let Lhs::Alg(x) = l { Some(x.as_str()) } else { None }).collect();
+    let alg: Vec<&str> = solved.iter().flat_map(|(l, _, _)| match l {
+        Lhs::Alg(x) => vec![x.as_str()],
+        Lhs::System(us, _) => us.iter().map(String::as_str).collect(),
+        _ => vec![],
+    }).collect();
     for s in &states {
         if comps.iter().any(|c| c.id == *s) {
             return Err(format!("the state `{s}` has the name of a component"));
@@ -2032,7 +2431,9 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
                         "time" => "t".to_string(),
                         "Modelica.Constants.pi" | "Constants.pi" | "pi" => "pi".into(),
                         n if call && FUNCTIONS.contains(&n.strip_prefix("Modelica.Math.").unwrap_or(n)) => n.strip_prefix("Modelica.Math.").unwrap_or(n).to_string(),
-                        "der" | "pre" | "if" | "then" | "else" | "and" | "or" | "not" | "noEvent" | "smooth" | "sample" | "initial" | "terminal" => {
+                        op @ ("<" | ">" | "<=" | ">=" | "==" | "~=" | "&&" | "||" | "~" | "true" | "false") => op.to_string(),
+                        n if n.starts_with("nm_if") && n[5..].chars().all(|c| c.is_ascii_digit()) => n.to_string(),
+                        "der" | "pre" | "if" | "then" | "else" | "elseif" | "and" | "or" | "not" | "noEvent" | "smooth" | "sample" | "initial" | "terminal" => {
                             return Err(format!("line {line}: `{n}` is not in the subset of the right side (arithmetic, {} and `time`)", FUNCTIONS.join(", ")))
                         }
                         n if call => return Err(format!("line {line}: the function `{n}` is not in the subset ({})", FUNCTIONS.join(", "))),
@@ -2070,66 +2471,158 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
         }
         Ok(s.trim_end().to_string())
     };
+    // an expression with if-expressions and comparisons: the lines that compute its
+    // if-expressions (`nm_if1`, …) and the expression
+    let mut n_if = 0usize;
+    let mut gen = |rhs: &[Tok], line: usize, deps: &mut Vec<String>| -> Result<(String, String), String> {
+        let mut temps = Vec::new();
+        let t = lift_ifs(&logic_toks(rhs), &mut temps, &mut n_if).map_err(|e| format!("line {line}: {e}"))?;
+        let mut pre = String::new();
+        for (name, branches, other) in temps {
+            for (k, (c, v)) in branches.iter().enumerate() {
+                let c = code_of(c, line, deps)?;
+                let v = code_of(v, line, deps)?;
+                pre.push_str(&format!("{} {c}\n    {name} = {v};\n", if k == 0 { "if" } else { "elseif" }));
+            }
+            let v = code_of(&other, line, deps)?;
+            pre.push_str(&format!("else\n    {name} = {v};\nend\n"));
+        }
+        Ok((pre, code_of(&t, line, deps)?))
+    };
     let mut code = Vec::new();
+    // (variable, its lines, the variables they use, line); a system's lines are with its first unknown
     let mut alg_code: Vec<(String, String, Vec<String>, usize)> = Vec::new();
+    let mut alg_src: Vec<Option<Vec<Tok>>> = Vec::new();
     let mut outputs = Vec::new();
     let mut out_wires: Vec<(usize, J)> = Vec::new();
+    let mut n_sys = 0usize;
     for (l, rhs, line) in &solved {
         let mut deps = Vec::new();
-        let e = code_of(rhs, *line, &mut deps)?;
+        if let Lhs::System(us, eqs) = l {
+            let (text, deps) = system_code(us, eqs, *line, &mut n_sys, &mut gen)?;
+            for (k, u) in us.iter().enumerate() {
+                alg_code.push((u.clone(), if k == 0 { text.clone() } else { String::new() }, if k == 0 { deps.clone() } else { vec![us[0].clone()] }, *line));
+                alg_src.push(None);
+            }
+            continue;
+        }
+        let (pre, e) = gen(rhs, *line, &mut deps)?;
         match l {
-            Lhs::Alg(x) => alg_code.push((x.clone(), e, deps, *line)),
+            Lhs::Alg(x) => {
+                alg_code.push((x.clone(), format!("{pre}{x} = {e};"), deps, *line));
+                alg_src.push(Some(rhs.clone()));
+            }
             Lhs::Der(x) => {
-                code.push(format!("der_{x} = {e};"));
+                code.push(format!("{pre}der_{x} = {e};"));
                 outputs.push(format!("der_{x}"));
                 out_wires.push((outputs.len(), json!(x)));
             }
             Lhs::Input(c, i) => {
                 let name = format!("{}_{}", comps[*c].id, comps[*c].map.inputs[*i]);
-                code.push(format!("{name} = {e};"));
+                code.push(format!("{pre}{name} = {e};"));
                 outputs.push(name);
                 out_wires.push((outputs.len(), json!(port_end(&comps[*c], *i, comps[*c].map.inputs.len()))));
             }
+            Lhs::System(..) => unreachable!(),
         }
     }
     // `when`: the trigger `lhs - rhs` and each reset value are outputs; the state's integrator
     // resets when the trigger crosses zero (falling for `<`, rising for `>`)
+    // several `when`s that reset one state (`elsewhen` included): its trigger is the largest
+    // of theirs, each made to rise, and its value that of the `when` whose trigger it is
     let mut resets: Vec<(String, bool, usize, usize, usize)> = Vec::new();
+    // (state, its `when`s: index, rising trigger, lines before, value)
+    #[allow(clippy::type_complexity)]
+    let mut by_state: Vec<(String, Vec<(usize, String, String, String)>)> = Vec::new();
+    let mut trig_out: Vec<usize> = Vec::new();
     for (k, w) in whens.iter().enumerate() {
         let mut deps = Vec::new();
-        let l = code_of(&strip_pre(&w.lhs), w.line, &mut deps)?;
-        let r = code_of(&strip_pre(&w.rhs), w.line, &mut deps)?;
+        let (pl, l) = gen(&strip_pre(&w.lhs), w.line, &mut deps)?;
+        let (pr, r) = gen(&strip_pre(&w.rhs), w.line, &mut deps)?;
         let trig = format!("when_{}", k + 1);
-        code.push(format!("{trig} = ({l}) - ({r});"));
-        outputs.push(trig);
-        let t_out = outputs.len();
+        code.push(format!("{pl}{pr}{trig} = ({l}) - ({r});"));
+        outputs.push(trig.clone());
+        trig_out.push(outputs.len());
         for (x, v) in &w.reinits {
             if !states.contains(&x.as_str()) {
                 return Err(format!("line {}: `reinit({x}, …)`: `{x}` is not a state of the model's equations (`der({x}) = …`)", w.line));
             }
-            if resets.iter().any(|r| r.0 == *x) {
-                return Err(format!("line {}: `{x}` is reinitialized by two `when`s; one is in the subset", w.line));
+            let (pv, e) = gen(&strip_pre(v), w.line, &mut deps)?;
+            let g = if w.rising { trig.clone() } else { format!("-{trig}") };
+            match by_state.iter_mut().find(|s| s.0 == *x) {
+                Some(s) => s.1.push((k, g, pv, e)),
+                None => by_state.push((x.clone(), vec![(k, g, pv, e)])),
             }
-            let e = code_of(&strip_pre(v), w.line, &mut deps)?;
-            let name = format!("reinit_{x}");
-            code.push(format!("{name} = {e};"));
-            outputs.push(name);
-            resets.push((x.clone(), w.rising, t_out, outputs.len(), w.line));
         }
+    }
+    for (x, ws) in &by_state {
+        let name = format!("reinit_{x}");
+        if let [(k, _, pv, e)] = ws.as_slice() {
+            code.push(format!("{pv}{name} = {e};"));
+            outputs.push(name);
+            resets.push((x.clone(), whens[*k].rising, trig_out[*k], outputs.len(), whens[*k].line));
+            continue;
+        }
+        let trig = format!("reset_{x}");
+        let gs: Vec<&str> = ws.iter().map(|w| w.1.as_str()).collect();
+        code.push(format!("{trig} = max([{}]);", gs.join(", ")));
+        outputs.push(trig.clone());
+        let t_out = outputs.len();
+        let mut s = String::new();
+        for (j, (_, g, pv, e)) in ws.iter().enumerate() {
+            if j + 1 < ws.len() {
+                s.push_str(&format!("{} {g} >= {trig}\n    {}{name} = {e};\n", if j == 0 { "if" } else { "elseif" }, pv.replace('\n', "\n    ")));
+            } else {
+                s.push_str(&format!("else\n    {}{name} = {e};\nend", pv.replace('\n', "\n    ")));
+            }
+        }
+        code.push(s);
+        outputs.push(name);
+        resets.push((x.clone(), true, t_out, outputs.len(), whens[ws[0].0].line));
     }
     // the algebraic variables first, each after those it uses
     let mut ordered: Vec<String> = Vec::new();
+    let mut at = 0;
     while ordered.len() < alg_code.len() {
         let before = ordered.len();
         for (x, e, deps, _) in &alg_code {
             if !ordered.contains(x) && deps.iter().all(|d| !alg.contains(&d.as_str()) || ordered.contains(d)) {
                 ordered.push(x.clone());
-                code.insert(ordered.len() - 1, format!("{x} = {e};"));
+                if !e.is_empty() {
+                    code.insert(at, e.clone());
+                    at += 1;
+                }
             }
         }
         if ordered.len() == before {
-            let rest: Vec<&str> = alg_code.iter().filter(|a| !ordered.contains(&a.0)).map(|a| a.0.as_str()).collect();
-            return Err(format!("line {}: the equations of {} form an algebraic loop, which is not in the subset", alg_code.iter().find(|a| !ordered.contains(&a.0)).map_or(0, |a| a.3), rest.join(", ")));
+            // an algebraic loop: the explicit equations in it, linear in its variables, are
+            // solved together (those that only use the loop come after it)
+            let mut core: Vec<usize> = (0..alg_code.len()).filter(|&k| !ordered.contains(&alg_code[k].0)).collect();
+            loop {
+                let used = |k: usize, core: &[usize]| core.iter().any(|&j| j != k && alg_code[j].2.contains(&alg_code[k].0));
+                let n = core.len();
+                core = core.iter().copied().filter(|&k| used(k, &core)).collect();
+                if core.len() == n {
+                    break;
+                }
+            }
+            let line = alg_code.iter().find(|a| !ordered.contains(&a.0)).map_or(0, |a| a.3);
+            let names: Vec<String> = core.iter().map(|&k| alg_code[k].0.clone()).collect();
+            let looped = || format!("line {line}: the equations of {} form an algebraic loop that is not linear in them", names.join(", "));
+            let mut eqs = Vec::new();
+            for &k in &core {
+                let src = alg_src[k].as_ref().filter(|t| !t.iter().any(|t| matches!(t, Tok::Name(n) if n == "if"))).ok_or_else(looped)?;
+                eqs.push((Ex::Name(alg_code[k].0.clone()), parse_ex(src).ok_or_else(looped)?));
+            }
+            if core.is_empty() {
+                return Err(looped());
+            }
+            linear_system(&names, &eqs).map_err(|_| looped())?;
+            let (text, deps) = system_code(&names, &eqs, line, &mut n_sys, &mut gen)?;
+            for (j, &k) in core.iter().enumerate() {
+                alg_code[k].1 = if j == 0 { text.clone() } else { String::new() };
+                alg_code[k].2 = if j == 0 { deps.clone() } else { vec![names[0].clone()] };
+            }
         }
     }
     for x in &alg {
@@ -2172,6 +2665,194 @@ fn equations_block(vars: &[(String, Option<Vec<Tok>>, usize)], eqs: &[(Vec<Tok>,
     }
     blocks.push(J::Object(b));
     Ok(())
+}
+
+/// The coefficients `A` and right side `b` of equations linear in the unknowns `us`
+/// (`A x = b`), or why not.
+#[allow(clippy::type_complexity)]
+fn linear_system(us: &[String], eqs: &[(Ex, Ex)]) -> Result<(Vec<Vec<Option<Ex>>>, Vec<Ex>), String> {
+    let is_any = |e: &Ex| matches!(e, Ex::Name(n) if us.contains(n));
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for (l, r) in eqs {
+        let mut e = Ex::Bin('-', Box::new(l.clone()), Box::new(r.clone()));
+        let mut row = Vec::new();
+        for u in us {
+            let (c, rest) = linear(&e, &|x| *x == Ex::Name(u.clone())).map_err(|_| format!("it is not linear in `{u}`"))?;
+            if c.as_ref().is_some_and(|c| c.any(&is_any)) {
+                return Err(format!("it is not linear in its unknowns (a product with `{u}`)"));
+            }
+            row.push(c);
+            e = rest.unwrap_or(Ex::Num(0.0, "0".into()));
+        }
+        a.push(row);
+        b.push(neg(Some(e)).unwrap());
+    }
+    Ok((a, b))
+}
+
+/// The lines that solve a linear system (Gaussian elimination, unrolled) and the variables they use.
+#[allow(clippy::type_complexity)]
+fn system_code(us: &[String], eqs: &[(Ex, Ex)], line: usize, n: &mut usize, gen: &mut dyn FnMut(&[Tok], usize, &mut Vec<String>) -> Result<(String, String), String>) -> Result<(String, Vec<String>), String> {
+    let (a, b) = linear_system(us, eqs).map_err(|why| format!("line {line}: {why}"))?;
+    *n += 1;
+    let k = *n;
+    let mut deps = Vec::new();
+    let mut pre = String::new();
+    let mut el = |e: &Ex, deps: &mut Vec<String>, pre: &mut String| -> Result<String, String> {
+        let mut t = Vec::new();
+        e.toks(&mut t);
+        let (p, c) = gen(&t, line, deps)?;
+        pre.push_str(&p);
+        Ok(format!("({c})"))
+    };
+    // scalar Gaussian elimination with partial pivoting, unrolled (so that generated C has it
+    // too): nm_s{k}_{i}_{j} is A(i, j), j = n + 1 the right side
+    let n = us.len();
+    let zero = Ex::Num(0.0, "0".into());
+    let m = |i: usize, j: usize| format!("nm_s{k}_{}_{}", i + 1, j + 1);
+    let mut lines = Vec::new();
+    for (i, row) in a.iter().enumerate() {
+        for (j, c) in row.iter().enumerate() {
+            lines.push(format!("{} = {};", m(i, j), el(c.as_ref().unwrap_or(&zero), &mut deps, &mut pre)?));
+        }
+        lines.push(format!("{} = {};", m(i, n), el(&b[i], &mut deps, &mut pre)?));
+    }
+    for c in 0..n {
+        for r in c + 1..n {
+            let mut swap = format!("if abs({}) > abs({})", m(r, c), m(c, c));
+            for j in c..=n {
+                swap.push_str(&format!("\n    nm_t = {}; {} = {}; {} = nm_t;", m(c, j), m(c, j), m(r, j), m(r, j)));
+            }
+            lines.push(swap + "\nend");
+        }
+        for r in c + 1..n {
+            lines.push(format!("nm_f = {} / {};", m(r, c), m(c, c)));
+            for j in c + 1..=n {
+                lines.push(format!("{} = {} - nm_f * {};", m(r, j), m(r, j), m(c, j)));
+            }
+        }
+    }
+    for i in (0..n).rev() {
+        let mut e = m(i, n);
+        for (j, u) in us.iter().enumerate().skip(i + 1) {
+            e = format!("{e} - {} * {u}", m(i, j));
+        }
+        lines.push(format!("{} = ({e}) / {};", us[i], m(i, i)));
+    }
+    let text = format!("{pre}{}", lines.join("\n"));
+    deps.retain(|d| !us.contains(d));
+    Ok((text, deps))
+}
+
+/// Comparisons and logic as Numera writes them (`<=`, `==`, `~=`, `&&`, `||`, `~`), as single
+/// tokens; `noEvent(e)` and `smooth(n, e)` as `(e)`.
+fn logic_toks(t: &[Tok]) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        let next = t.get(i + 1);
+        let two = |c: char| next == Some(&Tok::Sym(c));
+        let op = match &t[i] {
+            Tok::Sym('<') if two('=') => Some("<="),
+            Tok::Sym('>') if two('=') => Some(">="),
+            Tok::Sym('<') if two('>') => Some("~="),
+            Tok::Sym('=') if two('=') => Some("=="),
+            Tok::Sym('<') => Some("<"),
+            Tok::Sym('>') => Some(">"),
+            Tok::Name(n) if n == "and" => Some("&&"),
+            Tok::Name(n) if n == "or" => Some("||"),
+            Tok::Name(n) if n == "not" => Some("~"),
+            _ => None,
+        };
+        if let Some(op) = op {
+            out.push(Tok::Name(op.into()));
+            i += if op.len() == 2 && !matches!(op, "&&" | "||") { 2 } else { 1 };
+            continue;
+        }
+        match &t[i] {
+            Tok::Name(n) if n == "noEvent" && two('(') => {}
+            Tok::Name(n) if n == "smooth" && two('(') => {
+                // drop `smooth(n,`, keep the parenthesis
+                let (mut j, mut depth) = (i + 2, 0i32);
+                while j < t.len() && !(depth == 0 && t[j] == Tok::Sym(',')) {
+                    match t[j] {
+                        Tok::Sym('(') => depth += 1,
+                        Tok::Sym(')') => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                out.push(Tok::Sym('('));
+                i = j;
+            }
+            x => out.push(x.clone()),
+        }
+        i += 1;
+    }
+    out
+}
+
+type IfTemp = (String, Vec<(Vec<Tok>, Vec<Tok>)>, Vec<Tok>);
+
+/// Each if-expression `if c then a elseif … else b` in `t` replaced by a name `nm_ifK` that
+/// lines before it compute (innermost first, so an inner one is computed before the outer).
+fn lift_ifs(t: &[Tok], temps: &mut Vec<IfTemp>, n: &mut usize) -> Result<Vec<Tok>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] != Tok::Name("if".into()) {
+            out.push(t[i].clone());
+            i += 1;
+            continue;
+        }
+        // the if-expression reaches to the `)` or `,` that ends what holds it
+        let (mut j, mut depth) = (i + 1, 0i32);
+        while j < t.len() {
+            match t[j] {
+                Tok::Sym('(') => depth += 1,
+                Tok::Sym(')') if depth == 0 => break,
+                Tok::Sym(')') => depth -= 1,
+                Tok::Sym(',') if depth == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        // its parts at its own level: cond then value (elseif cond then value)* else value
+        let (mut parts, mut kinds, mut st, mut depth, mut inner) = (Vec::new(), Vec::new(), i + 1, 0i32, 0);
+        for k in i + 1..j {
+            match &t[k] {
+                Tok::Sym('(') => depth += 1,
+                Tok::Sym(')') => depth -= 1,
+                Tok::Name(w) if depth == 0 && w == "if" => inner += 1,
+                Tok::Name(w) if depth == 0 && w == "else" && inner > 0 => inner -= 1,
+                Tok::Name(w) if depth == 0 && inner == 0 && matches!(w.as_str(), "then" | "elseif" | "else") => {
+                    parts.push(t[st..k].to_vec());
+                    kinds.push(w.clone());
+                    st = k + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(t[st..j].to_vec());
+        let ok = kinds.len() >= 2 && kinds.len() % 2 == 0 && kinds.last().is_some_and(|k| k == "else")
+            && kinds[..kinds.len() - 1].chunks(2).enumerate().all(|(q, c)| c[0] == "then" && (c.len() == 1 || c[1] == if q + 1 < kinds.len() / 2 { "elseif" } else { "else" }));
+        if !ok || parts.iter().any(Vec::is_empty) {
+            return Err(format!("`{}`: an if-expression is `if c then a elseif d then b else e`", text(&t[i..j])));
+        }
+        let mut branches = Vec::new();
+        for q in 0..parts.len() / 2 {
+            let c = lift_ifs(&parts[2 * q], temps, n)?;
+            let v = lift_ifs(&parts[2 * q + 1], temps, n)?;
+            branches.push((c, v));
+        }
+        let other = lift_ifs(parts.last().unwrap(), temps, n)?;
+        *n += 1;
+        let name = format!("nm_if{n}");
+        temps.push((name.clone(), branches, other));
+        out.push(Tok::Name(name));
+        i = j;
+    }
+    Ok(out)
 }
 
 fn js(v: &J) -> String {
