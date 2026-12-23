@@ -11,7 +11,7 @@
 //! roughly triples the dependency tree for a feature that only needs file I/O (Numera's
 //! own `Table` does the sorting, grouping and joins). See ARCHITECTURE.md §7.
 
-use arrow::array::{Array, ArrayRef, DurationMicrosecondArray, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StringArray, TimestampMicrosecondArray};
+use arrow::array::{Array, ArrayRef, DurationMicrosecondArray, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow::datatypes::TimeUnit;
 use numera_core::time::TimeKind;
 use arrow::compute::cast;
@@ -74,11 +74,10 @@ fn create(path: &Path) -> Result<File> {
 }
 
 pub fn read_parquet(path: &Path) -> Result<Table> {
-    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(open(path)?)
-        .map_err(|e| io_err("not a readable Parquet file", e))?
-        .build()
-        .map_err(|e| io_err("cannot read the Parquet file", e))?;
-    let schema = reader.schema();
+    let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(open(path)?).map_err(|e| io_err("not a readable Parquet file", e))?;
+    // the builder's schema has the schema metadata; the reader's does not
+    let schema = builder.schema().clone();
+    let reader = builder.build().map_err(|e| io_err("cannot read the Parquet file", e))?;
     let batches = reader.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| io_err("cannot read the Parquet file", e))?;
     from_batches(&schema, &batches)
 }
@@ -254,8 +253,8 @@ pub(crate) fn from_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<T
         cols.push(column(f.name(), f.data_type(), &parts)?);
     }
     let mut t = Table::new(names, cols)?;
-    // a numeric column's unit, from the field metadata
     for (k, f) in schema.fields().iter().enumerate() {
+        // a numeric column's unit and any column's description, from the field metadata
         if let (Some(u), Column::Num(_)) = (f.metadata().get(UNIT_KEY), &t.cols[k]) {
             match numera_core::units::Unit::parse(u.trim()) {
                 Ok(u) if !u.is_none() => {
@@ -264,24 +263,87 @@ pub(crate) fn from_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<T
                 _ => {}
             }
         }
+        if let Some(d) = f.metadata().get(DESCRIPTION_KEY).filter(|d| !d.is_empty()) {
+            t.descriptions.insert(f.name().clone(), d.clone());
+        }
+        // a timestamp with a zone holds UTC instants: the table keeps clock times in the zone
+        if let (DataType::Timestamp(_, Some(tz)), Column::Time(_, v)) = (f.data_type(), &mut t.cols[k]) {
+            if let Ok(z) = numera_core::tz::zone(tz) {
+                v.iter_mut().filter(|x| x.is_finite()).for_each(|x| *x = z.to_local(*x));
+                t.zones.insert(f.name().clone(), z);
+            }
+        }
+    }
+    let meta = schema.metadata();
+    if let Some(d) = meta.get(TABLE_DESCRIPTION_KEY) {
+        t.description = d.clone();
+    }
+    if let Some(n) = meta.get(ROW_NAMES_KEY) {
+        if let Some(k) = t.names.iter().position(|c| c == n) {
+            t.cols.swap(0, k);
+            t.names.swap(0, k);
+            t = numera_core::data::reshape::first_column_as_row_names(t)?;
+        }
+    }
+    let json = |key: &str| meta.get(key).and_then(|s| crate::json::parse(s).ok()).map(|j| crate::json::to_value(&j));
+    if let Some(numera_core::value::Value::Strs(d)) = json(DIM_NAMES_KEY) {
+        if d.data.len() == 2 {
+            t.dim_names = d.data.clone();
+        }
+    }
+    if let Some(v) = json(USER_DATA_KEY) {
+        t.user_data = Some(Box::new(v));
     }
     Ok(t)
 }
 
 /// The field metadata key that holds a column's unit in Parquet and Arrow files.
 pub const UNIT_KEY: &str = "unit";
+/// The field metadata key of a column's description.
+pub const DESCRIPTION_KEY: &str = "description";
+/// Schema metadata: the name of the column of row names (`T.Properties.RowNames`).
+pub const ROW_NAMES_KEY: &str = "numera.row_names";
+/// Schema metadata: the table's description.
+pub const TABLE_DESCRIPTION_KEY: &str = "numera.description";
+/// Schema metadata: `DimensionNames`, as a JSON array of two texts.
+pub const DIM_NAMES_KEY: &str = "numera.dimension_names";
+/// Schema metadata: `UserData`, as JSON (left out when it has no JSON form).
+pub const USER_DATA_KEY: &str = "numera.user_data";
 
 fn to_batch(t: &Table) -> Result<RecordBatch> {
+    use std::collections::HashMap;
+    let mut meta = HashMap::new();
+    // row names as a first text column, named in the schema metadata
+    let with_rows;
+    let t = if t.row_names.is_empty() {
+        t
+    } else {
+        meta.insert(ROW_NAMES_KEY.to_string(), numera_core::data::reshape::row_dim_name(t));
+        with_rows = numera_core::data::reshape::row_names_as_column(t);
+        &with_rows
+    };
+    if !t.description.is_empty() {
+        meta.insert(TABLE_DESCRIPTION_KEY.to_string(), t.description.clone());
+    }
+    if t.dim_names.len() == 2 {
+        meta.insert(DIM_NAMES_KEY.to_string(), crate::json::encode(&numera_core::strings::value(1, 2, t.dim_names.clone()), false, true)?);
+    }
+    if let Some(Ok(j)) = t.user_data.as_deref().map(|v| crate::json::encode(v, false, true)) {
+        meta.insert(USER_DATA_KEY.to_string(), j);
+    }
     let mut fields = Vec::new();
     let mut arrays: Vec<ArrayRef> = Vec::new();
     for (name, c) in t.names.iter().zip(&t.cols) {
+        let mut fm = HashMap::new();
+        if let Some(d) = t.descriptions.get(name) {
+            fm.insert(DESCRIPTION_KEY.to_string(), d.clone());
+        }
         match c {
             Column::Num(v) => {
-                let mut f = Field::new(name, DataType::Float64, false);
                 if let Some(u) = t.unit(name) {
-                    f = f.with_metadata(std::collections::HashMap::from([(UNIT_KEY.to_string(), u.text())]));
+                    fm.insert(UNIT_KEY.to_string(), u.text());
                 }
-                fields.push(f);
+                fields.push(Field::new(name, DataType::Float64, false));
                 arrays.push(Arc::new(Float64Array::from(v.clone())));
             }
             Column::Str(v) => {
@@ -295,11 +357,14 @@ fn to_batch(t: &Table) -> Result<RecordBatch> {
                 arrays.push(Arc::new(StringArray::from(text)));
             }
             Column::Time(k, v) => {
-                let us: Vec<Option<i64>> = v.iter().map(|&s| s.is_finite().then(|| (s * 1e6).round() as i64)).collect();
+                // a zoned column: UTC instants with the zone, as Arrow defines it
+                let zone = t.zones.get(name).filter(|_| *k == TimeKind::Datetime);
+                let us: Vec<Option<i64>> = v.iter().map(|&s| s.is_finite().then(|| (zone.map_or(s, |z| z.to_utc(s)) * 1e6).round() as i64)).collect();
                 match k {
                     TimeKind::Datetime => {
-                        fields.push(Field::new(name, DataType::Timestamp(TimeUnit::Microsecond, None), true));
-                        arrays.push(Arc::new(TimestampMicrosecondArray::from(us)));
+                        let tz: Option<Arc<str>> = zone.map(|z| z.name.as_str().into());
+                        fields.push(Field::new(name, DataType::Timestamp(TimeUnit::Microsecond, tz.clone()), true));
+                        arrays.push(Arc::new(TimestampMicrosecondArray::from(us).with_timezone_opt(tz)));
                     }
                     TimeKind::Duration => {
                         fields.push(Field::new(name, DataType::Duration(TimeUnit::Microsecond), true));
@@ -308,8 +373,10 @@ fn to_batch(t: &Table) -> Result<RecordBatch> {
                 }
             }
         }
+        let f = fields.pop().expect("just pushed");
+        fields.push(if fm.is_empty() { f } else { f.with_metadata(fm) });
     }
-    let schema = Arc::new(Schema::new(fields));
+    let schema = Arc::new(Schema::new_with_metadata(fields, meta));
     if arrays.is_empty() {
         return Ok(RecordBatch::new_empty(schema));
     }

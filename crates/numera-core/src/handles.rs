@@ -59,6 +59,11 @@ pub trait Object: std::fmt::Debug {
     fn set_property(&self, _name: &str, _v: &Value) -> Option<Result<()>> {
         None
     }
+    /// `x.Name = v` for an object that cannot change: the new object that takes its place
+    /// in the handle (None: not settable this way).
+    fn replaced(&self, _name: &str, _v: &Value) -> Option<Result<Rc<dyn Object>>> {
+        None
+    }
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
@@ -499,6 +504,10 @@ pub fn set_property(h: &Rc<RefCell<Handle>>, name: &str, v: &Value) -> Result<()
     if let Handle::Object(o) = &*b {
         if let Some(r) = o.0.set_property(name, v) {
             return r;
+        }
+        if let Some(r) = o.0.replaced(name, v) {
+            *b = Handle::Object(ObjRef(r?));
+            return Ok(());
         }
     }
     match (&mut *b, name) {

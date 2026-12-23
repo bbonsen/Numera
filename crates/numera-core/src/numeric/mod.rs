@@ -4,7 +4,7 @@
 //! Each submodule registers its builtins; [`register`] runs after the standard library
 //! and before the complex-number extensions, which wrap some of these (`polyval`).
 
-mod interp1d;
+pub(crate) mod interp1d;
 mod interpn;
 mod poly;
 mod quad;
