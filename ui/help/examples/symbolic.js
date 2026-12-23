@@ -212,7 +212,7 @@ int(cos(x)/x, x)
 cosint(1)</pre>
 <pre class="out">ans = cosint(x)
 ans = 0.3374</pre>
-<pre class="ex" data-fig="fn-besselj">x = linspace(0, 20, 400);
+<pre class="ex" data-fig="fn-besselj-2">x = linspace(0, 20, 400);
 plot(x, besselj(0, x), x, besselj(1, x), x, besselj(2, x))
 legend('J_0', 'J_1', 'J_2'); grid on
 title('Bessel functions of the first kind')</pre>

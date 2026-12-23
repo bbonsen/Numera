@@ -1,8 +1,5 @@
 // Written by scripts/help-figures.mjs: the pictures of the help's examples.
 window.NUMERA_HELP_FIGURES = {
- "fn-contour3": [
-  "fn-contour3.svg"
- ],
  "start-plot": [
   "start-plot.svg"
  ],
@@ -222,5 +219,462 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-spectrogram": [
   "fn-spectrogram.svg"
+ ],
+ "fn-fft": [
+  "fn-fft.svg"
+ ],
+ "fn-hilbert": [
+  "fn-hilbert.svg"
+ ],
+ "fn-interpft": [
+  "fn-interpft.svg"
+ ],
+ "fn-medfilt1": [
+  "fn-medfilt1.svg"
+ ],
+ "fn-sgolayfilt": [
+  "fn-sgolayfilt.svg"
+ ],
+ "fn-filter": [
+  "fn-filter.svg"
+ ],
+ "fn-filtfilt": [
+  "fn-filtfilt.svg"
+ ],
+ "fn-xcorr": [
+  "fn-xcorr.svg"
+ ],
+ "fn-resample": [
+  "fn-resample.svg"
+ ],
+ "fn-butter": [
+  "fn-butter.svg"
+ ],
+ "fn-cheby1": [
+  "fn-cheby1.svg"
+ ],
+ "fn-cheby2": [
+  "fn-cheby2.svg"
+ ],
+ "fn-ellip": [
+  "fn-ellip.svg"
+ ],
+ "fn-fir1": [
+  "fn-fir1.svg"
+ ],
+ "fn-hann": [
+  "fn-hann.svg"
+ ],
+ "fn-hamming": [
+  "fn-hamming.svg"
+ ],
+ "fn-blackman": [
+  "fn-blackman.svg"
+ ],
+ "fn-kaiser": [
+  "fn-kaiser.svg"
+ ],
+ "fn-rectwin": [
+  "fn-rectwin.svg"
+ ],
+ "fn-sin": [
+  "fn-sin.svg"
+ ],
+ "fn-tanh": [
+  "fn-tanh.svg"
+ ],
+ "fn-movmean": [
+  "fn-movmean.svg"
+ ],
+ "fn-findpeaks": [
+  "fn-findpeaks.svg"
+ ],
+ "fn-smoothdata": [
+  "fn-smoothdata.svg"
+ ],
+ "fn-ecdf": [
+  "fn-ecdf.svg"
+ ],
+ "fn-kmeans": [
+  "fn-kmeans.svg"
+ ],
+ "fn-delaunay": [
+  "fn-delaunay.svg"
+ ],
+ "fn-delaunayTriangulation": [
+  "fn-delaunayTriangulation.svg"
+ ],
+ "fn-griddata": [
+  "fn-griddata.svg"
+ ],
+ "fn-convhull": [
+  "fn-convhull.svg"
+ ],
+ "fn-gamma": [
+  "fn-gamma.svg"
+ ],
+ "fn-besselj": [
+  "fn-besselj.svg"
+ ],
+ "fn-ode45": [
+  "fn-ode45.svg"
+ ],
+ "fn-pdepe": [
+  "fn-pdepe.svg"
+ ],
+ "fn-adaptmesh": [
+  "fn-adaptmesh.svg"
+ ],
+ "fn-pdegplot": [
+  "fn-pdegplot.svg"
+ ],
+ "fn-pdemesh": [
+  "fn-pdemesh.svg"
+ ],
+ "fn-pdeplot": [
+  "fn-pdeplot.svg",
+  "fn-pdeplot-2.svg"
+ ],
+ "fn-lsqcurvefit": [
+  "fn-lsqcurvefit.svg"
+ ],
+ "fn-polyval": [
+  "fn-polyval.svg"
+ ],
+ "fn-polyfit": [
+  "fn-polyfit.svg"
+ ],
+ "fn-interp1": [
+  "fn-interp1.svg"
+ ],
+ "fn-interp2": [
+  "fn-interp2.svg"
+ ],
+ "fn-spline": [
+  "fn-spline.svg"
+ ],
+ "fn-pchip": [
+  "fn-pchip.svg"
+ ],
+ "fn-makima": [
+  "fn-makima.svg"
+ ],
+ "fn-contour3": [
+  "fn-contour3.svg"
+ ],
+ "fn-plot3": [
+  "fn-plot3.svg"
+ ],
+ "fn-scatter3": [
+  "fn-scatter3.svg"
+ ],
+ "fn-quiver3": [
+  "fn-quiver3.svg"
+ ],
+ "fn-triplot": [
+  "fn-triplot.svg"
+ ],
+ "fn-trisurf": [
+  "fn-trisurf.svg"
+ ],
+ "fn-trimesh": [
+  "fn-trimesh.svg"
+ ],
+ "fn-triangulation": [
+  "fn-triangulation.svg"
+ ],
+ "fn-tetramesh": [
+  "fn-tetramesh.svg"
+ ],
+ "fn-colormap": [
+  "fn-colormap.svg"
+ ],
+ "fn-colorbar": [
+  "fn-colorbar.svg"
+ ],
+ "fn-clim": [
+  "fn-clim.svg"
+ ],
+ "fn-caxis": [
+  "fn-caxis.svg"
+ ],
+ "fn-plasma": [
+  "fn-plasma.svg"
+ ],
+ "fn-inferno": [
+  "fn-inferno.svg"
+ ],
+ "fn-magma": [
+  "fn-magma.svg"
+ ],
+ "fn-cividis": [
+  "fn-cividis.svg"
+ ],
+ "fn-gray": [
+  "fn-gray.svg"
+ ],
+ "fn-hot": [
+  "fn-hot.svg"
+ ],
+ "fn-cool": [
+  "fn-cool.svg"
+ ],
+ "fn-jet": [
+  "fn-jet.svg"
+ ],
+ "fn-theme": [
+  "fn-theme.svg"
+ ],
+ "fn-figure": [
+  "fn-figure.svg",
+  "fn-figure-2.svg"
+ ],
+ "fn-clf": [
+  "fn-clf.svg"
+ ],
+ "fn-subplot": [
+  "fn-subplot.svg"
+ ],
+ "fn-hold": [
+  "fn-hold.svg"
+ ],
+ "fn-title": [
+  "fn-title.svg"
+ ],
+ "fn-xlabel": [
+  "fn-xlabel.svg"
+ ],
+ "fn-ylabel": [
+  "fn-ylabel.svg"
+ ],
+ "fn-zlabel": [
+  "fn-zlabel.svg"
+ ],
+ "fn-legend": [
+  "fn-legend.svg"
+ ],
+ "fn-grid": [
+  "fn-grid.svg"
+ ],
+ "fn-axis": [
+  "fn-axis.svg"
+ ],
+ "fn-xlim": [
+  "fn-xlim.svg"
+ ],
+ "fn-ylim": [
+  "fn-ylim.svg"
+ ],
+ "fn-zlim": [
+  "fn-zlim.svg"
+ ],
+ "fn-view": [
+  "fn-view.svg"
+ ],
+ "fn-set": [
+  "fn-set.svg"
+ ],
+ "fn-gca": [
+  "fn-gca.svg"
+ ],
+ "fn-imresize": [
+  "fn-imresize.svg"
+ ],
+ "fn-imrotate": [
+  "fn-imrotate.svg"
+ ],
+ "fn-rgb2gray": [
+  "fn-rgb2gray.svg"
+ ],
+ "fn-imfilter": [
+  "fn-imfilter.svg"
+ ],
+ "fn-imhist": [
+  "fn-imhist.svg"
+ ],
+ "fn-mapshow": [
+  "fn-mapshow.svg"
+ ],
+ "fn-geobasemap": [
+  "fn-geobasemap.svg"
+ ],
+ "fn-geolimits": [
+  "fn-geolimits.svg"
+ ],
+ "fn-addCustomBasemap": [
+  "fn-addCustomBasemap.svg"
+ ],
+ "fn-readgeojson": [
+  "fn-readgeojson.svg"
+ ],
+ "fn-readgeoraster": [
+  "fn-readgeoraster.svg"
+ ],
+ "fn-georefcells": [
+  "fn-georefcells.svg"
+ ],
+ "fn-hsvd": [
+  "fn-hsvd.svg"
+ ],
+ "fn-hankelsv": [
+  "fn-hankelsv.svg"
+ ],
+ "fn-simulate": [
+  "fn-simulate.svg"
+ ],
+ "fn-taylor": [
+  "fn-taylor.svg"
+ ],
+ "fn-dsolve": [
+  "fn-dsolve.svg"
+ ],
+ "fn-erf": [
+  "fn-erf.svg"
+ ],
+ "fn-besselj-2": [
+  "fn-besselj-2.svg"
+ ],
+ "fn-matlabFunction": [
+  "fn-matlabFunction.svg"
+ ],
+ "fn-fitdist": [
+  "fn-fitdist.svg"
+ ],
+ "fn-normpdf": [
+  "fn-normpdf.svg"
+ ],
+ "fn-normcdf": [
+  "fn-normcdf.svg"
+ ],
+ "fn-tpdf": [
+  "fn-tpdf.svg"
+ ],
+ "fn-chi2pdf": [
+  "fn-chi2pdf.svg"
+ ],
+ "fn-fpdf": [
+  "fn-fpdf.svg"
+ ],
+ "fn-exppdf": [
+  "fn-exppdf.svg"
+ ],
+ "fn-poisspdf": [
+  "fn-poisspdf.svg"
+ ],
+ "fn-binopdf": [
+  "fn-binopdf.svg"
+ ],
+ "fn-normrnd": [
+  "fn-normrnd.svg"
+ ],
+ "fn-exprnd": [
+  "fn-exprnd.svg"
+ ],
+ "fn-gamrnd": [
+  "fn-gamrnd.svg"
+ ],
+ "fn-lognrnd": [
+  "fn-lognrnd.svg"
+ ],
+ "fn-histcounts2": [
+  "fn-histcounts2.svg"
+ ],
+ "fn-show": [
+  "fn-show.svg",
+  "fn-show-2.svg",
+  "fn-show-3.svg"
+ ],
+ "fn-typeset": [
+  "fn-typeset.svg",
+  "fn-typeset-2.svg"
+ ],
+ "fn-retime": [
+  "fn-retime.svg"
+ ],
+ "fn-datetime": [
+  "fn-datetime.svg"
+ ],
+ "fn-geodensity": [
+  "fn-geodensity.svg"
+ ],
+ "tut-firmware-design": [
+  "tut-firmware-design.svg"
+ ],
+ "tut-firmware-tuning": [
+  "tut-firmware-tuning.svg"
+ ],
+ "tut-notebook-cooling": [
+  "tut-notebook-cooling.svg"
+ ],
+ "tut-numerics": [
+  "tut-numerics.svg"
+ ],
+ "tut-pde-geometry": [
+  "tut-pde-geometry.svg"
+ ],
+ "tut-pde-solution": [
+  "tut-pde-solution.svg",
+  "tut-pde-solution-2.svg"
+ ],
+ "tut-pde-transient": [
+  "tut-pde-transient.svg"
+ ],
+ "tut-pde-pdepe": [
+  "tut-pde-pdepe.svg",
+  "tut-pde-pdepe-2.svg"
+ ],
+ "tut-physical-rlc": [
+  "tut-physical-rlc.svg"
+ ],
+ "tut-physical-modelica": [
+  "tut-physical-modelica.svg"
+ ],
+ "tut-2d-line": [
+  "tut-2d-line.svg"
+ ],
+ "tut-2d-markers": [
+  "tut-2d-markers.svg"
+ ],
+ "tut-2d-series": [
+  "tut-2d-series.svg"
+ ],
+ "tut-2d-limits": [
+  "tut-2d-limits.svg"
+ ],
+ "tut-2d-subplot": [
+  "tut-2d-subplot.svg"
+ ],
+ "tut-2d-more": [
+  "tut-2d-more.svg"
+ ],
+ "tut-3d-surf": [
+  "tut-3d-surf.svg"
+ ],
+ "tut-3d-mesh": [
+  "tut-3d-mesh.svg"
+ ],
+ "tut-3d-contour": [
+  "tut-3d-contour.svg"
+ ],
+ "tut-3d-colour": [
+  "tut-3d-colour.svg"
+ ],
+ "tut-3d-lines": [
+  "tut-3d-lines.svg"
+ ],
+ "tut-3d-more": [
+  "tut-3d-more.svg"
+ ],
+ "tut-script-cooling": [
+  "tut-script-cooling.svg"
+ ],
+ "tut-sim-gains": [
+  "tut-sim-gains.svg"
+ ],
+ "tut-symbolic-step": [
+  "tut-symbolic-step.svg"
+ ],
+ "tut-weather": [
+  "tut-weather.svg"
  ]
 };
