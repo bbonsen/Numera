@@ -49,6 +49,25 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
     }
 }
 
+/// `T{rows, cols}`: one variable as `T.name` gives it; several numeric ones as a matrix (a
+/// timetable's row times are left out).
+pub(crate) fn table_contents(t: &Table) -> Result<Value> {
+    let vars: Vec<usize> = (t.first_var()..t.ncols()).collect();
+    match vars.as_slice() {
+        [one] => get_column(&Value::Table(Rc::new(t.clone())), &t.names[*one]),
+        _ => {
+            let v = t.select_cols(&vars);
+            // the same unit for every column: a quantity matrix
+            let units: Vec<Option<&crate::units::Unit>> = v.names.iter().map(|n| v.unit(n)).collect();
+            let m = v.to_matrix()?;
+            Ok(match units.first() {
+                Some(Some(u)) if units.iter().all(|x| x == &Some(*u)) => crate::units::quantity(m, (*u).clone()),
+                _ => Value::Num(m),
+            })
+        }
+    }
+}
+
 /// `t` with column `name` added or replaced (a scalar fills every row). A quantity keeps its
 /// unit in the table.
 pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
@@ -85,6 +104,9 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
             }
         }
     };
+    if t.row_times && t.names.first().is_some_and(|n| n == name) && !matches!(col, Column::Time(..)) {
+        return Err(Error::msg(format!("the row times `{name}` must be datetimes or durations, got a {}", v.type_name())).hint("timetable2table(T) turns them into an ordinary column"));
+    }
     t.set_column(name, col)?;
     match unit {
         Some(u) => t.units.insert(name.to_string(), u),
@@ -163,6 +185,12 @@ fn matlab_table(it: &Interpreter, a: &[Value]) -> Result<Option<Table>> {
         }
         None => (0..values.len()).map(|k| it.input_name(k).map(String::from).unwrap_or_else(|| format!("Var{}", k + 1))).collect(),
     };
+    columns_table(values, names).map(Some)
+}
+
+/// A table of one column per value, MATLAB's way: one text is one value, a cell column holds
+/// text, a quantity keeps its unit and a zoned datetime its zone.
+pub(super) fn columns_table(values: &[Value], names: Vec<String>) -> Result<Table> {
     let mut cols = Vec::new();
     for (v, name) in values.iter().zip(&names) {
         cols.push(match v {
@@ -182,7 +210,7 @@ fn matlab_table(it: &Interpreter, a: &[Value]) -> Result<Option<Table>> {
         Value::Quantity(q) if !q.unit.is_none() => Some((n.clone(), q.unit.clone())),
         _ => None,
     }).collect();
-    Ok(Some(t))
+    Ok(t)
 }
 
 fn read_file(path: &str) -> Result<String> {
@@ -495,8 +523,10 @@ pub fn register(it: &mut Interpreter) {
         let cols = (0..m.cols).map(|c| Column::Num(m.data[c * m.rows..(c + 1) * m.rows].to_vec())).collect();
         table_val(Table::new(names, cols)?)
     });
-    it.register("table2array", "table2array(T) — the numeric columns of a table as a matrix", |_, a, _| {
-        Ok(vec![Value::Num(table_arg(&a, 0, "table2array")?.to_matrix()?)])
+    it.register("table2array", "table2array(T) — the numeric columns of a table as a matrix (a timetable's row times are left out)", |_, a, _| {
+        let t = table_arg(&a, 0, "table2array")?;
+        let vars: Vec<usize> = (t.first_var()..t.ncols()).collect();
+        Ok(vec![Value::Num(t.select_cols(&vars).to_matrix()?)])
     });
     for (name, from_end, help) in [
         ("head", false, "head(T) / head(T, n) — the first n rows (default 5) of a table or matrix"),
@@ -631,6 +661,7 @@ pub fn register(it: &mut Interpreter) {
     );
     super::reshape::register(it);
     super::timetable::register(it);
+    super::rowtimes::register(it);
     it.register("removevars", "removevars(T, \"a, b\") — the table without these columns (their units and descriptions go too)", |_, a, _| {
         let t = table_arg(&a, 0, "removevars")?;
         // "a, b", ["a" "b"] or {'a', 'b'}

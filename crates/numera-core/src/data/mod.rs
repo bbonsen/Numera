@@ -11,6 +11,7 @@ pub mod combine;
 pub mod csv;
 pub mod reshape;
 pub mod timetable;
+pub mod rowtimes;
 
 use crate::error::{Error, Result};
 use std::cmp::Ordering;
@@ -238,6 +239,10 @@ pub struct Table {
     /// The time zones of zoned datetime columns, by column name. The column holds clock
     /// times in that zone; `T.t` gives the zoned datetimes back.
     pub zones: BTreeMap<String, std::rc::Rc<crate::tz::Zone>>,
+    /// A timetable: the first column holds the row times (MATLAB's `RowTimes`, named by
+    /// the first dimension). It is not one of the variables: `width`, `T(:, 1)` and
+    /// `T.Properties.VariableNames` leave it out, and every row selection keeps it.
+    pub row_times: bool,
 }
 
 
@@ -312,10 +317,8 @@ impl Table {
             let kind = *kind;
             t.cols[c] = Column::Time(kind, v.iter().map(|&s| crate::time::bin_start(s, &unit, kind)).collect());
             let name = format!("{unit}_{col}");
-            if let Some(u) = t.units.remove(col) {
-                t.units.insert(name.clone(), u);
-            }
-            t.names[c] = name.clone();
+            // the unit, description and zone go with the new name
+            t.rename_col(c, &name)?;
             names[k] = name;
         }
         Ok((t, names))
@@ -348,10 +351,7 @@ impl Table {
             self = self.take_rows(&keep);
         }
         self.cols[c] = Column::Num(binned.into_iter().flatten().collect());
-        if let Some(u) = self.units.remove(col) {
-            self.units.insert(name.to_string(), u);
-        }
-        self.names[c] = name.to_string();
+        self.rename_col(c, name)?;
         Ok(self)
     }
 
@@ -381,8 +381,22 @@ impl Table {
             dim_names: self.dim_names.clone(),
             user_data: self.user_data.clone(),
             zones: self.zones.clone(),
+            row_times: self.row_times,
             ..Default::default()
         }
+    }
+
+    /// The number of variables: the columns, without the row times of a timetable.
+    pub fn width(&self) -> usize {
+        self.ncols() - usize::from(self.row_times && self.ncols() > 0)
+    }
+    /// The index of the first variable (1 in a timetable, after its row times).
+    pub fn first_var(&self) -> usize {
+        usize::from(self.row_times)
+    }
+    /// "table" or "timetable".
+    pub fn kind(&self) -> &'static str {
+        if self.row_times { "timetable" } else { "table" }
     }
 
     /// The unit of a numeric column, if it has one.
@@ -445,7 +459,10 @@ impl Table {
     pub fn select_cols(&self, idx: &[usize]) -> Table {
         let names: Vec<String> = idx.iter().map(|&i| self.names[i].clone()).collect();
         let descriptions = self.descriptions.iter().filter(|(n, _)| names.contains(n)).map(|(n, d)| (n.clone(), d.clone())).collect();
-        Table { units: self.units_for(&names), descriptions, row_names: self.row_names.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect(), ..self.meta() }
+        // a timetable stays one while its row times stay first
+        let row_times = self.row_times && idx.first() == Some(&0);
+        let zones = self.zones.iter().filter(|(n, _)| names.contains(n)).map(|(n, z)| (n.clone(), z.clone())).collect();
+        Table { units: self.units_for(&names), descriptions, zones, row_names: self.row_names.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect(), row_times, ..self.meta() }
     }
     pub fn head(&self, n: usize) -> Table {
         self.take_rows(&(0..n.min(self.nrows())).collect::<Vec<_>>())
@@ -602,6 +619,25 @@ impl Table {
         let by_names: Vec<String> = by.iter().map(|&c| self.names[c].clone()).collect();
         let data_names: Vec<String> = data.iter().map(|&c| self.names[c].clone()).collect();
         t.units = summary_units(&self.units, &by_names, methods, &data_names);
+        // the table's description and user data stay; the keys keep their descriptions and
+        // zones, and a summary of a described column says what it summarizes: "mean of …"
+        t.description = self.description.clone();
+        t.user_data = self.user_data.clone();
+        for k in &by_names {
+            if let Some(d) = self.descriptions.get(k) {
+                t.descriptions.insert(k.clone(), d.clone());
+            }
+            if let Some(z) = self.zones.get(k) {
+                t.zones.insert(k.clone(), z.clone());
+            }
+        }
+        for m in methods.iter().map(|m| m.trim().to_lowercase()).filter(|m| !m.is_empty() && m != "count") {
+            for d in &data_names {
+                if let Some(desc) = self.descriptions.get(d) {
+                    t.descriptions.insert(format!("{m}_{d}"), format!("{m} of {desc}"));
+                }
+            }
+        }
         Ok(t)
     }
 
@@ -663,10 +699,18 @@ impl Table {
             if out.names.contains(&n) {
                 n = format!("{name}_right");
             }
-            // the other table's units go with its columns
+            // the other table's units, descriptions and zones go with its columns
             match other.unit(name) {
                 Some(u) => out.units.insert(n.clone(), u.clone()),
                 None => out.units.remove(&n),
+            };
+            match other.descriptions.get(name) {
+                Some(d) => out.descriptions.insert(n.clone(), d.clone()),
+                None => out.descriptions.remove(&n),
+            };
+            match other.zones.get(name) {
+                Some(z) => out.zones.insert(n.clone(), z.clone()),
+                None => out.zones.remove(&n),
             };
             out.names.push(n);
             out.cols.push(col);
@@ -692,7 +736,7 @@ impl Table {
     pub fn display(&self, name: &str) -> String {
         const MAX: usize = 20;
         let (r, c) = (self.nrows(), self.ncols());
-        let mut s = if name.is_empty() { String::new() } else { format!("{name} = {r}×{c} table\n\n") };
+        let mut s = if name.is_empty() { String::new() } else { format!("{name} = {r}×{} {}\n\n", self.width(), self.kind()) };
         if c == 0 {
             return s;
         }
@@ -732,7 +776,7 @@ impl Table {
 
     /// Per-column statistics, as printed by `summary(T)`.
     pub fn summary(&self, name: &str) -> String {
-        let mut s = format!("{}{}×{} table\n\n", if name.is_empty() { String::new() } else { format!("{name}: ") }, self.nrows(), self.ncols());
+        let mut s = format!("{}{}×{} {}\n\n", if name.is_empty() { String::new() } else { format!("{name}: ") }, self.nrows(), self.width(), self.kind());
         let w = self.names.iter().map(|n| n.chars().count()).max().unwrap_or(4);
         for (n, c) in self.names.iter().zip(&self.cols) {
             match c {

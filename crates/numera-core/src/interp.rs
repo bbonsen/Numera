@@ -142,7 +142,7 @@ pub struct Interpreter {
 
 /// Builtins that see the variable names of their arguments (`table(id, g)` names its
 /// columns `id` and `g`).
-const WANTS_INPUT_NAMES: &[&str] = &["table", "synchronize"];
+const WANTS_INPUT_NAMES: &[&str] = &["table", "timetable", "synchronize"];
 
 impl Default for Interpreter {
     fn default() -> Self {
@@ -1566,6 +1566,11 @@ impl Interpreter {
             }
             Expr::CellIndex(base, args) => {
                 let v = self.eval_expr(base)?;
+                // T{rows, cols}: the values of a table's cells, as an array
+                if let Value::Table(t) = &v {
+                    let Value::Table(part) = self.index_table(t, args)? else { unreachable!("a table") };
+                    return Ok(vec![crate::data::builtins::table_contents(&part)?]);
+                }
                 let Value::Cell(c) = &v else {
                     return Err(Error::msg(format!("Brace indexing needs a cell array, got a {}", v.type_name()))
                         .hint("use parentheses to index a matrix: x(1)"));
@@ -2252,8 +2257,23 @@ impl Interpreter {
         if args.is_empty() || args.len() > 2 {
             return Err(Error::msg("Index a table as T(rows, columns)").hint("e.g. T(1:5, :), T(T.age > 30, :) or T(:, \"name\")"));
         }
+        // rows by time in a timetable: TT(timerange(t1, t2), :), TT(datetime(2024, 1, 1), :)
+        let by_time = if t.row_times && !matches!(args[0], Expr::Colon) {
+            self.end_ctx.push(t.nrows());
+            let v = self.eval_expr(&args[0]);
+            self.end_ctx.pop();
+            let v = v?;
+            match crate::data::rowtimes::rows_by_time(t, &v) {
+                Some(rows) => Some(Idx::List(rows?, vec![])),
+                None => Some(value_to_idx(&v)?),
+            }
+        } else {
+            None
+        };
         // rows by name: T("Oslo", :) on a table with row names
-        let by_name = if !t.row_names.is_empty() && !matches!(args[0], Expr::Colon) {
+        let by_name = if by_time.is_some() {
+            by_time
+        } else if !t.row_names.is_empty() && !matches!(args[0], Expr::Colon) {
             self.end_ctx.push(t.nrows());
             let v = self.eval_expr(&args[0]);
             self.end_ctx.pop();
@@ -2291,10 +2311,12 @@ impl Interpreter {
         let cols = match args.get(1) {
             None | Some(Expr::Colon) => None,
             Some(e) => {
-                self.end_ctx.push(t.ncols());
+                // a timetable's variables are counted after its row times
+                let (first, width) = (t.first_var(), t.width());
+                self.end_ctx.push(width);
                 let v = self.eval_expr(e);
                 self.end_ctx.pop();
-                Some(match v? {
+                let mut c = match v? {
                     Value::Str(s) | Value::Char(s) => t.col_list(&s)?,
                     Value::Strs(a) => a.data.iter().map(|n| t.col_index(n)).collect::<Result<Vec<_>>>()?,
                     // MATLAB's cell of names: T(:, {'a', 'b'})
@@ -2312,17 +2334,23 @@ impl Interpreter {
                         for (k, &x) in m.data.iter().enumerate() {
                             if matches!(v, Value::Bool(_)) {
                                 if x != 0.0 {
-                                    idx.push(k);
+                                    idx.push(k + first);
                                 }
-                            } else if x < 1.0 || x.fract() != 0.0 || x as usize > t.ncols() {
-                                return Err(Error::msg(format!("Column {} is invalid; the table has {} columns", crate::value::fmt_num(x), t.ncols())));
+                            } else if x < 1.0 || x.fract() != 0.0 || x as usize > width {
+                                return Err(Error::msg(format!("Column {} is invalid; the {} has {width} variables", crate::value::fmt_num(x), t.kind())));
                             } else {
-                                idx.push(x as usize - 1);
+                                idx.push(x as usize - 1 + first);
                             }
                         }
                         idx
                     }
-                })
+                };
+                // the row times stay with every selection of variables
+                if t.row_times {
+                    c.retain(|&i| i != 0);
+                    c.insert(0, 0);
+                }
+                Some(c)
             }
         };
         let mut out = match rows {

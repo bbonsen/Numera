@@ -61,6 +61,10 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // lazy tables (numera-data lazytable.rs)
         "gather" | "explain" => 1,
         "where" | "select" => 2,
+        // timetables (data/rowtimes.rs)
+        "timetable" | "readtimetable" => return Some(None),
+        "istable" | "istabular" | "istimetable" | "isregular" | "timetable2table" => 1,
+        "table2timetable" | "timerange" => 3,
         // files by identifier, paths and JSON (fileio.rs, numera-data json.rs)
         "fclose" | "fgetl" | "feof" | "frewind" | "ftell" | "fileparts" | "jsondecode" => 1,
         "fgets" => 2,

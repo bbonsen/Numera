@@ -471,8 +471,10 @@ const PROPS_VAR: &str = "Properties";
 
 /// A table's properties other than names and units, as MATLAB's `T.Properties` names them:
 /// `RowNames`, `Description`, `VariableDescriptions`, `DimensionNames`, `UserData`, and
-/// `TimeZones` (a text per zoned datetime column, by its name in the file). `Version` marks
-/// the struct. `None` when the table has none of them.
+/// `TimeZones` (a text per zoned datetime column, by its name in the file), `TimeKinds`
+/// ("datetime" or "duration" per time column: the file holds datenums and seconds) and
+/// `Timetable` (the second dimension name of a timetable, whose first column is its row
+/// times). `Version` marks the struct. `None` when the table has none of them.
 fn props_struct(t: &Table) -> Option<Value> {
     let mut f: Vec<(String, Value)> = vec![("Version".into(), Value::scalar(1.0))];
     if !t.row_names.is_empty() {
@@ -485,7 +487,9 @@ fn props_struct(t: &Table) -> Option<Value> {
         let d: Vec<String> = t.names.iter().map(|n| t.descriptions.get(n).cloned().unwrap_or_default()).collect();
         f.push(("VariableDescriptions".into(), numera_core::strings::value(1, d.len(), d)));
     }
-    if t.dim_names.len() == 2 {
+    if t.row_times {
+        f.push(("Timetable".into(), Value::Str(t.dim_names.get(1).cloned().unwrap_or_else(|| "Variables".into()))));
+    } else if t.dim_names.len() == 2 {
         f.push(("DimensionNames".into(), numera_core::strings::value(1, 2, t.dim_names.clone())));
     }
     if let Some(u) = &t.user_data {
@@ -494,6 +498,13 @@ fn props_struct(t: &Table) -> Option<Value> {
     let zones: Vec<(String, Value)> = t.names.iter().filter_map(|n| t.zones.get(n).map(|z| (identifier(n), Value::Str(z.name.clone())))).collect();
     if !zones.is_empty() {
         f.push(("TimeZones".into(), numera_core::containers::struct_val(StructArray::scalar(zones))));
+    }
+    let kinds: Vec<(String, Value)> = t.names.iter().zip(&t.cols).filter_map(|(n, c)| match c {
+        Column::Time(k, _) => Some((identifier(n), Value::Str(k.name().into()))),
+        _ => None,
+    }).collect();
+    if !kinds.is_empty() {
+        f.push(("TimeKinds".into(), numera_core::containers::struct_val(StructArray::scalar(kinds))));
     }
     (f.len() > 1).then(|| numera_core::containers::struct_val(StructArray::scalar(f)))
 }
@@ -526,11 +537,21 @@ fn apply_props(t: &mut Table, v: &Value) -> bool {
     let Some(fields) = props_fields(v) else { return false };
     let mut keep = Vec::new();
     let mut zones = Vec::new();
+    let mut kinds = Vec::new();
+    let mut timetable = None;
     for (n, v) in fields {
         match n.as_str() {
             // a struct of single values reads as a one-row table: give the struct back
             "UserData" => keep.push((n, props_fields_plain(&v).filter(|_| matches!(v, Value::Table(_))).map_or(v, |f| numera_core::containers::struct_val(StructArray::scalar(f))))),
             "RowNames" | "Description" | "VariableDescriptions" | "DimensionNames" => keep.push((n, v)),
+            "Timetable" => timetable = v.as_str().ok().map(String::from),
+            "TimeKinds" => {
+                let Some(z) = props_fields_plain(&v) else { return false };
+                for (f, kind) in z {
+                    let Some(k) = t.names.iter().position(|c| identifier(c) == f) else { return false };
+                    kinds.push((k, if kind.as_str() == Ok("duration") { TimeKind::Duration } else { TimeKind::Datetime }));
+                }
+            }
             "TimeZones" => {
                 let Some(z) = props_fields_plain(&v) else { return false };
                 for (f, name) in z {
@@ -545,6 +566,16 @@ fn apply_props(t: &mut Table, v: &Value) -> bool {
     let s = numera_core::containers::struct_val(StructArray::scalar(keep));
     match numera_core::data::reshape::set_properties(t.clone(), &s) {
         Ok(mut out) => {
+            // time columns: datenums back to datetimes, seconds to durations
+            for (k, kind) in kinds {
+                if let Column::Num(d) = &out.cols[k] {
+                    out.cols[k] = match kind {
+                        // (a datenum resolves about 10 µs: round to that)
+                        TimeKind::Datetime => Column::Time(kind, d.iter().map(|x| ((x - 719_529.0) * DAY * 1e5).round() / 1e5).collect()),
+                        TimeKind::Duration => Column::Time(kind, d.clone()),
+                    };
+                }
+            }
             for (k, zone) in zones {
                 // a zoned column was a datetime: MAT files hold datenums (clock times)
                 out.cols[k] = match &out.cols[k] {
@@ -554,6 +585,12 @@ fn apply_props(t: &mut Table, v: &Value) -> bool {
                     _ => continue,
                 };
                 out.zones.insert(out.names[k].clone(), zone);
+            }
+            if let Some(dim) = timetable.filter(|_| matches!(out.cols.first(), Some(Column::Time(..)))) {
+                out.row_times = true;
+                if dim != "Variables" {
+                    out.dim_names = vec![out.names[0].clone(), dim];
+                }
             }
             *t = out;
             true
@@ -920,7 +957,8 @@ mod tests {
         let back = read_table(&p).unwrap();
         assert_eq!(back.names, vec!["city", "temp_C", "when"]);
         assert_eq!(back.cols[0], t.cols[0]);
-        assert_eq!(back.cols[2], Column::Num(vec![719_529.0, 719_530.0]), "datetimes are datenums");
+        // the file holds datenums; the properties struct turns them back into datetimes
+        assert_eq!(back.cols[2], t.cols[2], "datetimes come back");
         write_table(&t, &p).unwrap();
         let back = read_table(&p).unwrap();
         std::fs::remove_file(&p).ok();
