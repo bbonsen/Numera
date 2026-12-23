@@ -295,6 +295,9 @@ window.NUMERA_HELP_FIGURES = {
  "fn-truncate": [
   "fn-truncate.svg"
  ],
+ "fn-ksdensity": [
+  "fn-ksdensity.svg"
+ ],
  "fn-ecdf": [
   "fn-ecdf.svg"
  ],
@@ -539,6 +542,18 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-sgtitle": [
   "fn-sgtitle.svg"
+ ],
+ "fn-annotation": [
+  "fn-annotation.svg"
+ ],
+ "fn-patch": [
+  "fn-patch.svg"
+ ],
+ "fn-patch-2": [
+  "fn-patch-2.svg"
+ ],
+ "fn-pdegplot-2": [
+  "fn-pdegplot-2.svg"
  ],
  "fn-hsvd": [
   "fn-hsvd.svg"
