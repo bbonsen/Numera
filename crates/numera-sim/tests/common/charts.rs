@@ -233,3 +233,17 @@ pub const DEFAULT_JUNCTIONS: &str = r#"{"name":"defj","dt":0.01,"t_end":3,"solve
    {"from":"Wait","to":"Run","after":0.5},{"from":"Run","to":"Wait","after":1}]},
  {"id":"y","type":"outport"},{"id":"k","type":"outport"}],
  "connections":[["u","c"],["c:1","y"],["c:2","k"]]}"#;
+
+/// `count` with a reset: from A to B on the third rising edge of the pulse (period 0.25 s) after entering
+/// A, back on the second in B; B's self-transition (a count of 1, once: while k < 1) adds one
+/// to `k` and, entering B again, starts B's counts again.
+pub const COUNT_RESET: &str = r#"{"name":"count","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"p","type":"pulse","period":0.25,"duty":0.5},
+ {"id":"c","type":"chart","outputs":["y","k"],"ts":0.05,
+  "events":[{"name":"up","trigger":"rising"}],
+  "states":[{"name":"A","entry":"y = 0;"},{"name":"B","entry":"y = 1;"}],
+  "transitions":[{"from":"A","to":"B","event":"up","count":3},
+   {"from":"B","to":"A","event":"up","count":2,"guard":"k >= 0"},
+   {"from":"B","to":"B","event":"up","count":1,"guard":"k < 1","action":"k = k + 1;"}]},
+ {"id":"y","type":"outport"},{"id":"k","type":"outport"}],
+ "connections":[["p","c"],["c:1","y"],["c:2","k"]]}"#;

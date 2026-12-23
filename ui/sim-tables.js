@@ -366,6 +366,7 @@
         g.classList.add("st-guard");
         text(line, t.after ?? "", { size: "3", placeholder: "after", title: "or: after this many seconds in the state" }, (v) => { const x = Number(v); if (v.trim() && Number.isFinite(x)) t.after = x; else delete t.after; });
         text(line, t.before ?? "", { size: "3", placeholder: "before", title: "only while the state has been active less than this many seconds" }, (v) => { const x = Number(v); if (v.trim() && Number.isFinite(x) && x > 0) t.before = x; else delete t.before; });
+        text(line, t.count ?? "", { size: "2", placeholder: "×n", title: "with an event: only the n-th time it comes in the state" }, (v) => { const x = Number(v); if (v.trim() && Number.isInteger(x) && x >= 1) t.count = x; else delete t.count; });
         text(line, t.action, { placeholder: "action", title: "code run when it is taken" }, (v) => { if (v.trim()) t.action = v; else delete t.action; });
         el("span", {}, line, "→");
         const to = el("select", { title: "the next state" }, line);

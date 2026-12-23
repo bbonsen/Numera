@@ -236,3 +236,41 @@ pub const BUS_THROUGH: &str = r#"{"name":"busthrough","dt":0.01,"t_end":3,"solve
 pub fn with_solver(m: &str, solver: &str) -> String {
     m.replace("SOLVER", solver)
 }
+
+/// A nonvirtual Pair bus through struct blocks inside conditional subsystems: an enabled one
+/// that holds its outputs (a unit delay and a switch), one that resets its states and outputs
+/// (a unit delay and a hold), and a triggered one (a unit delay).
+pub const BUS_IN_CONDITIONAL: &str = r#"{"name":"buscond","dt":0.01,"t_end":3,"solver":"SOLVER",
+ "bus_types":{"Pair":[{"name":"a"},{"name":"n","type":"int8"}]},
+ "blocks":[
+ {"id":"s","type":"sine","frequency":0.5,"amplitude":3},
+ {"id":"r","type":"ramp","slope":60},
+ {"id":"bc","type":"bus_creator","inputs":2,"bus_type":"Pair","nonvirtual":true},
+ {"id":"p","type":"pulse","period":0.8,"duty":0.5},
+ {"id":"q","type":"pulse","period":0.3,"duty":0.5},
+ {"id":"sq","type":"sine","frequency":1.7,"amplitude":1},
+ {"id":"held","type":"subsystem","control":"enabled","blocks":[
+   {"id":"x","type":"inport","bus_type":"Pair"},{"id":"c","type":"inport"},
+   {"id":"d","type":"unit_delay","ts":0.05,"x0":[1.5,3]},{"id":"sw","type":"switch","threshold":0},
+   {"id":"y","type":"outport"},{"id":"z","type":"outport"}],
+  "connections":[["x","d"],["x","sw:1"],["c","sw:2"],["d","sw:3"],["d","y"],["sw","z"]]},
+ {"id":"fresh","type":"subsystem","control":"enabled","reset_states":true,"reset_outputs":true,"initial_outputs":[-2],"blocks":[
+   {"id":"x","type":"inport","bus_type":"Pair"},
+   {"id":"d","type":"unit_delay","ts":0.05,"x0":[0.5,-4]},{"id":"h","type":"zoh","ts":0.1},
+   {"id":"y","type":"outport"},{"id":"z","type":"outport"}],
+  "connections":[["x","d"],["x","h"],["d","y"],["h","z"]]},
+ {"id":"trig","type":"subsystem","control":"triggered","blocks":[
+   {"id":"x","type":"inport","bus_type":"Pair"},{"id":"d","type":"unit_delay"},{"id":"y","type":"outport"}],
+  "connections":[["x","d"],["d","y"]]},
+ {"id":"s1","type":"bus_selector","select":["a","n"]},
+ {"id":"s2","type":"bus_selector","select":["a","n"]},
+ {"id":"s3","type":"bus_selector","select":["a","n"]},
+ {"id":"s4","type":"bus_selector","select":["a","n"]},
+ {"id":"s5","type":"bus_selector","select":["a","n"]},
+ {"id":"o1a","type":"outport"},{"id":"o1n","type":"outport"},{"id":"o2a","type":"outport"},{"id":"o2n","type":"outport"},
+ {"id":"o3a","type":"outport"},{"id":"o3n","type":"outport"},{"id":"o4a","type":"outport"},{"id":"o4n","type":"outport"},
+ {"id":"o5a","type":"outport"},{"id":"o5n","type":"outport"}],
+ "connections":[["s","bc:1"],["r","bc:2"],
+   ["bc","held:1"],["sq","held:2"],["p","held:3"],["bc","fresh:1"],["p","fresh:2"],["bc","trig:1"],["q","trig:2"],
+   ["held:1","s1"],["held:2","s2"],["fresh:1","s3"],["fresh:2","s4"],["trig","s5"],
+   ["s1:1","o1a"],["s1:2","o1n"],["s2:1","o2a"],["s2:2","o2n"],["s3:1","o3a"],["s3:2","o3n"],["s4:1","o4a"],["s4:2","o4n"],["s5:1","o5a"],["s5:2","o5n"]]}"#;

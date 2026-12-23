@@ -544,14 +544,15 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             }
         }
     }
-    // unit delays, holds, switches and merges of a nonvirtual bus (outside conditional
-    // subsystems and fixed-point ones) work on the structs themselves: a delay's state is a
-    // struct, a switch or merge picks one of its input structs, and y is read out of the
-    // result. The struct of each one's input(s).
+    // unit delays, holds, switches and merges of a nonvirtual bus (outside fixed-point
+    // subsystems) work on the structs themselves: a delay's state is a struct, a switch or
+    // merge picks one of its input structs, and y is read out of the result; in a conditional
+    // subsystem the output held while it does not run is a struct too (`GB`). The struct of
+    // each one's input(s).
     let struct_ins = |i: usize| -> Option<Vec<String>> {
         let b = &model.blocks[i];
         let [sg] = c.outs[i][..] else { return None };
-        if c.cond[i].is_some() || fixed.contains(&b.id) || bus_vars.get(&sg).is_none_or(|(v, _)| *v != format!("B{sg}")) {
+        if fixed.contains(&b.id) || bus_vars.get(&sg).is_none_or(|(v, _)| *v != format!("B{sg}")) {
             return None;
         }
         let ports: Vec<usize> = match b.kind {
@@ -731,6 +732,13 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         };
         let _ = writeln!(s, "static {t} D{i};  /* {}: {what} */", model.blocks[i].id);
     }
+    // in conditional subsystems: the output held while the subsystem does not run
+    let mut gb: Vec<_> = struct_blocks.keys().copied().filter(|&i| c.cond[i].is_some()).collect();
+    gb.sort_unstable();
+    for &i in &gb {
+        let t = c.bus[c.outs[i][0]].as_ref().and_then(|b| b.type_name.clone()).unwrap_or_default();
+        let _ = writeln!(s, "static {t} GB{i};  /* {}: its output held while its subsystem does not run */", model.blocks[i].id);
+    }
     if has_cond {
         let _ = writeln!(s, "static real_t GH[NY_ALLOC];  /* outputs of conditional subsystems, held while they do not execute */");
     }
@@ -837,12 +845,21 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             if !ranges.is_empty() {
                 let _ = writeln!(s, "    if (y[{}] != 0.0) {{  /* {} runs */", c.out_idx(g, 0), b.id);
                 let mut cl = String::new();
-                let keep: Vec<String> = ranges.iter().flat_map(|&(o, w)| (o..o + w).map(|j| format!("GH[{j}] = y[{j}];"))).collect();
-                let _ = writeln!(cl, "        if (major) {{ {} }}", keep.join(" "));
-                let held: Vec<String> = match c.cond_outs.get(&i) {
+                let mut keep: Vec<String> = ranges.iter().flat_map(|&(o, w)| (o..o + w).map(|j| format!("GH[{j}] = y[{j}];"))).collect();
+                let mut held: Vec<String> = match c.cond_outs.get(&i) {
                     Some(&(y0, true)) => ranges.iter().flat_map(|&(o, w)| (o..o + w).map(move |j| format!("y[{j}] = {};", c_num(y0)))).collect(),
                     _ => ranges.iter().flat_map(|&(o, w)| (o..o + w).map(|j| format!("y[{j}] = GH[{j}];"))).collect(),
                 };
+                // a struct block: its struct is held (or reset) with its outputs
+                if struct_blocks.contains_key(&i) {
+                    let sg = c.outs[i][0];
+                    keep.push(format!("GB{i} = B{sg};"));
+                    held.push(match c.cond_outs.get(&i) {
+                        Some(&(y0, true)) => struct_set(&format!("B{sg}"), sg, &vec![y0; c.sig_w[sg]]).trim().to_string(),
+                        _ => format!("B{sg} = GB{i};"),
+                    });
+                }
+                let _ = writeln!(cl, "        if (major) {{ {} }}", keep.join(" "));
                 let _ = writeln!(cl, "    }} else {{ {} }}", held.join(" "));
                 close = Some((s.len(), cl));
             }
@@ -964,6 +981,21 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                         }
                         if delay_resets.contains(&j) {
                             let _ = write!(on_enable, " TDS{j} = t;");
+                        }
+                        // a struct block starts again: its state and its held output
+                        if struct_blocks.contains_key(&j) {
+                            let sg = c.outs[j][0];
+                            let (o, w) = (c.sig_off[sg], c.sig_w[sg]);
+                            if !matches!(model.blocks[j].kind, BlockKind::Switch { .. }) {
+                                let v: Vec<f64> = match model.blocks[j].kind {
+                                    BlockKind::UnitDelay { .. } => xd0[c.dstate_offset[j]..c.dstate_offset[j] + w].to_vec(),
+                                    _ => rs0.held[o..o + w].to_vec(),
+                                };
+                                let _ = write!(on_enable, "{}", struct_set(&format!("D{j}"), sg, &v));
+                                // its output until its next hit, as the held outputs H
+                                let _ = write!(on_enable, "{}", struct_set(&format!("B{sg}"), sg, &rs0.held[o..o + w]));
+                            }
+                            let _ = write!(on_enable, "{}", struct_set(&format!("GB{j}"), sg, &rs0.ghold[o..o + w]));
                         }
                         if let BlockKind::Derivative { .. } = model.blocks[j].kind {
                             for k in 0..c.width(j) {
@@ -1498,6 +1530,10 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             let _ = writeln!(s, "   {}", struct_set(&format!("D{i}"), sg, &v));
             let _ = writeln!(s, "   {}", struct_set(&format!("B{sg}"), sg, &rs0.held[c.sig_off[sg]..c.sig_off[sg] + c.sig_w[sg]]));
         }
+        for &i in &gb {
+            let sg = c.outs[i][0];
+            let _ = writeln!(s, "   {}", struct_set(&format!("GB{i}"), sg, &rs0.ghold[c.sig_off[sg]..c.sig_off[sg] + c.sig_w[sg]]));
+        }
     }
     for (i, d) in div.iter().enumerate() {
         if *d > 0 {
@@ -1694,7 +1730,8 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         let w = c.width(i);
         let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
         if let (Some(ins), BlockKind::UnitDelay { .. }) = (struct_blocks.get(&i), &b.kind) {
-            let _ = writeln!(s, "    if ({}) D{i} = {};  /* {}: its state, a struct */", hit(i), ins[0], b.id);
+            let runs = c.cond[i].map_or(String::new(), |g| format!(" && y[{}] != 0.0", c.out_idx(g, 0)));
+            let _ = writeln!(s, "    if ({}{runs}) D{i} = {};  /* {}: its state, a struct */", hit(i), ins[0], b.id);
             continue;
         }
         if let Some(up) = fixed.update(&b.id) {

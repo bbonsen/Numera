@@ -355,6 +355,19 @@ fn before_limits_a_transition_to_the_first_seconds_in_its_state() {
 }
 
 #[test]
+fn count_starts_again_when_the_state_is_entered_again() {
+    for solver in ["rk4", "dopri45"] {
+        let r = simulate(&parse_model(&COUNT_RESET.replace("SOLVER", solver)).unwrap()).unwrap();
+        let changes: Vec<f64> = (1..r.t.len()).filter(|&k| r.signals["y"][k] != r.signals["y"][k - 1]).map(|k| (r.t[k] * 100.0).round() / 100.0).collect();
+        // edges at 0.25, 0.5, …: B at the third (0.75); in B the edge at 1.0 is counted by
+        // both, the self-transition takes it and B starts counting again, so back to A at the
+        // second after it (1.5); then three in A (2.25) and two in B (2.75)
+        assert_eq!(changes, [0.75, 1.5, 2.25, 2.75], "{solver}");
+        assert_eq!(*r.signals["k"].last().unwrap(), 1.0, "{solver}");
+    }
+}
+
+#[test]
 fn count_takes_a_transition_at_the_nth_event_in_its_state() {
     for solver in ["rk4", "dopri45"] {
         let r = sim(&COUNT.replace("SOLVER", solver));
