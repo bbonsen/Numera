@@ -650,6 +650,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     let _ = writeln!(h, "extern {name}_inputs_t {name}_U;   /* write inputs here before each step */");
     let _ = writeln!(h, "extern {name}_outputs_t {name}_Y;  /* read outputs here after each step */\n");
     let _ = writeln!(h, "/** Fills {name}_Y with the outputs at time t for the current states, without a step\n * (for co-simulation and FMUs); major = 1 evaluates them as a step does. */\nvoid {name}_output_at(double t, int major);\n");
+    let _ = writeln!(h, "/** Applies the resets and mode changes due at the current time, as the next step would at\n * its start (for co-simulation and FMUs, at a communication point). */\nvoid {name}_events_now(void);\n");
     if tuning.is_some() {
         let _ = writeln!(h, "/** The parameters: they can be changed between two steps. */\ntypedef struct {{");
         let all = tunables(model);
@@ -1617,17 +1618,16 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     let _ = writeln!(s, "}}\n");
 
     // step
-    let _ = writeln!(s, "/* Computes outputs at the current time, then advances the states by one step. */");
-    let _ = writeln!(s, "void {name}_step(void)\n{{");
-    let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const double t = (double)K * {up}_DT;  /* time in double also on single-precision boards */");
-    let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
-    let _ = writeln!(s, "    if ({name}_fault) return;  /* stopped: see {name}_fault */");
-    let _ = writeln!(s, "    outputs(t, X, y, 1);");
+    // the resets, modes and enablings due at time t, after the outputs y at t: at the start of
+    // a step, and for an FMU at a communication point on the grid (then the step that follows
+    // finds them done, as its triggers' previous values are up to date)
     let updates: Vec<&(usize, &crate::physical::Network)> = nets.iter().filter(|(_, n)| n.c_has_update()).collect();
-    if !resets.is_empty() || !group_resets.is_empty() || !updates.is_empty() {
-        let _ = writeln!(s, "    {{\n        int reset = 0;");
+    let has_events = !resets.is_empty() || !group_resets.is_empty() || !updates.is_empty();
+    if has_events {
+        let mut ev = String::new();
+        let _ = writeln!(ev, "    {{\n        int reset = 0;");
         if !resets.is_empty() {
-            let _ = writeln!(s, "        real_t z;");
+            let _ = writeln!(ev, "        real_t z;");
         }
         for &g in &group_resets {
             let x0 = c.initial_state();
@@ -1637,25 +1637,40 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     let _ = write!(body, " X[{q}] = {};", c_num(*v));
                 }
             }
-            let _ = writeln!(s, "        if (GR{g}) {{{body} GR{g} = 0; reset = 1; }}  /* {} enabled again */", model.blocks[g].id);
+            let _ = writeln!(ev, "        if (GR{g}) {{{body} GR{g} = 0; reset = 1; }}  /* {} enabled again */", model.blocks[g].id);
         }
         for (i, n) in &updates {
-            let _ = writeln!(s, "        {{ {} if (N{i}_update(u, X + {}, {})) reset = 1; }}  /* {}: modes */", net_u(*i), c.state_offset[*i], net_m(*i, n), model.blocks[*i].id);
+            let _ = writeln!(ev, "        {{ {} if (N{i}_update(u, X + {}, {})) reset = 1; }}  /* {}: modes */", net_u(*i), c.state_offset[*i], net_m(*i, n), model.blocks[*i].id);
         }
         for (j, (bi, k, dir)) in resets.iter().enumerate() {
-            let _ = writeln!(s, "        z = y[{}];  /* {} reset trigger */", c.in_idx(*bi, 1, *k), model.blocks[*bi].id);
+            let _ = writeln!(ev, "        z = y[{}];  /* {} reset trigger */", c.in_idx(*bi, 1, *k), model.blocks[*bi].id);
             let runs = c.cond[*bi].map_or(String::new(), |g| format!(" && y[{}] != 0.0", c.out_idx(g, 0)));
             let _ = writeln!(
-                s,
+                ev,
                 "        if ({}{runs}) {{ X[{}] = y[{}]; reset = 1; }}",
                 c_fired(*dir, &format!("ZP[{j}]"), "z"),
                 c.state_offset[*bi] + k,
                 c.in_idx(*bi, 2, *k)
             );
-            let _ = writeln!(s, "        ZP[{j}] = z;");
+            let _ = writeln!(ev, "        ZP[{j}] = z;");
         }
-        let _ = write!(s, "{}", clamp_c(&c, "        "));
-        let _ = writeln!(s, "        if (reset) outputs(t, X, y, 1);\n    }}");
+        let _ = write!(ev, "{}", clamp_c(&c, "        "));
+        let _ = writeln!(ev, "        if (reset) outputs(t, X, y, 1);\n    }}");
+        let _ = writeln!(s, "/* The resets and mode changes due at time t (y: the outputs at t, updated). */\nstatic void events(double t, real_t *y)\n{{\n    (void)t;\n{ev}}}\n");
+    }
+    let _ = writeln!(s, "/* Applies the resets and mode changes due now, as the next step would at its start. */\nvoid {name}_events_now(void)\n{{");
+    if has_events {
+        let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    const double t = (double)K * {up}_DT;\n    if ({name}_fault) return;\n    outputs(t, X, y, 1);\n    events(t, y);");
+    }
+    let _ = writeln!(s, "}}\n");
+    let _ = writeln!(s, "/* Computes outputs at the current time, then advances the states by one step. */");
+    let _ = writeln!(s, "void {name}_step(void)\n{{");
+    let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const double t = (double)K * {up}_DT;  /* time in double also on single-precision boards */");
+    let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
+    let _ = writeln!(s, "    if ({name}_fault) return;  /* stopped: see {name}_fault */");
+    let _ = writeln!(s, "    outputs(t, X, y, 1);");
+    if has_events {
+        let _ = writeln!(s, "    events(t, y);");
     }
     let exact: Vec<usize> = charts_sorted(&c).filter(|(_, info)| info.exact).map(|(&i, _)| i).collect();
     if !exact.is_empty() {

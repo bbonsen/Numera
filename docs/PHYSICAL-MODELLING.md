@@ -5,8 +5,8 @@ M5 (analysis), M6 (C code), M7 (hydraulic and thermal) and M8's DAE path (withou
 exchange formats) are built — see "M1 as built" to "M8 as built" under §5 — and since then
 switching states in C, planar mechanics, M9's FMU exchange (see "M9 as built"; checked
 against Numera's own FMUs and the Reference FMUs; the FMI 2 exports, Co-Simulation and Model
-Exchange, pass the FMU Compliance Checker; FMI 3 exports not yet through an independent
-checker) and a small
+Exchange, pass the FMU Compliance Checker, and the FMI 3 exports pass fmusim 0.18's validator
+and simulate as Numera does) and a small
 Modelica import (see "Modelica import as built"). Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
@@ -677,8 +677,7 @@ FMU exchange, FMI 2.0 and 3.0, in `crates/numera-sim/src/fmu/` (no new crates: `
   changed by a step taken at its event; a Boolean input, an Integer parameter; Co-Simulation
   with the same variables. Examples: `fmu_plant.nsim`, `fmu_host.nsim`,
   `fmu_roundtrip.nm`.
-- **Not yet**: an independent checker for the FMI 3 exports (the FMU Compliance Checker reads
-  FMI 1 and 2 only; the Reference FMUs and the checker came later, see below); String, Int64 and other variable types; event modes in Co-Simulation (FMI 3
+- **Not yet** (then; the FMI 3 exports have since been checked with fmusim, see below): String, Int64 and other variable types; event modes in Co-Simulation (FMI 3
   `eventModeUsed`), clocks; FMU state get/set (so no rollback, no
   `snapshot` linearization of an FMU); export of models with buses; several instances of one
   exported FMU in another tool's process.
@@ -837,6 +836,34 @@ in the repository.
   fmu_plant and rolling_wheel; 26 runs at the default step and at 0.7 ms) pass with no
   warning or error, and so does the FMU of an imported Modelica model with an if-expression
   and a linear system.
+- **FMI 3, round 11: fmusim 0.18.0** (modelica/fmusim, the prebuilt macOS arm64 binary, kept
+  in a scratch folder). Its `validate` checks the zip, the description against the schema
+  and its semantics, and `buildDescription.xml`. Its `simulate` runs Co-Simulation and,
+  with CVODE or Euler, Model Exchange. The eleven example exports were run as Co-Simulation,
+  and fmu_plant and rolling_wheel also as Model Exchange. Each was run as it is, and as a
+  copy with an outport on every scope signal and its inports at 1, so there is something to
+  compare. The values were compared with Numera's own simulation of the same model. Found
+  and fixed:
+  - **The Model Exchange FMUs failed the semantic check.** FMI 3 lists every
+    `initial="calculated"` variable among the `InitialUnknown`s, and the states were
+    missing; FMI 2 had them. Now outputs, states and derivatives are listed (`export.rs`).
+  - **A reset at a communication point showed a step late.** At a bounce of the bouncing
+    ball (t = 1.428 s), the Co-Simulation FMU gave the speed from before the reset (−14.0)
+    where the simulation gives the speed after it (+11.2). The generated step applies resets
+    and mode changes at its start, so the FMU read its outputs before the next step had
+    applied them. Now the generated C has these in `events()`, called by the step and by
+    `<model>_events_now()`, and `nm_do_step` calls that after its steps. The next step
+    finds them done, because the triggers' previous values are already up to date.
+    `tests/fmu.rs` hosts the exported ball (FMI 2 and 3) against the simulation, to 1e-12
+    over two bounces, and fails without the fix (25.2).
+  After the fixes, all 13 FMUs pass `validate`, and so do the nine FMI 3 Reference FMUs.
+  Co-Simulation matches the simulation bit for bit, at the bounces too, also for the
+  switching buck converter. Model Exchange under CVODE at a tolerance of 1e-10 is within
+  2e-8 (fmu_plant, RK4) and 1e-6 (rolling_wheel, ROS2) of Numera's fixed-step result: that
+  is the method's own error. With fmusim's Euler it is within 1e-2, as expected for first
+  order. fmusim stops at the stop time × (1 − 1e-4) (172 783 of 172 800 steps for
+  heated_room), with every call returning OK: that is fmusim's own loop, not the FMU. The FMI 2
+  checker gives 0 warnings and 0 errors on all 13 again after the changes.
 
 ### Modelica import, round 4, and output at given times as built
 

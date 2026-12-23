@@ -151,6 +151,10 @@ static int nm_do_step(double t, double h)
         @N@_step();
         if (@N@_fault) return 0;
     }
+    /* a reset due at the last step's end shows in the outputs now, as in the simulation (the
+       next step finds it done) */
+    @N@_events_now();
+    if (@N@_fault) return 0;
     nm_ahead = end - (double)K * @UP@_DT;
     if (nm_ahead <= tol) nm_ahead = 0.0;
     nm_dirty = 1;
