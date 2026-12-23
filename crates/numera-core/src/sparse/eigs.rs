@@ -1,5 +1,6 @@
 //! A few eigenvalues (`eigs`) or singular values (`svds`) of a large, usually sparse
-//! matrix, by faer's Krylov–Schur method (`faer::matrix_free::eigen`).
+//! matrix: symmetric ones by thick-restart Lanczos ([`lanczos`]) with a shift-invert fallback for
+//! clustered ends, others by faer's Krylov–Schur method (`faer::matrix_free::eigen`).
 //!
 //! `eigs` finds the eigenvalues of largest magnitude of an operator: A itself, the
 //! shift-inverted (A - σI)⁻¹ (through a sparse LU) for eigenvalues nearest σ and for
@@ -13,7 +14,7 @@ use crate::matrix::Matrix;
 use crate::value::Value;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::solvers::Solve;
-use faer::matrix_free::eigen::{partial_eigen, partial_eigen_scratch, partial_self_adjoint_eigen, partial_self_adjoint_eigen_scratch, PartialEigenParams};
+use faer::matrix_free::eigen::{partial_eigen, partial_eigen_scratch, PartialEigenParams};
 use faer::matrix_free::{BiLinOp, LinOp};
 use faer::{c64, Col, Mat, MatMut, MatRef, Par};
 
@@ -193,7 +194,7 @@ fn start_seeded(n: usize, seed: u64) -> Col<f64> {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        0.5 + (x >> 11) as f64 / (1u64 << 53) as f64
+        (x >> 11) as f64 / (1u64 << 53) as f64 - 0.5
     });
     let nrm = v.norm_l2();
     v /= nrm;
@@ -202,7 +203,8 @@ fn start_seeded(n: usize, seed: u64) -> Col<f64> {
 
 /// An estimate of ‖op‖ from a few power steps (faer's tolerance is an absolute residual).
 fn op_norm(op: &Op, n: usize) -> f64 {
-    let mut x = Mat::<f64>::from_fn(n, 1, |i, _| start(n)[i]);
+    let v = start(n);
+    let mut x = Mat::<f64>::from_fn(n, 1, |i, _| v[i]);
     let mut y = Mat::<f64>::zeros(n, 1);
     let mut est = 0.0f64;
     let mut mem = MemBuffer::new(StackReq::EMPTY);
@@ -218,6 +220,149 @@ fn op_norm(op: &Op, n: usize) -> f64 {
         x /= ny;
     }
     est.max(1e-300)
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn axpy(y: &mut [f64], a: f64, x: &[f64]) {
+    y.iter_mut().zip(x).for_each(|(y, x)| *y += a * x);
+}
+
+/// Settings of one [`lanczos`] run.
+struct Lanczos {
+    /// pairs wanted
+    want: usize,
+    /// starting subspace dimension, and how far it may grow when convergence stalls
+    max_dim: usize,
+    m_cap: usize,
+    /// stop when stalled at m_cap (another method follows) instead of going on to maxit
+    give_up: bool,
+    /// residual tolerance ‖op x − μ x‖
+    tol: f64,
+    maxit: usize,
+    /// for the vectors that replace a broken-down Krylov sequence
+    seed: u64,
+}
+
+/// Thick-restart Lanczos (Wu & Simon) for a symmetric operator: the `want` eigenpairs of
+/// largest |μ| whose residual ‖op x − μ x‖ is at most `tol`, largest |μ| first.
+///
+/// faer's `partial_self_adjoint_eigen` is not used: its re-orthogonalization repeats until each
+/// projection is below max(j, 8)·ε·‖w‖, which rounding in a dot product of length n (about
+/// √n·ε·‖w‖) may never allow, so from n ≈ 1000 it can loop forever (a 1200×1200 tridiagonal
+/// matrix did). Here every new vector is orthogonalized against all the others in exactly two
+/// classical Gram–Schmidt passes, which is enough, and always ends.
+fn lanczos(op: &Op, n: usize, v0: &[f64], lz: Lanczos) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let Lanczos { want, max_dim, m_cap, give_up, tol, maxit, seed } = lz;
+    let mut m = max_dim.max(want + 2).min(n);
+    // the subspace may grow to m_cap, but never past n or 400 MB (n·m numbers)
+    let m_cap = m_cap.min(n).min((50_000_000 / n).max(m)).max(m);
+    let (mut best, mut since) = (f64::INFINITY, 0usize);
+    let mut mem = MemBuffer::new(StackReq::EMPTY);
+    let mut y = Mat::<f64>::zeros(n, 1);
+    let mut apply = |x: &[f64]| -> Vec<f64> {
+        let x = MatRef::from_column_major_slice(x, n, 1);
+        op.apply(y.as_mut(), x, Par::Seq, MemStack::new(&mut mem));
+        (0..n).map(|i| y[(i, 0)]).collect()
+    };
+    let orthogonalize = |w: &mut [f64], v: &[Vec<f64>], h: &mut [f64]| {
+        for _ in 0..2 {
+            for (i, q) in v.iter().enumerate() {
+                let r = dot(q, w);
+                h[i] += r;
+                axpy(w, -r, q);
+            }
+        }
+    };
+    let nv = dot(v0, v0).sqrt();
+    let mut v: Vec<Vec<f64>> = vec![v0.iter().map(|x| x / nv).collect()];
+    let mut t = vec![vec![0.0; m]; m];
+    let (mut l, mut scale) = (0usize, 0.0f64);
+    for restart in 0..=maxit {
+        let mut beta = 0.0;
+        for j in l..m {
+            let mut w = apply(&v[j]);
+            scale = scale.max(dot(&w, &w).sqrt());
+            let mut h = vec![0.0; j + 1];
+            orthogonalize(&mut w, &v[..=j], &mut h);
+            // the kept Ritz vectors (below l) couple only to v[l], through the old residual
+            for (i, &hi) in h.iter().enumerate() {
+                if i >= l || j == l {
+                    t[i][j] = hi;
+                    t[j][i] = hi;
+                }
+            }
+            beta = dot(&w, &w).sqrt();
+            if beta <= 1e-13 * scale.max(1e-300) {
+                // an invariant subspace: go on with a new direction, coupled by 0
+                let r = start_seeded(n, seed ^ (restart * m + j + 1) as u64);
+                w = r.iter().copied().collect();
+                let mut dump = vec![0.0; j + 1];
+                orthogonalize(&mut w, &v[..=j], &mut dump);
+                let nw = dot(&w, &w).sqrt();
+                w.iter_mut().for_each(|x| *x /= nw);
+                beta = 0.0;
+            } else {
+                w.iter_mut().for_each(|x| *x /= beta);
+            }
+            if v.len() > j + 1 {
+                v[j + 1] = w;
+            } else {
+                v.push(w);
+            }
+        }
+        let tm = Mat::<f64>::from_fn(m, m, |i, j| t[i][j]);
+        let Ok(e) = tm.self_adjoint_eigen(faer::Side::Lower) else { break };
+        let mut ord: Vec<usize> = (0..m).collect();
+        ord.sort_by(|&a, &b| e.S()[b].abs().total_cmp(&e.S()[a].abs()));
+        let res = |i: usize| (beta * e.U()[(m - 1, i)]).abs();
+        let ritz = |i: usize| -> Vec<f64> {
+            let mut x = vec![0.0; n];
+            for (j, q) in v.iter().enumerate().take(m) {
+                axpy(&mut x, e.U()[(j, i)], q);
+            }
+            x
+        };
+        let nconv = ord.iter().take(want).take_while(|&&i| res(i) <= tol).count();
+        // stalled with no room to grow: when asked, stop here (another method follows)
+        let stalled = give_up && since >= 10 && m >= m_cap;
+        if nconv == want || restart == maxit || stalled {
+            // only the leading converged ones: an unconverged pair before a converged one would
+            // leave a gap (a missing eigenvalue) in the answer
+            let keep: Vec<usize> = ord[..nconv].to_vec();
+            return (keep.iter().map(|&i| e.S()[i]).collect(), keep.iter().map(|&i| ritz(i)).collect());
+        }
+        // keep the best Ritz vectors and the residual direction, and extend from there. When
+        // the wanted residuals stop falling (clustered eigenvalues: the gaps are tiny against
+        // the spread), a restarted space of this size converges too slowly, so it doubles.
+        let worst = ord.iter().take(want).map(|&i| res(i)).fold(0.0, f64::max);
+        if worst < 0.1 * best {
+            (best, since) = (worst, 0);
+        } else {
+            since += 1;
+        }
+        let keep = want + (m - want) / 2;
+        let m_new = if since >= 5 && m < m_cap { (2 * m).min(m_cap) } else { m };
+        if m_new != m {
+            since = 0;
+        }
+        let mut nv: Vec<Vec<f64>> = ord[..keep].iter().map(|&i| ritz(i)).collect();
+        nv.push(v[m].clone());
+        let beta_res: Vec<f64> = ord[..keep].iter().map(|&i| beta * e.U()[(m - 1, i)]).collect();
+        let thetas: Vec<f64> = ord[..keep].iter().map(|&i| e.S()[i]).collect();
+        m = m_new;
+        t = vec![vec![0.0; m]; m];
+        for k in 0..keep {
+            t[k][k] = thetas[k];
+            t[k][keep] = beta_res[k];
+            t[keep][k] = t[k][keep];
+        }
+        v = nv;
+        l = keep;
+    }
+    (vec![], vec![])
 }
 
 /// Gershgorin bounds on the real parts of the eigenvalues.
@@ -245,7 +390,7 @@ fn norm1(s: &SparseMatrix) -> f64 {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "eigs",
-        "d = eigs(A) — the 6 eigenvalues of largest magnitude of a (sparse) square matrix; eigs(A, k) — k of them.\n  eigs(A, k, sigma): sigma \"largestabs\" (default), \"smallestabs\", \"largestreal\", \"smallestreal\", or a number (eigenvalues nearest it, by shift-invert).\n  [V, D] = eigs(…) gives eigenvectors, A*V = V*D; [V, D, flag] with flag 0 when all k converged. Options: eigs(…, \"Tolerance\", 1e-10, \"MaxIterations\", 300, \"SubspaceDimension\", p) or an opts struct.\n  Krylov–Schur (faer); matrices up to 64×64 use the full eig.\n  Complex A (sparse or full, a complex sigma too) works through its real form [Re −Im; Im Re].",
+        "d = eigs(A) — the 6 eigenvalues of largest magnitude of a (sparse) square matrix; eigs(A, k) — k of them.\n  eigs(A, k, sigma): sigma \"largestabs\" (default), \"smallestabs\", \"largestreal\", \"smallestreal\", or a number (eigenvalues nearest it, by shift-invert).\n  [V, D] = eigs(…) gives eigenvectors, A*V = V*D; [V, D, flag] with flag 0 when all k converged. Options: eigs(…, \"Tolerance\", 1e-10, \"MaxIterations\", 300, \"SubspaceDimension\", p) or an opts struct.\n  Symmetric A: thick-restart Lanczos, then shift-invert just beyond an end of the spectrum where its eigenvalues cluster; others: Krylov–Schur (faer).\n  Matrices up to 64×64 use the full eig.\n  Complex A (sparse or full, a complex sigma too) works through its real form [Re −Im; Im Re].",
         eigs,
     );
     it.register(
@@ -348,7 +493,53 @@ fn dense_eigs(s: &SparseMatrix, symmetric: bool) -> Result<Eig> {
     Ok((vals, vr, vi))
 }
 
+/// Krylov–Schur for k eigenpairs. For the ends of a symmetric spectrum (largest |λ|, largest or
+/// smallest real) a plain restarted Lanczos run gets a bounded effort first. Eigenvalues that
+/// cluster at the end (gaps tiny against the spread, as for the largest eigenvalues of a large
+/// tridiagonal [1 2 1]) would need about n Krylov steps that way. The rest is then found by
+/// shift-invert just beyond the Gershgorin bound of that end, where A − σI is definite and the
+/// cluster becomes well separated.
 fn krylov_eigs(s: &SparseMatrix, k: usize, sel: Sel, symmetric: bool, o: &Settings) -> Result<Eig> {
+    let ends = symmetric && matches!(sel, Sel::LargestAbs | Sel::LargestReal | Sel::SmallestReal);
+    let first = krylov_run(s, k, sel, symmetric, o, ends, 0.0)?;
+    if !ends || first.0.len() >= k {
+        return Ok(first);
+    }
+    let n = s.rows;
+    let (lo, hi) = gershgorin(s);
+    let d = 1e-8 * (hi - lo).max(hi.abs()).max(1e-300);
+    let sigmas = match sel {
+        Sel::LargestReal => vec![hi + d],
+        Sel::SmallestReal => vec![lo - d],
+        _ => [(hi >= 0.0).then_some(hi + d), (lo < 0.0).then_some(lo - d)].into_iter().flatten().collect(),
+    };
+    let (mut vals, mut re, mut im) = (Vec::new(), Vec::new(), Vec::new());
+    for sg in sigmas {
+        // the other end can only matter if it reaches past the k-th |λ| found so far
+        if vals.len() >= k {
+            let mut mags: Vec<f64> = vals.iter().map(|v: &(f64, f64)| v.0.abs()).collect();
+            mags.sort_by(|a, b| b.total_cmp(a));
+            if mags[k - 1] >= sg.abs() {
+                continue;
+            }
+        }
+        // A − σI is ill-conditioned when σ is this close (about (hi − lo)/d), which limits how
+        // small the residual of its inverse can get: ask the inverse for 1e-10; the pairs are
+        // still accepted on ‖A v − λ v‖ as usual
+        let (v, r, i) = krylov_run(s, k, Sel::Sigma(sg), true, o, false, 1e-10)?;
+        vals.extend(v);
+        re.extend(r.data);
+        im.extend(i.data);
+    }
+    if vals.len() < first.0.len() {
+        return Ok(first);
+    }
+    let got = vals.len();
+    Ok((vals, Matrix::new(n, got, re), Matrix::new(n, got, im)))
+}
+
+/// One Krylov run; `bounded` limits the effort (a first try that may be followed by another).
+fn krylov_run(s: &SparseMatrix, k: usize, sel: Sel, symmetric: bool, o: &Settings, bounded: bool, tol_floor: f64) -> Result<Eig> {
     let n = s.rows;
     let bound = norm1(s).max(1e-300);
     // Gershgorin: every eigenvalue has lo ≤ Re λ ≤ hi; shifting by the far end keeps the
@@ -408,7 +599,7 @@ fn krylov_eigs(s: &SparseMatrix, k: usize, sel: Sel, symmetric: bool, o: &Settin
     let (mut vre, mut vim): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (Vec::new(), Vec::new());
     if !symmetric {
         let op = Op(make()?);
-        let tol = o.tol * op_norm(&op, n);
+        let tol = o.tol.max(tol_floor) * op_norm(&op, n);
         let mut vecs = Mat::<c64>::zeros(n, want);
         let mut w = vec![c64::new(0.0, 0.0); want];
         let mut mem = MemBuffer::new(partial_eigen_scratch(&op, want, par, params));
@@ -428,16 +619,19 @@ fn krylov_eigs(s: &SparseMatrix, k: usize, sel: Sel, symmetric: bool, o: &Settin
         // repeated eigenvalue may show up once: run from two start vectors and merge,
         // keeping a vector only if it is new to the eigenspace found so far
         let op = Op(make()?);
-        let tol = o.tol * op_norm(&op, n);
+        let tol = o.tol.max(tol_floor) * op_norm(&op, n);
         for seed in [0x9E37_79B9_7F4A_7C15u64, 0xD1B5_4A32_D192_ED03] {
-            let mut vecs = Mat::<f64>::zeros(n, want);
-            let mut w = vec![0.0f64; want];
-            let mut mem = MemBuffer::new(partial_self_adjoint_eigen_scratch(&op, want, par, params));
             let v0 = start_seeded(n, seed);
-            let info = partial_self_adjoint_eigen(vecs.as_mut(), &mut w, &op, v0.as_ref(), tol, par, MemStack::new(&mut mem), params);
-            for (j, &mu) in w.iter().enumerate().take(info.n_converged_eigen) {
+            let (cap, maxit) = match (bounded, o.p) {
+                (true, _) => (params.max_dim, o.maxit),
+                (false, 0) => (usize::MAX, o.maxit),
+                _ => (params.max_dim, o.maxit),
+            };
+            let lz = Lanczos { want, max_dim: params.max_dim, m_cap: cap, give_up: bounded, tol, maxit, seed };
+            let (w, vecs) = lanczos(&op, n, v0.as_ref().try_as_col_major().unwrap().as_slice(), lz);
+            for (&mu, a) in w.iter().zip(vecs) {
                 let (lr, _) = back(mu, 0.0);
-                let mut a: Vec<f64> = (0..n).map(|r| vecs[(r, j)]).collect();
+                let mut a = a;
                 if residual(&a, lr, 0.0, &vec![0.0; n]) > accept_tol.max(1e-8 * lr.abs()) {
                     continue;
                 }

@@ -152,10 +152,12 @@ b = 3*x + 1 + 0.01*sin(50*x);
 c = lsqr(A, b, 1e-10, 100)'      % slope ≈ 3, intercept ≈ 1</pre>
 <pre class="ex" data-fn="eigs">A = delsq(numgrid("S", 32));
 d = eigs(A, 4, "smallestabs")'    % the lowest modes of the grid Laplacian</pre>
-<pre class="ex" data-fn="eigs">% the largest eigenvalues of a sparse symmetric matrix
-n = 200; e = ones(n, 1);
+<pre class="ex" data-fn="eigs">% the largest eigenvalues of a large sparse symmetric matrix: they lie within 1e-5 of
+% each other, which shift-invert near the end of the spectrum separates
+n = 20000; e = ones(n, 1);
 A = spdiags([e 2*e e], -1:1, n, n);
-eigs(A, 3)'                  % close to 4 = 2 + 2 cos(0)</pre>
+d = eigs(A, 3)';
+d - (2 + 2*cos((1:3) * pi / (n + 1)))    % against the exact values</pre>
 <pre class="ex" data-fn="svds">A = sparse(1:100, 1:100, 1:100);
 svds(A, 3)'                  % 100 99 98</pre>
 
