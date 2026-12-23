@@ -7,4 +7,351 @@
 //   node scripts/help-figures.mjs
 // which runs every example (each must work) and draws the pictures into ui/help/.
 (window.NUMERA_FN_EXAMPLES ||= []).push(`
+<pre class="ex" data-fn="gradient">x = 0:0.5:2;
+gradient(x.^2, 0.5)        % 2x, one-sided at the ends</pre>
+<pre class="ex" data-fn="gradient">[X, Y] = meshgrid(0:0.1:1);
+[gx, gy] = gradient(X.^2 + 3*Y, 0.1);
+[gx(5, 5) gy(5, 5)]        % ∂/∂x = 2x = 0.8, ∂/∂y = 3</pre>
+<pre class="ex" data-fn="del2">[X, Y] = meshgrid(0:0.25:2);
+L = del2(X.^2 + Y.^2, 0.25);
+L(4, 4)                    % Δu / 4 = (2 + 2) / 4</pre>
+<pre class="ex" data-fn="trapz">x = linspace(0, pi, 101);
+trapz(x, sin(x))           % ≈ 2</pre>
+<pre class="ex" data-fn="cumtrapz">t = 0:0.1:1;
+v = 9.81 * t;               % speed of a falling stone
+s = cumtrapz(t, v);         % distance so far
+s(end)                      % g/2 = 4.905</pre>
+<pre class="ex" data-fn="integral">integral(@(x) exp(-x.^2), -Inf, Inf)    % √π</pre>
+<pre class="ex" data-fn="integral">f = @(x, a) 1 ./ (x.^2 + a^2);
+integral(@(x) f(x, 2), 0, 10, "RelTol", 1e-12)</pre>
+<pre class="ex" data-fn="quadgk">[q, err] = quadgk(@(x) log(x), 0, 1)    % −1, with an endpoint singularity</pre>
+<pre class="ex" data-fn="integral2">% the volume under 1 − x² − y² over the unit square
+integral2(@(x, y) 1 - x.^2 - y.^2, 0, 1, 0, 1)    % 1/3</pre>
+<pre class="ex" data-fn="integral2">% the area of the unit disk, with y limits that depend on x
+integral2(@(x, y) ones(size(x)), -1, 1, @(x) -sqrt(1 - x.^2), @(x) sqrt(1 - x.^2))</pre>
+<pre class="ex" data-fn="integral3">integral3(@(x, y, z) x .* y .* z, 0, 1, 0, 2, 0, 3)    % 1/2 · 2 · 9/2 = 4.5</pre>
+<pre class="ex" data-fn="quad">quad(@(x) 1 ./ (1 + x.^2), 0, 1) * 4    % π</pre>
+<pre class="ex" data-fn="quadl">quadl(@(x) x .* sin(x), 0, pi)    % π</pre>
+<pre class="ex" data-fn="dblquad">dblquad(@(x, y) x.^2 + y, 0, 1, 0, 2)    % 2/3 + 2</pre>
+<pre class="ex" data-fn="triplequad">triplequad(@(x, y, z) x + y + z, 0, 1, 0, 1, 0, 1)    % 3/2</pre>
+<pre class="ex" data-fn="ode45">% the pendulum θ'' = −sin θ from 1 rad at rest
+f = @(t, y) [y(2); -sin(y(1))];
+[t, y] = ode45(f, [0 10], [1; 0]);
+y(end, 1)</pre>
+<pre class="ex" data-fig="fn-ode45">f = @(t, y) [y(2); -sin(y(1))];
+[t, y] = ode45(f, [0 20], [2.5; 0]);
+plot(t, y(:, 1), t, y(:, 2))
+legend("angle", "angular speed"); xlabel("t")
+title("A pendulum released at 2.5 rad")</pre>
+<pre class="ex" data-fn="ode23">[t, y] = ode23(@(t, y) -2 * y + sin(t), [0 5], 1);
+[numel(t) y(end)]</pre>
+<pre class="ex" data-fn="ode113">% a planet on a circular orbit: high accuracy over many periods
+f = @(t, y) [y(3:4); -y(1:2) / norm(y(1:2))^3];
+opts = odeset("RelTol", 1e-10, "AbsTol", 1e-12);
+[t, y] = ode113(f, [0 20*pi], [1; 0; 0; 1], opts);
+norm(y(end, 1:2) - [1 0])    % back where it started</pre>
+<pre class="ex" data-fn="ode23s">% a stiff decay: explicit solvers would need tiny steps
+[t, y] = ode23s(@(t, y) -1000 * (y - cos(t)), [0 1], 0);
+[numel(t) y(end) cos(1)]</pre>
+<pre class="ex" data-fn="ode15s">% Robertson's chemical reactions: stiff over many decades of time
+f = @(t, y) [-0.04*y(1) + 1e4*y(2)*y(3); 0.04*y(1) - 1e4*y(2)*y(3) - 3e7*y(2)^2; 3e7*y(2)^2];
+[t, y] = ode15s(f, [0 4e5], [1; 0; 0], odeset("RelTol", 1e-6, "AbsTol", 1e-10));
+y(end, :)                    % the three concentrations at t = 4e5; they still sum to 1</pre>
+<pre class="ex" data-fn="ode15i">% y' = −y written implicitly: f(t, y, y') = y' + y = 0
+[t, y] = ode15i(@(t, y, yp) yp + y, [0 2], 1, -1);
+[y(end) exp(-2)]</pre>
+<pre class="ex" data-fn="decic">% y1' = −y1 with the algebraic y2 = 2 y1: find a consistent y2 and slopes
+f = @(t, y, yp) [yp(1) + y(1); y(2) - 2*y(1)];
+[y0, yp0] = decic(f, 0, [1; 0], [1; 0], [0; 0], [0; 0])</pre>
+<pre class="ex" data-fn="odeset">opts = odeset("RelTol", 1e-8, "AbsTol", 1e-10, "MaxStep", 0.1);
+[t, y] = ode45(@(t, y) cos(t), [0 1], 0, opts);
+abs(y(end) - sin(1))</pre>
+<pre class="ex" data-fn="odeset">% stop when a ball dropped from 10 m reaches the ground
+ev = @(t, y) deal(y(1), 1, -1);       % value, terminal, falling direction
+opts = odeset("Events", ev);
+[t, y, te] = ode45(@(t, y) [y(2); -9.81], [0 5], [10; 0], opts);
+te                                     % √(2·10/9.81) ≈ 1.43</pre>
+<pre class="ex" data-fn="odeget">opts = odeset("RelTol", 1e-6);
+[odeget(opts, "RelTol") odeget(opts, "AbsTol", 1e-3)]    % a default for an option not set</pre>
+<pre class="ex" data-fn="deval">sol = ode45(@(t, y) -y, [0 3], 1);
+deval(sol, [0.5 1 2])        % the solution between its steps, ≈ exp(-t)</pre>
+
+<pre class="ex" data-fn="sparse">S = sparse([1 2 3 3], [1 2 1 3], [4 5 6 7], 3, 3)</pre>
+<pre class="ex" data-fn="sparse">% a large tridiagonal system: stored and solved without the zeros
+n = 10000; e = ones(n, 1);
+A = spdiags([-e 2*e -e], -1:1, n, n);
+x = A \\ ones(n, 1);
+[nnz(A) max(x)]</pre>
+<pre class="ex" data-fn="full">full(speye(3) * 2)</pre>
+<pre class="ex" data-fn="issparse">[issparse(speye(3)) issparse(eye(3))]</pre>
+<pre class="ex" data-fn="nnz">nnz(delsq(numgrid("S", 6)))    % 5-point Laplacian on a 4×4 grid</pre>
+<pre class="ex" data-fn="nzmax">nzmax(sparse([1 0 2; 0 0 3]))</pre>
+<pre class="ex" data-fn="nonzeros">nonzeros(sparse([0 5 0; 7 0 9]))'</pre>
+<pre class="ex" data-fn="spones">full(spones(sparse([0 5; -2 0])))</pre>
+<pre class="ex" data-fn="spfun">full(spfun(@exp, sparse([0 1; 2 0])))    % exp only of the non-zeros</pre>
+<pre class="ex" data-fn="speye">S = speye(4); S(2, 3) = 5; full(S)</pre>
+<pre class="ex" data-fn="spalloc">S = spalloc(100, 100, 300);   % room for 300 non-zeros
+for k = 1:100, S(k, k) = k; end
+nnz(S)</pre>
+<pre class="ex" data-fn="spdiags">n = 5; e = ones(n, 1);
+full(spdiags([e -2*e e], -1:1, n, n))</pre>
+<pre class="ex" data-fn="sprand">S = sprand(1000, 1000, 0.001);   % about 1000 random non-zeros in (0, 1)
+[size(S, 1) nnz(S) > 900]</pre>
+<pre class="ex" data-fn="sprandn">S = sprandn(500, 500, 0.01);    % normally distributed values
+nnz(S) > 2000</pre>
+<pre class="ex" data-fn="sprandsym">S = sprandsym(50, 0.1);
+isequal(S, S')</pre>
+<pre class="ex" data-fn="numgrid">G = numgrid("S", 5)       % the interior points of a square, numbered</pre>
+<pre class="ex" data-fn="numgrid">G = numgrid("L", 7);      % an L-shaped region
+nnz(G)</pre>
+<pre class="ex" data-fn="delsq">% Poisson's equation −Δu = 1 on the unit square, 30×30 interior points
+n = 32; h = 1 / (n - 1);
+G = numgrid("S", n);
+A = delsq(G) / h^2;
+u = A \\ ones(nnz(G), 1);
+max(u)                    % 0.0735 (the exact solution: 0.0737)</pre>
+<pre class="ex" data-fn="gallery">A = gallery("tridiag", 4);
+full(A)</pre>
+<pre class="ex" data-fn="gallery">size(gallery("poisson", 10))    % the 2-D Laplacian on a 10×10 grid</pre>
+<pre class="ex" data-fn="ichol">A = delsq(numgrid("S", 40));
+b = ones(size(A, 1), 1);
+L = ichol(A);
+[x, flag, relres, iter] = pcg(A, b, 1e-8, 500, L, L');
+[flag iter]                    % far fewer iterations than without L</pre>
+<pre class="ex" data-fn="ilu">A = delsq(numgrid("S", 30)) + 0.1 * speye(784);
+[L, U] = ilu(A);
+[x, flag, relres, iter] = gmres(A, ones(784, 1), [], 1e-8, 200, L, U);
+[flag iter]</pre>
+
+<pre class="ex" data-fn="pcg">A = delsq(numgrid("S", 50));          % symmetric positive definite
+b = ones(size(A, 1), 1);
+[x, flag, relres, iter] = pcg(A, b, 1e-10, 1000);
+[flag iter norm(A*x - b) / norm(b) < 1e-9]</pre>
+<pre class="ex" data-fn="pcg">% A as a function: the 1-D Laplacian applied without building it
+n = 200;
+afun = @(x) 2*x - [x(2:end); 0] - [0; x(1:end-1)];
+[x, flag] = pcg(afun, ones(n, 1), 1e-10, 500);
+[flag max(x)]                  % max of i(n+1−i)/2 = 5050</pre>
+<pre class="ex" data-fn="gmres">% a non-symmetric convection–diffusion matrix
+n = 400; e = ones(n, 1);
+A = spdiags([-1.5*e 2*e -0.5*e], -1:1, n, n);
+[x, flag, relres, iter] = gmres(A, e, 20, 1e-10, 50);
+[flag relres < 1e-10]</pre>
+<pre class="ex" data-fn="bicgstab">n = 400; e = ones(n, 1);
+A = spdiags([-1.2*e 3*e -0.8*e], -1:1, n, n);
+[x, flag, relres] = bicgstab(A, e, 1e-10, 200);
+[flag norm(A*x - e) / norm(e) < 1e-9]</pre>
+<pre class="ex" data-fn="minres">% symmetric but indefinite: pcg would not do
+A = spdiags([ones(100, 1) linspace(-1, 1, 100)' ones(100, 1)], -1:1, 100, 100);
+[x, flag, relres] = minres(A, ones(100, 1), 1e-10, 500);
+[flag relres < 1e-9]</pre>
+<pre class="ex" data-fn="lsqr">% least squares: fit a line to 1000 noisy points, A tall and sparse
+x = linspace(0, 1, 1000)';
+A = sparse([x ones(1000, 1)]);
+b = 3*x + 1 + 0.01*sin(50*x);
+c = lsqr(A, b, 1e-10, 100)'      % slope ≈ 3, intercept ≈ 1</pre>
+<pre class="ex" data-fn="eigs">A = delsq(numgrid("S", 32));
+d = eigs(A, 4, "smallestabs")'    % the lowest modes of the grid Laplacian</pre>
+<pre class="ex" data-fn="eigs">% the largest eigenvalues of a sparse symmetric matrix
+n = 200; e = ones(n, 1);
+A = spdiags([e 2*e e], -1:1, n, n);
+eigs(A, 3)'                  % close to 4 = 2 + 2 cos(0)</pre>
+<pre class="ex" data-fn="svds">A = sparse(1:100, 1:100, 1:100);
+svds(A, 3)'                  % 100 99 98</pre>
+
+<pre class="ex" data-fn="pdepe">% heat in a rod: u_t = u_xx, u(0) = u(1) = 0, u(x, 0) = sin(πx)
+pdefun = @(x, t, u, dudx) deal(1, dudx, 0);
+icfun = @(x) sin(pi * x);
+bcfun = @(xl, ul, xr, ur, t) deal(ul, 0, ur, 0);
+x = linspace(0, 1, 21); t = [0 0.1 0.2];
+sol = pdepe(0, pdefun, icfun, bcfun, x, t);
+[sol(3, 11) exp(-pi^2 * 0.2)]    % centre at t = 0.2 against the exact value</pre>
+<pre class="ex" data-fig="fn-pdepe">pdefun = @(x, t, u, dudx) deal(1, dudx, 0);
+icfun = @(x) double(abs(x - 0.5) &lt; 0.2);       % a hot middle section
+bcfun = @(xl, ul, xr, ur, t) deal(0, 1, 0, 1);  % insulated ends
+x = linspace(0, 1, 51); t = linspace(0, 0.1, 30);
+sol = pdepe(0, pdefun, icfun, bcfun, x, t);
+surf(x, t, sol); xlabel("x"); ylabel("t"); zlabel("u")
+title("Heat spreading in an insulated rod")</pre>
+<pre class="ex" data-fn="pdeval">pdefun = @(x, t, u, dudx) deal(1, dudx, 0);
+bcfun = @(xl, ul, xr, ur, t) deal(ul, 0, ur, 0);
+x = linspace(0, 1, 21);
+sol = pdepe(0, pdefun, @(x) sin(pi*x), bcfun, x, [0 0.025 0.05]);
+[u, dudx] = pdeval(0, x, sol(3, :), [0.25 0.5]);
+[u; dudx]</pre>
+
+<pre class="ex" data-fn="createpde">model = createpde();
+model.Geometry = multicuboid(1, 1, 1);
+model</pre>
+<pre class="ex" data-fn="createpde">model = createpde(2);     % a system of two equations
+gd = [3 4 0 1 1 0 0 0 1 1]';
+geometryFromEdges(model, decsg(gd));
+model.Geometry.NumEdges</pre>
+<pre class="ex" data-fn="decsg">% a rectangle with a round hole: R1 − C1
+gd = [3 4 -1 1 1 -1 -1 -1 1 1; 1 0 0 0.4 0 0 0 0 0 0]';
+dl = decsg(gd, "R1-C1", ["R1"; "C1"]');
+size(dl)                    % one column per edge</pre>
+<pre class="ex" data-fn="geometryFromEdges">model = createpde();
+gd = [2 3 0 1 0 0 0 1]';     % a triangle (polygon with 3 corners)
+gm = geometryFromEdges(model, decsg(gd));
+[gm.NumFaces gm.NumEdges]</pre>
+<pre class="ex" data-fn="generateMesh">model = createpde();
+geometryFromEdges(model, decsg([1 0 0 1]'));    % the unit disk
+mesh = generateMesh(model, "Hmax", 0.1);
+[size(mesh.Nodes, 2) size(mesh.Elements)]       % quadratic: 6 nodes per triangle</pre>
+<pre class="ex" data-fn="generateMesh">model = createpde();
+model.Geometry = multicylinder(0.5, 2);
+mesh = generateMesh(model, "Hmax", 0.25, "GeometricOrder", "linear");
+size(mesh.Elements, 1)        % 4-node tetrahedra</pre>
+<pre class="ex" data-fn="applyBoundaryCondition">model = createpde();
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.1);
+applyBoundaryCondition(model, "dirichlet", "Edge", [1 3], "u", 0);      % fixed
+applyBoundaryCondition(model, "neumann", "Edge", 2, "g", 1);            % a flux in
+applyBoundaryCondition(model, "neumann", "Edge", 4, "q", 2, "g", 0);    % Robin: n·∇u + 2u = 0
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0);
+r = solvepde(model);
+max(r.NodalSolution)</pre>
+<pre class="ex" data-fn="specifyCoefficients">% −∇·((1 + x²)∇u) = 1 on the unit square, c as a function of location
+model = createpde();
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.1);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 0, "c", @(loc, st) 1 + loc.x.^2, "a", 0, "f", 1);
+r = solvepde(model);
+max(r.NodalSolution)</pre>
+<pre class="ex" data-fn="setInitialConditions">% heat in the unit square from a hot spot, kept at 0 on the edges
+model = createpde();
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.1);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+setInitialConditions(model, @(loc) exp(-50 * ((loc.x - 0.5).^2 + (loc.y - 0.5).^2)));
+r = solvepde(model, 0:0.01:0.05);
+max(r.NodalSolution)          % the peak at each time</pre>
+<pre class="ex" data-fn="solvepde">% −Δu = 2π² sin(πx) sin(πy): the exact u is sin(πx) sin(πy)
+model = createpde();
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.05);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", @(loc, st) 2*pi^2 * sin(pi*loc.x) .* sin(pi*loc.y));
+r = solvepde(model);
+p = r.Mesh.Nodes;
+max(abs(r.NodalSolution - (sin(pi*p(1,:)) .* sin(pi*p(2,:)))'))</pre>
+<pre class="ex" data-fn="solvepdeeig">% the vibration modes of a square membrane: λ = π²(j² + k²)
+model = createpde();
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.05);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+r = solvepdeeig(model, [0 100]);
+r.Eigenvalues' / pi^2          % ≈ 2 5 5 8</pre>
+<pre class="ex" data-fig="fn-adaptmesh">% an L-shaped region: the mesh is refined at the re-entrant corner
+model = createpde();
+gd = [2 6 0 2 2 1 1 0 0 0 1 1 2 2]';
+geometryFromEdges(model, decsg(gd));
+generateMesh(model, "Hmax", 0.5, "GeometricOrder", "linear");
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:6, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+r = adaptmesh(model, "Ngen", 6);
+pdemesh(model); axis equal
+title(sprintf("%d triangles after adaptive refinement", size(model.Mesh.Elements, 2)))</pre>
+<pre class="ex" data-fn="multicuboid">model = createpde();
+model.Geometry = multicuboid(2, 1, 0.5);   % width, depth, height
+generateMesh(model, "Hmax", 0.25);
+applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);   % the bottom
+applyBoundaryCondition(model, "dirichlet", "Face", 2, "u", 1);   % the top
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0);
+r = solvepde(model);
+interpolateSolution(r, 0, 0, 0.25)          % u = z / 0.5 halfway up</pre>
+<pre class="ex" data-fn="multicylinder">% heat flow along a rod of radius 0.1 and length 1
+model = createpde();
+model.Geometry = multicylinder(0.1, 1);
+generateMesh(model, "Hmax", 0.05);
+applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 100);   % bottom end
+applyBoundaryCondition(model, "dirichlet", "Face", 2, "u", 20);    % top end
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0);
+r = solvepde(model);
+interpolateSolution(r, 0, 0, 0.5)           % 60, halfway</pre>
+<pre class="ex" data-fn="multisphere">% −Δu = 1 in the unit ball, u = 0 on the sphere: u = (1 − r²)/6
+model = createpde();
+model.Geometry = multisphere(1);
+generateMesh(model, "Hmax", 0.3);
+applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+r = solvepde(model);
+[interpolateSolution(r, 0, 0, 0) 1/6]</pre>
+<pre class="ex" data-fn="importGeometry">% write a closed surface (a tetrahedron) as ASCII STL, then mesh it
+fid = fopen("tet.stl", "w");
+fprintf(fid, "solid t\\n");
+V = [0 0 0; 1 0 0; 0 1 0; 0 0 1]; F = [1 3 2; 1 2 4; 2 3 4; 1 4 3];
+for k = 1:4
+  fprintf(fid, "facet normal 0 0 0\\nouter loop\\n");
+  fprintf(fid, "vertex %g %g %g\\n", V(F(k, :), :)');
+  fprintf(fid, "endloop\\nendfacet\\n");
+end
+fprintf(fid, "endsolid t\\n"); fclose(fid);
+model = createpde();
+gm = importGeometry(model, "tet.stl");
+mesh = generateMesh(model, "Hmax", 0.2);
+[gm.NumFaces size(mesh.Elements, 2) > 100]</pre>
+<pre class="ex" data-fn="interpolateSolution">model = createpde();
+geometryFromEdges(model, decsg([1 0 0 1]'));      % the unit disk
+generateMesh(model, "Hmax", 0.1);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 4);
+r = solvepde(model);                              % exact: u = 1 − x² − y²
+interpolateSolution(r, [0 0.5 0.9], [0 0 0])'</pre>
+<pre class="ex" data-fn="evaluateGradient">model = createpde();
+geometryFromEdges(model, decsg([1 0 0 1]'));
+generateMesh(model, "Hmax", 0.1);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 4);
+r = solvepde(model);                              % ∇u = (−2x, −2y)
+[gx, gy] = evaluateGradient(r, [0.5 0], [0 0.5]);
+[gx gy]</pre>
+<pre class="ex" data-fn="findNodes">model = createpde();
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+mesh = generateMesh(model, "Hmax", 0.25, "GeometricOrder", "linear");
+bottom = findNodes(model, "region", "Edge", 1);
+mesh.Nodes(:, bottom)                   % all have y = 0
+k = findNodes(mesh, "nearest", [0.5; 0.5])</pre>
+<pre class="ex" data-fig="fn-pdegplot">model = createpde();
+gd = [3 4 -1 1 1 -1 -1 -1 1 1; 1 0 0 0.4 0 0 0 0 0 0]';
+geometryFromEdges(model, decsg(gd, "R1-C1", ["R1"; "C1"]'));
+pdegplot(model, "EdgeLabels", "on", "FaceLabels", "on"); axis equal
+title("Edge and face numbers for boundary conditions")</pre>
+<pre class="ex" data-fig="fn-pdemesh">model = createpde();
+geometryFromEdges(model, decsg([1 0 0 1]'));
+generateMesh(model, "Hmax", 0.2, "GeometricOrder", "linear");
+pdemesh(model); axis equal
+title("A Delaunay mesh of the unit disk")</pre>
+<pre class="ex" data-fig="fn-pdeplot">% −Δu = 1 on a square with a hole, u = 0 on every edge
+model = createpde();
+gd = [3 4 -1 1 1 -1 -1 -1 1 1; 1 0 0 0.4 0 0 0 0 0 0]';
+geometryFromEdges(model, decsg(gd, "R1-C1", ["R1"; "C1"]'));
+generateMesh(model, "Hmax", 0.08);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:model.Geometry.NumEdges, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+r = solvepde(model);
+pdeplot(model, "XYData", r.NodalSolution, "Contour", "on"); axis equal
+title("u with contour lines")
+figure
+pdeplot(model, "XYData", r.NodalSolution, "ZData", r.NodalSolution)
+title("The same u as a surface")</pre>
+<pre class="ex" data-fn="initmesh">gd = [3 4 0 2 2 0 0 0 1 1]';       % a 2×1 rectangle
+[p, e, t] = initmesh(decsg(gd), "Hmax", 0.25);
+[size(p, 2) size(e, 2) size(t, 2)]   % nodes, boundary pieces, triangles</pre>
+<pre class="ex" data-fn="refinemesh">dl = decsg([1 0 0 1]');            % the unit disk
+[p, e, t] = initmesh(dl, "Hmax", 0.5);
+[p2, e2, t2] = refinemesh(dl, p, e, t);
+[size(t, 2) size(t2, 2)]           % four times as many triangles</pre>
+<pre class="ex" data-fn="assema">% −Δu = 1 on the unit square with the legacy functions, u = 0 at the boundary nodes
+[p, e, t] = initmesh(decsg([3 4 0 1 1 0 0 0 1 1]'), "Hmax", 0.05);
+[K, M, F] = assema(p, t, 1, 0, 1);
+b = unique(e(1:2, :));               % boundary nodes
+free = setdiff(1:size(p, 2), b);
+u = zeros(size(p, 2), 1);
+u(free) = K(free, free) \\ F(free);
+max(u)                               % ≈ 0.0737</pre>
 `);
