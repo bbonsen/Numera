@@ -306,6 +306,7 @@ fn menu_item(app: &tauri::AppHandle, prefix: &str, id: &str, title: &str, key: O
 /// Guides listed in the Help menu: id in `ui/help.js` and title.
 const HELP_GUIDES: &[(&str, &str)] = &[
     ("start", "Getting Started"),
+    ("tutorial", "Tutorial"),
     ("language", "Language Basics"),
     ("path", "Your Functions and Packages"),
     ("notebooks", "Notebooks & Scripts"),
