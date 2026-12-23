@@ -118,6 +118,18 @@ b = ones(size(A, 1), 1);
 L = ichol(A);
 [x, flag, relres, iter] = pcg(A, b, 1e-8, 500, L, L');
 [flag iter]                    % far fewer iterations than without L</pre>
+<pre class="ex" data-fn="ichol">% the modified factorization keeps the row sums: L*L'*e = A*e
+A = delsq(numgrid("S", 50)); b = ones(size(A, 1), 1);
+L0 = ichol(A); Lm = ichol(A, struct("michol", "on"));
+[~, ~, ~, i0] = pcg(A, b, 1e-8, 500, L0, L0');
+[~, ~, ~, i1] = pcg(A, b, 1e-8, 500, Lm, Lm');
+[i0 i1]                         % pcg iterations with IC(0) and MIC(0)</pre>
+<pre class="ex" data-fn="ilu">% threshold ILU with dropped entries moved to the diagonal (row sums kept)
+A = delsq(numgrid("S", 30)); n = size(A, 1);
+A = A + spdiags(0.5 * ones(n, 1), 1, n, n);       % make it non-symmetric
+[L, U] = ilu(A, struct("type", "crout", "droptol", 1e-2, "milu", "row"));
+e = ones(n, 1);
+norm(L*U*e - A*e, inf)                            % zero up to rounding</pre>
 <pre class="ex" data-fn="ilu">A = delsq(numgrid("S", 30)) + 0.1 * speye(784);
 [L, U] = ilu(A);
 [x, flag, relres, iter] = gmres(A, ones(784, 1), [], 1e-8, 200, L, U);

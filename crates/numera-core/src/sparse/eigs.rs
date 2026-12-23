@@ -1,6 +1,6 @@
 //! A few eigenvalues (`eigs`) or singular values (`svds`) of a large, usually sparse
-//! matrix: symmetric ones by thick-restart Lanczos ([`lanczos`]) with a shift-invert fallback for
-//! clustered ends, others by faer's Krylov–Schur method (`faer::matrix_free::eigen`).
+//! matrix: symmetric ones by thick-restart Lanczos ([`lanczos`]), others by faer's Krylov–Schur
+//! method (`faer::matrix_free::eigen`), both with a shift-invert fallback for clustered ends.
 //!
 //! `eigs` finds the eigenvalues of largest magnitude of an operator: A itself, the
 //! shift-inverted (A - σI)⁻¹ (through a sparse LU) for eigenvalues nearest σ and for
@@ -390,7 +390,7 @@ fn norm1(s: &SparseMatrix) -> f64 {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "eigs",
-        "d = eigs(A) — the 6 eigenvalues of largest magnitude of a (sparse) square matrix; eigs(A, k) — k of them.\n  eigs(A, k, sigma): sigma \"largestabs\" (default), \"smallestabs\", \"largestreal\", \"smallestreal\", or a number (eigenvalues nearest it, by shift-invert).\n  [V, D] = eigs(…) gives eigenvectors, A*V = V*D; [V, D, flag] with flag 0 when all k converged. Options: eigs(…, \"Tolerance\", 1e-10, \"MaxIterations\", 300, \"SubspaceDimension\", p) or an opts struct.\n  Symmetric A: thick-restart Lanczos, then shift-invert just beyond an end of the spectrum where its eigenvalues cluster; others: Krylov–Schur (faer).\n  Matrices up to 64×64 use the full eig.\n  Complex A (sparse or full, a complex sigma too) works through its real form [Re −Im; Im Re].",
+        "d = eigs(A) — the 6 eigenvalues of largest magnitude of a (sparse) square matrix; eigs(A, k) — k of them.\n  eigs(A, k, sigma): sigma \"largestabs\" (default), \"smallestabs\", \"largestreal\", \"smallestreal\", or a number (eigenvalues nearest it, by shift-invert).\n  [V, D] = eigs(…) gives eigenvectors, A*V = V*D; [V, D, flag] with flag 0 when all k converged. Options: eigs(…, \"Tolerance\", 1e-10, \"MaxIterations\", 300, \"SubspaceDimension\", p) or an opts struct.\n  Symmetric A: thick-restart Lanczos; others: Krylov–Schur (faer). Where eigenvalues cluster at an end of the spectrum, shift-invert just beyond it (non-symmetric A: when the eigenvalues found there are real).\n  Matrices up to 64×64 use the full eig.\n  Complex A (sparse or full, a complex sigma too) works through its real form [Re −Im; Im Re].",
         eigs,
     );
     it.register(
@@ -493,14 +493,14 @@ fn dense_eigs(s: &SparseMatrix, symmetric: bool) -> Result<Eig> {
     Ok((vals, vr, vi))
 }
 
-/// Krylov–Schur for k eigenpairs. For the ends of a symmetric spectrum (largest |λ|, largest or
-/// smallest real) a plain restarted Lanczos run gets a bounded effort first. Eigenvalues that
+/// Krylov–Schur for k eigenpairs. For the ends of the spectrum (largest |λ|, largest or smallest
+/// real) a plain restarted Lanczos (symmetric) or Krylov–Schur run gets a bounded effort first. Eigenvalues that
 /// cluster at the end (gaps tiny against the spread, as for the largest eigenvalues of a large
 /// tridiagonal [1 2 1]) would need about n Krylov steps that way. The rest is then found by
-/// shift-invert just beyond the Gershgorin bound of that end, where A − σI is definite and the
-/// cluster becomes well separated.
+/// shift-invert just beyond the Gershgorin bound of that end, where the cluster becomes well
+/// separated (and A − σI is definite when A is symmetric).
 fn krylov_eigs(s: &SparseMatrix, k: usize, sel: Sel, symmetric: bool, o: &Settings) -> Result<Eig> {
-    let ends = symmetric && matches!(sel, Sel::LargestAbs | Sel::LargestReal | Sel::SmallestReal);
+    let ends = matches!(sel, Sel::LargestAbs | Sel::LargestReal | Sel::SmallestReal);
     let first = krylov_run(s, k, sel, symmetric, o, ends, 0.0)?;
     if !ends || first.0.len() >= k {
         return Ok(first);
@@ -526,10 +526,17 @@ fn krylov_eigs(s: &SparseMatrix, k: usize, sel: Sel, symmetric: bool, o: &Settin
         // A − σI is ill-conditioned when σ is this close (about (hi − lo)/d), which limits how
         // small the residual of its inverse can get: ask the inverse for 1e-10; the pairs are
         // still accepted on ‖A v − λ v‖ as usual
-        let (v, r, i) = krylov_run(s, k, Sel::Sigma(sg), true, o, false, 1e-10)?;
+        let (v, r, i) = krylov_run(s, k, Sel::Sigma(sg), symmetric, o, false, 1e-10)?;
         vals.extend(v);
         re.extend(r.data);
         im.extend(i.data);
+    }
+    // non-symmetric A: σ is past every Re λ (Gershgorin), so no eigenvalue lies beyond it on
+    // the real axis, but a complex one near the end could be farther from σ than those found
+    // and still rank higher: such an answer is not trusted, and a full Krylov–Schur run (the
+    // first try was short) decides
+    if !symmetric && (vals.len() < k || vals.iter().any(|&(r, i): &(f64, f64)| i.abs() > 1e-8 * r.hypot(i))) {
+        return krylov_run(s, k, sel, symmetric, o, false, 0.0);
     }
     if vals.len() < first.0.len() {
         return Ok(first);
@@ -593,7 +600,9 @@ fn krylov_run(s: &SparseMatrix, k: usize, sel: Sel, symmetric: bool, o: &Setting
     };
     let par = Par::Seq;
     let want = (k + 2).min(n);
-    let params = PartialEigenParams { max_dim: o.p.max(2 * want + 1).max(20).min(n), max_restarts: o.maxit, ..Default::default() };
+    // a bounded first try: Krylov–Schur stalls on clustered ends, where shift-invert follows
+    let restarts = if bounded && !symmetric { o.maxit.min(4) } else { o.maxit };
+    let params = PartialEigenParams { max_dim: o.p.max(2 * want + 1).max(20).min(n), max_restarts: restarts, ..Default::default() };
     let v0 = start(n);
     let mut vals: Vec<(f64, f64)> = Vec::new();
     let (mut vre, mut vim): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (Vec::new(), Vec::new());
