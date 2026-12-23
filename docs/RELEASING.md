@@ -156,10 +156,20 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/numera-updater.key
 gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD          # prompts for the password
 ```
 
-The public key (the one line in the `.pub` file) goes into the app: paste it as
-`plugins.updater.pubkey` in `crates/numera-app/tauri.conf.json` (it is empty there now) and
-commit it; it is not secret. An app built with an empty key cannot update itself and says so
-when asked; the workflow warns when the secret is set but the key in the file is empty. The
+The public key (the one line in the `.pub` file) goes into the app as
+`plugins.updater.pubkey` in `crates/numera-app/tauri.conf.json` (empty now). It is not secret.
+One command checks it and writes it there, changing only that line:
+
+```bash
+node .github/scripts/updater-pubkey.mjs ~/.tauri/numera-updater.key.pub
+```
+
+It prints the key id (the one `tauri signer` showed) and refuses anything that is not a
+minisign public key, the private key above all. Then commit `crates/numera-app/tauri.conf.json`.
+CI's UI-tests step and the release's *Update signing setup* step check the key in the file the
+same way (`--check`) and fail when it is wrong. An app built with an empty key cannot update
+itself and says so when asked; the workflow warns when the secret is set but the key in the
+file is empty. The
 public key must belong to the private key in the secret, or every update is refused.
 **Releases made before the key was in the app cannot update themselves**: their users install
 the first release with the key by hand once.
@@ -337,22 +347,46 @@ sha256sum -c SHA256SUMS.txt --ignore-missing           # Linux
 gpg --import numera-release-key.asc && gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
 ```
 
-macOS:
+macOS. Anyone can check a download this way, on any Mac, without an Apple account. The disk
+image first, before opening it (use the file name you downloaded):
 
 ```bash
-codesign --verify --deep --strict --verbose=2 /Applications/Numera.app
+spctl -a -vv -t open --context context:primary-signature numera-macos-aarch64.dmg
+```
+
+It should end in `accepted`, `source=Notarized Developer ID`, and an `origin=Developer ID
+Application: …` line that names the publisher. `rejected` or `source=no usable signature` means
+the image is unsigned or was changed; don't open it.
+
+```bash
+xcrun stapler validate numera-macos-aarch64.dmg
+```
+
+`The validate action worked!` means the notarization ticket is stapled to the image, so the
+check works offline too. The same two checks for the app, once it is in Applications:
+
+```bash
+spctl -a -vv /Applications/Numera.app          # accepted, source=Notarized Developer ID
 ```
 
 ```bash
-spctl --assess --type execute --verbose=4 /Applications/Numera.app   # "source=Notarized Developer ID"
+xcrun stapler validate /Applications/Numera.app
 ```
 
 ```bash
-xcrun stapler validate Numera_0.2.0_aarch64.dmg
+codesign --verify --deep --strict --verbose=2 /Applications/Numera.app   # "valid on disk", "satisfies its Designated Requirement"
 ```
 
+`codesign -dv --verbose=4 /Applications/Numera.app` shows `Authority=Developer ID Application: …`,
+the `TeamIdentifier` and `flags=0x10000(runtime)` (the hardened runtime). The app and the CLI
+carry one entitlement, `com.apple.security.cs.disable-library-validation`
+(`codesign -d --entitlements - /Applications/Numera.app`), so that they can load an FMU's
+binary, which is signed by someone else or not at all (`crates/numera-app/Entitlements.plist`).
+
+The command-line tool cannot carry a stapled ticket; Gatekeeper looks it up online:
+
 ```bash
-spctl --assess --type install -vv ./numera    # the CLI: "source=Notarized Developer ID"
+spctl -a -vv -t install ./numera               # accepted, source=Notarized Developer ID
 ```
 
 Windows (PowerShell; or *Properties → Digital Signatures* in Explorer):

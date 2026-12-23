@@ -61,7 +61,7 @@ for t in "${TARGETS[@]}"; do
   (cd "$SRC" && cargo build --release --locked -p numera-cli --target "$t")
   exe="$CARGO_TARGET_DIR/$t/release/numera"
   if [[ "$SIGN_ID" == - ]]; then codesign --force -s - "$exe"
-  else codesign --force --options runtime --timestamp -s "$SIGN_ID" "$exe"; fi
+  else codesign --force --options runtime --timestamp --entitlements "$ROOT/crates/numera-app/Entitlements.plist" -s "$SIGN_ID" "$exe"; fi
   name="numera-$VERSION-$t"
   mkdir "$WORK/$name"
   cp "$exe" "$SRC"/LICENSE* "$SRC/README.md" "$SRC/NOTES.md" "$WORK/$name/"

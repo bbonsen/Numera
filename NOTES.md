@@ -83,7 +83,11 @@ Pre-releases with the desktop app (`.dmg`, `.msi`/`.exe`, `.deb`/`.rpm`/`.AppIma
 `v0.2.0-alpha.1`) become pre-releases. The builds are not code-signed yet: on macOS, open the
 app with right-click → Open the first time. Code signing, notarization and the update-signing
 key switch on as soon as their secrets are added to the repository
-([docs/RELEASING.md](docs/RELEASING.md)).
+([docs/RELEASING.md](docs/RELEASING.md), which also says how to check a signed download). The
+macOS app and CLI are signed with the hardened runtime and one entitlement,
+`com.apple.security.cs.disable-library-validation` (`crates/numera-app/Entitlements.plist`):
+without it macOS refuses to load an FMU's binary ("different Team IDs"). That also holds for
+the ad-hoc signature of unsigned builds, which Tauri makes with the hardened runtime too.
 
 `numera update` replaces the CLI with the newest release: it shows the release notes, checks the
 download's SHA-256 against the release's `SHA256SUMS.txt` and asks before installing

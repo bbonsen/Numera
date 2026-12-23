@@ -295,6 +295,8 @@ jobs:
             echo "::notice::No TAURI_SIGNING_PRIVATE_KEY secret: update signing skipped. This build has no updater artifacts, so installed apps will not be offered it as an automatic update (docs/RELEASING.md, 'Automatic updates')."
             exit 0
           fi
+          # a wrong key (the private one, a damaged paste) stops the build here
+          node .github/scripts/updater-pubkey.mjs --check
           pubkey=$(node -p "require('./crates/numera-app/tauri.conf.json').plugins?.updater?.pubkey || ''")
           if [[ -z "$pubkey" ]]; then
             echo "::warning::TAURI_SIGNING_PRIVATE_KEY is set but plugins.updater.pubkey in crates/numera-app/tauri.conf.json is empty: the updates are signed, but this build of the app cannot check them and will not update itself. Put the key's public half there (docs/RELEASING.md)."
@@ -417,6 +419,10 @@ jobs:
             if [[ $signed == true ]]; then
               if [[ $item == *.app ]]; then
                 codesign --verify --deep --strict --verbose=2 "$item" || fail=1
+                # Entitlements.plist: without it the hardened runtime refuses every FMU's binary
+                if ! codesign -d --entitlements - "$item" 2>/dev/null | grep -q disable-library-validation; then
+                  echo "::error::$n lacks the disable-library-validation entitlement: FMUs would not load"; fail=1
+                fi
               else
                 codesign --verify --strict --verbose=2 "$item" || fail=1
               fi
@@ -534,7 +540,9 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$keychain" >/dev/null
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # the same entitlements as the app: library validation off, so FMUs can be loaded
           codesign --force --options runtime --timestamp --keychain "$keychain" \
+            --entitlements crates/numera-app/Entitlements.plist \
             --sign "$APPLE_SIGNING_IDENTITY" "$exe"
           security delete-keychain "$keychain"
           echo "Signed: numera (${{ matrix.target }})"
@@ -583,10 +591,20 @@ jobs:
               info=$(codesign -dv --verbose=2 "$exe" 2>&1 || true)
               if grep -q "Authority=Developer ID Application" <<<"$info"; then
                 codesign --verify --strict --verbose=2 "$exe"
+                if ! codesign -d --entitlements - "$exe" 2>/dev/null | grep -q disable-library-validation; then
+                  echo "::error::numera lacks the disable-library-validation entitlement: FMUs would not load"; exit 1
+                fi
                 if [[ "$HAS_APPLE_NOTARY" == true ]]; then
                   # Command-line tools are assessed as "install"; "execute" only accepts apps.
-                  out=$(spctl --assess --type install -vv "$exe" 2>&1); echo "$out"
-                  grep -q "Notarized Developer ID" <<<"$out" || { echo "::error::numera is not notarized"; exit 1; }
+                  # A bare binary has no stapled ticket, so Gatekeeper looks it up online, which can
+                  # lag the notary's answer by a minute: ask a few times.
+                  ok=false
+                  for try in 1 2 3 4; do
+                    out=$(spctl --assess --type install -vv "$exe" 2>&1 || true); echo "$out"
+                    grep -q "Notarized Developer ID" <<<"$out" && { ok=true; break; }
+                    sleep 30
+                  done
+                  [[ $ok == true ]] || { echo "::error::numera is not notarized"; exit 1; }
                   report "numera: signed (Developer ID) and notarized"
                 else
                   report "numera: signed (Developer ID), not notarized"
@@ -655,7 +673,8 @@ jobs:
           # The update manifest, from every platform's signed updater artifact; it is hashed
           # below with the rest.
           if [[ "$HAS_UPDATER_KEY" == true ]]; then
-            node --test ../source/.github/scripts/
+            # the shell expands the glob: a folder argument is refused by newer Node
+            node --test ../source/.github/scripts/*.test.mjs
             gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/notes.md"
             status=0
             node ../source/.github/scripts/updater-manifest.mjs . "$TAG" "$GITHUB_REPOSITORY" "$RUNNER_TEMP/notes.md" > latest.json || status=$?

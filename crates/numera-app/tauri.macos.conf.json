@@ -8,6 +8,9 @@
       "icons/documents/nblock.icns": "nblock.icns",
       "icons/documents/mo.icns": "mo.icns",
       "icons/documents/fmu.icns": "fmu.icns"
+    },
+    "macOS": {
+      "entitlements": "Entitlements.plist"
     }
   }
 }
