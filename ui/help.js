@@ -1522,10 +1522,13 @@ other regions starting over), and a <b>history</b> junction (H: resume the last 
 <code>send(name)</code> a <b>local</b> event, taken by the other states in the same step, or an <b>output</b> event, an output port that
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
 fires instead of the next sample. A transition's <b>after</b> waits until its state has been active that long, <b>before</b>
-allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically. After a simulation the chart shows the active states; the bar at its top plays the run.
+allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically, and with an
+event, <b>count</b> waits for its n-th time while the state is active (<code>after(3, press)</code>: the third press). After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
-and the path is taken only when it reaches a state. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
+and the path is taken only when it reaches a state. Choose a junction as a state's <b>initial substate</b> (or the chart's initial
+state) to pick it when the state is entered: the first path from the junction whose guards hold is taken, and the last one
+needs no guard. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
 actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Its code can read (not change) the
 chart's inputs, outputs and variables and the time <code>t</code>, its inputs and outputs written as <code>x[3]</code> are vectors, and
 renaming it renames its calls. Write a chart's inputs and outputs as

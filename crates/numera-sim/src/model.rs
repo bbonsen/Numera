@@ -812,8 +812,9 @@ pub struct ChartState {
 }
 
 /// A transition of a chart. It is taken when its source state is active, its `event` (if
-/// any) is present, its source state has been active for `after` seconds (if given), and its
-/// `guard` (if any) is true; `every` makes it fire periodically while the state stays active.
+/// any) is present (for the `count`-th time, if given), its source state has been active for
+/// `after` seconds (if given), and its `guard` (if any) is true; `every` makes it fire
+/// periodically while the state stays active.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct Transition {
     pub from: String,
@@ -829,6 +830,10 @@ pub struct Transition {
     pub before: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every: Option<f64>,
+    /// With an `event`: taken only from the `count`-th time the event comes while its state
+    /// is active (counted from when the state was entered), `after(n, E)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
 }

@@ -2280,7 +2280,8 @@
     const states = top.map((x) => [x.name, x.name]);
     field(box, "Top-level states", b.parallel ? "parallel" : "exclusive", (v) => mutate(() => setOrDelete(b, "parallel", v === "parallel" ? true : undefined)),
       { options: [["exclusive", "exclusive: one active at a time"], ["parallel", "parallel: all active together"]] });
-    if (!b.parallel) field(box, "Initial state", b.initial || (states[0] || [""])[0], (v) => mutate(() => { if (v === (top[0] || {}).name) delete b.initial; else b.initial = v; }), { options: states });
+    if (!b.parallel) field(box, "Initial state", b.initial || (states[0] || [""])[0], (v) => mutate(() => { if (v === (top[0] || {}).name) delete b.initial; else b.initial = v; }),
+      { options: [...states, ...(b.junctions || []).map((j) => [j.name, `junction ${j.name}: its segments pick the state`])] });
     field(box, "State output", b.state_output ? "yes" : "no", (v) => mutate(() => { setOrDelete(b, "state_output", v === "yes" ? true : undefined); prune(d); }),
       { options: [["no", "no"], ["yes", "yes: an output with the innermost active state's number"]] });
     field(box, "Exact triggers", b.exact ? "yes" : "no", (v) => mutate(() => setOrDelete(b, "exact", v === "yes" ? true : undefined)),
@@ -3454,6 +3455,7 @@
           list.splice(0, Infinity, ...list.filter((j) => j.name !== n));
           keep((t) => t.from !== n && t.to !== n);
           if (c.fn && c.fn.start === n) delete c.fn.start;
+          if (!c.fn) for (const x of [c, ...(c.states || [])]) if (x.initial === n) delete x.initial;
           if (!c.fn && !list.length) delete c.junctions;
         } else if (st.sel.kind === "fn") {
           c.functions = (c.functions || []).filter((f) => f.name !== st.sel.name);
@@ -3711,6 +3713,8 @@
   function initialOf(c, name) {
     const kids = kidsOf(c, name);
     const want = name ? stateOf(c, name)?.initial : c.initial;
+    // a default junction picks the substate when the state is entered: no state is marked
+    if (want && junctionOf(c, want)) return null;
     return kids.find((k) => k.name === want) || kids[0];
   }
   /** Move state x into the state named p (none: the top level). */
@@ -3751,7 +3755,7 @@
     const parts = [];
     const from = c.transitions.filter((x) => x.from === t.from);
     if (from.length > 1) parts.push(`${from.indexOf(t) + 1}:`);
-    if (t.event) parts.push(t.event);
+    if (t.event) parts.push(t.count !== undefined ? `after(${t.count}, ${t.event})` : t.event);
     if (t.guard) parts.push(`[${t.guard}]`);
     if (t.after !== undefined) parts.push(`after(${t.after})`);
     if (t.before !== undefined) parts.push(`before(${t.before})`);
@@ -3863,7 +3867,7 @@
     for (const j of c.junctions || []) {
       const b = boxes.get(j.name);
       const sel = st.sel && st.sel.kind === "junction" && st.sel.name === j.name;
-      const start = c.fn && (c.fn.start || c.junctions[0]?.name) === j.name;
+      const start = c.fn ? (c.fn.start || c.junctions[0]?.name) === j.name : c.initial === j.name || c.states.some((x) => x.initial === j.name);
       const g = svgEl("g", { class: "me-junction" + (sel ? " selected" : ""), "data-junction": j.name, transform: `translate(${b.x + JR} ${b.y + JR})` }, gb);
       svgEl("title", {}, g).textContent = `junction ${j.name} — the segments leaving it are tried in order; drag its dot onto a state or junction to add one`;
       svgEl("circle", { class: "body", r: JR }, g);
@@ -3976,6 +3980,8 @@
   }
   function renameNode(c, from, to) {
     for (const t of c.transitions) { if (t.from === from) t.from = to; if (t.to === from) t.to = to; }
+    // a default junction is named by the `initial` of the chart or of a state
+    if (!c.fn) for (const x of [c, ...(c.states || [])]) if (x.initial === from) x.initial = to;
   }
   function renderChartProps(box) {
     const c = chartView();
@@ -4058,7 +4064,9 @@
         field(box, "Substates", x.parallel ? "parallel" : "exclusive", (v) => mutate(() => setOrDelete(x, "parallel", v === "parallel" ? true : undefined)),
           { options: [["exclusive", "exclusive (OR): one active at a time"], ["parallel", "parallel (AND): all active together"]], hint: "parallel substates run in the order they are listed, drawn with dashed borders" });
         if (!x.parallel) {
-          field(box, "Initial substate", initialOf(c, x.name).name, (v) => mutate(() => { if (v === kids[0].name) delete x.initial; else x.initial = v; }), { options: kids.map((k) => [k.name, k.name]) });
+          field(box, "Initial substate", initialOf(c, x.name)?.name ?? x.initial, (v) => mutate(() => { if (v === kids[0].name) delete x.initial; else x.initial = v; }),
+            { options: [...kids.map((k) => [k.name, k.name]), ...(c.junctions || []).map((j) => [j.name, `junction ${j.name}: its segments pick the substate`])],
+              hint: "a junction: the first path from it whose guards hold picks the substate (the last path needs no guard)" });
         }
         field(box, "History", x.history || "", (v) => mutate(() => setOrDelete(x, "history", v || undefined)), {
           options: [["", "none: enter the initial substates"], ["shallow", "shallow (H): resume the last active substate"], ["deep", "deep (H*): resume all substates below"]],
@@ -4079,7 +4087,14 @@
       el("span", { class: "type" }, h, segment ? "Segment" : "Transition");
       if (!segment) {
         const evs = [["", "none"], ...(chartBlock().events || []).map((e) => [e.name, e.name])];
-        field(box, "Event", t.event || "", (v) => mutate(() => setOrDelete(t, "event", v || undefined)), { options: evs, hint: "add events in the chart's properties" });
+        field(box, "Event", t.event || "", (v) => mutate(() => { setOrDelete(t, "event", v || undefined); if (!v) delete t.count; }), { options: evs, hint: "add events in the chart's properties" });
+        if (t.event) {
+          field(box, "Count", t.count ?? "", (v) => {
+            const n = v.trim() === "" ? undefined : parseNum(v);
+            if (n !== undefined && !(Number.isInteger(n) && n >= 1)) throw new Error("must be a whole number ≥ 1");
+            mutate(() => setOrDelete(t, "count", n));
+          }, { placeholder: "1", hint: `taken from the n-th time ${t.event} comes while the state is active, counted from when it was entered: after(n, ${t.event})` });
+        }
       }
       field(box, "Guard", t.guard || "", (v) => mutate(() => setOrDelete(t, "guard", v.trim() || undefined)), { placeholder: "e.g. speed > 10", hint: c.fn ? "a condition on the function's inputs and variables" : "a condition on inputs, outputs, variables and t" });
       const num = (k, hint) => field(box, `${k} [s]`, t[k] ?? "", (v) => {
