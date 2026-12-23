@@ -136,13 +136,15 @@ npm run dev      # run the app in development mode
 npm run build    # build an installer: .dmg/.app (macOS), .msi/.exe (Windows), .deb/.rpm/.AppImage (Linux)
 ```
 
-To compile-check the Windows code from a Mac (`rustup target add x86_64-pc-windows-msvc`), run
-`cargo clippy -p numera-app --target x86_64-pc-windows-msvc`. Two build scripts want Windows
-tools: `stacker` compiles a C file against `windows.h`, and Tauri's embeds the icon with
-`llvm-rc`. For a check only, stand-ins that write empty outputs do: point
-`CC_x86_64_pc_windows_msvc` and `AR_x86_64_pc_windows_msvc` at them, and put an `llvm-rc` that
-answers `/?` with "LLVM Resource Converter" on `PATH`. Never name them `cc` or `ar` on `PATH`:
-the Mac build would link with them.
+Optional, and not needed for any normal build or test: to compile-check the app's Windows-only
+code from a Mac, add the Windows target (`rustup target add x86_64-pc-windows-msvc`, a download)
+and run `cargo clippy -p numera-app --target x86_64-pc-windows-msvc`. CI does not need this; the
+Windows release build checks the same code. Two build scripts want Windows tools: `stacker`
+compiles a C file against `windows.h`, and Tauri's embeds the icon with `llvm-rc`. For a check
+only, stand-ins that write empty outputs do: point `CC_x86_64_pc_windows_msvc` and
+`AR_x86_64_pc_windows_msvc` at them, and put an `llvm-rc` that answers `/?` with "LLVM Resource
+Converter" on `PATH` for that one command. Never name them `cc` or `ar` on `PATH`: the Mac
+build would link with them.
 
 The app has:
 
