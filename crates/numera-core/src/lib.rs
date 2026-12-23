@@ -29,6 +29,7 @@ mod everyday_more;
 pub mod delaunay3;
 mod deltri;
 mod scattered;
+mod scattered3;
 mod int64;
 mod classes;
 pub mod unparse;
