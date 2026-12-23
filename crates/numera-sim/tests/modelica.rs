@@ -129,10 +129,10 @@ fn what_is_not_in_the_subset_is_named() {
     assert!(e.contains("line 4") && e.contains("one unknown"), "{e}");
     let e = modelica::import("model M\n Real x;\nequation\n der(x) = -x;\n x = 2;\nend M;").unwrap_err();
     assert!(e.contains("`x` has 2 equations"), "{e}");
-    let e = modelica::import("model M\n Real a, b;\nequation\n a = b + 1;\n b = a * 2;\nend M;").unwrap_err();
-    assert!(e.contains("algebraic loop"), "{e}");
-    let e = modelica::import("model M\n Real x;\nequation\n der(x) = if x > 0 then 1 else 0;\nend M;").unwrap_err();
-    assert!(e.contains("line 4") && e.contains("`if`"), "{e}");
+    let e = modelica::import("model M\n Real a, b;\nequation\n a = b * b + 1;\n b = a * 2;\nend M;").unwrap_err();
+    assert!(e.contains("algebraic loop") && e.contains("not linear"), "{e}");
+    let e = modelica::import("model M\n Real x;\nequation\n der(x) = if x > 0 then 1;\nend M;").unwrap_err();
+    assert!(e.contains("line 4") && e.contains("if-expression"), "{e}");
     let e = modelica::import("model M\n extends Other;\nend M;").unwrap_err();
     assert!(e.contains("line 2") && e.contains("same file"), "{e}");
     let e = modelica::import("model M\nequation\n when time > 1 then end when;\nend M;").unwrap_err();
@@ -585,8 +585,8 @@ end Top;
     let r = simulate(&prepare_model(&json, None, None).unwrap()).unwrap();
     assert!((r.signals["i"].last().unwrap() - 0.1).abs() < 1e-9);
     let _ = std::fs::remove_dir_all(&dir);
-    let e = modelica::import("model M\n Real x;\nequation\n der(x) = 1;\n when x > 1 and x < 2 then\n reinit(x, 0);\n end when;\nend M;").unwrap_err();
-    assert!(e.contains("line 5") && e.contains("one comparison"), "{e}");
+    let e = modelica::import("model M\n Real x;\nequation\n der(x) = 1;\n when x > 1 and change(x) then\n reinit(x, 0);\n end when;\nend M;").unwrap_err();
+    assert!(e.contains("line 5") && e.contains("a comparison"), "{e}");
     let e = modelica::import("model M\n Real x;\n Real y;\nequation\n der(x) = 1;\n y = x;\n when x > 1 then\n reinit(y, 0);\n end when;\nend M;").unwrap_err();
     assert!(e.contains("not a state"), "{e}");
 }
@@ -695,7 +695,7 @@ end Implicit;
     for (eqs, says) in [
         ("der(x) + der(y) = 0;\n x = y;", "one per equation"),
         ("der(x*y) = 1;\n y = 2;", "one variable"),
-        ("x + y = 1;\n x - y = 0;", "several unknowns"),
+        ("x*y = 1;\n x - y = 0;", "not linear"),
         ("x*y*y = 1;\n der(x) = 1;", "not linear"),
     ] {
         let e = modelica::import(&format!("model M\n Real x, y;\nequation\n {eqs}\nend M;")).unwrap_err();
@@ -941,4 +941,156 @@ end Loop;
     }
     let e = modelica::import("model M\n Modelica.Blocks.Continuous.FirstOrder p(k = 2, T = 1, y_start = 1);\nend M;").unwrap_err();
     assert!(e.contains("from rest"), "{e}");
+}
+
+/// The output of the equations block that computes the variable `x`.
+fn eq_out(json: &serde_json::Value, x: &str) -> String {
+    let b = json["blocks"].as_array().unwrap().iter().find(|b| b["id"] == "equations").unwrap();
+    let outs = b["outputs"].as_array().unwrap();
+    let k = outs.iter().position(|o| o == x).unwrap_or_else(|| panic!("no output {x}: {outs:?}"));
+    if outs.len() > 1 { format!("equations:{}", k + 1) } else { "equations".into() }
+}
+
+fn sim_with(mut json: serde_json::Value, scopes: &[(&str, &str)]) -> SimResult {
+    json["rtol"] = serde_json::json!(1e-10);
+    json["atol"] = serde_json::json!(1e-12);
+    for (id, x) in scopes {
+        let from = if json["blocks"].as_array().unwrap().iter().any(|b| b["id"] == *x) { x.to_string() } else { eq_out(&json, x) };
+        add_scope(&mut json, id, &from);
+    }
+    simulate(&prepare_model(&json, None, None).unwrap()).unwrap()
+}
+
+/// if-expressions (with `elseif`, `and`, `not`, `noEvent`), an `if` equation and an
+/// `algorithm` section, against what they compute.
+#[test]
+fn if_expressions_if_equations_and_algorithms() {
+    let mo = r#"
+model Switching
+  parameter Real T = 0.5;
+  Real x(start = 0), u, w, a, b, y, z;
+equation
+  u = if time < 1 then 1 elseif time < 2 and not time < 1.5 then -1 else noEvent(if time >= 3 then 2 else 0);
+  der(x) = (u - x) / T;
+  if time < 1 then
+    a = 1;
+    b = 2 * x;
+  elseif time < 2 then
+    a = 2;
+    b = -x;
+  else
+    a = 3;
+    b = smooth(0, x * x);
+  end if;
+  w = a + b;
+algorithm
+  y := 0;
+  if time > 0.5 then
+    y := 2 * w;
+  end if;
+  z := y + (if x > 0.3 then 1 else 0);
+  annotation(experiment(StopTime = 4, Interval = 0.005));
+end Switching;
+"#;
+    let json = modelica::import(mo).unwrap();
+    let r = sim_with(json, &[("xs", "x"), ("us", "u"), ("ws", "w"), ("ys", "y"), ("zs", "z")]);
+    let u = |t: f64| if t < 1.0 { 1.0 } else if (1.5..2.0).contains(&t) { -1.0 } else if t >= 3.0 { 2.0 } else { 0.0 };
+    for (k, &t) in r.t.iter().enumerate() {
+        // away from the switching times, where the output points may sit on either side
+        if [0.5, 1.0, 1.5, 2.0, 3.0].iter().any(|s| (t - s).abs() < 1e-6) {
+            continue;
+        }
+        let x = r.signals["xs"][k];
+        assert_eq!(r.signals["us"][k], u(t), "u({t})");
+        let w = if t < 1.0 { 1.0 + 2.0 * x } else if t < 2.0 { 2.0 - x } else { 3.0 + x * x };
+        assert!((r.signals["ws"][k] - w).abs() < 1e-12, "w({t})");
+        let y = if t > 0.5 { 2.0 * w } else { 0.0 };
+        assert!((r.signals["ys"][k] - y).abs() < 1e-12, "y({t})");
+        assert!((r.signals["zs"][k] - y - if x > 0.3 { 1.0 } else { 0.0 }).abs() < 1e-12, "z({t})");
+    }
+    // x follows u: 1 - e^(-t/T) up to t = 1
+    let k = r.t.iter().position(|&t| t >= 0.8).unwrap();
+    assert!((r.signals["xs"][k] - (1.0 - (-r.t[k] / 0.5f64).exp())).abs() < 1e-7);
+
+    for (src, says) in [
+        ("if time < 1 then\n x = 1;\n else\n y = 1;\n end if;", "different equations"),
+        ("if time < 1 then\n x = 1;\n end if;", "`else`"),
+        ("x = 1;\nalgorithm\n y := 2 * q;\n q := 1;", "used before"),
+        ("x = 1;\nalgorithm\n if time < 1 then\n y := 1;\n end if;", "without `else`"),
+        ("x = 1;\nalgorithm\n for i in 1:2 loop\n y := i;\n end for;", "`for` in an algorithm"),
+    ] {
+        let e = modelica::import(&format!("model M\n Real x, y, q;\nequation\n {src}\nend M;")).unwrap_err();
+        assert!(e.contains(says), "{src}: {e}");
+    }
+}
+
+/// `when` with `and`, `or` and `not`, `elsewhen`, and two `when`s that reset one state: a
+/// point bouncing between a floor and a ceiling.
+#[test]
+fn compound_when_conditions_and_elsewhen() {
+    let mo = r#"
+model Box
+  Real h(start = 0.25), v(start = 1);
+equation
+  der(h) = v;
+  der(v) = 0;
+  when h <= 0 and v < 0 then
+    reinit(v, -pre(v));
+  elsewhen not h < 1 or h > 2 then
+    reinit(v, -pre(v));
+  end when;
+  annotation(experiment(StopTime = 4.5, Interval = 0.01));
+end Box;
+"#;
+    let json = modelica::import(mo).unwrap();
+    let r = sim_with(json, &[("hs", "h"), ("vs", "v")]);
+    // a triangle wave between 0 and 1, speed 1, from 0.25 going up
+    for (k, &t) in r.t.iter().enumerate() {
+        let p = (t + 0.25) % 2.0;
+        let h = if p < 1.0 { p } else { 2.0 - p };
+        assert!((r.signals["hs"][k] - h).abs() < 1e-6, "h({t}) = {} vs {h}", r.signals["hs"][k]);
+    }
+    let n = r.t.len() - 1;
+    // bounces at 0.75 (ceiling), 1.75 (floor), 2.75 (ceiling), 3.75 (floor): going up at 4.5
+    assert_eq!(r.signals["vs"][n], 1.0);
+    let k = r.t.iter().position(|&t| t >= 3.0).unwrap();
+    assert_eq!(r.signals["vs"][k], -1.0);
+    let e = modelica::import("model M\n Real h(start = 1), v;\nequation\n der(h) = v;\n der(v) = -1;\n when h <= 0 and sample(0, 1) then\n reinit(v, 0);\n end when;\nend M;").unwrap_err();
+    assert!(e.contains("line 6") && e.contains("`and`"), "{e}");
+}
+
+/// Systems of equations linear in several unknowns, solved together: given as implicit
+/// equations, and as explicit ones in an algebraic loop.
+#[test]
+fn systems_of_linear_equations() {
+    let mo = r#"
+model Systems
+  parameter Real k = 2;
+  Real x(start = 1), a, b, c, d, e;
+equation
+  der(x) = -a;
+  a + b = x;
+  a - k*b = time;
+  c = d / 2 + 1;
+  d = c - e;
+  e = 3 * x;
+  annotation(experiment(StopTime = 2, Interval = 0.01));
+end Systems;
+"#;
+    let json = modelica::import(mo).unwrap();
+    let code = json["blocks"].as_array().unwrap().iter().find(|b| b["id"] == "equations").unwrap()["code"].as_str().unwrap().to_string();
+    assert!(code.contains("nm_s1_1_1") && code.contains("nm_s2_1_1"), "{code}");
+    let r = sim_with(json, &[("xs", "x"), ("as", "a"), ("bs", "b"), ("cs", "c"), ("ds", "d")]);
+    // a = (2x + t)/3, b = (x - t)/3; x' = -(2x + t)/3: x = A e^(-2t/3) - t/2 + 3/4, A = 1/4
+    // c = d/2 + 1, d = c - 3x: c = 2 - 3x, d = 2 - 6x
+    for (k, &t) in r.t.iter().enumerate() {
+        let x = 0.25 * (-2.0 * t / 3.0).exp() - t / 2.0 + 0.75;
+        assert!((r.signals["xs"][k] - x).abs() < 1e-8, "x({t})");
+        assert!((r.signals["as"][k] - (2.0 * x + t) / 3.0).abs() < 1e-8, "a({t})");
+        assert!((r.signals["bs"][k] - (x - t) / 3.0).abs() < 1e-8, "b({t})");
+        assert!((r.signals["cs"][k] - (2.0 - 3.0 * x)).abs() < 1e-7, "c({t})");
+        assert!((r.signals["ds"][k] - (2.0 - 6.0 * x)).abs() < 1e-7, "d({t})");
+    }
+    let e = modelica::import("model M\n Real a, b, c;\nequation\n a + b + c = 1;\n a - b = 0;\nend M;").unwrap_err();
+    assert!(e.contains("2 equations in 3 unknowns"), "{e}");
 }

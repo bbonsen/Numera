@@ -4,7 +4,9 @@ Status: M1 (the core), M2 (index reduction and initialization), M3 (the editor),
 M5 (analysis), M6 (C code), M7 (hydraulic and thermal) and M8's DAE path (without the optional
 exchange formats) are built — see "M1 as built" to "M8 as built" under §5 — and since then
 switching states in C, planar mechanics, M9's FMU exchange (see "M9 as built"; checked
-against Numera's own FMUs, not yet against the Reference FMUs or an FMI checker) and a small
+against Numera's own FMUs and the Reference FMUs; the FMI 2 exports, Co-Simulation and Model
+Exchange, pass the FMU Compliance Checker; FMI 3 exports not yet through an independent
+checker) and a small
 Modelica import (see "Modelica import as built"). Roadmap row: ARCHITECTURE.md §11,
 phase 9.
 
@@ -674,8 +676,8 @@ FMU exchange, FMI 2.0 and 3.0, in `crates/numera-sim/src/fmu/` (no new crates: `
   changed by a step taken at its event; a Boolean input, an Integer parameter; Co-Simulation
   with the same variables. Examples: `fmu_plant.nsim`, `fmu_host.nsim`,
   `fmu_roundtrip.nm`.
-- **Not yet**: the Reference FMUs and an independent FMI checker (not downloaded: they need the
-  user's OK); String, Int64 and other variable types; event modes in Co-Simulation (FMI 3
+- **Not yet**: an independent checker for the FMI 3 exports (the FMU Compliance Checker reads
+  FMI 1 and 2 only; the Reference FMUs and the checker came later, see below); String, Int64 and other variable types; event modes in Co-Simulation (FMI 3
   `eventModeUsed`), clocks; FMU state get/set (so no rollback, no
   `snapshot` linearization of an FMU); export of models with buses; several instances of one
   exported FMU in another tool's process.
@@ -827,6 +829,10 @@ in the repository.
   at the checker's default step and at an uneven 0.7 ms; a test steps the exported lag
   (10 ms steps) to 13.7, 15, 33.3, 50, 73.1, 73.2 and 90 ms against its exact solution, with
   RK4 to 1e-8, Euler and ROS2 within their own error (FMI 2 and 3).
+- **Round 10, on 0.7.0**: the eleven exports again (Co-Simulation, and Model Exchange for
+  fmu_plant and rolling_wheel; 26 runs at the default step and at 0.7 ms) pass with no
+  warning or error, and so does the FMU of an imported Modelica model with an if-expression
+  and a linear system.
 
 ### Modelica import, round 4, and output at given times as built
 
@@ -897,10 +903,57 @@ in the repository.
   currents of networks connected by whole arrays and ranges; the heating resistor warming a
   capacitor (heat flow, temperature), radiation between two temperatures, a rack driven
   through a gear, a first-order loop with Add, Product and Limiter, all exact.
-- Not yet: `if` and `algorithm` sections, `elsewhen` and conditions with `and`/`or`, systems of
-  equations (a whole-array equation like `der(x) = -x` included), user-defined connectors,
+- Not yet (then; round 10 added `if`, `algorithm`, compound `when` conditions, `elsewhen` and
+  linear systems): systems of equations (a whole-array equation like `der(x) = -x` included),
+  user-defined connectors,
   `Modelica.Blocks` beyond these, MSL hydraulics (Modelica.Fluid differs from Numera's
   incompressible ports).
+
+### Modelica import, round 10, as built
+
+- **If-expressions** `if c then a elseif d then b else e` on the right side of an equation
+  `x = …` or `der(x) = …`, nested and inside larger expressions. Each becomes an
+  `if … elseif … else … end` in the equations block's code that computes a temporary
+  `nm_ifK` (`lift_ifs`), so a branch is evaluated only when it is taken (`if x > 0 then
+  sqrt(x) else 0` is safe). Conditions are comparisons (`<`, `<=`, `>`, `>=`, `==`, `<>`)
+  joined by `and`, `or` and `not`, and `true`/`false` (`logic_toks`). `noEvent(e)` and
+  `smooth(n, e)` are read as `e`. The switching makes no events: it happens where the
+  solver evaluates the equations, as with `noEvent`.
+- **If-equations** `if c then … elseif … else … end if;`. Every branch gives an equation for
+  the same left sides, and an `else` is needed. Each variable gets one equation with an
+  if-expression (`if_equation`).
+- **`algorithm` sections** of assignments `x := e;` and `if … then … elseif … else … end
+  if;`. They run in order: a later assignment reads the earlier value, and each variable
+  ends with one equation for its value at the end (`y := 0; if c then y := 1; end if;`
+  becomes `y = if c then 1 else 0`; `statements`). A variable used before the algorithm
+  assigns it, and one assigned in an `if` without `else` and without a value before it,
+  are refused, as are `for`, `while`, `when` and the other statements.
+- **`when` conditions** of comparisons joined by `and`, `or` and `not` (`when h <= 0 and
+  v < 0 then`) become one function that is positive while the condition holds: `min` for
+  `and`, `max` for `or`, the negative for `not` (`guard`). The `when` fires as that function
+  rises through zero. `elsewhen` branches are `when`s of their own. Several `when`s may now
+  reset the same state: its integrator's trigger is the largest of their rising triggers,
+  and the value is that of the `when` whose trigger it is.
+- **Systems of linear equations.** Equations that are linear in several unknowns are now
+  solved together:
+  - given implicitly (`a + b = x; a - k*b = time;`), or
+  - as explicit equations in an algebraic loop (`c = d/2 + 1; d = c - e;`). The loop's core
+    is found by dropping the equations that only use it.
+  The coefficients may depend on states, parameters and time (`linear_system`). The code is
+  Gaussian elimination with partial pivoting, unrolled in scalars (`system_code`), so
+  generated C and exported FMUs have it too. Nonlinear systems and too few or too many
+  equations are refused with the counts.
+- **Tests** (`tests/modelica.rs`):
+  - a model that switches its input by if-expressions, with an if-equation and an algorithm,
+    against what they compute (to 1e-12 away from the switching times);
+  - a point bouncing between a floor and a ceiling (`and`, `or`, `not`, `elsewhen`, two
+    resets of one state) against the exact triangle wave;
+  - two linear systems (implicit, and an algebraic loop) against their exact solutions;
+  - the errors.
+  The generated C of a model with an if-expression and a system matches the simulation step
+  by step, and its FMU passes the checker.
+- Not yet: whole-array equations (`der(x) = -x`), nonlinear systems, `for` and `while` in
+  algorithms, events at the switching of if-expressions, user-defined connectors.
 
 ### Networks across subsystems as built
 
