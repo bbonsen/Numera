@@ -66,7 +66,7 @@ if one fails.
 
 Function pages show the examples in `ui/help/examples/<area>.js`, one file per area so work on
 different areas doesn't collide: `<pre class="ex" data-fn="name">` for code, `data-fig="fn-name"`
-when it draws, and an optional `<pre class="out">` after it for what it prints. The **Tutorial**
+when it draws (a second picture of the same function: `data-fig="fn-name-2"`), and an optional `<pre class="out">` after it for what it prints. The **Tutorial**
 page is built from `ui/help/tutorial/*.js`, one part per file in `order`; its sample files go in
 `examples/tutorial/`. A new file there must also be listed in `ui/index.html`
 (`ui/tests/help-parts.test.mjs` checks this). `node scripts/help-site.mjs` builds the web version of

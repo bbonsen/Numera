@@ -2075,7 +2075,8 @@ citation-style: ieee
       const re = /<pre class="ex" data-(?:fig="fn-([\w-]+)"|fn="([\w.]+)")>[\s\S]*?<\/pre>(?:\s*<pre class="out">[\s\S]*?<\/pre>)?/g;
       for (const html of sources)
         for (const m of String(html).matchAll(re)) {
-          const fn = m[1] || m[2];
+          // a second picture of one function is data-fig="fn-name-2" (names have no hyphens)
+          const fn = m[1] ? m[1].split("-")[0] : m[2];
           if (!fnExamples.has(fn)) fnExamples.set(fn, []);
           fnExamples.get(fn).push(m[0].replace(/ data-fn="[\w.]+"/, ""));
         }
