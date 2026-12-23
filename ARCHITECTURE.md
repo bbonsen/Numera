@@ -2000,7 +2000,9 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   delay of a bus inside keeps a struct of raw values (`<prefix>_<Bus>_q`, one `int32_t` per leaf,
   `<prefix>_D<slot>`), and each port of the subsystem with a bus has a conversion between the model's
   struct and the raw values (`FixedCodegen::bus_port`/`bus_port_c`: `<prefix>_in<k>(const Bus *)`,
-  `<prefix>_out<k>(Bus *)`), which codegen.rs's hook calls in place of the numbers and the fill. lookup2d: the region per axis among
+  `<prefix>_out<k>(Bus *)`; `bus_port_fns(sub)` lists them), which codegen.rs's hook calls in place
+  of the numbers and the fill after `use_bus_ports()` (then `output` leaves those ports' numbers out
+  of y, except with live tuning). lookup2d: the region per axis among
   its bounds, then a Q30 weight from `(x − breakpoint)` times a coefficient of the segment's inverse
   length (no division on an M0+), then the two blends in 64 bits. Per-signal formats
   (`fixed_point.signals`: word and/or fraction bits) override the ones from the ranges; tolerances use

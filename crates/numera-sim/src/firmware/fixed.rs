@@ -1211,6 +1211,9 @@ pub(crate) struct FixedCodegen {
     members: Vec<(String, Vec<String>)>,
     /// Only the shape (for the version).
     shape: bool,
+    /// The model's C converts the ports with a nonvirtual bus with [`FixedCodegen::bus_port_c`]:
+    /// `output` then leaves their numbers out ([`FixedCodegen::use_bus_ports`]).
+    bus_ports_on: bool,
 }
 
 /// The subsystems of a model with `fixed_point` set, with the flattened ids of their blocks.
@@ -1259,19 +1262,19 @@ impl FixedCodegen {
             plans.push(plan_fixed(model, id, &FixedOptions::of(fx, tuning)).map_err(|e| format!("{id} (fixed point): {e}"))?);
         }
         let by_id = plans.iter().enumerate().flat_map(|(p, plan)| plan.blocks.iter().enumerate().map(move |(k, b)| (b.id.clone(), (p, k)))).collect();
-        Ok(FixedCodegen { plans, by_id, members: members.into_iter().map(|(id, _, m)| (id, m)).collect(), shape: false })
+        Ok(FixedCodegen { plans, by_id, members: members.into_iter().map(|(id, _, m)| (id, m)).collect(), shape: false, bus_ports_on: false })
     }
 
     /// Only the shape of the fixed-point code of `model`, for the version of its code.
     pub fn shape(model: &Model) -> Result<FixedCodegen, String> {
         let members = fixed_members(model)?.into_iter().map(|(id, _, m)| (id, m)).collect();
-        Ok(FixedCodegen { plans: Vec::new(), by_id: HashMap::new(), members, shape: true })
+        Ok(FixedCodegen { plans: Vec::new(), by_id: HashMap::new(), members, shape: true, bus_ports_on: false })
     }
 
     /// The shape of this code: see [`FixedCodegen::shape`]. `None` when it is a shape already
     /// or there is no fixed-point code.
     pub fn shape_of(&self) -> Option<FixedCodegen> {
-        (!self.shape && !self.is_empty()).then(|| FixedCodegen { plans: Vec::new(), by_id: HashMap::new(), members: self.members.clone(), shape: true })
+        (!self.shape && !self.is_empty()).then(|| FixedCodegen { plans: Vec::new(), by_id: HashMap::new(), members: self.members.clone(), shape: true, bus_ports_on: self.bus_ports_on })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1316,7 +1319,9 @@ impl FixedCodegen {
         let plan = &self.plans[p];
         let b = &plan.blocks[k];
         let mut once = plan.block_out(b, hit);
-        if b.port_in.is_some() {
+        // a port with a nonvirtual bus goes through its function instead
+        let by_function = self.bus_ports_on && plan.bus_ports.iter().any(|(x, _)| *x == b.id);
+        if b.port_in.is_some() && !by_function {
             let scale = (b.format.frac as f64).exp2();
             for k in 0..b.width {
                 let _ = writeln!(
@@ -1331,7 +1336,8 @@ impl FixedCodegen {
             }
         }
         let mut always = String::new();
-        if b.port_out.is_some() || plan.mirror || b.bus {
+        // (live tuning watches every signal, so they are still written then)
+        if (b.port_out.is_some() && !by_function) || plan.mirror || (b.bus && !by_function) {
             for k in 0..b.width {
                 let _ = writeln!(always, "{} = (real_t)((double){}_S[{}] * {:e});", y_out(k), plan.prefix, b.slot + k, b.format.lsb());
             }
@@ -1344,6 +1350,23 @@ impl FixedCodegen {
     #[allow(dead_code)] // until codegen.rs calls it
     pub fn bus_port(&self, id: &str) -> Option<&FxBusPort> {
         self.plans.iter().flat_map(|p| &p.bus_ports).find(|(b, _)| b == id).map(|(_, f)| f)
+    }
+
+    /// The ports of fixed-point subsystem `sub` with a nonvirtual bus: whether it is an input,
+    /// its number (from 1, as the model's) and its C function.
+    #[allow(dead_code)] // until codegen.rs calls it
+    pub fn bus_port_fns(&self, sub: &str) -> Vec<(bool, usize, String)> {
+        self.plans.iter().filter(|p| p.subsystem == sub).flat_map(|p| &p.bus_ports).map(|(_, f)| (f.input, f.port, f.function.clone())).collect()
+    }
+
+    /// From now on the model's C converts the ports with a nonvirtual bus by their functions
+    /// ([`FixedCodegen::bus_port_c`]): [`FixedCodegen::output`] no longer converts an input's
+    /// numbers or writes an output's numbers into y for them (with live tuning it still writes
+    /// them, as it watches every signal). An input's function only sets raw values, so it can
+    /// be called in the model's init too, after [`FixedCodegen::init_c`] (which clears them).
+    #[allow(dead_code)] // until codegen.rs calls it
+    pub fn use_bus_ports(&mut self) {
+        self.bus_ports_on = true;
     }
 
     /// The C functions of [`FixedCodegen::bus_port`], after [`FixedCodegen::data_c`] and the
@@ -1407,6 +1430,20 @@ mod tests {
         assert!(data.contains("} fx_fx_Pair_q;") && data.contains("static fx_fx_Pair_q fx_fx_D"), "{data}");
         // x0 [0.5, 2] in the delay's format, Q5.10 (the ramp reaches 20)
         assert!(fx.init_c().contains(".a = 512;") && fx.init_c().contains(".n = 2048;"), "{}", fx.init_c());
+        assert_eq!(fx.bus_port_fns("fx"), [(true, 1, "fx_fx_in1".to_string()), (false, 1, "fx_fx_out1".to_string())]);
+        assert!(fx.bus_port_fns("other").is_empty());
+        // once the model's C uses the functions, the ports' numbers stay out of y
+        let (u_in, y_out) = (|k: usize| format!("u{k}"), |k: usize| format!("y[{k}]"));
+        let (once, _) = fx.output(&format!("fx{PATH_SEP}u"), "1", &u_in, &y_out).unwrap();
+        assert!(once.contains("nm_fx_from((double)u0"), "{once}");
+        let (_, always) = fx.output(&format!("fx{PATH_SEP}y"), "1", &u_in, &y_out).unwrap();
+        assert!(always.contains("y[0] ="), "{always}");
+        let mut fx = fx;
+        fx.use_bus_ports();
+        let (once, _) = fx.output(&format!("fx{PATH_SEP}u"), "1", &u_in, &y_out).unwrap();
+        assert!(!once.contains("nm_fx_from"), "{once}");
+        let (_, always) = fx.output(&format!("fx{PATH_SEP}y"), "1", &u_in, &y_out).unwrap();
+        assert!(always.is_empty(), "{always}");
         let c = fx.bus_port_c();
         assert!(c.contains("static void fx_fx_in1(const Pair *b)") && c.contains("(double)b->n * "), "{c}");
         assert!(c.contains("static void fx_fx_out1(Pair *b)") && c.contains("b->n = (int8_t)("), "{c}");
