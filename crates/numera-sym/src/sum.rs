@@ -192,11 +192,13 @@ pub fn closed_form(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
         let parts: Option<Vec<Expr>> = ex.terms().iter().map(|t| term_sum(t, n, lo, hi, inf)).collect();
         parts.map(Expr::add)
     })
-    .or_else(|| if inf { None } else { gosper_sum(f, n, lo, hi) })?;
+    .or_else(|| if inf { None } else { gosper_sum(f, n, lo, hi) })
+    .or_else(|| if inf { None } else { zeilberger_sum(f, n, lo, hi) });
+    let Some(g) = g else { return if inf { gosper_inf(f, n, lo) } else { None } };
     // the shorter of the two forms
     let simple = crate::algebra::simplify(&g);
     let g = if simple.to_string().len() <= g.to_string().len() { simple } else { g };
-    checks(f, n, lo, hi, &g).then_some(g)
+    checks(f, n, lo, hi, &g).then_some(g).or_else(|| if inf { gosper_inf(f, n, lo) } else { None })
 }
 
 /// The value at sample points: the symbols of the bounds at small integers, the others at
@@ -222,12 +224,20 @@ fn checks(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr, g: &Expr) -> bool {
         }
     }
     let args = [f.clone(), n.clone(), lo.clone(), hi.clone()];
-    for trial in 0..2 {
+    // whole numbers for the other symbols when they may sit inside factorials
+    let whole = has_factorial(f) || has_factorial(g);
+    for trial in 0..3 {
         let env = |s: &str| -> Option<Complex> {
             if let Some(i) = bound_syms.iter().position(|b| b == s) {
                 return Some(Complex::real((4 + 3 * trial + i) as f64));
             }
-            others.iter().position(|b| b == s).map(|i| Complex::real(0.37 + 0.11 * (i + trial) as f64))
+            others.iter().position(|b| b == s).map(|i| {
+                if whole {
+                    Complex::real((3 + 2 * i + trial) as f64)
+                } else {
+                    Complex::real(0.37 + 0.11 * (i + trial) as f64)
+                }
+            })
         };
         let (Ok(a), Ok(b)) = (eval_complex(g, &env), eval_sum(&args, &env)) else { return false };
         let size = 1.0 + b.re.hypot(b.im);
@@ -241,9 +251,97 @@ fn checks(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr, g: &Expr) -> bool {
 
 /// `Σ_{n=lo}^{hi} f = z(hi + 1) − z(lo)` with Gosper's `z` ([`crate::risch::gosper`]).
 fn gosper_sum(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
-    let z = crate::risch::gosper(f, n)?;
-    let at = |v: Expr| tidy_factorials(&numeric_factorials(&crate::algebra::subs(&z, n, &v)));
+    let g = crate::risch::gosper(f, n)?;
+    let at = |v: Expr| tidy_factorials(&numeric_factorials(&crate::algebra::subs(&g.z, n, &v)));
     Some(at(hi.clone() + Expr::one()) - at(lo.clone()))
+}
+
+/// `Σ_{n=lo}^{∞} f = −z(lo)` when Gosper's `z` tends to 0 (from the ratio of the terms).
+/// The finite identity is checked at sample upper bounds, since terms such as
+/// `nchoosek(2n, n)/4ⁿ` cannot be added up numerically far enough.
+fn gosper_inf(f: &Expr, n: &Expr, lo: &Expr) -> Option<Expr> {
+    let g = crate::risch::gosper(f, n)?;
+    if !g.vanishes {
+        return None;
+    }
+    let at = |v: Expr| tidy_factorials(&numeric_factorials(&crate::algebra::subs(&g.z, n, &v)));
+    let top = Expr::sym("symsum_upper_bound_");
+    let finite = at(top.clone() + Expr::one()) - at(lo.clone());
+    checks(f, n, lo, &top, &finite).then(|| crate::algebra::simplify(&at(lo.clone()).neg()))
+}
+
+/// A definite sum `S(m) = Σ_{k=lo}^{m+j} F(m, k)` by Zeilberger: `S(m + 1) = ρ(m)·S(m)`,
+/// so `S(m) = S(m₀)·Π_{i=m₀}^{m−1} ρ(i)` ([`crate::risch::zeilberger`]).
+fn zeilberger_sum(f: &Expr, k: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
+    lo.as_num().filter(|v| v.is_integer())?;
+    let syms = hi.symbols();
+    let [m] = syms.as_slice() else { return None };
+    crate::algebra::simplify(&(hi.clone() - m.clone())).as_num().filter(|v| v.is_integer())?;
+    let rho = crate::risch::zeilberger(f, m, k)?;
+    let (prod, m0) = crate::risch::hyper_product(&rho, m)?;
+    let at0 = |e: &Expr| crate::algebra::subs(e, m, &Expr::int(m0));
+    let s0 = numeric_factorials(&symsum(&at0(f), k, lo, &crate::algebra::simplify(&at0(hi))).ok()?);
+    if parts(&s0).is_some() {
+        return None;
+    }
+    Some(binomials(&tidy_factorials(&numeric_factorials(&(crate::algebra::simplify(&s0) * prod)))))
+}
+
+/// In each product, `factorial(a)/(factorial(b)·factorial(a − b))` as `nchoosek(a, b)`.
+fn binomials(e: &Expr) -> Expr {
+    let a = e.args();
+    if a.is_empty() {
+        return e.clone();
+    }
+    let e = e.with_args(a.iter().map(binomials).collect());
+    let Node::Mul(v) = e.node() else { return e };
+    // (argument, power) of each factorial factor
+    let fact = |t: &Expr| -> Option<(Expr, i128)> {
+        let (b, p) = match t.node() {
+            Node::Pow(b, p) => (b.clone(), p.as_num()?.as_integer()?),
+            _ => (t.clone(), 1),
+        };
+        match b.node() {
+            Node::Pfun(f, a, _) if &**f == "factorial" && a.len() == 1 => Some((a[0].clone(), p)),
+            _ => None,
+        }
+    };
+    let mut fs: Vec<(Expr, i128)> = Vec::new();
+    let mut rest = Vec::new();
+    for t in v {
+        match fact(t) {
+            Some(f) => fs.push(f),
+            None => rest.push(t.clone()),
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        'outer: for i in 0..fs.len() {
+            if fs[i].1 < 1 {
+                continue;
+            }
+            for j in 0..fs.len() {
+                if fs[j].1 > -1 || j == i {
+                    continue;
+                }
+                let other = crate::algebra::simplify(&(fs[i].0.clone() - fs[j].0.clone()));
+                let Some(l) = fs.iter().position(|f| f.1 <= -1 && f.0 == other && (f.0 != fs[j].0 || f.1 <= -2)) else { continue };
+                rest.push(Expr::pfun("nchoosek", vec![fs[i].0.clone(), fs[j].0.clone()], vec![0, 0]));
+                fs[i].1 -= 1;
+                fs[j].1 += 1;
+                fs[l].1 += 1;
+                changed = true;
+                break 'outer;
+            }
+        }
+    }
+    for (a, p) in fs {
+        if p != 0 {
+            rest.push(Expr::pow(Expr::pfun("factorial", vec![a], vec![0]), Expr::int(p)));
+        }
+    }
+    Expr::mul(rest)
 }
 
 /// `u + j` as `(u, j)` for an integer `j`.
@@ -321,9 +419,15 @@ fn numeric_factorials(e: &Expr) -> Expr {
             crate::special::nchoosek(&a[0], &a[1]).unwrap_or(e.clone())
         }
         Node::Pfun(f, a, _) if &**f == "nchoosek" && a.len() == 2 && a[1].is_zero() => Expr::one(),
+        // n choose n + j is 0 for a whole j > 0
+        Node::Pfun(f, a, _) if &**f == "nchoosek" && a.len() == 2 && crate::algebra::simplify(&(a[1].clone() - a[0].clone())).as_num().is_some_and(|d| d.is_integer() && d.is_positive()) => Expr::zero(),
         Node::Pfun(f, a, _) if &**f == "nchoosek" && a.len() == 2 && a[1].is_one() => a[0].clone(),
         _ => e,
     }
+}
+
+fn has_factorial(e: &Expr) -> bool {
+    matches!(e.node(), Node::Pfun(f, ..) if &**f == "factorial" || &**f == "nchoosek") || e.args().iter().any(has_factorial)
 }
 
 fn binom(n: usize, k: usize) -> Num {
@@ -598,8 +702,23 @@ mod closed_tests {
         closed(Expr::pow(Expr::int(-1), k()) * nk.clone(), Expr::zero(), n.clone());
         closed(nk / (k() + Expr::one()) * Expr::pow(Expr::int(-1), k()), Expr::zero(), n.clone());
         closed(crate::special::nchoosek(&(Expr::int(2) * k()), &k()).unwrap() / Expr::pow(Expr::int(4), k()), Expr::zero(), n.clone());
+        // Gosper to Inf (the term is rational, or decays like k^(-3/2))
+        let z = closed(fact(k()) / fact(k() + Expr::int(3)), Expr::one(), inf.clone());
+        assert_eq!(z, Expr::num(Num::rat(1, 12)));
+        let z = closed(crate::special::nchoosek(&(Expr::int(2) * k()), &k()).unwrap() / ((k() + Expr::one()) * Expr::pow(Expr::int(4), k())), Expr::one(), inf.clone());
+        assert!(z.is_one(), "{z}");
+        // Zeilberger: definite binomial sums
+        let nn = |a: Expr, b: Expr| crate::special::nchoosek(&a, &b).unwrap();
+        let s = closed(nn(n.clone(), k()), Expr::zero(), n.clone());
+        assert_eq!(s, Expr::pow(Expr::int(2), n.clone()));
+        let s = closed(nn(n.clone(), k()).powi(2), Expr::zero(), n.clone());
+        assert_eq!(s, nn(Expr::int(2) * n.clone(), n.clone()));
+        let j = Expr::sym("j");
+        let s = closed(nn(n.clone(), k()) * nn(Expr::sym("m"), j.clone() - k()), Expr::zero(), j.clone());
+        assert_eq!(s, nn(Expr::sym("m") + n.clone(), j));
+        closed(k() * nn(n.clone(), k()), Expr::zero(), n.clone());
         // not summed: a divergent series, a sum of sines, partial sums of k!
-        for f in [k(), Expr::fun(crate::expr::Func::Sin, k()), fact(k())] {
+        for f in [k(), Expr::fun(crate::expr::Func::Sin, k()), fact(k()), nn(n.clone(), k()).powi(3)] {
             assert!(parts(&symsum(&f, &k(), &Expr::one(), &n).unwrap()).is_some() || f == k());
         }
         assert!(parts(&symsum(&k(), &k(), &Expr::one(), &inf).unwrap()).is_some());
