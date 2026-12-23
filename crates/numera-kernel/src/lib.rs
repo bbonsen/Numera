@@ -1058,6 +1058,7 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 "params": params,
                 "cs": f.has(false),
                 "me": f.has(true),
+                "se": f.has_se(),
                 "step_size": f.desc.step_size,
             }))
         }

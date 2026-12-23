@@ -2775,12 +2775,12 @@
     if (info?.error) el("div", { class: "err" }, box, info.error);
     else if (!info) el("div", { class: "muted" }, box, "reading the FMU…");
     else {
-      const ifaces = [info.cs && "Co-Simulation", info.me && "Model Exchange"].filter(Boolean).join(" and ");
+      const ifaces = [info.cs && "Co-Simulation", info.me && "Model Exchange", info.se && "Scheduled Execution"].filter(Boolean).join(" and ");
       el("div", { class: "info" }, box, `${info.model_name} · FMI ${info.fmi} · ${ifaces} · ${info.inputs.length} inputs, ${info.outputs.length} outputs`);
     }
-    const opts = [["", "default (Co-Simulation if it has it)"], ["cs", "Co-Simulation"], ["me", "Model Exchange"]];
+    const opts = [["", "default (the first it has: Co-Simulation, Model Exchange, Scheduled Execution)"], ["cs", "Co-Simulation"], ["me", "Model Exchange"], ["se", "Scheduled Execution (FMI 3)"]];
     field(box, "interface", b.interface || "", (v) => mutate(() => setOrDelete(b, "interface", v || undefined)),
-      { options: opts, hint: "Co-Simulation: the FMU steps itself at the sample time. Model Exchange: the model's solver integrates the FMU's states." });
+      { options: opts, hint: "Co-Simulation: the FMU steps itself at the sample time. Model Exchange: the model's solver integrates the FMU's states. Scheduled Execution: Numera runs the FMU's model partitions at the ticks of its input clocks (a triggered clock is an input of the block: it ticks when that input rises above 0)." });
     if (b.interface !== "me") {
       field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
         { placeholder: info?.step_size ? `the FMU's step ${info.step_size}` : `dt = ${st.model.dt}`, hint: "how often the FMU takes a step (its outputs are those of its last step)" });

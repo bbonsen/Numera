@@ -1,7 +1,13 @@
-//! FMI 3 clocks in Co-Simulation: a small FMU written by hand (`tests/fmu_clocked/clocked.c`)
-//! with a periodic input clock, an output clock and variables clocked by them, run through the
-//! FMU block. The FMU refuses every call out of turn (a clocked variable set or read while its
-//! clock is off, a step past a tick, a tick missed), so a run that passes follows the protocol.
+//! FMI 3 clocks: small FMUs written by hand, run through the FMU block.
+//! - Co-Simulation (`tests/fmu_clocked/clocked.c`): a periodic input clock, an output clock and
+//!   variables clocked by them. The FMU refuses every call out of turn (a clocked variable set
+//!   or read while its clock is off, a step past a tick, a tick missed).
+//! - Scheduled Execution (`tests/fmu_clocked/scheduled.c`): periodic, triggered and countdown
+//!   input clocks and an output clock. The FMU refuses partitions out of time or priority
+//!   order, ticks at the wrong time or missed, and clocks read without its clockUpdate.
+//!
+//! So a run that passes follows the protocol. With `NUMERA_REFERENCE_FMUS` set, the Reference
+//! FMU `Clocks` (Scheduled Execution) runs too.
 
 use numera_sim::*;
 use std::io::Write;
@@ -58,8 +64,23 @@ fn run(p: &std::path::Path, solver: &str, extra: &str) -> Result<SimResult, Stri
     simulate(&parse_model(&json).map_err(|e| e.to_string())?)
 }
 
+/// The FMU with its inputs wired as `inputs` (connections), its first output to `n`.
+fn run_wired(p: &std::path::Path, inputs: &str) -> Result<SimResult, String> {
+    let json = format!(
+        r#"{{"name":"host","dt":0.01,"t_end":0.5,"solver":"rk4","blocks":[{{"id":"u","type":"ramp","slope":1}},{{"id":"F","type":"fmu","file":{:?},"ts":0.1}},{{"id":"n","type":"outport"}}],
+      "connections":[{inputs},["F:1","n"]]}}"#,
+        p.to_string_lossy()
+    );
+    simulate(&parse_model(&json).map_err(|e| e.to_string())?)
+}
+
 fn at(r: &SimResult, key: &str, t: f64) -> f64 {
     r.signals[key][r.t.iter().position(|&x| (x - t).abs() < 1e-9).unwrap()]
+}
+
+/// The value after everything at `t` (an adaptive solver records a point before an event too).
+fn after(r: &SimResult, key: &str, t: f64) -> f64 {
+    r.signals[key][r.t.iter().rposition(|&x| (x - t).abs() < 1e-9).unwrap()]
 }
 
 #[test]
@@ -94,17 +115,145 @@ fn clocks_numera_cannot_tick_are_refused_by_name() {
     let tick = r#"intervalVariability="constant" intervalDecimal="0.3" shiftDecimal="0.1""#;
     let cases = [
         ("triggered", tick, r#"intervalVariability="triggered""#, "input clock `tick` has a triggered interval"),
-        ("countdown", tick, r#"intervalVariability="countdown""#, "triggered, countdown and changing input clocks are not supported"),
+        ("countdown", tick, r#"intervalVariability="countdown""#, "triggered, countdown and changing input clocks need Scheduled Execution, which this FMU does not have"),
         ("noint", r#" intervalDecimal="0.3""#, "", "a constant interval not given in the description"),
         ("noevent", r#" hasEventMode="true""#, "", "has no event mode (hasEventMode)"),
     ];
     for (tag, from, to, says) in cases {
-        let e = run(&clocked(tag, |s| s.replace(from, to)), "rk4", "").err().unwrap_or_else(|| panic!("{tag}: no error"));
+        let p = clocked(tag, |s| s.replace(from, to));
+        // a triggered input clock is a port of the block (its first: it comes before `u`)
+        let r = if tag == "triggered" { run_wired(&p, r#"["u","F:1"],["u","F:2"]"#) } else { run(&p, "rk4", "") };
+        let e = r.err().unwrap_or_else(|| panic!("{tag}: no error"));
         assert!(e.contains(says), "{tag}: {e}");
     }
     // a Model Exchange interface with clocks
     let me = clocked("me", |s| s.replace("<CoSimulation", r#"<ModelExchange modelIdentifier="clocked"/>
 <CoSimulation"#));
     let e = run(&me, "rk4", r#","interface":"me""#).err().unwrap();
-    assert!(e.contains("only in Co-Simulation with event mode, not with Model Exchange: use interface \"cs\""), "{e}");
+    assert!(e.contains("which Numera runs in Co-Simulation with event mode and in Scheduled Execution, not with Model Exchange: use interface \"cs\""), "{e}");
+}
+
+/// The Scheduled Execution FMU, its description changed by `tweak`.
+fn scheduled(tag: &str, tweak: impl Fn(String) -> String) -> std::path::PathBuf {
+    let desc = tweak(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<fmiModelDescription fmiVersion="3.0" modelName="scheduled" instantiationToken="{scheduled-3}">
+<ScheduledExecution modelIdentifier="scheduled"/>
+<DefaultExperiment stepSize="0.1"/>
+<ModelVariables>
+<Float64 name="time" valueReference="9" causality="independent" variability="continuous"/>
+<Clock name="tick" valueReference="10" causality="input" intervalVariability="constant" intervalDecimal="0.5" priority="1"/>
+<Clock name="go" valueReference="11" causality="input" intervalVariability="triggered" priority="0"/>
+<Clock name="later" valueReference="12" causality="input" intervalVariability="countdown" priority="2"/>
+<Clock name="out" valueReference="13" causality="output" intervalVariability="triggered" clocks="10"/>
+<Clock name="fast" valueReference="14" causality="input" intervalVariability="constant" intervalDecimal="0.3" shiftDecimal="0.05" priority="3"/>
+<Float64 name="u" valueReference="0" causality="input" variability="discrete" start="0" clocks="10"/>
+<Int32 name="n" valueReference="1" causality="output" variability="discrete" clocks="10"/>
+<Float64 name="s" valueReference="2" causality="output" variability="discrete" clocks="10"/>
+<Int32 name="g" valueReference="3" causality="output" variability="discrete" clocks="11"/>
+<Float64 name="l" valueReference="4" causality="output" variability="discrete" clocks="12"/>
+<Int32 name="m" valueReference="5" causality="output" variability="discrete" clocks="13"/>
+<Int32 name="f" valueReference="6" causality="output" variability="discrete" clocks="14"/>
+</ModelVariables>
+<ModelStructure>
+<Output valueReference="13" dependencies="10"/>
+<Output valueReference="1" dependencies="10"/>
+<Output valueReference="2" dependencies="0"/>
+<Output valueReference="3" dependencies="11"/>
+<Output valueReference="4" dependencies="12"/>
+<Output valueReference="5" dependencies="13"/>
+<Output valueReference="6" dependencies="14"/>
+</ModelStructure>
+</fmiModelDescription>"#
+            .to_string(),
+    );
+    let d = std::env::temp_dir().join(format!("numera_fmu_clocks_{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join(format!("scheduled_{tag}.fmu"));
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+    let o = zip::write::SimpleFileOptions::default();
+    z.start_file("modelDescription.xml", o).unwrap();
+    z.write_all(desc.as_bytes()).unwrap();
+    z.start_file("sources/scheduled.c", o).unwrap();
+    z.write_all(include_str!("fmu_clocked/scheduled.c").as_bytes()).unwrap();
+    z.start_file("sources/buildDescription.xml", o).unwrap();
+    z.write_all(br#"<fmiBuildDescription fmiVersion="3.0"><BuildConfiguration modelIdentifier="scheduled"><SourceFileSet><SourceFile name="scheduled.c"/></SourceFileSet></BuildConfiguration></fmiBuildDescription>"#).unwrap();
+    z.finish().unwrap();
+    p
+}
+
+/// `go` rises at 0.5 and 1.5 (with a tick of `tick`), `u` is the time.
+fn run_scheduled(p: &std::path::Path, solver: &str, extra: &str) -> Result<SimResult, String> {
+    let json = format!(
+        r#"{{"name":"host","dt":0.1,"t_end":2,"solver":"{solver}",
+      "blocks":[{{"id":"go","type":"signal_builder","time":[0,0.5,0.6,1.5,1.6],"values":[0,1,0,1,0],"interp":"previous"}},
+        {{"id":"u","type":"ramp","slope":1}},{{"id":"F","type":"fmu","file":{:?}{extra}}},
+        {{"id":"n","type":"outport"}},{{"id":"s","type":"outport"}},{{"id":"g","type":"outport"}},{{"id":"l","type":"outport"}},{{"id":"m","type":"outport"}},{{"id":"f","type":"outport"}}],
+      "connections":[["go","F:1"],["u","F:2"],["F:1","n"],["F:2","s"],["F:3","g"],["F:4","l"],["F:5","m"],["F:6","f"]]}}"#,
+        p.to_string_lossy()
+    );
+    simulate(&parse_model(&json).map_err(|e| e.to_string())?)
+}
+
+#[test]
+fn scheduled_execution_activates_the_partitions_of_every_kind_of_input_clock() {
+    if numera_sim::fmu::export::c_compiler().is_none() {
+        return;
+    }
+    let p = scheduled("ok", |s| s);
+    for solver in ["rk4", "dopri45"] {
+        let r = run_scheduled(&p, solver, "").unwrap_or_else(|e| panic!("{solver}: {e}"));
+        for k in 0..=20 {
+            let t = 0.1 * k as f64;
+            // a sample shows the ticks before it: those at its own time run with its inputs,
+            // after its outputs (as a co-simulation's step)
+            let before = |at: f64| at < t - 1e-9;
+            let ticks: Vec<f64> = (0..5).map(|j| 0.5 * j as f64).filter(|&a| before(a)).collect();
+            let n = ticks.len() as f64;
+            assert_eq!(after(&r, "n", t), n, "{solver}: n at {t}");
+            // u at the tick: the time of the last one
+            let s = ticks.last().copied().unwrap_or(0.0);
+            assert!((after(&r, "s", t) - s).abs() < 1e-9, "{solver}: s at {t} = {}", after(&r, "s", t));
+            assert_eq!(after(&r, "m", t), (n / 2.0).floor(), "{solver}: m at {t}");
+            let g = [0.5, 1.5].iter().filter(|&&a| before(a)).count() as f64;
+            assert_eq!(after(&r, "g", t), g, "{solver}: g at {t}");
+            // `later`, 0.25 s after each `go`
+            let l = [0.75, 1.75].iter().copied().rfind(|&a| before(a)).unwrap_or(0.0);
+            assert!((after(&r, "l", t) - l).abs() < 1e-9, "{solver}: l at {t} = {}", after(&r, "l", t));
+            let f = (0..7).map(|j| 0.05 + 0.3 * j as f64).filter(|&a| before(a)).count() as f64;
+            assert_eq!(after(&r, "f", t), f, "{solver}: f at {t}");
+        }
+    }
+    // a Scheduled Execution FMU runs only that way
+    let e = run_scheduled(&p, "rk4", r#","interface":"cs""#).err().unwrap();
+    assert!(e.contains("the FMU has no Co-Simulation interface (use interface \"se\")"), "{e}");
+    // changing input clocks are refused by name
+    let e = run_scheduled(&scheduled("changing", |s| s.replace(r#"intervalVariability="countdown""#, r#"intervalVariability="changing""#)), "rk4", "").err().unwrap();
+    assert!(e.contains("input clock `later` has a changing interval") && e.contains("changing input clocks are not supported"), "{e}");
+}
+
+#[test]
+fn the_reference_fmu_clocks_runs_its_partitions() {
+    let Some(dir) = std::env::var_os("NUMERA_REFERENCE_FMUS").map(std::path::PathBuf::from) else {
+        eprintln!("NUMERA_REFERENCE_FMUS is not set: the Reference FMU Clocks is not checked");
+        return;
+    };
+    let fmu = dir.join("3.0").join("Clocks.fmu");
+    // inClock1 ticks every second, inClock2 is triggered at 0, 1, 8 and 9 (port 1), inClock3
+    // is set by inClock1's partition at 4; input2 (port 2) is added at each tick of inClock2
+    let json = format!(
+        r#"{{"name":"clocks","dt":0.5,"t_end":9.5,"solver":"rk4","blocks":[
+ {{"id":"trig","type":"signal_builder","time":[0,0.5,1,1.5,8,8.5,9,9.5],"values":[1,0,1,0,1,0,1,0],"interp":"previous"}},
+ {{"id":"two","type":"constant","value":2}},{{"id":"F","type":"fmu","file":{:?},"ts":0.5}},
+ {{"id":"c1","type":"outport"}},{{"id":"c2","type":"outport"}},{{"id":"c3","type":"outport"}},{{"id":"total","type":"outport"}},{{"id":"r2","type":"outport"}},{{"id":"o3","type":"outport"}}],
+ "connections":[["trig","F:1"],["two","F:2"],["F:1","c1"],["F:2","c2"],["F:3","c3"],["F:4","total"],["F:5","r2"],["F:6","o3"]]}}"#,
+        fmu.to_string_lossy()
+    );
+    let r = simulate(&parse_model(&json).unwrap()).unwrap();
+    // at 9.5: the ticks up to 9
+    let last = |k: &str| *r.signals[k].last().unwrap();
+    assert_eq!([last("c1"), last("c2"), last("c3"), last("total"), last("r2"), last("o3")], [10.0, 4.0, 1.0, 15.0, 8.0, 1000.0]);
+    // inClock3 ticked at 4 (shown from the next sample)
+    assert_eq!(at(&r, "c3", 4.0), 0.0);
+    assert_eq!(at(&r, "c3", 4.5), 1.0);
 }

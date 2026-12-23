@@ -1243,10 +1243,11 @@ impl Compiled {
                     let fns = ChartFns::define(&self.charts[&i], &mut rt.host).map_err(|e| format!("{}: {e}", b.id))?;
                     rt.charts.insert(i, fns);
                 }
-                BlockKind::Fmu { params, .. } => {
-                    let (f, me) = fmu_of(&b.kind).ok_or_else(|| format!("{}: the FMU is not available", b.id))?;
+                BlockKind::Fmu { params, interface, .. } => {
+                    let (f, _) = fmu_of(&b.kind).ok_or_else(|| format!("{}: the FMU is not available", b.id))?;
+                    let iface = f.iface(interface.as_deref()).map_err(|e| format!("{}: {e}", b.id))?;
                     let ps = params.iter().map(|(n, v)| f.param_vr(n).map(|(k, vr)| (k, vr, *v))).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", b.id))?;
-                    let inst = crate::fmu::Instance::new(&f, me, 0.0, &ps, &vec![0.0; f.inputs.len()]).map_err(|e| format!("{}: {e}", b.id))?;
+                    let inst = crate::fmu::Instance::start(&f, iface, 0.0, &ps, &vec![0.0; f.inputs.len()]).map_err(|e| format!("{}: {e}", b.id))?;
                     rt.fmus.insert(i, inst);
                 }
                 _ => {}

@@ -1128,8 +1128,8 @@ pub enum BlockKind {
     /// relative to the model file.
     Fmu {
         file: String,
-        /// `"cs"` (Co-Simulation) or `"me"` (Model Exchange); default: Co-Simulation if the
-        /// FMU has it.
+        /// `"cs"` (Co-Simulation), `"me"` (Model Exchange) or `"se"` (FMI 3 Scheduled
+        /// Execution); default: the first of them the FMU has.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interface: Option<String>,
         /// Values for the FMU's parameters (or other variables it lets be set), by name.
