@@ -17,9 +17,11 @@
 //! one above it); `@Name` class folders, with methods in their own files; enumerations;
 //! arrays of handle objects (a struct array tagged with the class, one handle per
 //! element in a hidden field); `events`, `notify`, `addlistener`/`listener`; several user
-//! superclasses; objects saved in MAT files ([`saved_form`], [`Interpreter::restored_form`]).
-//! Not yet: property events (`SetObservable`), deleting handle objects (`isvalid`),
-//! `saveobj`/`loadobj`.
+//! superclasses; objects saved in MAT files ([`Interpreter::saved_form`],
+//! [`Interpreter::restored_form`], with `saveobj`/`loadobj`); property events
+//! (`SetObservable`/`GetObservable`); `delete` and `isvalid`; `copy` for
+//! `matlab.mixin.Copyable`; `Hidden` properties; abstract classes; `dynamicprops` and
+//! `addprop`; `metaclass`. Not yet: `?Name`, `findobj`/`findprop`, `Sealed`.
 
 use crate::ast::{BinOp, ClassDef, Expr, FuncDef, PropDef, UnOp, Visibility};
 use crate::containers::{struct_val, summary, StructArray};
@@ -70,6 +72,23 @@ impl ClassInfo {
             }
         }
         self.parents.iter().find_map(|p| p.method(name))
+    }
+    /// The abstract methods of this class and those above it that no class defines.
+    fn abstract_missing(self: &Rc<Self>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in self.lineage() {
+            for n in &c.def.abstract_methods {
+                if self.method(n).is_none() && self.static_method(n).is_none() && !out.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+        }
+        out
+    }
+    /// Does this class or one above it name `sup` after `<` (a built-in class such as
+    /// `matlab.mixin.Copyable`)?
+    fn derives_from(self: &Rc<Self>, sup: &str) -> bool {
+        self.lineage().iter().any(|c| c.def.supers.iter().any(|s| s == sup))
     }
     fn static_method(self: &Rc<Self>, name: &str) -> Option<(Rc<FuncDef>, Rc<ClassInfo>)> {
         match self.statics().find(|f| f.name == name) {
@@ -201,6 +220,14 @@ pub(crate) struct HandleObj {
     props: RefCell<StructArray>,
     /// The listeners `addlistener` attached, for `notify`.
     listeners: RefCell<Vec<Rc<ListenerObj>>>,
+    /// Set by `delete(obj)`: the object can no longer be used.
+    deleted: std::cell::Cell<bool>,
+}
+
+impl HandleObj {
+    fn new(class: &'static str, props: StructArray) -> HandleObj {
+        HandleObj { class, props: RefCell::new(props), listeners: RefCell::new(Vec::new()), deleted: std::cell::Cell::new(false) }
+    }
 }
 
 /// A listener: what `addlistener(obj, "Event", @callback)` gives back. `notify` calls the
@@ -209,8 +236,12 @@ pub(crate) struct HandleObj {
 #[derive(Debug)]
 pub(crate) struct ListenerObj {
     event: String,
+    /// For `PreSet`/`PostSet`/`PreGet`/`PostGet`: the property it listens to.
+    property: Option<String>,
     callback: Value,
     enabled: std::cell::Cell<bool>,
+    /// Set by `delete(lh)` and by deleting its object.
+    ended: std::cell::Cell<bool>,
     source: std::rc::Weak<dyn Object>,
 }
 
@@ -220,7 +251,10 @@ impl Object for ListenerObj {
     }
     fn display(&self, name: &str) -> String {
         let mut out = if name.is_empty() { String::new() } else { format!("{name} =\n") };
-        out.push_str(&format!("  listener for event `{}` (Enabled: {})\n", self.event, self.enabled.get()));
+        match &self.property {
+            Some(p) => out.push_str(&format!("  listener for `{}` of property `{p}` (Enabled: {})\n", self.event, self.enabled.get())),
+            None => out.push_str(&format!("  listener for event `{}` (Enabled: {})\n", self.event, self.enabled.get())),
+        }
         out
     }
     fn describe(&self) -> String {
@@ -251,6 +285,10 @@ impl Object for HandleObj {
         self.class
     }
     fn display(&self, name: &str) -> String {
+        if self.deleted.get() {
+            let head = if name.is_empty() { String::new() } else { format!("{name} =\n") };
+            return format!("{head}  handle to deleted {}\n", self.class);
+        }
         object_text(name, self.class, &self.props.borrow())
     }
     fn describe(&self) -> String {
@@ -260,6 +298,9 @@ impl Object for HandleObj {
         self.props.borrow().get(0, name).cloned()
     }
     fn set_property(&self, name: &str, v: &Value) -> Option<Result<()>> {
+        if self.deleted.get() {
+            return Some(Err(deleted_error(self.class)));
+        }
         let mut p = self.props.borrow_mut();
         Some(match p.field_index(name) {
             Some(f) => {
@@ -328,6 +369,24 @@ fn unknown_property(class: &str, name: &str) -> Error {
     Error::msg(format!("Unrecognized property `{name}` for class `{class}`")).hint("declare it in a properties block of the classdef")
 }
 
+thread_local! {
+    /// The (object, property) pairs whose property-event listeners are running now.
+    static FIRING: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn deleted_error(class: &str) -> Error {
+    Error::msg(format!("Invalid or deleted object of class `{class}`")).hint("delete(obj) ended it; isvalid(obj) tells whether an object can still be used")
+}
+
+/// Is `v` (or an element of it) a handle object that `delete` ended?
+fn deleted_in(v: &Value) -> Option<&'static str> {
+    let one = |h: &Value| handle_obj(h).and_then(|o| o.as_any().downcast_ref::<HandleObj>().filter(|h| h.deleted.get()).map(|h| h.class));
+    match handle_elems(v) {
+        Some(hs) => hs.iter().find_map(one),
+        None => one(v),
+    }
+}
+
 /// The handle object in `v`, if it is one of a user class.
 fn handle_obj(v: &Value) -> Option<Rc<dyn Object>> {
     let Value::Handle(h) = v else { return None };
@@ -390,6 +449,8 @@ impl Interpreter {
                 "handle" => handle = true,
                 // mixins that change nothing here
                 "matlab.mixin.Copyable" | "matlab.mixin.CustomDisplay" | "matlab.mixin.SetGet" => handle = true,
+                // addprop(obj, "name") adds properties to its objects
+                "dynamicprops" => handle = true,
                 // event data: a handle class with EventName and Source (set by notify)
                 "event.EventData" => handle = true,
                 other => {
@@ -405,7 +466,7 @@ impl Interpreter {
             scope.insert(f.name.clone(), f.clone());
         }
         let guarded = parents.iter().any(|p| p.guarded)
-            || def.props.iter().any(|p| p.dependent || p.get_access != Visibility::Public || p.set_access != Visibility::Public || validated(p))
+            || def.props.iter().any(|p| p.dependent || p.hidden || p.set_observable || p.get_observable || p.get_access != Visibility::Public || p.set_access != Visibility::Public || validated(p))
             || def.methods.iter().chain(extra.iter().map(|e| &e.0)).any(|f| f.name.starts_with("get.") || f.name.starts_with("set."));
         let calls_super = parents.iter().map(|p| origin.as_ref().is_some_and(|o| o.text.contains(&format!("@{}", p.def.name)))).collect();
         let info = Rc::new(ClassInfo { def: def.clone(), origin, scope: Rc::new(scope), parents, handle, from_file, extra, guarded, calls_super });
@@ -468,6 +529,11 @@ impl Interpreter {
             return Err(Error::msg(format!("`{}` is an enumeration: use one of its members, such as {}.{}", info.def.name, info.def.name, members[0]))
                 .hint(format!("its members: {}", members.join(", "))));
         }
+        let missing = info.abstract_missing();
+        if info.def.abstract_class || !missing.is_empty() {
+            let why = if missing.is_empty() { String::new() } else { format!(": it does not define {}", missing.join(", ")) };
+            return Err(Error::msg(format!("Cannot make an object of the abstract class `{}`{why}", info.def.name)).hint("make an object of a subclass that defines every abstract method"));
+        }
         let obj = self.default_object(info)?;
         self.construct_into(info, obj, args, nargout)
     }
@@ -497,7 +563,7 @@ impl Interpreter {
         }
         let mut st = StructArray::scalar(props);
         Ok(if info.handle {
-            handle_val(Handle::Object(ObjRef(Rc::new(HandleObj { class: intern(&info.def.name), props: RefCell::new(st), listeners: RefCell::new(Vec::new()) }))))
+            handle_val(Handle::Object(ObjRef(Rc::new(HandleObj::new(intern(&info.def.name), st)))))
         } else {
             st.class = Some(Rc::from(info.def.name.as_str()));
             struct_val(st)
@@ -602,6 +668,13 @@ impl Interpreter {
     /// `name(args)` as a method of the first object argument whose class has one; the
     /// arguments come back when there is none.
     pub(crate) fn call_method(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> Result<std::result::Result<Vec<Value>, Vec<Value>>> {
+        if name == "delete" && args.len() == 1 && (is_user_handle(&args[0]) || handle_elems(&args[0]).is_some()) {
+            let hs = handle_elems(&args[0]).unwrap_or_else(|| vec![args[0].clone()]);
+            for h in hs {
+                self.delete_handle(&h)?;
+            }
+            return Ok(Ok(vec![]));
+        }
         let mut found = None;
         for a in &args {
             if let Some(class) = class_of(a) {
@@ -614,14 +687,50 @@ impl Interpreter {
             }
         }
         let Some((f, info)) = found else { return Ok(Err(args)) };
+        if let Some(c) = args.iter().find_map(deleted_in) {
+            return Err(deleted_error(c));
+        }
         self.check_method_access(&info, name)?;
         self.run_method(&f, &info, args, nargout, None).map(Ok)
+    }
+
+    /// `delete(h)` for one handle object: its class's `delete` methods (the class's own
+    /// first, then those of the classes above), then the `ObjectBeingDestroyed` listeners;
+    /// after that the object cannot be used. Deleting it again does nothing.
+    fn delete_handle(&mut self, h: &Value) -> Result<()> {
+        let Some(o) = handle_obj(h) else { return Ok(()) };
+        let Some(ho) = o.as_any().downcast_ref::<HandleObj>() else { return Ok(()) };
+        if ho.deleted.get() {
+            return Ok(());
+        }
+        if let Some(info) = self.classes.get(o.class()).cloned() {
+            for c in info.lineage() {
+                let own = c.def.methods.iter().chain(c.extra.iter().map(|e| &e.0)).find(|f| f.name == "delete").cloned();
+                if let Some(f) = own {
+                    self.run_method(&f, &c, vec![h.clone()], 0, None)?;
+                }
+            }
+        }
+        let mut data = StructArray::scalar(vec![("EventName".into(), Value::Char("ObjectBeingDestroyed".into())), ("Source".into(), h.clone())]);
+        data.class = Some(Rc::from("event.EventData"));
+        self.fire(&o, "ObjectBeingDestroyed", None, h.clone(), struct_val(data))?;
+        if let Some(ho) = o.as_any().downcast_ref::<HandleObj>() {
+            ho.deleted.set(true);
+            for l in ho.listeners.borrow_mut().drain(..) {
+                l.enabled.set(false);
+                l.ended.set(true);
+            }
+        }
+        Ok(())
     }
 
     /// `obj@Super(args)` in a constructor (the superclass's constructor, run on the object
     /// being made) and `m@Super(obj, args)` in a method (the superclass's method `m`).
     pub(crate) fn call_super(&mut self, name: &str, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
         let (left, sup) = name.split_once('@').unwrap_or((name, ""));
+        if (left, sup) == ("copyElement", "matlab.mixin.Copyable") {
+            return Ok(vec![shallow_copy(args.first().unwrap_or(&crate::containers::empty()))]);
+        }
         let Some(ctx) = self.method_ctx.clone() else {
             return Err(Error::msg(format!("`{name}` can only be used in a method of a subclass of `{sup}`")));
         };
@@ -713,6 +822,9 @@ impl Interpreter {
     /// other class, a method, a constant).
     pub(crate) fn object_get(&mut self, obj: &Value, name: &str) -> Result<Option<Vec<Value>>> {
         let Some(info) = class_of(obj).and_then(|c| self.classes.get(&c).cloned()) else { return Ok(None) };
+        if let Some(c) = deleted_in(obj) {
+            return Err(deleted_error(c));
+        }
         if let Some(hs) = handle_elems(obj) {
             // [h.x]: each object's value
             if info.prop(name).is_none_or(|(d, k)| d.def.props[k].constant) {
@@ -750,20 +862,59 @@ impl Interpreter {
                 .hint("only methods of the class can read it"));
         }
         let inside = self.method_ctx.as_ref().is_some_and(|c| c.accessor.as_deref() == Some(name) && c.class.is_a(&decl.def.name));
-        if !inside {
-            if let Some((f, owner)) = info.method(&format!("get.{name}")) {
-                let out = self.run_method(&f, &owner, vec![obj.clone()], 1, Some(name.to_string()))?;
-                return match out.into_iter().next() {
-                    Some(v) => Ok(Some(vec![v])),
-                    None => Err(Error::msg(format!("get.{name} gave no value"))),
-                };
+        let observed = p.get_observable && !inside;
+        if observed {
+            self.property_event(obj, &decl, name, "PreGet")?;
+        }
+        let v = 'get: {
+            if !inside {
+                if let Some((f, owner)) = info.method(&format!("get.{name}")) {
+                    let out = self.run_method(&f, &owner, vec![obj.clone()], 1, Some(name.to_string()))?;
+                    break 'get out.into_iter().next().ok_or_else(|| Error::msg(format!("get.{name} gave no value")))?;
+                }
+            }
+            if p.dependent {
+                return Err(Error::msg(format!("The dependent property `{name}` of class `{}` has no get method", info.def.name))
+                    .hint(format!("add `function v = get.{name}(obj)` to a methods block")));
+            }
+            stored(obj, name).ok_or_else(|| unknown_property(&info.def.name, name))?
+        };
+        if observed {
+            self.property_event(obj, &decl, name, "PostGet")?;
+        }
+        Ok(Some(vec![v]))
+    }
+
+    /// Call the listeners of property event `event` (`PreSet`, `PostSet`, `PreGet` or
+    /// `PostGet`) of property `name` of handle object `obj`. A listener's own reads and
+    /// sets of that property fire no events again.
+    fn property_event(&mut self, obj: &Value, decl: &Rc<ClassInfo>, name: &str, event: &str) -> Result<()> {
+        let Some(o) = handle_obj(obj) else { return Ok(()) };
+        let key = (Rc::as_ptr(&o) as *const () as usize, name.to_string());
+        if FIRING.with(|f| f.borrow().contains(&key)) {
+            return Ok(());
+        }
+        let mut meta = StructArray::scalar(vec![("Name".into(), Value::Char(name.into())), ("DefiningClass".into(), Value::Char(decl.def.name.clone()))]);
+        meta.class = Some(Rc::from("meta.property"));
+        let meta = struct_val(meta);
+        let mut data = StructArray::scalar(vec![("EventName".into(), Value::Char(event.into())), ("Source".into(), meta.clone()), ("AffectedObject".into(), obj.clone())]);
+        data.class = Some(Rc::from("event.PropertyEvent"));
+        FIRING.with(|f| f.borrow_mut().push(key.clone()));
+        let r = self.fire(&o, event, Some(name), meta, struct_val(data));
+        FIRING.with(|f| f.borrow_mut().retain(|k| *k != key));
+        r
+    }
+
+    /// Call the enabled listeners of `event` (of property `prop`, for property events) on
+    /// object `o` with `(src, data)`.
+    fn fire(&mut self, o: &Rc<dyn Object>, event: &str, prop: Option<&str>, src: Value, data: Value) -> Result<()> {
+        let listeners: Vec<Rc<ListenerObj>> = o.as_any().downcast_ref::<HandleObj>().map(|h| h.listeners.borrow().clone()).unwrap_or_default();
+        for l in listeners.iter().filter(|l| l.event == event && l.property.as_deref() == prop && l.enabled.get()) {
+            if let Value::Func(f) = &l.callback {
+                self.call_function(f, vec![src.clone(), data.clone()], 0)?;
             }
         }
-        if p.dependent {
-            return Err(Error::msg(format!("The dependent property `{name}` of class `{}` has no get method", info.def.name))
-                .hint(format!("add `function v = get.{name}(obj)` to a methods block")));
-        }
-        Ok(Some(vec![stored(obj, name).ok_or_else(|| unknown_property(&info.def.name, name))?]))
+        Ok(())
     }
 
     /// `obj.f<rest> = rhs` for an object: access checked, the value validated, `set.f`
@@ -771,6 +922,9 @@ impl Interpreter {
     #[allow(clippy::type_complexity)]
     pub(crate) fn object_set(&mut self, obj: Value, f: &str, rest: &[Access], rhs: Value) -> Result<std::result::Result<Value, (Value, Value)>> {
         let Some(info) = class_of(&obj).and_then(|c| self.classes.get(&c).cloned()) else { return Ok(Err((obj, rhs))) };
+        if let Some(c) = deleted_in(&obj) {
+            return Err(deleted_error(c));
+        }
         if let Some(hs) = handle_elems(&obj) {
             if hs.len() != 1 {
                 return Err(Error::msg(format!("Cannot set `.{f}` on an array of {} {} objects all at once", hs.len(), info.def.name))
@@ -801,6 +955,29 @@ impl Interpreter {
                 if p.set_access == Visibility::Immutable { "only the class's constructor can set it" } else { "only methods of the class can set it" },
             ));
         }
+        let inside = self.method_ctx.as_ref().is_some_and(|c| c.accessor.as_deref() == Some(f) && c.class.is_a(&decl.def.name));
+        if !(p.set_observable && !inside && info.handle) {
+            return self.set_checked(&info, &decl, k, obj, f, rest, rhs);
+        }
+        let target = obj.clone();
+        self.property_event(&target, &decl, f, "PreSet")?;
+        let out = self.set_checked(&info, &decl, k, obj, f, rest, rhs)?;
+        // the value the ordinary path sets is set here, so that PostSet sees it
+        let out = match out {
+            Err((Value::Handle(h), v)) => {
+                crate::handles::set_property(&h, f, &v)?;
+                Ok(Value::Handle(h))
+            }
+            other => other,
+        };
+        self.property_event(&target, &decl, f, "PostSet")?;
+        Ok(out)
+    }
+
+    /// The rest of [`object_set`](Self::object_set), after the access check.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn set_checked(&mut self, info: &Rc<ClassInfo>, decl: &Rc<ClassInfo>, k: usize, obj: Value, f: &str, rest: &[Access], rhs: Value) -> Result<std::result::Result<Value, (Value, Value)>> {
+        let p = &decl.def.props[k];
         let new = if rest.is_empty() {
             rhs
         } else {
@@ -810,7 +987,7 @@ impl Interpreter {
             };
             self.assign_path(old, rest, rhs)?
         };
-        let new = if validated(p) { self.validate(&decl, p, new)? } else { new };
+        let new = if validated(p) { self.validate(decl, p, new)? } else { new };
         let inside = self.method_ctx.as_ref().is_some_and(|c| c.accessor.as_deref() == Some(f) && c.class.is_a(&decl.def.name));
         if !inside {
             if let Some((m, owner)) = info.method(&format!("set.{f}")) {
@@ -994,6 +1171,10 @@ impl Interpreter {
     pub(crate) fn display_object(&mut self, name: &str, v: &Value) -> Option<Result<()>> {
         let class = class_of(v)?;
         let info = self.classes.get(&class).cloned()?;
+        if let (Some(o), Some(_)) = (handle_obj(v), deleted_in(v)) {
+            self.print(&o.display(name));
+            return Some(Ok(()));
+        }
         if info.method("disp").is_none() {
             // the properties code here may read, dependent ones computed
             let st = self.visible_props(&info, v)?;
@@ -1012,7 +1193,7 @@ impl Interpreter {
         let mut props: Vec<(String, Value)> = Vec::new();
         for c in info.ancestry().into_iter() {
             for p in c.def.props.iter().filter(|p| !p.constant) {
-                if !self.may_access(p.get_access, &c) {
+                if !self.may_access(p.get_access, &c) || p.hidden {
                     continue;
                 }
                 let value = match self.object_get(v, &p.name) {
@@ -1024,6 +1205,13 @@ impl Interpreter {
                     Some(slot) => slot.1 = value,
                     None => props.push((p.name.clone(), value)),
                 }
+            }
+        }
+        // properties addprop added
+        let stored = props_of(v);
+        for (k, f) in stored.fields.iter().enumerate() {
+            if info.prop(f).is_none() && f != HANDLE {
+                props.push((f.clone(), stored.elems.first().map(|e| e[k].clone()).unwrap_or_else(crate::containers::empty)));
             }
         }
         Some(Ok(StructArray::scalar(props)))
@@ -1129,21 +1317,34 @@ pub(crate) fn register(it: &mut Interpreter) {
         Ok(out)
     });
     let add = |it: &mut Interpreter, a: Vec<Value>| -> Result<Vec<Value>> {
-        let (Some(src), Some(event), Some(cb)) = (a.first(), a.get(1).and_then(Value::text), a.get(2)) else {
-            return Err(Error::msg("addlistener needs an object, an event name and a callback").hint("addlistener(obj, \"Changed\", @(src, evt) disp(evt.EventName))"));
+        // addlistener(obj, "Event", cb) or addlistener(obj, "Prop", "PostSet", cb)
+        let (prop, event, cb) = match (a.get(1).and_then(Value::text), a.get(2), a.get(3)) {
+            (Some(p), Some(e), Some(cb)) if e.text().is_some() => (Some(p.to_string()), e.text().unwrap_or_default().to_string(), cb),
+            (Some(e), Some(cb), None) => (None, e.to_string(), cb),
+            _ => {
+                return Err(Error::msg("addlistener needs an object, an event name and a callback")
+                    .hint("addlistener(obj, \"Changed\", @(src, evt) …) or addlistener(obj, \"Prop\", \"PostSet\", @(src, evt) …)"))
+            }
         };
-        let (o, info) = event_source(it, src, event)?;
+        let Some(src) = a.first() else { return Err(Error::msg("addlistener needs an object")) };
+        let o = match &prop {
+            None => event_source(it, src, &event)?.0,
+            Some(p) => property_source(it, src, p, &event)?,
+        };
         if !matches!(cb, Value::Func(_)) {
             return Err(Error::msg("The callback must be a function handle, such as @(src, evt) …"));
         }
-        let _ = info;
-        let l = Rc::new(ListenerObj { event: event.to_string(), callback: cb.clone(), enabled: std::cell::Cell::new(true), source: Rc::downgrade(&o) });
+        let l = Rc::new(ListenerObj { event, property: prop, callback: cb.clone(), enabled: std::cell::Cell::new(true), ended: std::cell::Cell::new(false), source: Rc::downgrade(&o) });
         if let Some(h) = o.as_any().downcast_ref::<HandleObj>() {
             h.listeners.borrow_mut().push(l.clone());
         }
         Ok(vec![handle_val(Handle::Object(ObjRef(l)))])
     };
-    it.register("addlistener", "lh = addlistener(obj, \"Event\", @(src, evt) …) — call the function each time notify(obj, \"Event\") runs; delete(lh) stops it", move |it, a, _| add(it, a));
+    it.register(
+        "addlistener",
+        "lh = addlistener(obj, \"Event\", @(src, evt) …) — call the function each time notify(obj, \"Event\") runs; delete(lh) stops it.\n  addlistener(obj, \"Prop\", \"PostSet\", @(src, evt) …) — each time property Prop (SetObservable) is set; also PreSet,\n  and PreGet/PostGet for a GetObservable property. src.Name is the property, evt.AffectedObject the object.\n  Every handle class has the event ObjectBeingDestroyed, which delete(obj) fires.",
+        move |it, a, _| add(it, a),
+    );
     it.register("listener", "lh = listener(obj, \"Event\", @(src, evt) …) — the same as addlistener here", move |it, a, _| add(it, a));
     it.register("notify", "notify(obj, \"Event\") or notify(obj, \"Event\", data) — call the listeners of an event; data is an object of a class derived from event.EventData", |it, a, _| {
         let (Some(src), Some(event)) = (a.first().cloned(), a.get(1).and_then(Value::text).map(str::to_string)) else {
@@ -1166,13 +1367,87 @@ pub(crate) fn register(it: &mut Interpreter) {
                 struct_val(st)
             }
         };
-        let listeners: Vec<Rc<ListenerObj>> = o.as_any().downcast_ref::<HandleObj>().map(|h| h.listeners.borrow().clone()).unwrap_or_default();
-        for l in listeners.iter().filter(|l| l.event == event && l.enabled.get()) {
-            if let Value::Func(f) = &l.callback {
-                it.call_function(f, vec![src.clone(), data.clone()], 0)?;
-            }
-        }
+        it.fire(&o, &event, None, src, data)?;
         Ok(vec![])
+    });
+    it.register("copy", "c = copy(obj) — a new handle object with the same property values, for a class derived from matlab.mixin.Copyable;\n  its copyElement method, if it has one, makes each copy (start it with cp = copyElement@matlab.mixin.Copyable(obj))", |it, a, _| {
+        let Some(v) = a.first() else { return Err(Error::msg("copy needs an object")) };
+        let info = class_of(v).and_then(|c| it.classes.get(&c).cloned()).filter(|i| i.derives_from("matlab.mixin.Copyable"));
+        let Some(info) = info else {
+            return Err(Error::msg("copy needs an object of a class derived from matlab.mixin.Copyable").hint("start the class with `classdef Name < matlab.mixin.Copyable`"));
+        };
+        if let Some(c) = deleted_in(v) {
+            return Err(deleted_error(c));
+        }
+        let mut outs = Vec::new();
+        for e in object_elems(v) {
+            outs.push(match info.method("copyElement") {
+                Some((f, owner)) => it.run_method(&f, &owner, vec![e], 1, None)?.into_iter().next().unwrap_or_else(crate::containers::empty),
+                None => shallow_copy(&e),
+            });
+        }
+        let dims = v.dims();
+        Ok(vec![it.joined_objects(outs, &dims)?])
+    });
+    it.register("addprop", "p = addprop(obj, \"name\") — give the object a new property, [] at first, for a class derived from dynamicprops", |it, a, _| {
+        let (Some(v), Some(n)) = (a.first(), a.get(1).and_then(Value::text)) else { return Err(Error::msg("addprop needs an object and a property name")) };
+        let info = class_of(v).and_then(|c| it.classes.get(&c).cloned()).filter(|i| i.derives_from("dynamicprops"));
+        let (Some(info), Some(o)) = (info, handle_obj(v)) else {
+            return Err(Error::msg("addprop needs an object of a class derived from dynamicprops").hint("start the class with `classdef Name < dynamicprops`"));
+        };
+        let valid = n.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(Error::msg(format!("`{n}` is not a valid property name")));
+        }
+        if info.prop(n).is_some() || o.property(n).is_some() {
+            return Err(Error::msg(format!("The object already has a property `{n}`")));
+        }
+        if let Some(h) = o.as_any().downcast_ref::<HandleObj>() {
+            if h.deleted.get() {
+                return Err(deleted_error(h.class));
+            }
+            let mut p = h.props.borrow_mut();
+            p.fields.push(n.to_string());
+            p.elems.iter_mut().for_each(|e| e.push(crate::containers::empty()));
+        }
+        let mut meta = StructArray::scalar(vec![("Name".into(), Value::Char(n.into()))]);
+        meta.class = Some(Rc::from("meta.DynamicProperty"));
+        Ok(vec![struct_val(meta)])
+    });
+    it.register("metaclass", "m = metaclass(obj) or metaclass(\"Name\") — what the class declares: m.Name, m.SuperclassList (names), m.Abstract, m.Handle,\n  m.PropertyList and m.MethodList (struct arrays with Name and attributes), m.EventList", |it, a, _| {
+        let info = match a.first() {
+            Some(v) if is_object(v) => it.classes.get(&class_of(v).unwrap_or_default()).cloned(),
+            Some(v) => match v.text() {
+                Some(n) => it.class_info(n)?,
+                None => None,
+            },
+            None => None,
+        };
+        let info = info.ok_or_else(|| Error::msg("metaclass needs an object or the name of a class"))?;
+        Ok(vec![meta_class(&info)])
+    });
+    it.register("isvalid", "isvalid(h) — true for each handle object that delete has not ended (a logical array the size of h)", |_, a, _| {
+        let Some(v) = a.first() else { return Err(Error::msg("isvalid needs a handle object")) };
+        let alive = |h: &Value| match handle_obj(h) {
+            Some(o) => o.as_any().downcast_ref::<HandleObj>().is_none_or(|h| !h.deleted.get()),
+            // a listener is valid until delete(lh) or the end of its object
+            None => match h {
+                Value::Handle(hh) => match &*hh.borrow() {
+                    Handle::Object(o) => o.0.as_any().downcast_ref::<ListenerObj>().is_none_or(|l| !l.ended.get()),
+                    _ => true,
+                },
+                _ => true,
+            },
+        };
+        if let Some(hs) = handle_elems(v) {
+            let d = v.dims();
+            let m = crate::matrix::Matrix::new(d.first().copied().unwrap_or(1), d.get(1).copied().unwrap_or(1), hs.iter().map(|h| if alive(h) { 1.0 } else { 0.0 }).collect());
+            return Ok(vec![Value::Bool(m)]);
+        }
+        match v {
+            Value::Handle(_) => Ok(vec![Value::boolean(alive(v))]),
+            _ => Err(Error::msg("isvalid needs handle objects").hint("only objects of handle classes can be deleted")),
+        }
     });
     // delete(lh) detaches a listener; delete(obj) runs the class's delete method if any
     let detach = |a: &[Value]| -> bool {
@@ -1185,6 +1460,7 @@ pub(crate) fn register(it: &mut Interpreter) {
             }
         }
         l.enabled.set(false);
+        l.ended.set(true);
         true
     };
     match it.builtin_fn("delete") {
@@ -1209,7 +1485,11 @@ pub(crate) fn register(it: &mut Interpreter) {
     });
     it.register("isprop", "isprop(obj, \"name\") — true if the object has that property and the caller may read it", |it, a, _| {
         let has = match (a.first(), a.get(1).and_then(Value::text)) {
-            (Some(o), Some(n)) if is_object(o) => readable_names(it, o).iter().any(|p| p == n),
+            (Some(o), Some(n)) if is_object(o) => {
+                // hidden properties are properties too
+                let hidden = class_of(o).and_then(|c| it.classes.get(&c).cloned()).and_then(|i| i.prop(n)).is_some_and(|(d, k)| d.def.props[k].hidden && it.may_access(d.def.props[k].get_access, &d));
+                hidden || readable_names(it, o).iter().any(|p| p == n)
+            }
             (Some(Value::Handle(h)), Some(n)) => crate::handles::property(&h.borrow(), n).is_some(),
             _ => false,
         };
@@ -1222,11 +1502,126 @@ fn event_source(it: &Interpreter, src: &Value, event: &str) -> Result<(Rc<dyn Ob
     let Some(o) = handle_obj(src) else {
         return Err(Error::msg("Events need an object of a handle class").hint("start the class with `classdef Name < handle`"));
     };
+    if let Some(c) = deleted_in(src) {
+        return Err(deleted_error(c));
+    }
     let info = it.classes.get(o.class()).cloned().ok_or_else(|| Error::msg(format!("`{}` is not a known class", o.class())))?;
-    if !info.lineage().iter().any(|c| c.def.events.iter().any(|e| e == event)) {
+    if event != "ObjectBeingDestroyed" && !info.lineage().iter().any(|c| c.def.events.iter().any(|e| e == event)) {
         return Err(Error::msg(format!("Class `{}` has no event `{event}`", info.def.name)).hint("declare it in an events block of the classdef"));
     }
     Ok((o, info))
+}
+
+/// A new handle object with `v`'s property values (no listeners); any other value as it is.
+fn shallow_copy(v: &Value) -> Value {
+    match handle_obj(v) {
+        Some(o) => match o.as_any().downcast_ref::<HandleObj>() {
+            Some(h) => handle_val(Handle::Object(ObjRef(Rc::new(HandleObj::new(h.class, h.props.borrow().clone()))))),
+            None => v.clone(),
+        },
+        None => v.clone(),
+    }
+}
+
+/// `metaclass(obj)`: a struct tagged `meta.class` describing class `info`.
+fn meta_class(info: &Rc<ClassInfo>) -> Value {
+    let text = |s: &str| Value::Char(s.to_string());
+    let tagged = |mut st: StructArray, class: &str| {
+        st.class = Some(Rc::from(class));
+        struct_val(st)
+    };
+    let list = |rows: Vec<Vec<(String, Value)>>, class: &str| {
+        let fields: Vec<String> = rows.first().map(|r| r.iter().map(|(n, _)| n.clone()).collect()).unwrap_or_default();
+        let n = rows.len();
+        let elems = rows.into_iter().map(|r| r.into_iter().map(|(_, v)| v).collect()).collect();
+        tagged(StructArray { nd: Vec::new(), class: None, rows: n, cols: if n == 0 { 0 } else { 1 }, fields, elems }, class)
+    };
+    let mut props = Vec::new();
+    for c in info.ancestry() {
+        for p in &c.def.props {
+            if props.iter().any(|r: &Vec<(String, Value)>| matches!(&r[0].1, Value::Char(n) if *n == p.name)) {
+                continue;
+            }
+            props.push(vec![
+                ("Name".into(), text(&p.name)),
+                ("GetAccess".into(), text(visibility_name(p.get_access))),
+                ("SetAccess".into(), text(visibility_name(p.set_access))),
+                ("Dependent".into(), Value::boolean(p.dependent)),
+                ("Constant".into(), Value::boolean(p.constant)),
+                ("Hidden".into(), Value::boolean(p.hidden)),
+                ("SetObservable".into(), Value::boolean(p.set_observable)),
+                ("GetObservable".into(), Value::boolean(p.get_observable)),
+                ("DefiningClass".into(), text(&c.def.name)),
+            ]);
+        }
+    }
+    let mut methods = Vec::new();
+    for c in info.lineage() {
+        let own = c.methods().map(|f| (f.name.clone(), false)).chain(c.statics().map(|f| (f.name.clone(), true))).chain(c.def.abstract_methods.iter().map(|n| (n.clone(), false)));
+        for (n, is_static) in own {
+            if n.starts_with("get.") || n.starts_with("set.") || methods.iter().any(|r: &Vec<(String, Value)>| matches!(&r[0].1, Value::Char(m) if *m == n)) {
+                continue;
+            }
+            let access = c.def.method_access.iter().find(|(m, _)| *m == n).map(|(_, a)| *a).unwrap_or_default();
+            methods.push(vec![
+                ("Name".into(), text(&n)),
+                ("Static".into(), Value::boolean(is_static)),
+                ("Abstract".into(), Value::boolean(c.def.abstract_methods.contains(&n))),
+                ("Access".into(), text(visibility_name(access))),
+                ("DefiningClass".into(), text(&c.def.name)),
+            ]);
+        }
+    }
+    let mut events = Vec::new();
+    for c in info.lineage() {
+        for e in &c.def.events {
+            events.push(vec![("Name".into(), text(e)), ("DefiningClass".into(), text(&c.def.name))]);
+        }
+    }
+    let supers: Vec<Value> = info.def.supers.iter().map(|s| text(s)).collect();
+    let st = StructArray::scalar(vec![
+        ("Name".into(), text(&info.def.name)),
+        ("Abstract".into(), Value::boolean(info.def.abstract_class || !info.abstract_missing().is_empty())),
+        ("Handle".into(), Value::boolean(info.handle)),
+        ("Enumeration".into(), Value::boolean(!info.def.enums.is_empty())),
+        ("SuperclassList".into(), crate::containers::cell_val(crate::containers::CellArray::column(supers))),
+        ("PropertyList".into(), list(props, "meta.property")),
+        ("MethodList".into(), list(methods, "meta.method")),
+        ("EventList".into(), list(events, "meta.event")),
+    ]);
+    tagged(st, "meta.class")
+}
+
+/// The word MATLAB's metaclass shows for an access level.
+fn visibility_name(v: Visibility) -> &'static str {
+    match v {
+        Visibility::Public => "public",
+        Visibility::Protected => "protected",
+        Visibility::Private => "private",
+        Visibility::Immutable => "immutable",
+    }
+}
+
+/// The object behind `src` for a listener of property event `event` of property `prop`.
+fn property_source(it: &Interpreter, src: &Value, prop: &str, event: &str) -> Result<Rc<dyn Object>> {
+    let Some(o) = handle_obj(src) else {
+        return Err(Error::msg("Property events need an object of a handle class").hint("start the class with `classdef Name < handle`"));
+    };
+    if let Some(c) = deleted_in(src) {
+        return Err(deleted_error(c));
+    }
+    let info = it.classes.get(o.class()).cloned().ok_or_else(|| Error::msg(format!("`{}` is not a known class", o.class())))?;
+    let Some((decl, k)) = info.prop(prop) else { return Err(unknown_property(&info.def.name, prop)) };
+    let p = &decl.def.props[k];
+    let (ok, attr) = match event {
+        "PreSet" | "PostSet" => (p.set_observable, "SetObservable"),
+        "PreGet" | "PostGet" => (p.get_observable, "GetObservable"),
+        _ => return Err(Error::msg(format!("`{event}` is not a property event")).hint("use PreSet, PostSet, PreGet or PostGet")),
+    };
+    if !ok {
+        return Err(Error::msg(format!("Property `{prop}` of class `{}` is not {attr}", info.def.name)).hint(format!("declare it in a `properties ({attr})` block")));
+    }
+    Ok(o)
 }
 
 /// The property names of object `v` the code running now may read (dependent ones too).
@@ -1234,10 +1629,16 @@ fn readable_names(it: &Interpreter, v: &Value) -> Vec<String> {
     let Some(info) = class_of(v).and_then(|c| it.classes.get(&c).cloned()) else { return props_of(v).fields };
     let mut names: Vec<String> = Vec::new();
     for c in info.ancestry().into_iter() {
-        for p in c.def.props.iter().filter(|p| !p.constant) {
+        for p in c.def.props.iter().filter(|p| !p.constant && !p.hidden) {
             if it.may_access(p.get_access, &c) && !names.contains(&p.name) {
                 names.push(p.name.clone());
             }
+        }
+    }
+    // properties addprop added
+    for f in props_of(v).fields {
+        if info.prop(&f).is_none() && !names.contains(&f) {
+            names.push(f);
         }
     }
     names
@@ -1316,65 +1717,116 @@ fn handle_elems(v: &Value) -> Option<Vec<Value>> {
 /// MATLAB names).
 const SAVED_MEMBER: &str = "EnumerationMember_";
 
-/// `v` as `save` writes it: a handle object, or an array of them, as a struct array of
-/// its properties tagged with its class (as value objects are); inside cells and struct
-/// fields too.
-pub(crate) fn saved_form(v: &Value) -> Value {
-    if let Some(o) = handle_obj(v) {
-        let mut st = o.as_any().downcast_ref::<HandleObj>().map(|h| h.props.borrow().clone()).unwrap_or_default();
-        st.class = Some(Rc::from(o.class()));
-        return saved_form(&struct_val(st));
-    }
-    match v {
-        Value::Struct(arr) if handle_elems(v).is_some() => {
-            let parts: Vec<StructArray> = handle_elems(v)
-                .unwrap_or_default()
-                .iter()
-                .map(|h| match saved_form(h) {
-                    Value::Struct(s) => (*s).clone(),
-                    _ => StructArray::default(),
-                })
-                .collect();
-            let fields = parts.first().map(|p| p.fields.clone()).unwrap_or_default();
-            let elems = parts.into_iter().map(|p| p.elems.into_iter().next().unwrap_or_default()).collect();
-            struct_val(StructArray { nd: Vec::new(), class: arr.class.clone(), rows: arr.rows, cols: arr.cols, fields, elems }.with_dims(&arr.dims()))
-        }
-        Value::Struct(st) => {
-            let mut st = (**st).clone();
-            for f in st.fields.iter_mut().filter(|f| *f == MEMBER) {
-                *f = SAVED_MEMBER.to_string();
-            }
-            st.elems.iter_mut().flatten().for_each(|x| *x = saved_form(x));
-            struct_val(st)
-        }
-        Value::Cell(c) => {
-            let mut c = (**c).clone();
-            c.data.iter_mut().for_each(|x| *x = saved_form(x));
-            crate::containers::cell_val(c)
-        }
-        _ => v.clone(),
+/// The field that marks a struct a class's `saveobj` method gave: `load` passes it to the
+/// class's `loadobj`.
+const BY_SAVEOBJ: &str = "SavedBySaveobj_";
+
+/// The elements of an object array, each as a value of its own.
+fn object_elems(v: &Value) -> Vec<Value> {
+    match (handle_elems(v), v) {
+        (Some(hs), _) => hs,
+        (None, Value::Struct(st)) if st.numel() != 1 => (0..st.numel()).map(|k| struct_val(st.element(k))).collect(),
+        _ => vec![v.clone()],
     }
 }
 
 impl Interpreter {
+    /// `v` as `save` writes it: an object (value or handle, or an array of them) as a
+    /// struct array of its properties tagged with its class, inside cells and struct fields
+    /// too. A class with a `saveobj` method gets each object through it first; a struct it
+    /// gives is saved marked for `loadobj`.
+    pub(crate) fn saved_form(&mut self, v: &Value) -> Result<Value> {
+        let info = class_of(v).and_then(|c| self.classes.get(&c).cloned()).filter(|i| i.def.enums.is_empty());
+        let Some((info, (f, owner))) = info.and_then(|i| i.method("saveobj").map(|m| (i, m))) else { return self.plain_saved(v) };
+        let mut parts = Vec::new();
+        for e in object_elems(v) {
+            let out = self.run_method(&f, &owner, vec![e], 1, None)?.into_iter().next().unwrap_or_else(crate::containers::empty);
+            let st = match &out {
+                Value::Struct(s) if s.class.is_none() && s.numel() == 1 => {
+                    let mut s = (**s).clone();
+                    s.fields.push(BY_SAVEOBJ.into());
+                    s.elems[0].push(Value::boolean(true));
+                    for x in s.elems.iter_mut().flatten() {
+                        *x = self.saved_form(x)?;
+                    }
+                    s
+                }
+                _ if class_of(&out).as_deref() == Some(info.def.name.as_str()) => match self.plain_saved(&out)? {
+                    Value::Struct(s) => (*s).clone(),
+                    _ => StructArray::default(),
+                },
+                _ => {
+                    return Err(Error::msg(format!("saveobj of class `{}` must return a struct or the object", info.def.name)));
+                }
+            };
+            parts.push(st);
+        }
+        let mut whole = joined(parts, &info.def.name)?;
+        if whole.numel() == v.dims().iter().product::<usize>() {
+            whole = whole.with_dims(&v.dims());
+        }
+        Ok(struct_val(whole))
+    }
+
+    /// [`saved_form`](Self::saved_form) without the `saveobj` method for `v` itself.
+    fn plain_saved(&mut self, v: &Value) -> Result<Value> {
+        if let Some(o) = handle_obj(v) {
+            let mut st = o.as_any().downcast_ref::<HandleObj>().map(|h| h.props.borrow().clone()).unwrap_or_default();
+            st.class = Some(Rc::from(o.class()));
+            return self.plain_saved(&struct_val(st));
+        }
+        Ok(match v {
+            Value::Struct(arr) if handle_elems(v).is_some() => {
+                let mut parts = Vec::new();
+                for h in handle_elems(v).unwrap_or_default() {
+                    if let Value::Struct(s) = self.plain_saved(&h)? {
+                        parts.push((*s).clone());
+                    }
+                }
+                struct_val(joined(parts, arr.class.as_deref().unwrap_or_default())?.with_dims(&arr.dims()))
+            }
+            Value::Struct(st) => {
+                let mut st = (**st).clone();
+                for f in st.fields.iter_mut().filter(|f| *f == MEMBER) {
+                    *f = SAVED_MEMBER.to_string();
+                }
+                for x in st.elems.iter_mut().flatten() {
+                    *x = self.saved_form(x)?;
+                }
+                struct_val(st)
+            }
+            Value::Cell(c) => {
+                let mut c = (**c).clone();
+                for x in c.data.iter_mut() {
+                    *x = self.saved_form(x)?;
+                }
+                crate::containers::cell_val(c)
+            }
+            _ => v.clone(),
+        })
+    }
+
     /// A value `load` read, with the objects `saved_form` wrote made again: a struct tagged
     /// with a handle class becomes handle objects (new ones), an enumeration member gets
-    /// its member back. A class not on the path leaves a struct tagged with its name.
-    pub(crate) fn restored_form(&mut self, v: Value) -> Value {
-        match v {
+    /// its member back, and a class's static `loadobj` method gets each object (or the
+    /// struct its `saveobj` gave). A class not on the path leaves a struct tagged with
+    /// its name.
+    pub(crate) fn restored_form(&mut self, v: Value) -> Result<Value> {
+        Ok(match v {
             Value::Cell(c) => {
                 let mut c = (*c).clone();
                 for x in c.data.iter_mut() {
-                    *x = self.restored_form(std::mem::replace(x, crate::containers::empty()));
+                    *x = self.restored_form(std::mem::replace(x, crate::containers::empty()))?;
                 }
                 crate::containers::cell_val(c)
             }
             Value::Struct(st) => {
                 let mut st = (*st).clone();
                 for x in st.elems.iter_mut().flatten() {
-                    *x = self.restored_form(std::mem::replace(x, crate::containers::empty()));
+                    *x = self.restored_form(std::mem::replace(x, crate::containers::empty()))?;
                 }
-                let Some(class) = st.class.clone() else { return struct_val(st) };
+                let Some(class) = st.class.clone() else { return Ok(struct_val(st)) };
+                let hooked = st.remove_field(BY_SAVEOBJ);
                 for f in st.fields.iter_mut().filter(|f| *f == SAVED_MEMBER) {
                     *f = MEMBER.to_string();
                 }
@@ -1384,24 +1836,73 @@ impl Interpreter {
                         *x = Value::Char(std::mem::take(t));
                     }
                 }
-                match self.class_info(&class) {
-                    Ok(Some(info)) if info.handle => {
+                let info = self.class_info(&class).ok().flatten();
+                let loadobj = info.as_ref().and_then(|i| i.static_method("loadobj").or_else(|| i.method("loadobj")));
+                let dims = st.dims();
+                if hooked {
+                    // the struct saveobj gave goes to loadobj; with no loadobj it stays a struct
+                    st.class = None;
+                    let Some((f, owner)) = loadobj else { return Ok(struct_val(st)) };
+                    let mut outs = Vec::new();
+                    for k in 0..st.numel() {
+                        let out = self.run_method(&f, &owner, vec![struct_val(st.element(k))], 1, None)?;
+                        outs.push(out.into_iter().next().unwrap_or_else(crate::containers::empty));
+                    }
+                    return self.joined_objects(outs, &dims);
+                }
+                let obj = match &info {
+                    Some(info) if info.handle => {
                         let hs: Vec<Value> = (0..st.numel())
                             .map(|k| {
                                 let mut e = st.element(k);
                                 e.class = None;
-                                handle_val(Handle::Object(ObjRef(Rc::new(HandleObj { class: intern(&class), props: RefCell::new(e), listeners: RefCell::new(Vec::new()) }))))
+                                handle_val(Handle::Object(ObjRef(Rc::new(HandleObj::new(intern(&class), e)))))
                             })
                             .collect();
                         let arr = StructArray { nd: Vec::new(), class: Some(class), rows: st.rows, cols: st.cols, fields: vec![HANDLE.into()], elems: hs.into_iter().map(|h| vec![h]).collect() };
-                        from_handle_form(struct_val(arr.with_dims(&st.dims())))
+                        from_handle_form(struct_val(arr.with_dims(&dims)))
                     }
                     _ => struct_val(st),
+                };
+                match loadobj {
+                    Some((f, owner)) => {
+                        let mut outs = Vec::new();
+                        for e in object_elems(&obj) {
+                            let out = self.run_method(&f, &owner, vec![e], 1, None)?;
+                            outs.push(out.into_iter().next().unwrap_or_else(crate::containers::empty));
+                        }
+                        self.joined_objects(outs, &dims)?
+                    }
+                    None => obj,
                 }
             }
             v => v,
-        }
+        })
     }
+
+    /// Objects `loadobj` gave, one per element, as one array of size `dims`.
+    fn joined_objects(&mut self, mut outs: Vec<Value>, dims: &[usize]) -> Result<Value> {
+        if outs.len() == 1 {
+            return Ok(outs.swap_remove(0));
+        }
+        let row = self.call_named("horzcat", outs, 1)?.swap_remove(0);
+        if dims.len() <= 2 && dims.first() == Some(&1) {
+            return Ok(row);
+        }
+        let d = Value::Num(crate::matrix::Matrix::new(1, dims.len(), dims.iter().map(|&x| x as f64).collect()));
+        Ok(self.call_named("reshape", vec![row, d], 1)?.swap_remove(0))
+    }
+}
+
+/// Scalar structs with the same fields as one 1×N struct array tagged with `class`.
+fn joined(parts: Vec<StructArray>, class: &str) -> Result<StructArray> {
+    let fields = parts.first().map(|p| p.fields.clone()).unwrap_or_default();
+    if parts.iter().any(|p| p.fields != fields) {
+        return Err(Error::msg(format!("Cannot save the `{class}` array: its elements were saved with different fields")).hint("saveobj must give each element a struct with the same fields"));
+    }
+    let n = parts.len();
+    let elems = parts.into_iter().map(|p| p.elems.into_iter().next().unwrap_or_default()).collect();
+    Ok(StructArray { nd: Vec::new(), class: Some(Rc::from(class)), rows: 1, cols: n, fields, elems })
 }
 
 fn members(v: &Value) -> Option<(Vec<String>, Vec<usize>)> {

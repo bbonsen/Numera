@@ -447,7 +447,7 @@ impl Parser {
     /// `classdef Name < handle`, then `properties`, `methods` and `methods (Static)` blocks,
     /// each closed by `end`; the methods' functions need their own `end`.
     fn classdef(&mut self) -> Result<ClassDef> {
-        self.attributes()?;
+        let abstract_class = self.attributes()?.iter().any(|(a, v)| a == "Abstract" && v == "true");
         let name = self.ident()?;
         let mut supers = Vec::new();
         if self.eat_op("<") {
@@ -464,7 +464,7 @@ impl Parser {
                 }
             }
         }
-        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new(), method_access: Vec::new(), enums: Vec::new(), declared_static: Vec::new(), events: Vec::new() };
+        let mut class = ClassDef { name, supers, props: Vec::new(), methods: Vec::new(), statics: Vec::new(), method_access: Vec::new(), enums: Vec::new(), declared_static: Vec::new(), events: Vec::new(), abstract_class, abstract_methods: Vec::new() };
         // functions inside a class always end with `end`
         let open = std::mem::replace(&mut self.open_functions, false);
         let r = self.class_body(&mut class);
@@ -488,6 +488,7 @@ impl Parser {
                     let access = |n: &str| attrs.iter().filter(|(a, _)| a == n || a == "Access").map(|(_, v)| access_of(v)).next_back().unwrap_or_default();
                     let (constant, dependent) = (on("Constant"), on("Dependent"));
                     let (get_access, set_access) = (access("GetAccess"), access("SetAccess"));
+                    let (set_observable, get_observable, hidden) = (on("SetObservable"), on("GetObservable"), on("Hidden"));
                     loop {
                         self.skip_separators();
                         if self.peek_ident() == Some("end") {
@@ -532,13 +533,14 @@ impl Parser {
                             }
                         }
                         let default = if self.eat_op("=") { Some(self.expr()?) } else { None };
-                        class.props.push(PropDef { name, default, constant, dependent, get_access, set_access, size, class: prop_class, validators });
+                        class.props.push(PropDef { name, default, constant, dependent, get_access, set_access, size, class: prop_class, validators, set_observable, get_observable, hidden });
                     }
                 }
                 Some("methods") => {
                     self.next();
                     let attrs = self.attributes()?;
                     let is_static = attrs.iter().any(|(a, v)| a == "Static" && v == "true");
+                    let is_abstract = attrs.iter().any(|(a, v)| a == "Abstract" && v == "true");
                     let access = attrs.iter().filter(|(a, _)| a == "Access").map(|(_, v)| access_of(v)).next_back().unwrap_or_default();
                     loop {
                         self.skip_separators();
@@ -566,6 +568,9 @@ impl Parser {
                                     self.next();
                                 }
                                 if let Some(n) = name {
+                                    if is_abstract {
+                                        class.abstract_methods.push(n.clone());
+                                    }
                                     if is_static {
                                         class.declared_static.push(n.clone());
                                     }
