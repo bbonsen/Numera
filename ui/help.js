@@ -57,12 +57,17 @@
 
   // The tutorial: worked examples from start to finish, one part per file in ui/help/tutorial/
   // (each pushes { order, id, title, html } to window.NUMERA_TUTORIAL; parts with no html are left out).
+  // The Tutorial guide lists the parts; each part is a page of its own, "tut:<id>".
+  const TUTORIAL = (window.NUMERA_TUTORIAL || []).filter((p) => p && p.html && p.html.trim()).sort((a, b) => a.order - b.order);
+  // the first sentence of a part, for the list
+  const firstSentence = (html) => {
+    const text = (html.match(/<p>([\s\S]*?)<\/p>/)?.[1] || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+    return text.match(/^.*?[.!?](?=\s|$)/)?.[0] || text;
+  };
   function tutorialHtml() {
-    const parts = (window.NUMERA_TUTORIAL || []).filter((p) => p && p.html && p.html.trim()).sort((a, b) => a.order - b.order);
-    if (!parts.length) return `<p>The tutorial is being written.</p>`;
-    return `<p>Worked examples, each one complete: type or run the code as you read.</p><ul>` +
-      parts.map((p) => `<li><a href="#tut-${p.id}">${p.title}</a></li>`).join("") + `</ul>` +
-      parts.map((p) => `<h3 id="tut-${p.id}">${p.title}</h3>${p.html}`).join("");
+    if (!TUTORIAL.length) return `<p>The tutorial is being written.</p>`;
+    return `<p>Worked examples, each one complete: type or run the code as you read. Each part stands on its own.</p><dl class="tut-index">` +
+      TUTORIAL.map((p) => `<dt><a href="#" data-goto="tut:${p.id}">${p.title}</a></dt><dd>${firstSentence(p.html)}</dd>`).join("") + `</dl>`;
   }
 
   // Guides: short, task-oriented pages. Code in <pre class="ex"> gets a "Run in console" button.
@@ -1591,7 +1596,10 @@ other regions starting over), and a <b>history</b> junction (H: resume the last 
 another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs the chart at the instant an event, a guard or a timer
 fires instead of the next sample. A transition's <b>after</b> waits until its state has been active that long, <b>before</b>
 allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically, and with an
-event, <b>count</b> waits for its n-th time while the state is active (<code>after(3, press)</code>: the third press). After a simulation the chart shows the active states; the bar at its top plays the run.
+event, <b>count</b> waits for its n-th time while the state is active (<code>after(3, press)</code>: the third press). In the guard of
+a transition leaving a state, <code>duration(C)</code> is how long the condition C has held in that state, in seconds (0 while it
+does not): <code>duration(temp > 80) > 2</code> waits until the temperature has been above 80 for two seconds. The clock starts
+when C first holds at an execution of the chart, or when the state is entered if C holds then. After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
 and the path is taken only when it reaches a state. Choose a junction as a state's <b>initial substate</b> (or the chart's initial
@@ -2072,8 +2080,13 @@ citation-style: ieee
     const q = $("#helpSearch").value.trim().toLowerCase();
     const nav = $(".help-nav", st.root);
     const guides = GUIDES.filter((g) => !q || g.title.toLowerCase().includes(q) || g.html.toLowerCase().includes(q));
-    const guideHtml = guides.length
-      ? `<div class="help-group">Guides</div>` + guides.map((g) => `<a href="#" data-goto="guide:${g.id}">${esc(g.title)}</a>`).join("")
+    const inTutorial = st.current === "guide:tutorial" || st.current.startsWith("tut:");
+    const parts = TUTORIAL.filter((p) => q ? p.title.toLowerCase().includes(q) || p.html.toLowerCase().includes(q) : inTutorial);
+    const partLinks = parts.map((p) => `<a href="#" class="sub" data-goto="tut:${p.id}">${esc(p.title)}</a>`).join("");
+    st.navTutorial = !q && inTutorial;
+    const guideHtml = guides.length || parts.length
+      ? `<div class="help-group">Guides</div>` + guides.map((g) => `<a href="#" data-goto="guide:${g.id}">${esc(g.title)}</a>` +
+        (g.id === "tutorial" ? partLinks : "")).join("") + (guides.some((g) => g.id === "tutorial") ? "" : partLinks)
       : "";
     let html = "";
     if (q) {
@@ -2162,6 +2175,15 @@ citation-style: ieee
     if (kind === "guide") {
       const g = GUIDES.find((x) => x.id === arg) || GUIDES[0];
       page.innerHTML = `<h2>${esc(g.title)}</h2>${exampleBlocks(g.html)}`;
+    } else if (kind === "tut") {
+      const i = TUTORIAL.findIndex((p) => p.id === arg);
+      const p = TUTORIAL[i], prev = TUTORIAL[i - 1], next = TUTORIAL[i + 1];
+      const step = (x, cls, label) => x ? `<a href="#" class="${cls}" data-goto="tut:${x.id}"><span>${label}</span>${esc(x.title)}</a>` : "";
+      page.innerHTML = p
+        ? `<div class="crumb"><a href="#" data-goto="guide:tutorial">Tutorial</a> · part ${i + 1} of ${TUTORIAL.length}</div>
+          <h2>${esc(p.title)}</h2>${exampleBlocks(p.html)}
+          <nav class="tut-steps" aria-label="Tutorial parts">${step(prev, "prev", "Previous")}${step(next, "next", "Next")}</nav>`
+        : `<h2>Tutorial</h2>${tutorialHtml()}`;
     } else if (kind === "group") {
       const fns = st.functions.filter((f) => groupOf(f.name) === arg);
       const intro = arg === MINE ? `<p>Function files on your search path: your library folder, your <code>addpath</code> folders and the current folder. Their help is the comment right after the <code>function</code> line.</p>` : "";
@@ -2193,6 +2215,9 @@ citation-style: ieee
       page.innerHTML = html;
     }
     page.scrollTop = 0;
+    // the tutorial's parts are listed in the contents while one of its pages is open
+    const inTutorial = target === "guide:tutorial" || kind === "tut";
+    if (inTutorial !== !!st.navTutorial && !$("#helpSearch").value.trim()) renderNav();
     markCurrent();
   }
 

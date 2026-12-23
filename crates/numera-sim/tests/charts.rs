@@ -386,6 +386,30 @@ fn count_takes_a_transition_at_the_nth_event_in_its_state() {
 }
 
 #[test]
+fn duration_measures_how_long_a_condition_has_held_in_the_state() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&DURATION.replace("SOLVER", solver));
+        // Hot at 1.5 (w high since the start), Wait at 3 (low since 2), Hot at 5.5, Wait at 7
+        for (t, want) in [(1.0, 0.0), (1.7, 1.0), (2.8, 1.0), (3.2, 0.0), (5.3, 0.0), (5.7, 1.0), (6.8, 1.0), (7.2, 0.0)] {
+            assert_eq!(at(&r, "y", t), want, "{solver} at {t}");
+        }
+    }
+    let bad = |from: &str, to: &str| Compiled::new(&parse_model(&DURATION.replace("SOLVER", "rk4").replace(from, to)).unwrap()).err().unwrap();
+    let e = bad("duration(w > 0.5) > 1.45", "duration(w > 0.5 > 1.45");
+    assert!(e.contains("no closing parenthesis"), "{e}");
+    let e = bad("duration(w > 0.5)", "duration(duration(w > 0.5) > 1)");
+    assert!(e.contains("inside a `duration`"), "{e}");
+    let e = bad(r#""ts":0.1,"#, r#""ts":0.1,"exact":true,"#);
+    assert!(e.contains("not yet supported in an exact chart"), "{e}");
+    // on a segment leaving a junction
+    let e2 = Compiled::new(&parse_model(&DURATION.replace("SOLVER", "rk4").replace(
+        r#"{"from":"Wait","to":"Hot","guard":"duration(w > 0.5) > 1.45"}"#,
+        r#"{"from":"Wait","to":"j1"},{"from":"j1","to":"Hot","guard":"duration(w > 0.5) > 1.45"},{"from":"j1","to":"Wait"}"#,
+    ).replace(r#""states":"#, r#""junctions":[{"name":"j1"}],"states":"#)).unwrap()).err().unwrap();
+    assert!(e2.contains("on the segment leaving a state"), "{e2}");
+}
+
+#[test]
 fn default_transitions_into_junctions_pick_the_substate_by_their_guards() {
     for solver in ["rk4", "dopri45"] {
         let r = sim(&DEFAULT_JUNCTIONS.replace("SOLVER", solver));
