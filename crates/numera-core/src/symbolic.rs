@@ -1147,7 +1147,7 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "int",
-        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log, atan, sin, cos and tan (asin, acos and square roots of quadratics through\n  u = sin(t) and Euler substitutions; other radicals of one base through the algebraic Risch algorithm),\n  which also proves when there is no elementary antiderivative (exp(x^2), 1/log(x),\n  x^x, sin(x^2), asin(x)/x, atan(x)/x, 1/sqrt(x^3 + 1); with parameters for generic values). Residues of degree\n  three or more give rootsum(p, z, g): g summed over the roots z of p (also in place of floats).",
+        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log, atan, sin, cos and tan (asin, acos and square roots of quadratics through\n  u = sin(t) and Euler substitutions; other radicals of one base, and square roots of several bases, through the algebraic Risch algorithm),\n  which also proves when there is no elementary antiderivative (exp(x^2), 1/log(x),\n  x^x, sin(x^2), asin(x)/x, atan(x)/x, 1/sqrt(x^3 + 1); with parameters for generic values). Residues of degree\n  three or more give rootsum(p, z, g): g summed over the roots z of p (also in place of floats).",
         |_, a, _| int_builtin(&a),
     );
     it.register(
@@ -1674,7 +1674,7 @@ fn register_phase2(it: &mut Interpreter) {
     );
     it.register(
         "symsum",
-        "symsum(f, n, a, b) — the sum of f for n = a, a+1, …, b: exact for integer bounds up to 10000 terms apart;\n  closed forms for polynomial × geometric terms, telescoping rational terms, p(n)·c^n/n! and 1/n^(2m) to Inf;\n  otherwise (b = Inf, or symbolic bounds) an unevaluated sum that differentiates term by term and that double adds up numerically.\n  symsum(f, a, b) sums over the default variable.",
+        "symsum(f, n, a, b) — the sum of f for n = a, a+1, …, b: exact for integer bounds up to 10000 terms apart;\n  closed forms for polynomial × geometric terms, rational terms (telescoping, or with harmonic numbers),\n  hypergeometric terms by Gosper's algorithm (factorial, nchoosek, c^n), p(n)·c^n/n! and 1/n^(2m) to Inf;\n  otherwise (b = Inf, or symbolic bounds) an unevaluated sum that differentiates term by term and that double adds up numerically.\n  symsum(f, a, b) sums over the default variable.",
         |_, a, _| {
             let f = sym_arg(&a, 0)?;
             let (n, lo, hi) = match a.len() {
@@ -1683,6 +1683,17 @@ fn register_phase2(it: &mut Interpreter) {
                 _ => return Err(Error::msg("use symsum(f, n, a, b)")),
             };
             one(map_result(&f, |e| cas::sum::symsum(e, &n, &lo, &hi))?)
+        },
+    );
+    it.register(
+        "harmonic",
+        "harmonic(n) — the harmonic number 1 + 1/2 + … + 1/n, element-wise: exact for symbolic whole numbers,\n  harmonic(n) kept for a symbol (symsum(1/k, k, 1, n) gives it), psi(x + 1) + γ for real x.",
+        |_, a, _| match arg(&a, 0)? {
+            Value::Num(m) | Value::Bool(m) => Ok(vec![Value::Num(m.map(|x| cas::eval::harmonic(x).unwrap_or(f64::NAN)))]),
+            v => {
+                let m = to_sym(v).map_err(|e| Error { message: format!("harmonic: {}", e.message), ..e })?;
+                one(sym_val(m.map(cas::special::harmonic)))
+            }
         },
     );
     it.register(

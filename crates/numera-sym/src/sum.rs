@@ -191,7 +191,8 @@ pub fn closed_form(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
         let ex = crate::algebra::expand(f);
         let parts: Option<Vec<Expr>> = ex.terms().iter().map(|t| term_sum(t, n, lo, hi, inf)).collect();
         parts.map(Expr::add)
-    })?;
+    })
+    .or_else(|| if inf { None } else { gosper_sum(f, n, lo, hi) })?;
     // the shorter of the two forms
     let simple = crate::algebra::simplify(&g);
     let g = if simple.to_string().len() <= g.to_string().len() { simple } else { g };
@@ -236,6 +237,93 @@ fn checks(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr, g: &Expr) -> bool {
         }
     }
     true
+}
+
+/// `Σ_{n=lo}^{hi} f = z(hi + 1) − z(lo)` with Gosper's `z` ([`crate::risch::gosper`]).
+fn gosper_sum(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
+    let z = crate::risch::gosper(f, n)?;
+    let at = |v: Expr| tidy_factorials(&numeric_factorials(&crate::algebra::subs(&z, n, &v)));
+    Some(at(hi.clone() + Expr::one()) - at(lo.clone()))
+}
+
+/// `u + j` as `(u, j)` for an integer `j`.
+fn offset(e: &Expr) -> (Expr, i128) {
+    if let Node::Add(v) = e.node() {
+        if let Some(j) = v.iter().find_map(|t| t.as_num().and_then(|q| q.as_integer())) {
+            return (e.clone() - Expr::int(j), j);
+        }
+    }
+    (e.clone(), 0)
+}
+
+/// In each product, `factorial(u + i)/factorial(u + j)` written as the product of the
+/// `j − i` factors between them.
+fn tidy_factorials(e: &Expr) -> Expr {
+    let a = e.args();
+    if a.is_empty() {
+        return e.clone();
+    }
+    let e = e.with_args(a.iter().map(tidy_factorials).collect());
+    let Node::Mul(v) = e.node() else { return e };
+    let fact = |t: &Expr| -> Option<(Expr, i128, i128)> {
+        let (b, p) = match t.node() {
+            Node::Pow(b, p) => (b.clone(), p.as_num()?.as_integer()?),
+            _ => (t.clone(), 1),
+        };
+        match b.node() {
+            Node::Pfun(f, a, _) if &**f == "factorial" && a.len() == 1 && p.abs() == 1 => {
+                let (u, j) = offset(&a[0]);
+                Some((u, j, p))
+            }
+            _ => None,
+        }
+    };
+    let mut rest = Vec::new();
+    let mut fs: Vec<(Expr, i128, i128)> = Vec::new();
+    for t in v {
+        match fact(t) {
+            Some(f) => fs.push(f),
+            None => rest.push(t.clone()),
+        }
+    }
+    let mut used = vec![false; fs.len()];
+    for i in 0..fs.len() {
+        for j in 0..fs.len() {
+            if used[i] || used[j] || fs[i].2 != 1 || fs[j].2 != -1 || fs[i].0 != fs[j].0 || (fs[i].1 - fs[j].1).abs() > 12 {
+                continue;
+            }
+            let (u, hi, lo) = (&fs[i].0, fs[i].1, fs[j].1);
+            let between = |a: i128, b: i128| Expr::mul((a + 1..=b).map(|l| u.clone() + Expr::int(l)).collect());
+            rest.push(if hi >= lo { between(lo, hi) } else { Expr::one() / between(hi, lo) });
+            used[i] = true;
+            used[j] = true;
+        }
+    }
+    for (f, u) in fs.iter().zip(&used) {
+        if !u {
+            let fe = Expr::pfun("factorial", vec![f.0.clone() + Expr::int(f.1)], vec![0]);
+            rest.push(Expr::pow(fe, Expr::int(f.2)));
+        }
+    }
+    Expr::mul(rest)
+}
+
+/// `factorial` and `nchoosek` of numbers worked out.
+fn numeric_factorials(e: &Expr) -> Expr {
+    let a = e.args();
+    if a.is_empty() {
+        return e.clone();
+    }
+    let e = e.with_args(a.iter().map(numeric_factorials).collect());
+    match e.node() {
+        Node::Pfun(f, a, _) if &**f == "factorial" && a[0].as_num().is_some() => crate::special::factorial(&a[0]).unwrap_or(e.clone()),
+        Node::Pfun(f, a, _) if &**f == "nchoosek" && a.len() == 2 && a.iter().all(|v| v.as_num().is_some()) => {
+            crate::special::nchoosek(&a[0], &a[1]).unwrap_or(e.clone())
+        }
+        Node::Pfun(f, a, _) if &**f == "nchoosek" && a.len() == 2 && a[1].is_zero() => Expr::one(),
+        Node::Pfun(f, a, _) if &**f == "nchoosek" && a.len() == 2 && a[1].is_one() => a[0].clone(),
+        _ => e,
+    }
 }
 
 fn binom(n: usize, k: usize) -> Num {
@@ -447,10 +535,16 @@ fn rational_sum(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr, inf: bool) -> Option<E
             used[j] = true;
         }
         let total = class.iter().fold(Num::ZERO, |acc, &j| acc.add(&roots[j].1));
-        if !total.is_zero() {
+        if !total.is_zero() && inf {
             return None;
         }
         let a = class.iter().map(|&j| roots[j].0.clone()).min_by(|x, y| x.cmp_value(y))?;
+        if !total.is_zero() {
+            // what does not telescope: Σ_{k=lo}^{hi} A/(k + a) = A·(H(hi + a) − H(lo + a − 1))
+            let ae = Expr::num(a.clone());
+            let h = |e: Expr| crate::special::harmonic(&crate::algebra::simplify(&e));
+            out = out + Expr::num(total) * (h(hi.clone() + ae.clone()) - h(lo.clone() + ae - Expr::one()));
+        }
         for &j in &class {
             let shift = roots[j].0.sub(&a).as_integer()?;
             if shift > 200 {
@@ -493,8 +587,19 @@ mod closed_tests {
         let z = closed(Expr::one() / k().powi(2), Expr::one(), inf.clone());
         assert_eq!(z, Expr::pi().powi(2) / Expr::int(6));
         closed(Expr::pow(Expr::sym("x"), k()) / crate::special::factorial(&k()).unwrap(), Expr::zero(), inf.clone());
-        // not summed: the harmonic numbers, a divergent series, a sum of sines
-        for f in [Expr::one() / k(), k(), Expr::fun(crate::expr::Func::Sin, k())] {
+        // harmonic numbers for what does not telescope
+        let h = closed(Expr::one() / (k() * (k() + Expr::int(2))) + Expr::one() / k(), Expr::one(), n.clone());
+        assert!(h.to_string().contains("harmonic(n)"), "{h}");
+        // Gosper: hypergeometric terms
+        let fact = |e: Expr| crate::special::factorial(&e).unwrap();
+        closed(k() * fact(k()), Expr::zero(), n.clone());
+        closed(k() / fact(k() + Expr::one()), Expr::zero(), n.clone());
+        let nk = crate::special::nchoosek(&Expr::sym("m"), &k()).unwrap();
+        closed(Expr::pow(Expr::int(-1), k()) * nk.clone(), Expr::zero(), n.clone());
+        closed(nk / (k() + Expr::one()) * Expr::pow(Expr::int(-1), k()), Expr::zero(), n.clone());
+        closed(crate::special::nchoosek(&(Expr::int(2) * k()), &k()).unwrap() / Expr::pow(Expr::int(4), k()), Expr::zero(), n.clone());
+        // not summed: a divergent series, a sum of sines, partial sums of k!
+        for f in [k(), Expr::fun(crate::expr::Func::Sin, k()), fact(k())] {
             assert!(parts(&symsum(&f, &k(), &Expr::one(), &n).unwrap()).is_some() || f == k());
         }
         assert!(parts(&symsum(&k(), &k(), &Expr::one(), &inf).unwrap()).is_some());

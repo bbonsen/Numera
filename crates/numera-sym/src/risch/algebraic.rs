@@ -1,5 +1,5 @@
 //! The Risch algorithm for algebraic functions of one radical (Trager's plan, steps (a)
-//! to (c) for rational places).
+//! to (c), and (d) for square roots), and of square roots of several bases ([`Roots`]).
 //!
 //! The integrand lies in `K = ℚ(x)[Y]/(Yⁿ − G)`, with `G` a polynomial whose factors
 //! have multiplicities below `n` and coprime to `n` together (so `Yⁿ − G` is
@@ -22,11 +22,13 @@
 //!   the roots of the denominator (in `ℚ(α)`, `α` a root of each irreducible factor) and
 //!   over infinity; at a ramified place where `Yᵏ` has a fractional exponent there is
 //!   none.
-//! - otherwise, for a square root (`n = 2`) with every nonzero residue at a place with
-//!   rational coordinates: the residues span one line `c·ℤ`, and the logarithmic part is
+//! - otherwise, for a square root (`n = 2`) with every nonzero residue rational: the
+//!   residues span one line `c·ℤ`, and the logarithmic part is
 //!   `c/m·log((p + q·Y)/(p − q·Y))` for a function `p + q·Y` with zeros of order
 //!   `m·q_P` at the places `P` (Trager's step (d): the divisor must be torsion; `m` is
-//!   searched up to a bound). Then the remainder goes through the equation above.
+//!   searched up to a bound). A place over an irrational root `α` takes part when its
+//!   residue is rational (then `Y(α) ∈ ℚ(α)`), with its conditions split into coordinates.
+//!   Then the remainder goes through the equation above.
 //!
 //! Each answer is checked numerically against the integrand before it is returned.
 
@@ -227,6 +229,13 @@ fn field_of(ctx: &mut Ctx, f: &Expr, x: &Expr) -> Option<(Field, Elt)> {
     if n < 2 {
         return None;
     }
+    let (field, _) = radical(ctx, base, n, x)?;
+    let e = field.conv(ctx, f)?;
+    Some((field, e))
+}
+
+/// `ℚ(x)[Y]/(Yⁿ − G)` for `base^(1/n)`, and `G` as a polynomial.
+fn radical(ctx: &mut Ctx, base: Expr, n: usize, x: &Expr) -> Option<(Field, UPoly)> {
     let b = ctx.conv(&base)?;
     // b = N/D: (N·Dⁿ⁻¹)^(1/n) = D·b^(1/n)
     let (num, den) = frac(&b, XV);
@@ -262,9 +271,7 @@ fn field_of(ctx: &mut Ctx, f: &Expr, x: &Expr) -> Option<(Field, Elt)> {
     // base^(1/n) = H·Y/D... with Y = G^(1/n): b^(1/n) = (G0)^(1/n)/D = H·Y/D
     let sigma = from_poly(&from_upoly(&h), XV).div(&from_poly(&den, XV));
     let shown = ctx.expr(&b);
-    let field = Field { n, g, sigma, base, shown, x: x.clone() };
-    let e = field.conv(ctx, f)?;
-    Some((field, e))
+    Some((Field { n, g, sigma, base, shown, x: x.clone() }, gq))
 }
 
 fn gcd_usize(a: usize, b: usize) -> usize {
@@ -352,13 +359,6 @@ struct Res {
     p: Option<UPoly>,
     v: Vec<Num>,
 }
-impl Res {
-    /// The rational root, for a factor of degree 1.
-    fn alpha(&self) -> Option<Num> {
-        let p = self.p.as_ref()?;
-        (p.deg() == 1).then(|| p.0[0].div(&p.0[1]).neg())
-    }
-}
 
 /// The places with a nonzero residue of `a·Yᵏ·dx`, or `None` if unknown.
 fn residues(field: &Field, a: &R, k: usize) -> Option<Vec<Res>> {
@@ -445,20 +445,31 @@ fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
     let (gp, _) = frac(&field.g, XV);
     let gu = to_upoly(&gp)?;
     let delta = gu.deg();
-    // the places and residues ρ_P at the place with Y = +β (or Y ~ +λ·x^(δ/2))
-    let mut fin: Vec<(Num, Num, Num)> = Vec::new(); // (α, β, residue at (α, β))
+    // the places and residues: over a root α of P the residue at (α, β) is ρ·β, and
+    // one logarithm with a rational coefficient needs it rational (the same at the
+    // conjugate places), so β = r/ρ lies in ℚ(α) with r² = ρ²·G(α)
+    let mut fin: Vec<(Alg, Alg, Num)> = Vec::new(); // (α, β, residue at (α, β)) in ℚ(α)
     let mut inf: Option<(Num, Num)> = None; // (λ, residue at ∞₊)
     for r in res {
-        match (&r.p, r.alpha()) {
-            (Some(_), Some(alpha)) => {
-                let beta = rat_sqrt(&gu.eval(alpha.clone()))?;
-                fin.push((alpha.clone(), beta.clone(), r.v[0].mul(&beta)));
+        match &r.p {
+            Some(pf) => {
+                let f = std::rc::Rc::new(from_upoly(pf));
+                let lift = |c: &R| Alg { c: Pl::new(vec![c.clone()]), f: f.clone() };
+                let al = Alg { c: Pl::new(vec![R::zero(), R::one()]).divrem(&f).1, f: f.clone() };
+                let rho = Alg { c: Pl::new(r.v.iter().map(|c| R::num(c.clone())).collect()), f: f.clone() };
+                let g_al = shifted(&gp, &al, &lift).0.first().cloned()?;
+                let sq = rho.fmul(&rho).fmul(&g_al);
+                if sq.c.deg() > 0 {
+                    return None;
+                }
+                let res_r = rat_sqrt(&sq.c.0.first()?.as_num()?)?;
+                let beta = rho.finv().fmul(&lift(&R::num(res_r.clone())));
+                fin.push((al, beta, res_r));
             }
-            (None, _) => {
+            None => {
                 let lam = rat_sqrt(&gu.lc())?;
                 inf = Some((lam.clone(), r.v[0].mul(&lam)));
             }
-            _ => return None,
         }
     }
     // the residues as c·(integers)
@@ -474,7 +485,7 @@ fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
     let qinf = if inf.is_some() { qs[fin.len()] } else { 0 };
     let lam = inf.as_ref().map(|i| i.0.clone());
     for m in 1..=12i64 {
-        let big_m: i64 = qf.iter().map(|q| m * q.abs()).sum();
+        let big_m: i64 = fin.iter().zip(qf).map(|(f, q)| f.0.f.deg() * m * q.abs()).sum();
         let mq = m * qinf;
         if big_m > 48 {
             continue;
@@ -500,37 +511,42 @@ fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
         let np = (dmax + 1) as usize;
         let nq = (dq + 1) as usize;
         let mut rows: Vec<Vec<Num>> = Vec::new();
-        // zeros of p + q·Y of order m·|q_P| at the place (α, ±β)
+        // zeros of p + q·Y of order m·|q_P| at the place (α, ±β) (and so at its
+        // conjugates): each condition over ℚ(α) is one row per coordinate
         for ((alpha, beta, _), q) in fin.iter().zip(qf) {
             let order = (m * q.abs()) as usize;
-            let sign = if *q > 0 { beta.clone() } else { beta.neg() };
+            let sign = if *q > 0 { beta.clone() } else { beta.fneg() };
+            let f = alpha.f.clone();
+            let d = f.deg() as usize;
+            let lift = |c: &R| Alg { c: Pl::new(vec![c.clone()]), f: f.clone() };
+            let zero = lift(&R::zero());
             // Y(α + t) = sign·(G(α + t)/G(α))^(1/2)
-            let lift = |c: &R| c.clone();
-            let al = R::num(alpha.clone());
-            let gs = shifted(&gp, &al, &lift);
-            let ys: Vec<Num> = ser_pow(&gs.0, &Num::rat(1, 2), order, &R::zero(), &lift).iter().map(|c| c.as_num().map(|v| v.mul(&sign))).collect::<Option<_>>()?;
+            let gs = shifted(&gp, alpha, &lift);
+            let ys: Vec<Alg> = ser_pow(&gs.0, &Num::rat(1, 2), order, &zero, &lift).iter().map(|c| c.fmul(&sign)).collect();
             // (α + t)^i
-            let mut powers: Vec<Vec<Num>> = Vec::new();
-            let mut cur = vec![Num::ONE];
+            let mut powers: Vec<Vec<Alg>> = Vec::new();
+            let mut cur = vec![lift(&R::one())];
             for _ in 0..np.max(nq) {
                 powers.push(cur.clone());
-                let mut next = vec![Num::ZERO; cur.len() + 1];
+                let mut next = vec![zero.clone(); cur.len() + 1];
                 for (i, c) in cur.iter().enumerate() {
-                    next[i] = next[i].add(c.mul(alpha));
-                    next[i + 1] = next[i + 1].add(c);
+                    next[i] = next[i].fadd(&c.fmul(alpha));
+                    next[i + 1] = next[i + 1].fadd(c);
                 }
                 cur = next;
             }
+            let at = |v: &Vec<Alg>, j: usize| v.get(j).cloned().unwrap_or_else(|| zero.clone());
             for t in 0..order {
-                let mut row = vec![Num::ZERO; np + nq];
+                let mut row: Vec<Alg> = vec![zero.clone(); np + nq];
                 for (i, slot) in row.iter_mut().enumerate().take(np) {
-                    *slot = powers[i].get(t).cloned().unwrap_or(Num::ZERO);
+                    *slot = at(&powers[i], t);
                 }
                 for i in 0..nq {
-                    let s = (0..=t).fold(Num::ZERO, |acc, j| acc.add(powers[i].get(j).cloned().unwrap_or(Num::ZERO).mul(&ys[t - j])));
-                    row[np + i] = s;
+                    row[np + i] = (0..=t).fold(zero.clone(), |acc, j| acc.fadd(&at(&powers[i], j).fmul(&ys[t - j])));
                 }
-                rows.push(row);
+                for k in 0..d {
+                    rows.push(row.iter().map(|c| c.c.0.get(k).and_then(|r| r.as_num()).unwrap_or(Num::ZERO)).collect());
+                }
             }
         }
         // at infinity: p + q·Y has a pole of order dmax − |mq| at ∞ with Y ~ s·λ·x^(δ/2),
@@ -575,6 +591,9 @@ fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
             k = k.neg();
         }
         let kr = R::num(k);
+        if fin.iter().any(|f| f.0.f.deg() > 1) {
+            trace("algebraic: a logarithm with zeros at irrational places");
+        }
         return Some((c.div(Num::int(m as i128)), vec![from_poly(&p, XV).mul(&kr), from_poly(&q, XV).mul(&kr)]));
     }
     None
@@ -619,9 +638,11 @@ fn nullvector(mut rows: Vec<Vec<Num>>, m: usize) -> Option<Vec<Num>> {
 
 /// `∫ f dx` for `f` in one radical extension of `ℚ(x)`: an answer (checked), a proof, or
 /// "cannot tell".
-pub(super) fn algebraic(f: &Expr, x: &Expr) -> Verdict {
+pub(super) fn algebraic(f: &Expr, x: &Expr, depth: usize) -> Verdict {
     let Ok((mut ctx, _)) = Ctx::build(x, &Expr::zero(), &[], &[], &[]) else { return Verdict::Unknown };
-    let Some((field, e)) = field_of(&mut ctx, f, x) else { return Verdict::Unknown };
+    let Some((field, e)) = field_of(&mut ctx, f, x) else {
+        return several_square_roots(f, x, depth).unwrap_or(Verdict::Unknown);
+    };
     if let Some(v) = mobius(&mut ctx, &field, &e, f, x) {
         return v;
     }
@@ -869,4 +890,262 @@ fn particular_solution(mut rows: Vec<Vec<Num>>, m: usize) -> Option<Vec<Num>> {
         out[pc] = rows[i][m].clone();
     }
     Some(out)
+}
+
+// ------------------------------------------------------------------ several square roots
+
+/// `ℚ(x)[Y₁, …, Yₘ]/(Yᵢ² − Gᵢ)` for square roots of different bases, `bᵢ^(1/2) = σᵢ·Yᵢ`.
+///
+/// The basis is the products `Y_S = Π_{i∈S} Yᵢ` over the subsets `S`, and the derivation
+/// is diagonal in it again (`Y_S'/Y_S = Σ_{i∈S} Gᵢ'/(2·Gᵢ)`). The sign changes
+/// `Yᵢ ↦ −Yᵢ` commute with it, so (as for one radical) an elementary integral of `f`
+/// gives one of each component `a_S·Y_S`. When the `Gᵢ` are independent modulo squares
+/// (no `Π_{i∈S} Gᵢ` is a constant times a square), `Y_S = H_S·√(G_S)` with `G_S` not a
+/// square, and each component is an integrand of one radical. So `∫ f` is the sum of the
+/// components' integrals, and it is not elementary as soon as one of them is not.
+struct Roots {
+    m: usize,
+    g: Vec<R>,
+    sigma: Vec<R>,
+    bases: Vec<Expr>,
+    x: Expr,
+}
+
+/// `Σ a_S·Y_S`, indexed by the bit set `S`.
+type MElt = Vec<R>;
+
+impl Roots {
+    fn zero(&self) -> MElt {
+        vec![R::zero(); 1 << self.m]
+    }
+    fn constant(&self, r: R) -> MElt {
+        let mut v = self.zero();
+        v[0] = r;
+        v
+    }
+    fn add(&self, a: &MElt, b: &MElt) -> MElt {
+        a.iter().zip(b).map(|(p, q)| p.add(q)).collect()
+    }
+    fn mul(&self, a: &MElt, b: &MElt) -> MElt {
+        let mut out = self.zero();
+        for (s, p) in a.iter().enumerate() {
+            if p.is_zero() {
+                continue;
+            }
+            for (t, q) in b.iter().enumerate() {
+                if q.is_zero() {
+                    continue;
+                }
+                let mut c = p.mul(q);
+                for (i, g) in self.g.iter().enumerate() {
+                    if (s & t) >> i & 1 == 1 {
+                        c = c.mul(g);
+                    }
+                }
+                out[s ^ t] = out[s ^ t].add(&c);
+            }
+        }
+        out
+    }
+    /// `Yⱼ ↦ −Yⱼ`.
+    fn conj(&self, a: &MElt, j: usize) -> MElt {
+        a.iter().enumerate().map(|(s, c)| if s >> j & 1 == 1 { c.neg() } else { c.clone() }).collect()
+    }
+    /// `1/a`: multiplying by the conjugates one root at a time leaves an element of `ℚ(x)`.
+    fn inv(&self, a: &MElt) -> Option<MElt> {
+        let (mut num, mut cur) = (self.constant(R::one()), a.clone());
+        for j in 0..self.m {
+            let c = self.conj(&cur, j);
+            num = self.mul(&num, &c);
+            cur = self.mul(&cur, &c);
+        }
+        if cur[0].is_zero() || cur.iter().skip(1).any(|c| !c.is_zero()) {
+            return None;
+        }
+        let r = R::one().div(&cur[0]);
+        Some(num.iter().map(|c| c.mul(&r)).collect())
+    }
+    fn powi(&self, a: &MElt, k: i64) -> Option<MElt> {
+        let b = if k < 0 { self.inv(a)? } else { a.clone() };
+        let mut acc = self.constant(R::one());
+        for _ in 0..k.unsigned_abs() {
+            acc = self.mul(&acc, &b);
+        }
+        Some(acc)
+    }
+    fn conv(&self, ctx: &mut Ctx, e: &Expr) -> Option<MElt> {
+        if e.free_of(&self.x) {
+            return Some(self.constant(ctx.conv(e)?));
+        }
+        match e.node() {
+            Node::Add(v) => {
+                let mut acc = self.zero();
+                for t in v {
+                    acc = self.add(&acc, &self.conv(ctx, t)?);
+                }
+                Some(acc)
+            }
+            Node::Mul(v) => {
+                let mut acc = self.constant(R::one());
+                for t in v {
+                    acc = self.mul(&acc, &self.conv(ctx, t)?);
+                }
+                Some(acc)
+            }
+            Node::Pow(b, k) if !k.is_integer() => {
+                // bᵢ^(m/2) = σᵢᵐ·Yᵢᵐ, Yᵢᵐ = Gᵢ^⌊m/2⌋·Yᵢ^(m mod 2)
+                let i = self.bases.iter().position(|b0| b0 == b)?;
+                let m = k.as_num()?.mul(Num::int(2)).as_integer()?;
+                if m.abs() > 64 {
+                    return None;
+                }
+                let m = m as i64;
+                let mut v = self.zero();
+                v[(m.rem_euclid(2) as usize) << i] = self.g[i].powi(m.div_euclid(2)).mul(&self.sigma[i].powi(m));
+                Some(v)
+            }
+            Node::Pow(b, k) => {
+                let k = k.as_num()?.as_integer()?;
+                if k.abs() > 64 {
+                    return None;
+                }
+                let b = self.conv(ctx, b)?;
+                self.powi(&b, k as i64)
+            }
+            _ => Some(self.constant(ctx.conv(e)?)),
+        }
+    }
+}
+
+/// The bases under square roots in `e`, when every fractional exponent is a half.
+fn find_square_roots(e: &Expr, x: &Expr, out: &mut Vec<Expr>) -> Option<()> {
+    if e.free_of(x) {
+        return Some(());
+    }
+    match e.node() {
+        Node::Sym(_) => Some(()),
+        Node::Add(v) | Node::Mul(v) => v.iter().try_for_each(|t| find_square_roots(t, x, out)),
+        Node::Pow(b, k) if k.free_of(x) && !matches!(b.node(), Node::Const(Const::E)) => {
+            if k.is_integer() {
+                return find_square_roots(b, x, out);
+            }
+            let q = k.as_num().filter(|q| q.is_exact())?;
+            if q.denom().as_integer() != Some(2) || !rational_in(b, x) {
+                return None;
+            }
+            if !out.contains(b) {
+                out.push(b.clone());
+            }
+            (out.len() <= 3).then_some(())
+        }
+        _ => None,
+    }
+}
+
+/// `e` with `(c·shown)^(m/2)` (`m` odd, `c > 0` rational) written as `c^(m/2)·rootᵐ`.
+fn back_root(e: &Expr, shown: &Expr, root: &Expr) -> Expr {
+    if let Node::Pow(b, k) = e.node() {
+        if let Some(m) = k.as_num().and_then(|q| q.mul(Num::int(2)).as_integer()).filter(|m| m % 2 != 0) {
+            let c = crate::algebra::cancel(&(b.clone() / shown.clone()));
+            if c.as_num().is_some_and(|c| c.is_exact() && c.is_positive()) {
+                return Expr::pow(c, k.clone()) * Expr::pow(root.clone(), Expr::int(m));
+            }
+        }
+    }
+    let a = e.args();
+    if a.is_empty() {
+        return e.clone();
+    }
+    e.with_args(a.iter().map(|c| back_root(c, shown, root)).collect())
+}
+
+/// `∫ f dx` for `f` with square roots of two or three different bases (see [`Roots`]),
+/// or `None` when `f` is not of that kind.
+fn several_square_roots(f: &Expr, x: &Expr, depth: usize) -> Option<Verdict> {
+    let mut bases = Vec::new();
+    find_square_roots(f, x, &mut bases)?;
+    if bases.len() < 2 {
+        return None;
+    }
+    let Ok((mut ctx, _)) = Ctx::build(x, &Expr::zero(), &[], &[], &[]) else { return Some(Verdict::Unknown) };
+    let m = bases.len();
+    let (mut g, mut sigma, mut gu) = (Vec::new(), Vec::new(), Vec::new());
+    for b in &bases {
+        let (field, gq) = radical(&mut ctx, b.clone(), 2, x)?;
+        g.push(field.g);
+        sigma.push(field.sigma);
+        gu.push(gq);
+    }
+    // G_S (not a square) and H_S with Π_{i∈S} Gᵢ = H_S²·G_S
+    let one = UPoly::constant(Num::ONE);
+    let mut merged = vec![(one.clone(), one); 1 << m];
+    for s in 1usize..1 << m {
+        let i = s.trailing_zeros() as usize;
+        let (ps, ph) = merged[s & !(1 << i)].clone();
+        let d = ps.gcd(&gu[i]).monic();
+        let (q, r) = ps.mul(&gu[i]).divrem(&d.mul(&d));
+        if !r.is_zero() || q.deg() == 0 {
+            trace("algebraic: square roots that are not independent");
+            return Some(Verdict::Unknown);
+        }
+        merged[s] = (q, ph.mul(&d));
+    }
+    let roots = Roots { m, g, sigma, bases, x: x.clone() };
+    let Some(e) = roots.conv(&mut ctx, f) else {
+        trace("algebraic: an integrand outside the field of its square roots");
+        return Some(Verdict::Unknown);
+    };
+    let (mut terms, mut conds) = (Vec::new(), Vec::new());
+    let (mut unknown, mut proof) = (false, false);
+    if !e[0].is_zero() {
+        match ctx.integrate(&e[0], 0) {
+            Yes(i) => terms.push(ctx.int_expr(&i)),
+            _ => unknown = true,
+        }
+    }
+    for (s, a) in e.iter().enumerate().skip(1) {
+        if a.is_zero() {
+            continue;
+        }
+        let (gs, hs) = (&merged[s].0, from_poly(&from_upoly(&merged[s].1), XV));
+        let shown = ctx.expr(&from_poly(&from_upoly(gs), XV));
+        let comp = ctx.expr(&a.mul(&hs)) * shown.clone().sqrt();
+        match super::dispatch(&comp, x, depth + 1) {
+            Verdict::Found(big_g) => {
+                // √G_S = Y_S/H_S, Y_S = Π bᵢ^(1/2)/σᵢ
+                let ys = Expr::mul(
+                    (0..m)
+                        .filter(|i| s >> i & 1 == 1)
+                        .map(|i| roots.bases[i].clone().sqrt() * ctx.expr(&roots.sigma[i].powi(-1)))
+                        .collect(),
+                );
+                terms.push(back_root(&big_g, &shown, &(ys / ctx.expr(&hs))));
+            }
+            Verdict::NonElementary(c) => {
+                trace("algebraic: a component of several square roots is not elementary");
+                proof = true;
+                conds.extend(c);
+            }
+            Verdict::Unknown => {
+                trace(&format!("algebraic: a component of several square roots is not decided: {comp}"));
+                unknown = true
+            }
+        }
+    }
+    if BROKEN.with(|b| b.get()) || mpoly::timed_out() {
+        return Some(Verdict::Unknown);
+    }
+    if proof {
+        return Some(Verdict::NonElementary(conds));
+    }
+    if unknown {
+        return Some(Verdict::Unknown);
+    }
+    let big_g = Expr::add(terms);
+    Some(if crate::check::antiderivative(f, &big_g, x) == Some(true) {
+        Verdict::Found(big_g)
+    } else {
+        trace("algebraic: several square roots gave an answer that does not check");
+        Verdict::Unknown
+    })
 }

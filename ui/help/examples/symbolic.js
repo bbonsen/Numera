@@ -73,6 +73,29 @@ ans = pi/4</pre>
 <pre class="ex" data-fn="int">syms x
 int(1/(x*sqrt(x^3 + 1)), x)</pre>
 <pre class="out">ans = log((sqrt(x^3 + 1) - 1)/(sqrt(x^3 + 1) + 1))/3</pre>
+<pre class="ex" data-fn="int">syms x
+int(1/(sqrt(x) + sqrt(x + 1)), x)
+try
+  int(sqrt(x) + 1/sqrt(x^3 + 1), x)
+catch err
+  disp(err.message)
+end</pre>
+<pre class="out">ans = 2*(x + 1)^(3/2)/3 - 2*x^(3/2)/3
+int: could not find a closed-form integral of sqrt(x) + 1/sqrt(x^3 + 1) with respect to x (it has no elementary antiderivative)</pre>
+<pre class="ex" data-fn="symsum">syms k n
+symsum(k^2, k, 1, n)
+symsum(k*factorial(k), k, 0, n)
+symsum(1/k^2, k, 1, Inf)</pre>
+<pre class="out">ans = n^3/3 + n^2/2 + n/6
+ans = factorial(n + 1) - 1
+ans = pi^2/6</pre>
+<pre class="ex" data-fn="harmonic">syms k n
+harmonic(sym(10))
+h = symsum(1/k, k, 1, n)
+double(subs(h, n, 10))</pre>
+<pre class="out">ans = 7381/2520
+h = harmonic(n)
+ans = 2.9290</pre>
 <pre class="ex" data-fig="fn-taylor">syms x
 T = taylor(sin(x), x, 0, 'Order', 8)
 f = matlabFunction(T);

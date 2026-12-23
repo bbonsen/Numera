@@ -48,6 +48,8 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 mod algebraic;
+mod gosper;
+pub use gosper::gosper;
 
 /// The result of [`risch`].
 #[derive(Debug, Clone)]
@@ -2869,7 +2871,7 @@ fn dispatch(e: &Expr, x: &Expr, depth: usize) -> Verdict {
             return v;
         }
     }
-    algebraic::algebraic(e, x)
+    algebraic::algebraic(e, x, depth)
 }
 
 fn has_fun(e: &Expr, fun: Func) -> bool {
@@ -3557,7 +3559,21 @@ mod tests {
         none(x() / (x().powi(6) + Expr::one()).sqrt());
         none((Expr::int(3) * x().powi(2) + Expr::int(2)) / (Expr::int(2) * y.clone()));
         // a logarithm, and an elliptic integral of the first kind left over
-        none(Expr::one() / ((x() - Expr::int(2)) * y));
+        none(Expr::one() / ((x() - Expr::int(2)) * y.clone()));
+        // a logarithm with zeros at irrational places: d/dx log((v + Y)/(v − Y))/2 written
+        // as one fraction times Y (v² − Y² = x⁴ − x³ + 4x² + 3 is irreducible)
+        let v = x().powi(2) + Expr::int(2);
+        let g = x().powi(3) + Expr::one();
+        found(y.clone() * (Expr::int(3) * x().powi(2) * v.clone() / (Expr::int(2) * g.clone()) - Expr::int(2) * x()) / (v.powi(2) - g));
+        // several square roots: one component each
+        let (s1, s2) = (x().sqrt(), (x() + Expr::one()).sqrt());
+        found(Expr::one() / (s1.clone() + s2.clone()));
+        found(crate::calculus::diff(&(s1.clone() + s2.clone()).log(), &x()));
+        found(x() / ((x().powi(2) + Expr::one()).sqrt() * (x().powi(2) + Expr::int(2)).sqrt()));
+        found(crate::calculus::diff(&(s1.clone() * c.sqrt() / (s2.clone() + Expr::one())), &x()));
+        none(s1.clone() + Expr::one() / c.sqrt());
+        none(c.sqrt() + (x().powi(3) + Expr::int(2)).sqrt());
+        none(s1 * s2 * c.sqrt());
     }
 
     #[test]
@@ -3614,7 +3630,8 @@ mod tests {
         };
         let trig = std::env::var("RISCH_TRIG").is_ok_and(|v| v == "1");
         let arc = std::env::var("RISCH_ARC").is_ok_and(|v| v == "1");
-        let alg = std::env::var("RISCH_ALG").is_ok_and(|v| v == "1");
+        let alg2 = std::env::var("RISCH_ALG").is_ok_and(|v| v == "2");
+        let alg = alg2 || std::env::var("RISCH_ALG").is_ok_and(|v| v == "1");
         let mode = if trig { 1 } else if arc { 2 } else if alg { 3 } else { 0 };
         // one radical for each expression in the algebraic mode
         let radicals = || {
@@ -3631,11 +3648,18 @@ mod tests {
         };
         thread_local! {
             static RAD: std::cell::RefCell<Option<Expr>> = const { std::cell::RefCell::new(None) };
+            // a second square root (RISCH_ALG=2)
+            static RAD2: std::cell::RefCell<Option<Expr>> = const { std::cell::RefCell::new(None) };
         }
         fn gen(depth: u32, r: &mut dyn FnMut() -> u64, mode: u8) -> Expr {
             let x = Expr::sym("x");
             if mode == 3 {
-                let y = RAD.with(|c| c.borrow().clone()).expect("a radical");
+                let mut y = RAD.with(|c| c.borrow().clone()).expect("a radical");
+                if let Some(y2) = RAD2.with(|c| c.borrow().clone()) {
+                    if r().is_multiple_of(2) {
+                        y = y2;
+                    }
+                }
                 if depth == 0 {
                     return match r() % 6 {
                         0 | 1 => x,
@@ -3691,6 +3715,14 @@ mod tests {
                 let rs = radicals();
                 let k = (next() % rs.len() as u64) as usize;
                 RAD.with(|c| *c.borrow_mut() = Some(rs[k].clone()));
+                if alg2 {
+                    let x = Expr::sym("x");
+                    let sq = [x.sqrt(), (x.clone() + Expr::one()).sqrt(), (x.powi(2) + Expr::one()).sqrt(), (x.powi(3) + Expr::one()).sqrt(), (x.powi(2) + Expr::int(2)).sqrt()];
+                    let i = (next() % 5) as usize;
+                    let j = (i + 1 + (next() % 4) as usize) % 5;
+                    RAD.with(|c| *c.borrow_mut() = Some(sq[i].clone()));
+                    RAD2.with(|c| *c.borrow_mut() = Some(sq[j].clone()));
+                }
             }
             let big_f = gen(depth, &mut next, mode);
             if big_f.free_of(&x()) {

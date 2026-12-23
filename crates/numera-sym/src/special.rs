@@ -195,6 +195,15 @@ pub fn factorial(n: &Expr) -> Result<Expr, String> {
     Ok(product(1, k).unwrap_or_else(|| Expr::pfun("factorial", vec![n.clone()], vec![0])))
 }
 
+/// The harmonic number `H(n) = 1 + 1/2 + … + 1/n`: exact for whole numbers `n ≤ 2000`,
+/// otherwise kept as `harmonic(n)` (for real `x`, `H(x) = ψ(x + 1) + γ`).
+pub fn harmonic(n: &Expr) -> Expr {
+    if let Some(k) = n.as_num().filter(|v| v.is_exact()).and_then(|v| v.as_integer()).filter(|k| (0..=2000).contains(k)) {
+        return Expr::num((1..=k).fold(Num::ZERO, |acc, i| acc.add(Num::rat(1, i))));
+    }
+    Expr::pfun("harmonic", vec![n.clone()], vec![0])
+}
+
 /// The binomial coefficient `n choose k` exactly for whole numbers `0 ≤ k ≤ n`.
 pub fn nchoosek(n: &Expr, k: &Expr) -> Result<Expr, String> {
     let keep = || Expr::pfun("nchoosek", vec![n.clone(), k.clone()], vec![0, 0]);

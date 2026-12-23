@@ -241,6 +241,25 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
             }
             Complex::real((1..=v.re as u64).fold(1.0, |acc, i| acc * i as f64))
         }
+        Node::Pfun(f, a, k) if &**f == "harmonic" && a.len() == 1 && k[0] == 0 => {
+            let v = eval_complex(&a[0], env)?;
+            if v.im != 0.0 || !v.re.is_finite() {
+                return Err("harmonic(...)".into());
+            }
+            Complex::real(harmonic(v.re).ok_or("harmonic at a negative integer")?)
+        }
+        // n choose k for a whole number k ≥ 0: n·(n − 1)·…·(n − k + 1)/k!
+        Node::Pfun(f, a, k) if &**f == "nchoosek" && a.len() == 2 && k.iter().all(|&o| o == 0) => {
+            let (nv, kv) = (eval_complex(&a[0], env)?, eval_complex(&a[1], env)?);
+            if kv.im != 0.0 || kv.re.fract() != 0.0 || kv.re > 1000.0 {
+                return Err("nchoosek(...)".into());
+            }
+            if kv.re < 0.0 || (nv.im == 0.0 && nv.re.fract() == 0.0 && nv.re >= 0.0 && kv.re > nv.re) {
+                Complex::real(0.0)
+            } else {
+                (0..kv.re as u64).fold(Complex::real(1.0), |acc, i| acc.mul(nv.sub(Complex::real(i as f64))).div(Complex::real(i as f64 + 1.0)))
+            }
+        }
         Node::Ufun(f, ..) | Node::Pfun(f, ..) => return Err(format!("{f}(...)")),
     })
 }
@@ -289,6 +308,27 @@ pub fn vpa(e: &Expr, d: u32) -> Expr {
             e.with_args(a.iter().map(|c| vpa(c, d)).collect())
         }
     }
+}
+
+/// `H(x) = ψ(x + 1) + γ`, through `H(x) = H(x + 1) − 1/(x + 1)` up to `x ≥ 12` and the
+/// asymptotic series of `ψ` there. `None` at the poles `x = −1, −2, …`.
+pub fn harmonic(x: f64) -> Option<f64> {
+    if x < 0.0 && x.fract() == 0.0 {
+        return None;
+    }
+    if x >= 0.0 && x.fract() == 0.0 && x <= 1000.0 {
+        return Some((1..=x as u64).rev().fold(0.0, |acc, i| acc + 1.0 / i as f64));
+    }
+    let (mut z, mut acc) = (x, 0.0);
+    while z < 12.0 {
+        acc -= 1.0 / (z + 1.0);
+        z += 1.0;
+    }
+    // ψ(w) ~ ln w − 1/(2w) − Σ B₂ₖ/(2k·w²ᵏ), w = z + 1
+    let w = z + 1.0;
+    let w2 = 1.0 / (w * w);
+    let series = w2 * (1.0 / 12.0 - w2 * (1.0 / 120.0 - w2 * (1.0 / 252.0 - w2 * (1.0 / 240.0 - w2 / 132.0))));
+    Some(w.ln() - 0.5 / w - series + std::f64::consts::EULER_GAMMA + acc)
 }
 
 #[cfg(test)]
