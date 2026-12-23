@@ -327,6 +327,7 @@ const CASES: &[(&str, &str, Want)] = &[
     ("i = (1:30)'; px = mod(i*0.618034, 1); py = mod(i*0.414214, 1); pz = mod(i*0.732051, 1); pv = sin(3*px) + py.^2 - pz; qx = [0.5 0.3 0.7 0.2]; qy = [0.5 0.6 0.2 0.4]; qz = [0.5 0.4 0.6 0.3]; F = scatteredInterpolant(px, py, pz, pv); x = [F(0.9, 0.95, 0.05) F([0.5 0.5 0.5])];", "x", N(&[1.12524823006161, 0.623446533767616])),
     ("i = (1:30)'; px = mod(i*0.618034, 1); py = mod(i*0.414214, 1); pz = mod(i*0.732051, 1); pv = sin(3*px) + py.^2 - pz; qx = [0.5 0.3 0.7 0.2]; qy = [0.5 0.6 0.2 0.4]; qz = [0.5 0.4 0.6 0.3]; F = scatteredInterpolant([px py pz], pv, 'nearest'); e = F({[0.1 0.9], [0.2 0.8], 0.5}); x = [size(e) e(:)'];", "x", N(&[2.0, 2.0, -0.2654635702689, 0.410149249943316, 0.872661653726044, 0.916227768221156])),
     ("p = [0 0 0; 1 0 0; 0 1 0; 0 0 1; 1 1 1]; F = scatteredInterpolant(p, 1 + 2*p(:,1) - p(:,2) + 3*p(:,3)); x = F(2, -1, 0.5);", "x", N(&[7.5])),
+    ("x = betaln(50, 60);", "x", N(&[-76.52272335335051])),
     // crossing constraints: the crossing point is added after the given points, both edges split there
     ("D = delaunayTriangulation([0 0; 1 0; 1 1; 0 1], [1 3; 2 4]); x = [D.Points(5, :) size(D.Constraints, 1) size(D.ConnectivityList, 1)];", "x", N(&[0.5, 0.5, 4.0, 4.0])),
     ("D = delaunayTriangulation([0 0; 4 0; 4 4; 0 4; 1 1; 3 3; 3 1; 1 3; 2 0.5; 2 3.5], [1 2; 2 3; 3 4; 4 1; 5 6; 7 8; 9 10]); x = [size(D.Points, 1) D.Points(11, :) size(D.Constraints, 1) sum(isInterior(D))];", "x", N(&[11.0, 2.0, 2.0, 10.0, 16.0])),
