@@ -43,6 +43,8 @@
   font-size: 12px; padding: 2px 8px 2px 6px; color: var(--accent); background: var(--panel);
 }
 .ex-wrap .run-ex .icon { width: 12px; height: 12px; }
+/* what an example prints, shown under it */
+.help-page pre.out { margin-top: -.2em; background: none; border: 1px dashed var(--line); color: var(--muted); }
 .fn-card h3 { margin-bottom: .2em; }
 .fn-card pre.sig { background: var(--accent-soft); color: var(--text); white-space: pre-wrap; }
 .fn-card pre.more { background: none; padding: 0 0 0 2px; white-space: pre-wrap; color: var(--text); font-size: calc(var(--code-size) - 1px); }
