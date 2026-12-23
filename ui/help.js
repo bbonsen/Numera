@@ -1562,7 +1562,8 @@ bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up
 <b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
 appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
-On the command line: <code>numera tune model.nsim</code>.</p>
+On the command line: <code>numera tune model.nsim</code>. Gains, limits, constants, PID settings and the coefficients of transfer
+functions can be tuned (a transfer function keeps its order); lookup tables and charts cannot yet.</p>
 <p><b>Desktop computer.</b> With the board <b>Desktop computer</b>, <b>Generate C</b> makes a program for macOS, Linux or Windows that runs
 the model in a real-time loop, and a shared library with a step function. The model's inports and outports travel over UDP, the serial
 blocks use a serial port of the computer, and CAN uses SocketCAN on Linux or UDP. The program counts the steps that end late (overruns);

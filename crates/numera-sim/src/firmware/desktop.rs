@@ -284,8 +284,8 @@ fn lib_c(name: &str, c: &crate::Compiled, tuning: bool) -> String {
                     path(&p.block),
                     p.key,
                     p.field(),
-                    c_num(p.range.0),
-                    c_num(p.range.1)
+                    c_num(p.range_of(k).0),
+                    c_num(p.range_of(k).1)
                 );
                 n += 1;
             }
