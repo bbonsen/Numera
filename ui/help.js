@@ -409,8 +409,9 @@ from such a file shows the values of its parameters only where they are plain nu
 <h3>Unsaved work</h3>
 <p>Every 45 seconds, and when you switch to another window, unsaved notebooks, scripts and models are copied to a
 recovery folder. If Numera closes without saving them, it offers to restore them the next time it starts. Closing the
-window or quitting with unsaved files lists them, with <b>Save</b>, <b>Don't save</b> and <b>Cancel</b>. On a Mac a
-logout or shutdown stops at that question; on Windows and Linux it does not wait, and the recovery copies bring the work
+window or quitting with unsaved files lists them, with <b>Save</b>, <b>Don't save</b> and <b>Cancel</b>. On a Mac
+or Windows a logout or shutdown stops at that question (Windows lists Numera as preventing it; <b>Shut down anyway</b>
+ends it, and the recovery copies bring the work back). On Linux it does not wait, and the recovery copies bring the work
 back.</p>
 <h3>Values in text</h3>
 <p>Write <code>{{name}}</code> in a text cell to show the value of a variable as typeset math, for example

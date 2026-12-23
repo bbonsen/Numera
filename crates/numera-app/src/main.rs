@@ -540,7 +540,7 @@ fn main() {
         .manage(OpenedFiles::default())
         .manage(updates::Pending::default())
         .setup(|app| {
-            quit::install(app.handle()); // Dock ▸ Quit and logout ask about unsaved work (macOS)
+            quit::install(app.handle()); // Dock ▸ Quit and logout ask about unsaved work (macOS, Windows)
             // Windows and Linux pass the files to open as arguments
             let args: Vec<String> = std::env::args().collect();
             queue_opened(app.handle(), launch_files(&args, &std::env::current_dir().unwrap_or_default()));
