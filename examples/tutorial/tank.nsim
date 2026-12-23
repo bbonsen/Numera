@@ -1,0 +1,22 @@
+{
+  "name": "tank",
+  "dt": 0.01,
+  "t_end": 20,
+  "solver": "rk4",
+  "init": "Kp = 2; Ki = 0.5;",
+  "blocks": [
+    { "id": "setpoint", "pos": [60, 120], "type": "step", "time": 1, "after": 0.8 },
+    { "id": "error", "pos": [200, 120], "type": "sum", "signs": "+-" },
+    { "id": "controller", "pos": [340, 120], "type": "pid", "kp": "Kp", "ki": "Ki", "kd": 0 },
+    { "id": "pump", "pos": [480, 120], "type": "saturation", "lower": 0, "upper": 1 },
+    { "id": "tank", "pos": [620, 120], "type": "transfer_fn", "num": [1], "den": [2, 0.5] },
+    { "id": "both", "pos": [760, 60], "type": "mux", "inputs": 2 },
+    { "id": "level", "pos": [900, 60], "type": "scope" },
+    { "id": "flow", "pos": [620, 240], "type": "outport" }
+  ],
+  "connections": [
+    ["setpoint", "error:1"], ["tank", "error:2"], ["error", "controller"],
+    ["controller", "pump"], ["pump", "tank"], ["setpoint", "both:1"], ["tank", "both:2"],
+    ["both", "level"], ["pump", "flow"]
+  ]
+}
