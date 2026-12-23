@@ -124,6 +124,8 @@ pub enum Trigger {
     Guard(usize),
     /// The `after` / `every` time of a transition (without event) is reached.
     Timer(usize),
+    /// The condition of `duration` n starts or stops holding while its state is active.
+    Duration(usize),
 }
 
 /// A chart checked and laid out. Its discrete state is `size()` values (committed) followed
@@ -187,6 +189,11 @@ pub struct ChartInfo {
     /// Code run at each execution of a state before its transitions are tried: it updates
     /// the start times of the `duration(C)` in their guards (empty for most states).
     pub pre: Vec<String>,
+    /// The `duration(C)` of the chart, in the order of their hidden variables: the state it
+    /// measures in and C.
+    pub durations: Vec<(usize, String)>,
+    /// The flow chart of each state as Numera code (empty: none), run after its `during`.
+    pub flows: Vec<String>,
     pub state_output: bool,
     pub exact: bool,
     /// Triggers of an exact chart (its zero-crossing functions).
@@ -207,13 +214,42 @@ fn fn_var(name: &str) -> String {
     format!("nm__fn_{name}")
 }
 
+/// Hidden variables of the flows in states: the junction, the next one, the steps, the guard.
+const FLOW_VARS: [&str; 4] = ["nm__fj", "nm__fk", "nm__fn", "nm__fg"];
+
+/// The flow of a state as Numera code: `segs[j]` leave junction j as (guard, action, target).
+/// It stops after MAX_FN_STEPS junctions (the simulator then reports it: [`flow_check`]).
+fn flow_code(start: usize, segs: &[Vec<(Option<String>, String, usize)>]) -> String {
+    let mut c = String::new();
+    let _ = writeln!(c, "nm__fj = {}; nm__fn = 0;\nwhile nm__fj > 0 && nm__fn < {MAX_FN_STEPS}\n  nm__fn = nm__fn + 1;\n  nm__fk = 0;", start + 1);
+    let mut first = true;
+    for (j, ss) in segs.iter().enumerate().filter(|(_, ss)| !ss.is_empty()) {
+        let _ = writeln!(c, "  {} nm__fj == {}", if first { "if" } else { "elseif" }, j + 1);
+        first = false;
+        for (g, a, to) in ss {
+            let _ = writeln!(c, "    if nm__fk == 0\n      nm__fg = {};", g.as_deref().map_or("1".to_string(), |g| format!("({g})")));
+            let _ = writeln!(c, "      if nm__fg == nm__fg && nm__fg ~= 0\n{a}\n        nm__fk = {};\n      end\n    end", to + 1);
+        }
+    }
+    if !first {
+        let _ = writeln!(c, "  end");
+    }
+    let _ = writeln!(c, "  nm__fj = nm__fk;\nend");
+    c
+}
+
+/// Numera code, after a flow, that reports a flow that did not end.
+fn flow_check(state: &str) -> String {
+    format!("if nm__fj > 0\n  error('the flow of state `{state}` passed more than {MAX_FN_STEPS} junctions in one execution; does it loop forever?');\nend\n")
+}
+
 /// Name of the hidden variable of the n-th `duration(C)` in a chart: the time C became true,
 /// `Inf` while it is false.
 fn dur_var(n: usize) -> String {
     format!("nm__dur_{n}")
 }
 
-/// Replace every `duration(C)` in a guard by the time C has held, `max(0, t - start)` with the
+/// Replace every `duration(C)` in a guard or an action by the time C has held, `max(0, t - start)` with the
 /// start in a hidden variable; the conditions C are pushed to `conds` (the chart's durations
 /// before this guard are `first`, so the hidden name of `conds[k]` is `dur_var(first + k)`).
 fn take_durations(code: &str, first: usize, conds: &mut Vec<String>, what: &str) -> Result<String, String> {
@@ -223,6 +259,14 @@ fn take_durations(code: &str, first: usize, conds: &mut Vec<String>, what: &str)
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
+        if c == '%' {
+            // a comment, to the end of the line
+            while i < b.len() && b[i] != '\n' {
+                out.push(b[i]);
+                i += 1;
+            }
+            continue;
+        }
         if c == '"' {
             out.push(c);
             i += 1;
@@ -607,11 +651,66 @@ impl ChartInfo {
             check_guard(&g, &what).map_err(e)?;
             Ok(g)
         };
+        // the `duration(C)` of the guards and state actions: (the state it measures in, C)
+        let mut durs: Vec<(usize, String)> = Vec::new();
         let mut states = states.to_vec();
-        for s in states.iter_mut() {
+        let mut flows = vec![String::new(); states.len()];
+        for (k, s) in states.iter_mut().enumerate() {
             let name = s.name.clone();
             for (a, w) in [(&mut s.entry, "entry"), (&mut s.during, "during"), (&mut s.exit, "exit")] {
-                *a = check_code(a, format!("the {w} action of state `{name}`"))?;
+                let what = format!("the {w} action of state `{name}`");
+                let mut conds = Vec::new();
+                let code = take_durations(a, durs.len(), &mut conds, &what).map_err(e)?;
+                for c in conds {
+                    durs.push((k, check_guard_code(&c, format!("the condition of `duration` in {what}"))?));
+                }
+                *a = check_code(&code, what)?;
+            }
+            // its flow chart, as Numera code
+            // (an empty one, as the editor leaves it, is none)
+            if let Some(fl) = s.flow.take().filter(|f| !f.junctions.is_empty() || !f.transitions.is_empty()) {
+                let fe = |m: String| e(format!("the flow of state `{name}`: {m}"));
+                let jn: Vec<&str> = fl.junctions.iter().map(|j| j.name.as_str()).collect();
+                if jn.is_empty() {
+                    return Err(fe("it needs at least one junction".into()));
+                }
+                let mut seen = HashSet::new();
+                if let Some(dup) = jn.iter().find(|n| n.trim().is_empty() || !seen.insert(**n)) {
+                    return Err(fe(format!("junction names must be unique and not empty (`{dup}`)")));
+                }
+                let jix = |nm: &str| jn.iter().position(|j| *j == nm).ok_or_else(|| fe(format!("no junction named `{nm}` in the flow (a flow has junctions only)")));
+                let start = match fl.start.as_deref().filter(|s| !s.is_empty()) {
+                    Some(s) => jix(s)?,
+                    None => 0,
+                };
+                let mut segs = vec![Vec::new(); jn.len()];
+                for (j, t) in fl.transitions.iter().enumerate() {
+                    let what = format!("the flow of state `{name}`, segment {} ({} → {})", j + 1, t.from, t.to);
+                    if t.event.as_deref().is_some_and(|s| !s.trim().is_empty()) || t.after.is_some() || t.before.is_some() || t.every.is_some() || t.count.is_some() {
+                        return Err(e(format!("{what}: only a guard and an action (no event, after, before, every or count) in a flow")));
+                    }
+                    let (from, to) = (jix(&t.from)?, jix(&t.to)?);
+                    let mut conds = Vec::new();
+                    let guard = match t.guard.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                        Some(g) => {
+                            let gw = format!("the guard of {what}");
+                            let g = take_durations(g, durs.len(), &mut conds, &gw).map_err(e)?;
+                            for c in conds.drain(..) {
+                                durs.push((k, check_guard_code(&c, format!("the condition of `duration` in {gw}"))?));
+                            }
+                            Some(check_guard_code(&g, gw)?)
+                        }
+                        None => None,
+                    };
+                    let aw = format!("the action of {what}");
+                    let a = take_durations(t.action.as_deref().unwrap_or(""), durs.len(), &mut conds, &aw).map_err(e)?;
+                    for c in conds {
+                        durs.push((k, check_guard_code(&c, format!("the condition of `duration` in {aw}"))?));
+                    }
+                    let a = check_code(&a, aw)?;
+                    segs[from].push((guard, a, to));
+                }
+                flows[k] = flow_code(start, &segs);
             }
         }
         // the graphical functions
@@ -707,8 +806,6 @@ impl ChartInfo {
         }
         let mut segs = Vec::new();
         let mut n_every = 0;
-        // the `duration(C)` of the guards: (the state it measures in, C)
-        let mut durs: Vec<(usize, String)> = Vec::new();
         for (j, t) in transitions.iter().enumerate() {
             let what = format!("transition {} ({} → {})", j + 1, t.from, t.to);
             let (from, to) = (node_ix(&t.from)?, node_ix(&t.to)?);
@@ -748,13 +845,8 @@ impl ChartInfo {
                     let gw = format!("the guard of {what}");
                     let mut conds = Vec::new();
                     let g = take_durations(g, durs.len(), &mut conds, &gw).map_err(e)?;
-                    if !conds.is_empty() {
-                        if from > n {
-                            return Err(e(format!("{gw}: `duration` goes on the segment leaving a state, which it measures in (not on a segment leaving a junction)")));
-                        }
-                        if d.exact {
-                            return Err(e(format!("{gw}: `duration` is not yet supported in an exact chart")));
-                        }
+                    if !conds.is_empty() && from > n {
+                        return Err(e(format!("{gw}: `duration` goes on the segment leaving a state, which it measures in (not on a segment leaving a junction)")));
                     }
                     for c in conds {
                         durs.push((from, check_guard_code(&c, format!("the condition of `duration` in {gw}"))?));
@@ -869,15 +961,21 @@ impl ChartInfo {
             trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, before: transitions[p[0]].before, every: transitions[p[0]].every, count: transitions[p[0]].count, slot: first.slot, guards, action, label, exit, path, internal, whole });
         }
         // durations: the clock starts when the state is entered (if C holds at its next
-        // execution) or at the first execution at which C holds; Inf while C does not hold
+        // execution) or at the first execution at which C holds; Inf while C does not hold.
+        // An exact chart also executes when C changes, so there the clock starts at entry only
+        // if C holds then.
         let mut pre = vec![String::new(); n];
         for (k, (s, c)) in durs.iter().enumerate() {
             let v = dur_var(k);
-            states[*s].entry = format!("{v} = t;\n{}", states[*s].entry);
+            let start = if d.exact { format!("if ({c}) == ({c}) && ({c}) ~= 0\n  {v} = t;\nelse\n  {v} = Inf;\nend") } else { format!("{v} = t;") };
+            states[*s].entry = format!("{start}\n{}", states[*s].entry);
             let _ = writeln!(pre[*s], "if ({c}) == ({c}) && ({c}) ~= 0\n  if {v} == Inf\n    {v} = t;\n  end\nelse\n  {v} = Inf;\nend");
         }
         let mut vars: Vec<(String, Vec<f64>)> = d.variables.iter().map(|(k, v)| (k.clone(), v.as_slice().to_vec())).collect();
         vars.extend((0..durs.len()).map(|k| (dur_var(k), vec![f64::INFINITY])));
+        if flows.iter().any(|f| !f.is_empty()) {
+            vars.extend(FLOW_VARS.iter().map(|v| (v.to_string(), vec![0.0])));
+        }
         let in_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Input).collect();
         let out_events: Vec<usize> = (0..events.len()).filter(|&j| events[j].scope == EventScope::Output).collect();
         let mut triggers = Vec::new();
@@ -897,6 +995,8 @@ impl ChartInfo {
                     }
                 }
             }
+            // a duration's clock starts and stops at the instant its condition changes
+            triggers.extend((0..durs.len()).map(Trigger::Duration));
         }
         Ok(ChartInfo {
             inputs: inputs.to_vec(),
@@ -920,6 +1020,8 @@ impl ChartInfo {
             defaults,
             n_every,
             pre,
+            durations: durs,
+            flows,
             state_output: d.state_output,
             exact: d.exact,
             triggers,
@@ -1086,6 +1188,20 @@ impl ChartInfo {
                     Err(_) => -1.0,
                 }
             }
+            Trigger::Duration(k) => {
+                if st[0] == 0.0 || !self.is_active(st, self.durations[k].0) {
+                    return -1.0;
+                }
+                let sent = vec![0.0; self.events.len()];
+                let Some(g) = &fns.dur[k] else { return -1.0 };
+                match host.call(g, action_args(self, st, &sent, ins, t), 1) {
+                    Ok(v) => match script::elements(&v[0], 1, "duration") {
+                        Ok(x) if x[0] != 0.0 && !x[0].is_nan() => 1.0,
+                        _ => -1.0,
+                    },
+                    Err(_) => -1.0,
+                }
+            }
             Trigger::Timer(j) => {
                 let tr = &self.trans[j];
                 if st[0] == 0.0 || !self.is_active(st, tr.from) {
@@ -1105,6 +1221,7 @@ impl ChartInfo {
         match self.triggers[n] {
             Trigger::Event { dir, .. } => Some(dir),
             Trigger::Guard(_) => Some(Reset::Rising),
+            Trigger::Duration(_) => Some(Reset::Either),
             Trigger::Timer(_) => None,
         }
     }
@@ -1126,6 +1243,8 @@ pub struct ChartFns {
     /// The actions and guards of the default paths.
     def_action: Vec<Option<String>>,
     def_guard: Vec<Option<String>>,
+    /// The conditions of the durations (exact charts: their triggers).
+    dur: Vec<Option<String>>,
 }
 
 /// Numera code that sets `nm__g` to the guards, all true (1) or not: each is evaluated only
@@ -1200,9 +1319,10 @@ impl ChartFns {
             host.define(&args, &outs, &body).map(Some)
         };
         let mut f = ChartFns::default();
-        for s in &info.states {
+        for (k, s) in info.states.iter().enumerate() {
             f.entry.push(act(&s.entry)?);
-            f.during.push(act(&s.during)?);
+            let flow = &info.flows[k];
+            f.during.push(if flow.is_empty() { act(&s.during)? } else { act(&format!("{}\n{flow}{}", s.during, flow_check(&s.name)))? });
             f.exit.push(act(&s.exit)?);
         }
         for p in &info.pre {
@@ -1226,6 +1346,11 @@ impl ChartFns {
         }
         for d in &info.defaults {
             f.def_guard.push(guard(&d.guards)?);
+        }
+        if info.exact {
+            for (_, c) in &info.durations {
+                f.dur.push(guard(std::slice::from_ref(c))?);
+            }
         }
         Ok(f)
     }
@@ -1604,7 +1729,7 @@ pub fn emit_c_functions(info: &ChartInfo, id: &str, fprefix: &str) -> Result<Str
     // only the functions called (C compilers warn about unused static functions); a function
     // calls only those before it, so one pass from the last decides
     let calls = |code: &str, f: &GFn| mentions(code, &fn_var(&f.name));
-    let chart_code: Vec<&str> = info.states.iter().flat_map(|x| [x.entry.as_str(), x.during.as_str(), x.exit.as_str()]).chain(info.pre.iter().map(String::as_str)).chain(info.trans.iter().flat_map(|t| t.guards.iter().map(String::as_str).chain([t.action.as_str()]))).collect();
+    let chart_code: Vec<&str> = info.states.iter().flat_map(|x| [x.entry.as_str(), x.during.as_str(), x.exit.as_str()]).chain(info.pre.iter().map(String::as_str)).chain(info.flows.iter().map(String::as_str)).chain(info.trans.iter().flat_map(|t| t.guards.iter().map(String::as_str).chain([t.action.as_str()]))).collect();
     let mut used = vec![false; info.funcs.len()];
     for k in (0..info.funcs.len()).rev() {
         let f = &info.funcs[k];
@@ -1820,6 +1945,7 @@ impl Emit<'_> {
         }
         let _ = writeln!(s, "{pad}if (!{done}) {{");
         self.action(&info.states[st].during, &format!("during of {}", self.name(st)), ind + 1, s)?;
+        self.action(&info.flows[st], &format!("flow of {}", self.name(st)), ind + 1, s)?;
         self.exec_container(st, ind + 1, s)?;
         let _ = writeln!(s, "{pad}}}");
         Ok(())
@@ -2086,6 +2212,11 @@ pub fn emit_c_triggers(info: &ChartInfo, id: &str, base: usize, ins: &[String], 
                 let t = &info.trans[j];
                 let conds = c_guards(&t.guards, &tr, &known, &t.label.replace('→', "->"))?;
                 format!("({}) ? (({}) ? 1.0 : -1.0) : -1.0", on(t.from), conds.join(" && "))
+            }
+            Trigger::Duration(k) => {
+                let (st, c) = &info.durations[k];
+                let conds = c_guards(std::slice::from_ref(c), &tr, &known, &format!("duration {} in {}", k + 1, info.states[*st].name))?;
+                format!("({}) ? (({}) ? 1.0 : -1.0) : -1.0", on(*st), conds.join(" && "))
             }
             Trigger::Timer(j) => {
                 let t = &info.trans[j];

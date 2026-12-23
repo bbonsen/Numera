@@ -200,6 +200,7 @@ pub fn lower(blocks: &mut [Block]) -> Result<(), String> {
             history: None,
             pos: None,
             size: None,
+            flow: None,
         };
         b.kind = BlockKind::Chart {
             inputs: inputs.clone(),

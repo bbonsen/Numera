@@ -76,7 +76,8 @@ table.keys td { padding: 4px 18px 4px 0; vertical-align: top; }
 .gallery .gal { min-width: 0; }
 .gallery h4 { margin: .9em 0 .2em; font-size: 1em; }
 .gallery .help-fig { margin-bottom: 4px; }
-.gallery pre.ex { white-space: pre-wrap; padding-right: 64px; }
+/* examples wrap, leaving room for the Run button at the top right (it would cover a long line) */
+.ex-wrap pre.ex, .gallery pre.ex { white-space: pre-wrap; padding-right: 64px; }
 .help-zoom { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; padding: 20px; background: rgba(15, 18, 25, .72); cursor: zoom-out; }
 .help-zoom img { max-width: 100%; max-height: 100%; border-radius: 8px; background: #fff; box-shadow: 0 10px 40px rgba(0,0,0,.4); }
 /* the web version (scripts/help-site.mjs): the help fills the page */

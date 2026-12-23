@@ -62,3 +62,28 @@ test("tutorial parts have their own id and order", () => {
     }
   }
 });
+
+// help.js `parse`: the console's help text, wrapped by hand, as a page shows it
+const parseSrc = readFileSync(join(ui, "help.js"), "utf8");
+const parse = new Function(`return (${parseSrc.slice(parseSrc.indexOf("  function parse(f) {"), parseSrc.indexOf("  // Link other functions")).trim().replace(/^function parse/, "function")})`)();
+
+test("help text: wrapped lines join up, lines that end on purpose and code stay", () => {
+  // a sentence wrapped over three lines: the description is all of it
+  let p = parse({ name: "stepinfo", help: "S = stepinfo(sys) — characteristics: RiseTime, TransientTime,\n  SettlingTime and the Overshoot and\n  Undershoot. A MIMO system gives\n  a struct array." });
+  assert.equal(p.sig, "S = stepinfo(sys)");
+  assert.equal(p.desc, "characteristics: RiseTime, TransientTime, SettlingTime and the Overshoot and Undershoot.");
+  assert.equal(p.more, "A MIMO system gives a struct array.");
+  // a short line without punctuation and a new sentence: the break stays
+  p = parse({ name: "help", help: "help name — show help; help — list all functions\n  For your own files, the comment." });
+  assert.equal(p.desc, "show help; help — list all functions");
+  assert.equal(p.more, "For your own files, the comment.");
+  // another form of the call starts a line of its own
+  p = parse({ name: "head", help: "head(T, n) — the first n rows of a table\n  head(L, n) on a lazy table adds a step" });
+  assert.equal(p.more, "head(L, n) on a lazy table adds a step");
+  // lines further in are code, kept as they are
+  p = parse({ name: "f", help: "f(x) — one thing. Example:\n    y = f(1);\n    z = f(2)" });
+  assert.equal(p.desc, "one thing.");
+  assert.equal(p.more, "Example:\n  y = f(1);\n  z = f(2)");
+  // e.g. does not end the first sentence
+  assert.equal(parse({ name: "g", help: "g(x) — a value, e.g. 3. More here." }).desc, "a value, e.g. 3.");
+});
