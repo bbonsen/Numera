@@ -1,5 +1,8 @@
 // Written by scripts/help-figures.mjs: the pictures of the help's examples.
 window.NUMERA_HELP_FIGURES = {
+ "fn-contour3": [
+  "fn-contour3.svg"
+ ],
  "start-plot": [
   "start-plot.svg"
  ],

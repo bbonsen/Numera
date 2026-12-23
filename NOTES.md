@@ -61,7 +61,15 @@ include KaTeX too (otherwise `numera web` and exported pages load it from a CDN)
 
 The guides of the app's help are in `ui/help.js`. An example written `<pre class="ex" data-fig="name">`
 shows the plot it draws: `node scripts/help-figures.mjs` runs those examples and saves the pictures in
-`ui/help/`; run it again after changing one. `node scripts/help-site.mjs` builds the web version of
+`ui/help/`; run it again after changing one. It also runs every function example, and changes nothing
+if one fails.
+
+Function pages show the examples in `ui/help/examples/<area>.js`, one file per area so work on
+different areas doesn't collide: `<pre class="ex" data-fn="name">` for code, `data-fig="fn-name"`
+when it draws, and an optional `<pre class="out">` after it for what it prints. The **Tutorial**
+page is built from `ui/help/tutorial/*.js`, one part per file in `order`; its sample files go in
+`examples/tutorial/`. A new file there must also be listed in `ui/index.html`
+(`ui/tests/help-parts.test.mjs` checks this). `node scripts/help-site.mjs` builds the web version of
 the help in `site/` (`numera functions` gives its function reference); the **Help site** workflow
 publishes it at <https://bbonsen.github.io/Numera/> for every version tag.
 
