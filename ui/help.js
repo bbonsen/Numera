@@ -1030,7 +1030,9 @@ double(subs(w, [x t], [0.3 0.01])), symsum(1/k^2, k, 1, Inf), double(ans)
 int(exp(x)*log(x) + exp(x)/x, x), int(1/(2 + cos(x)), x, 0, 2*pi)</pre>
 <p>With an initial condition (and a velocity for the wave equation) <code>pdsolve</code> gives the
 whole solution: a finite sum when the data are modes, otherwise a Fourier series written with
-<code>symsum</code>, which <code>double</code> adds up. <code>int</code> says when an integral such as
+<code>symsum</code>, which <code>double</code> adds up. <code>symsum</code> gives closed forms for polynomial and
+geometric terms (<code>symsum(k*2^k, k, 0, n)</code>), rational terms that telescope, <code>x^k/factorial(k)</code>
+(<code>exp(x)</code>) and <code>1/k^2</code>, <code>1/k^4</code>, … (<code>pi^2/6</code>). <code>int</code> says when an integral such as
 <code>exp(x)/x</code> has no elementary antiderivative.</p>
 <p>For integrands built from <code>exp</code>, <code>log</code> and <code>atan</code> (nested to any depth, with
 rational functions of <code>x</code>) <code>int</code> runs the Risch algorithm: it finds an antiderivative when
@@ -1045,8 +1047,12 @@ roots, as in <code>int(x/(x^4 + x + 1))</code>). <code>asin</code>, <code>acos</
 linear <code>u</code> are handled through <code>u = sin(θ)</code> (<code>int(asin(x)^2)</code>; <code>asin(x)/x</code> and
 <code>atan(x)/x</code> are proved not elementary); so are square roots of quadratics such as
 <code>sqrt(x^2 + 1)</code> (answers with <code>log(x + sqrt(x^2 + 1))</code>; <code>exp(x)/sqrt(x^2 + 1)</code> is
-proved not elementary) and <code>asin(x^2)</code>-type arguments. Square roots of cubics, other roots and
-nested radicals are outside it.</p>
+proved not elementary) and <code>asin(x^2)</code>-type arguments. Other radicals of one base go through
+the algebraic Risch algorithm: <code>int(1/(x*sqrt(x^3 + 1)))</code> gives a logarithm,
+<code>int(x^(1/3)/(x + 1))</code> and <code>int(sqrt((x + 1)/(x - 1)))</code> are rational after a substitution, and
+elliptic integrals such as <code>int(1/sqrt(x^3 + 1))</code> or <code>int(sqrt(1 - x^4))</code> are proved not
+elementary. Two different radicals, nested radicals, radicals mixed with <code>exp</code>/<code>log</code>, and
+logarithms of cube and higher roots are outside it.</p>
 <pre class="ex">syms x
 int(x^x*(log(x) + 1), x), int((exp(x) + 1)/(exp(x) + x), x)
 int(log(log(x))/x, x), int(exp(x)/(1 + exp(2*x)), x)</pre>

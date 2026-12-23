@@ -32,7 +32,8 @@
 //! (antiderivatives only), and algebraic functions (`sqrt(x)`, `x^(1/3)`), which are not
 //! part of the tower at all, except `asin(u)`, `acos(u)` and square roots of quadratics:
 //! a substitution ([`Subst`]: `u = sin θ`, Euler's `u = (t ∓ 1/t)/2`, or `v = u(x)` for
-//! a nonlinear `asin` argument) puts them in the tower.
+//! a nonlinear `asin` argument) puts them in the tower. Other algebraic integrands of one
+//! radical go to the algebraic Risch algorithm in [`algebraic`].
 //! In such a tower, pairs of complex residues and root sums get real forms through
 //! `Re Σ α·log v_α = ½·Σ α·log(v_α·σv_α)`. With symbolic parameters a proof holds for generic values of them; it
 //! lists the parameter expressions it needs to be nonzero: those it divided by, the
@@ -45,6 +46,8 @@ use crate::num::Num;
 use crate::poly::{factor_upoly, UPoly};
 use std::cell::Cell;
 use std::collections::BTreeMap;
+
+mod algebraic;
 
 /// The result of [`risch`].
 #[derive(Debug, Clone)]
@@ -2861,9 +2864,12 @@ fn dispatch(e: &Expr, x: &Expr, depth: usize) -> Verdict {
         return risch_inner(e, x);
     }
     if let Some(s) = radical_subst(e, x).or_else(|| inner_subst(e, x)) {
-        return s.verdict(e, x, depth);
+        let v = s.verdict(e, x, depth);
+        if !matches!(v, Verdict::Unknown) {
+            return v;
+        }
     }
-    risch_inner(e, x)
+    algebraic::algebraic(e, x)
 }
 
 fn has_fun(e: &Expr, fun: Func) -> bool {
@@ -3523,6 +3529,38 @@ mod tests {
     /// Derivatives of elementary functions are never reported as non-elementary, and each
     /// antiderivative found differentiates back (numerically).
     #[test]
+    fn algebraic_functions() {
+        set_time_scale(0);
+        let r = |e: Expr, k: i128| Expr::pow(e, Expr::num(Num::rat(1, k)));
+        let c = x().powi(3) + Expr::one();
+        let y = c.sqrt();
+        // no logarithmic part: the rational part from b' + G'/(2G)·b = a
+        found(x().powi(2) / y.clone());
+        found((Expr::int(5) * x().powi(4) + Expr::one()) / (Expr::int(2) * (x().powi(5) + x()).sqrt()) + x());
+        // logarithms at places with rational coordinates (a torsion divisor)
+        found(Expr::one() / (x() * y.clone()));
+        found(y.clone() / x());
+        found((x() + Expr::one()) / ((x() - Expr::int(2)) * y.clone()));
+        found(x() / (x().powi(4) + Expr::one()).sqrt());
+        // logarithms of sums in the integrand, residues in ℚ(α)
+        let y5 = (x().powi(5) + Expr::int(2)).sqrt();
+        found(crate::calculus::diff(&(y5 + Expr::one()).log(), &x()));
+        found(crate::calculus::diff(&(x().powi(3) + (x().powi(3) - x()).sqrt()).log(), &x()));
+        // radicals of linear fractional functions (genus 0)
+        found(r(x(), 3) / (x() + Expr::one()));
+        found(((x() + Expr::one()) / (x() - Expr::one())).sqrt());
+        found(x().powi(2) / r(c.clone(), 3));
+        // proofs: elliptic and hyperelliptic integrals
+        none(Expr::one() / y.clone());
+        none((Expr::one() - x().powi(4)).sqrt());
+        none((x().powi(5) + x()).sqrt());
+        none(x() / (x().powi(6) + Expr::one()).sqrt());
+        none((Expr::int(3) * x().powi(2) + Expr::int(2)) / (Expr::int(2) * y.clone()));
+        // a logarithm, and an elliptic integral of the first kind left over
+        none(Expr::one() / ((x() - Expr::int(2)) * y));
+    }
+
+    #[test]
     fn derivatives_of_elementary_functions() {
         set_time_scale(0);
         let (ex, l) = (x().exp(), x().log());
@@ -3576,9 +3614,47 @@ mod tests {
         };
         let trig = std::env::var("RISCH_TRIG").is_ok_and(|v| v == "1");
         let arc = std::env::var("RISCH_ARC").is_ok_and(|v| v == "1");
-        let mode = if trig { 1 } else if arc { 2 } else { 0 };
+        let alg = std::env::var("RISCH_ALG").is_ok_and(|v| v == "1");
+        let mode = if trig { 1 } else if arc { 2 } else if alg { 3 } else { 0 };
+        // one radical for each expression in the algebraic mode
+        let radicals = || {
+            let x = Expr::sym("x");
+            [
+                (x.powi(3) + Expr::one()).sqrt(),
+                (x.powi(4) + Expr::one()).sqrt(),
+                (x.powi(3) - x.clone()).sqrt(),
+                (x.powi(5) + Expr::int(2)).sqrt(),
+                Expr::pow(x.powi(3) + Expr::one(), Expr::num(Num::rat(1, 3))),
+                Expr::pow(x.clone() + Expr::int(2), Expr::num(Num::rat(1, 3))),
+                (x.powi(4) + Expr::int(3) * x.powi(2) + Expr::one()).sqrt(),
+            ]
+        };
+        thread_local! {
+            static RAD: std::cell::RefCell<Option<Expr>> = const { std::cell::RefCell::new(None) };
+        }
         fn gen(depth: u32, r: &mut dyn FnMut() -> u64, mode: u8) -> Expr {
             let x = Expr::sym("x");
+            if mode == 3 {
+                let y = RAD.with(|c| c.borrow().clone()).expect("a radical");
+                if depth == 0 {
+                    return match r() % 6 {
+                        0 | 1 => x,
+                        2 => Expr::int((r() % 5) as i128 + 1),
+                        3 => x.clone() + Expr::int((r() % 3) as i128 + 1),
+                        4 => y.clone() + Expr::int((r() % 3) as i128),
+                        _ => y,
+                    };
+                }
+                let a = gen(depth - 1, r, mode);
+                return match r() % 7 {
+                    0 => a * gen(depth - 1, r, mode),
+                    1 => a + gen(depth - 1, r, mode),
+                    2 => a / gen(depth - 1, r, mode),
+                    3 | 4 => a.log(),
+                    5 => a.powi(2),
+                    _ => a * y,
+                };
+            }
             if depth == 0 {
                 return match r() % 5 {
                     0 | 1 => x,
@@ -3611,6 +3687,11 @@ mod tests {
         let n = std::env::var("RISCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
         for _ in 0..n {
             let depth = std::env::var("RISCH_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+            if mode == 3 {
+                let rs = radicals();
+                let k = (next() % rs.len() as u64) as usize;
+                RAD.with(|c| *c.borrow_mut() = Some(rs[k].clone()));
+            }
             let big_f = gen(depth, &mut next, mode);
             if big_f.free_of(&x()) {
                 continue;

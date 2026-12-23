@@ -1147,7 +1147,7 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "int",
-        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log, atan, sin, cos and tan (asin, acos and square roots of quadratics through\n  u = sin(t) and Euler substitutions), which also proves when there is no elementary antiderivative (exp(x^2), 1/log(x),\n  x^x, sin(x^2), asin(x)/x, atan(x)/x; with parameters for generic values). Residues of degree\n  three or more give rootsum(p, z, g): g summed over the roots z of p (also in place of floats).",
+        "int(f) or int(f, x) — antiderivative; int(f, x, a, b) — definite integral.\n  Handles polynomials, rational functions (partial fractions), exp/sin/cos/log of linear arguments,\n  integration by parts for polynomial × exp/sin/cos/log, and substitution; then the Risch algorithm\n  for towers of exp, log, atan, sin, cos and tan (asin, acos and square roots of quadratics through\n  u = sin(t) and Euler substitutions; other radicals of one base through the algebraic Risch algorithm),\n  which also proves when there is no elementary antiderivative (exp(x^2), 1/log(x),\n  x^x, sin(x^2), asin(x)/x, atan(x)/x, 1/sqrt(x^3 + 1); with parameters for generic values). Residues of degree\n  three or more give rootsum(p, z, g): g summed over the roots z of p (also in place of floats).",
         |_, a, _| int_builtin(&a),
     );
     it.register(
@@ -1674,7 +1674,7 @@ fn register_phase2(it: &mut Interpreter) {
     );
     it.register(
         "symsum",
-        "symsum(f, n, a, b) — the sum of f for n = a, a+1, …, b: exact for integer bounds up to 10000 terms apart;\n  otherwise (b = Inf, or symbolic bounds) an unevaluated sum that differentiates term by term and that double adds up numerically.\n  symsum(f, a, b) sums over the default variable.",
+        "symsum(f, n, a, b) — the sum of f for n = a, a+1, …, b: exact for integer bounds up to 10000 terms apart;\n  closed forms for polynomial × geometric terms, telescoping rational terms, p(n)·c^n/n! and 1/n^(2m) to Inf;\n  otherwise (b = Inf, or symbolic bounds) an unevaluated sum that differentiates term by term and that double adds up numerically.\n  symsum(f, a, b) sums over the default variable.",
         |_, a, _| {
             let f = sym_arg(&a, 0)?;
             let (n, lo, hi) = match a.len() {
