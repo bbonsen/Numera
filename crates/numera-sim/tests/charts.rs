@@ -399,14 +399,58 @@ fn duration_measures_how_long_a_condition_has_held_in_the_state() {
     assert!(e.contains("no closing parenthesis"), "{e}");
     let e = bad("duration(w > 0.5)", "duration(duration(w > 0.5) > 1)");
     assert!(e.contains("inside a `duration`"), "{e}");
-    let e = bad(r#""ts":0.1,"#, r#""ts":0.1,"exact":true,"#);
-    assert!(e.contains("not yet supported in an exact chart"), "{e}");
     // on a segment leaving a junction
     let e2 = Compiled::new(&parse_model(&DURATION.replace("SOLVER", "rk4").replace(
         r#"{"from":"Wait","to":"Hot","guard":"duration(w > 0.5) > 1.45"}"#,
         r#"{"from":"Wait","to":"j1"},{"from":"j1","to":"Hot","guard":"duration(w > 0.5) > 1.45"},{"from":"j1","to":"Wait"}"#,
     ).replace(r#""states":"#, r#""junctions":[{"name":"j1"}],"states":"#)).unwrap()).err().unwrap();
     assert!(e2.contains("on the segment leaving a state"), "{e2}");
+}
+
+#[test]
+fn duration_in_exact_charts_and_in_state_actions() {
+    let last = |r: &SimResult, n: &str| *r.signals[n].last().unwrap();
+    // exact: the clock starts at the crossing (0.237), Hot at 0.387; in Hot, u > 0.55 from 0.55
+    for solver in ["dopri45", "rodas4"] {
+        let r = sim(&DURATION_EXACT.replace("SOLVER", solver).replace("EXACT", "true"));
+        assert!((last(&r, "t_hot") - 0.387).abs() < 1e-9, "{solver}: {}", last(&r, "t_hot"));
+        assert!((last(&r, "d") - 0.25).abs() < 1e-9, "{solver}: {}", last(&r, "d"));
+    }
+    // sampled: the clock starts at the sample 0.3, Hot at 0.5; u > 0.55 at the next sample,
+    // so the clock of `d` starts when Hot was entered
+    let r = sim(&DURATION_EXACT.replace("SOLVER", "dopri45").replace("EXACT", "false"));
+    assert!((last(&r, "t_hot") - 0.5).abs() < 1e-9, "{}", last(&r, "t_hot"));
+    assert!((last(&r, "d") - 0.3).abs() < 1e-9, "{}", last(&r, "d"));
+    // errors in an action name the action
+    let e = Compiled::new(&parse_model(&DURATION_EXACT.replace("SOLVER", "rk4").replace("EXACT", "false").replace("duration(u > 0.55)", "duration(u > 0.55")).unwrap()).err().unwrap();
+    assert!(e.contains("the during action of state `Hot`") && e.contains("no closing parenthesis"), "{e}");
+}
+
+#[test]
+fn flows_in_states_run_after_during_and_change_the_chart_data() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&FLOW.replace("SOLVER", solver));
+        // not at entry (t = 0); then each sample: y by the first segment that holds, k
+        // counted to 3 by the loop, m adds up y (the flow runs before the substate's during)
+        for (t, y, k, n, m) in [(0.05, 0.0, 0.0, 0.0, 0.0), (0.15, 1.0, 3.0, 1.0, 1.0), (0.25, 1.0, 3.0, 2.0, 2.0), (0.45, 2.0, 3.0, 4.0, 6.0), (0.75, 3.0, 3.0, 7.0, 14.0), (0.85, 3.0, 3.0, 8.0, 17.0), (1.15, 4.0, 3.0, 11.0, 27.0)] {
+            assert_eq!([at(&r, "y", t), at(&r, "k", t), at(&r, "n", t), at(&r, "m", t)], [y, k, n, m], "{solver} at {t}");
+        }
+    }
+    let model = |from: &str, to: &str| parse_model(&FLOW.replace("SOLVER", "rk4").replace(from, to)).unwrap();
+    let bad = |from: &str, to: &str| Compiled::new(&model(from, to)).err().unwrap();
+    let e = bad(r#"{"from":"j2","to":"j3","action":"k = 0;"}"#, r#"{"from":"j2","to":"Count"}"#);
+    assert!(e.contains("the flow of state `Run`") && e.contains("no junction named `Count`"), "{e}");
+    let e = bad(r#"{"from":"j2","to":"j3","action":"k = 0;"}"#, r#"{"from":"j2","to":"j3","after":1}"#);
+    assert!(e.contains("only a guard and an action"), "{e}");
+    let e = bad(r#""guard":"u < 0.6""#, r#""guard":"u < 0.6 +""#);
+    assert!(e.contains("segment 3 (j1 → j2)"), "{e}");
+    let e = bad(r#"{"name":"j0"},"#, r#"{"name":"j1"},"#);
+    assert!(e.contains("junction names must be unique"), "{e}");
+    let e = bad(r#""action":"y = 2;""#, r#""action":"u = 2;""#);
+    assert!(e.contains("assigns to `u`"), "{e}");
+    // a flow that never ends is stopped and reported
+    let e = simulate(&model(r#""guard":"k < 3","#, "")).err().unwrap();
+    assert!(e.contains("the flow of state `Run`") && e.contains("loop forever"), "{e}");
 }
 
 #[test]

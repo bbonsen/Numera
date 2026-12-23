@@ -251,6 +251,34 @@ pub const COUNT_RESET: &str = r#"{"name":"count","dt":0.01,"t_end":3,"solver":"S
 /// `duration`: `w` is high on [0, 2), [4, 6), …; Wait goes to Hot once `w` has been high for
 /// 1.5 s (the first time counted from the chart's start, since w holds when Wait is entered),
 /// Hot back to Wait once `w` has been low for 1 s. Two durations, one per state.
+/// `duration` in an exact chart and in a state's `during` action: u = t crosses 0.237, so Hot
+/// is entered 0.15 later; in Hot, `d` is how long u has been above 0.55.
+pub const DURATION_EXACT: &str = r#"{"name":"durexact","dt":0.01,"t_end":0.85,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"ramp","slope":1},
+ {"id":"c","type":"chart","inputs":["u"],"outputs":["t_hot","d"],"ts":0.1,"exact":EXACT,
+  "states":[{"name":"Wait"},{"name":"Hot","entry":"t_hot = t; % duration(u) is not read in a comment","during":"d = duration(u > 0.55);"}],
+  "transitions":[{"from":"Wait","to":"Hot","guard":"duration(u > 0.237) > 0.15"}]},
+ {"id":"t_hot","type":"outport"},{"id":"d","type":"outport"}],
+ "connections":[["u","c"],["c:1","t_hot"],["c:2","d"]]}"#;
+
+/// A flow chart inside a state: if / elseif / else on u, a `duration` in a guard, a loop that
+/// counts k to 3; it runs after Run's `during` and before its substate's (m adds up y).
+pub const FLOW: &str = r#"{"name":"flow","dt":0.01,"t_end":1.2,"solver":"SOLVER","blocks":[
+ {"id":"u","type":"ramp","slope":1},
+ {"id":"c","type":"chart","inputs":["u"],"outputs":["y","k","n","m"],"ts":0.1,
+  "states":[{"name":"Run","during":"n = n + 1;","flow":{"start":"j1","junctions":[{"name":"j0"},{"name":"j1"},{"name":"j2"},{"name":"j3"}],
+   "transitions":[
+    {"from":"j1","to":"j2","guard":"duration(u > 0.8) > 0.1","action":"y = 4;"},
+    {"from":"j1","to":"j2","guard":"u < 0.3","action":"y = 1;"},
+    {"from":"j1","to":"j2","guard":"u < 0.6","action":"y = 2;"},
+    {"from":"j1","to":"j2","action":"y = 3;"},
+    {"from":"j2","to":"j3","action":"k = 0;"},
+    {"from":"j3","to":"j3","guard":"k < 3","action":"k = k + 1;"}]}},
+   {"name":"Count","parent":"Run","during":"m = m + y;"}],
+  "transitions":[]},
+ {"id":"y","type":"outport"},{"id":"k","type":"outport"},{"id":"n","type":"outport"},{"id":"m","type":"outport"}],
+ "connections":[["u","c"],["c:1","y"],["c:2","k"],["c:3","n"],["c:4","m"]]}"#;
+
 pub const DURATION: &str = r#"{"name":"duration","dt":0.01,"t_end":8,"solver":"SOLVER","blocks":[
  {"id":"w","type":"pulse","period":4,"duty":0.5},
  {"id":"c","type":"chart","inputs":["w"],"outputs":["y"],"ts":0.1,

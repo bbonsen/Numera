@@ -1597,9 +1597,10 @@ another chart reads with a <b>count</b> input event. <b>Exact triggers</b> runs 
 fires instead of the next sample. A transition's <b>after</b> waits until its state has been active that long, <b>before</b>
 allows it only while the state has been active less than that (a press within 0.5 s), <b>every</b> fires periodically, and with an
 event, <b>count</b> waits for its n-th time while the state is active (<code>after(3, press)</code>: the third press). In the guard of
-a transition leaving a state, <code>duration(C)</code> is how long the condition C has held in that state, in seconds (0 while it
-does not): <code>duration(temp > 80) > 2</code> waits until the temperature has been above 80 for two seconds. The clock starts
-when C first holds at an execution of the chart, or when the state is entered if C holds then. After a simulation the chart shows the active states; the bar at its top plays the run.
+a transition leaving a state, and in a state's own actions, <code>duration(C)</code> is how long the condition C has held in that
+state, in seconds (0 while it does not): <code>duration(temp > 80) > 2</code> waits until the temperature has been above 80 for two
+seconds. The clock starts when C first holds at an execution of the chart, or when the state is entered if C holds then; with
+exact triggers, at the instant C starts to hold. After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
 and the path is taken only when it reaches a state. Choose a junction as a state's <b>initial substate</b> (or the chart's initial
@@ -1607,7 +1608,9 @@ state) to pick it when the state is entered: the first path from the junction wh
 needs no guard. A <b>function</b> (palette) is a flow of junctions with inputs and outputs that
 actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Its code can read (not change) the
 chart's inputs, outputs and variables and the time <code>t</code>, its inputs and outputs written as <code>x[3]</code> are vectors, and
-renaming it renames its calls. Write a chart's inputs and outputs as
+renaming it renames its calls. A state's <b>flow</b> (<b>Add flow</b> in its properties) is a flow of junctions drawn inside
+the state: each time its during action runs, the flow runs after it, at each junction taking the first segment whose guard holds;
+unlike a function, its actions change the chart's outputs and variables and send events. Write a chart's inputs and outputs as
 <code>u, pos[3]</code> to make <code>pos</code> a vector of 3, and give a variable a vector value such as <code>[0 0 0]</code>; the code
 indexes them as <code>pos(k)</code>.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
@@ -1975,11 +1978,31 @@ citation-style: ieee
   function parse(f) {
     const [first, ...rest] = f.help.split("\n");
     const i = first.indexOf(" — ");
-    return {
-      sig: i > 0 ? first.slice(0, i) : f.name,
-      desc: i > 0 ? first.slice(i + 3) : first,
-      more: rest.map((l) => l.replace(/^ {2}/, "")).join("\n").trim(),
-    };
+    // the console's help is wrapped by hand, the lines after the first two spaces in: they
+    // join up again (the page wraps them), except where a line ends on purpose (the next one
+    // is another form of the call, or a new sentence after a line without punctuation); lines
+    // further in stay lines of code
+    const self = new RegExp(`^(\\[[^\\]]*\\]\\s*=\\s*|\\w+\\s*=\\s*)?${f.name.replace(/[.$]/g, "\\$&")}\\(`);
+    const soft = /[,(–-]$|\b(and|or|the|a|an|of|to|in|on|with|for|by|at|as|is|are|from|its|than|into|per|each|be|not|if|when|where|that|which|then|its)$/i;
+    const ends = (prev, next) => !soft.test(prev) && (self.test(next) || (!/[.,;:!?)\]…"']$/.test(prev) && /^[A-Z][a-z]/.test(next)));
+    const lines = [i > 0 ? first.slice(i + 3) : first];
+    let prose = true;
+    for (const l of rest) {
+      const s = l.replace(/^ {2}/, "");
+      const code = /^\s/.test(s) || !s.trim();
+      if (!code && prose && !ends(lines[lines.length - 1].trimEnd(), s)) lines[lines.length - 1] += " " + s;
+      else lines.push(s);
+      prose = !code;
+    }
+    // the description is the first sentence; the rest follows it
+    let k = -1;
+    for (const m of lines[0].matchAll(/\.\s/g)) {
+      if (!/\b(e\.g|i\.e|etc|vs|approx)$/.test(lines[0].slice(0, m.index))) { k = m.index; break; }
+    }
+    const desc = k > 0 ? lines[0].slice(0, k + 1) : lines[0];
+    if (k > 0) lines[0] = lines[0].slice(k + 2);
+    else lines.shift();
+    return { sig: i > 0 ? first.slice(0, i) : f.name, desc, more: lines.join("\n").trim() };
   }
 
   // Link other functions mentioned as `name(` or `name ` in help text.

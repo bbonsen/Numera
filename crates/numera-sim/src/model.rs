@@ -809,6 +809,24 @@ pub struct ChartState {
     /// Size in the chart editor (states with substates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<[f64; 2]>,
+    /// A flow chart run each time the `during` action runs, after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<ChartFlow>,
+}
+
+/// A flow chart inside a state: junctions and the segments between them. It starts at the
+/// `start` junction (default: the first one); at each junction the first segment whose
+/// `guard` holds is taken and its `action` runs; it ends at a junction where no segment is
+/// taken. Unlike a graphical function its actions change the chart's outputs and variables
+/// and send events, as the state's own actions do.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChartFlow {
+    #[serde(default)]
+    pub junctions: Vec<ChartJunction>,
+    #[serde(default)]
+    pub transitions: Vec<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
 }
 
 /// A transition of a chart. It is taken when its source state is active, its `event` (if

@@ -485,6 +485,7 @@
   const PH = window.NumeraPhysical;
   const SUBS = window.NumeraSubsystems;
   const TT = window.NumeraSimTables;
+  const CL = window.NumeraChartLayout;
   let phys = null; // name -> catalog entry, once loaded
   const isComp = (b) => /^[A-Z]/.test(b?.type || "");
   const comp = (b) => phys?.get(b.type);
@@ -1413,12 +1414,12 @@
   function renderCrumbs() {
     const nav = st.root.querySelector(".me-crumbs");
     nav.innerHTML = "";
-    const names = [st.model.name || "model", ...st.stack, ...(st.chart ? [`${st.chart} (chart)`] : []), ...(st.chart && st.chartFn ? [`${st.chartFn} (function)`] : [])];
+    const names = [st.model.name || "model", ...st.stack, ...(st.chart ? [`${st.chart} (chart)`] : []), ...(st.chart && st.chartFn ? [`${st.chartFn} (function)`] : []), ...(st.chart && st.chartFlow ? [`${st.chartFlow} (flow)`] : [])];
     const chartAt = 1 + st.stack.length;
     names.forEach((n, i) => {
       if (i) el("span", { class: "chev" }, nav, "›");
       const last = i === names.length - 1;
-      const up = () => (i === chartAt ? enterFn(null) : (st.stack = st.stack.slice(0, i), st.chart = null, st.chartFn = null, st.sel = null, render(), fit()));
+      const up = () => (i === chartAt ? enterFn(null) : (dropEmptyFlow(), st.stack = st.stack.slice(0, i), st.chart = null, st.chartFn = null, st.chartFlow = null, st.sel = null, render(), fit()));
       el("button", { class: last ? "cur" : "", title: last ? "" : "Go up to this level", onclick: () => { if (!last) up(); } }, nav, n);
     });
   }
@@ -3627,10 +3628,19 @@
   // junctions small circles, graphical functions boxes that open like a chart of their own.
   const SW = 150, SH = 74, PAD = 16, JR = 8, FW = 210, FH = 58;
   const chartBlock = () => (st.chart ? blockById(st.chart) : null);
-  /** What the chart editor shows: the open chart, or (st.chartFn) one of its graphical
-   *  functions, as { states, junctions, transitions } (with `fn` the function). */
+  /** What the chart editor shows: the open chart, (st.chartFn) one of its graphical
+   *  functions or (st.chartFlow) the flow of one of its states, as { states, junctions,
+   *  transitions } (with `fn` the function or the flow, and `flowOf` the state's name). */
   function chartView() {
     const c = chartBlock();
+    if (c && st.chartFlow) {
+      const x = (c.states || []).find((s) => s.name === st.chartFlow);
+      if (!x) { st.chartFlow = null; return c; }
+      x.flow = x.flow || {};
+      x.flow.junctions = x.flow.junctions || [];
+      x.flow.transitions = x.flow.transitions || [];
+      return { fn: x.flow, flowOf: x.name, chart: c, states: [], junctions: x.flow.junctions, transitions: x.flow.transitions };
+    }
     if (!c || !st.chartFn) return c;
     const f = (c.functions || []).find((x) => x.name === st.chartFn);
     if (!f) { st.chartFn = null; return c; }
@@ -3667,11 +3677,19 @@
     return false;
   }
   const depthOf = (c, x) => { let d = 0; for (let p = x; p.parent && stateOf(c, p.parent) && d < 100; p = stateOf(c, p.parent)) d++; return d; };
-  const headH = (x) => 30 + 14 * ["entry", "during", "exit"].filter((k) => x[k]).length;
+  const headH = (x) => 30 + 14 * ["entry", "during", "exit", "flow"].filter((k) => x[k]).length;
+  /** A state's flow, for its box: none when it has no junctions. */
+  const flowText = (x) => {
+    const f = x.flow;
+    if (!f || !(f.junctions || []).length) return "";
+    const n = (f.transitions || []).length;
+    return `flow: ${f.junctions.length} junction${f.junctions.length === 1 ? "" : "s"}, ${n} segment${n === 1 ? "" : "s"}`;
+  };
   function chartLayout(c) {
     c.states = c.states || [];
     c.transitions = c.transitions || [];
-    c.states.forEach((x, i) => { if (!Array.isArray(x.pos)) x.pos = [40 + 240 * (i % 3), 60 + 150 * Math.floor(i / 3)]; });
+    // states without a place: a tree, each state's box around its own substates only
+    CL.placeStates(c, { SW, SH, PAD, headH });
     // junctions without a place go in rows below the states
     const below = Math.max(0, ...c.states.map((x) => x.pos[1] + SH)) + 100;
     (c.junctions || []).forEach((j, i) => { if (!Array.isArray(j.pos)) j.pos = [100 + 180 * (i % 4), below + 120 * Math.floor(i / 4)]; });
@@ -3726,23 +3744,42 @@
   function enterChart(id) {
     st.chart = id;
     st.chartFn = null;
+    st.chartFlow = null;
     st.sel = null;
     render();
     fit();
   }
   function exitChart() {
+    dropEmptyFlow();
     st.chart = null;
     st.chartFn = null;
+    st.chartFlow = null;
     st.sel = null;
     render();
     fit();
   }
   /** Open graphical function `name` of the open chart (none: back to the chart). */
   function enterFn(name) {
+    dropEmptyFlow();
     st.chartFn = name || null;
+    st.chartFlow = null;
     st.sel = null;
     render();
     fit();
+  }
+  /** Open the flow of state `name` of the open chart. */
+  function enterFlow(name) {
+    st.chartFn = null;
+    st.chartFlow = name;
+    st.sel = null;
+    render();
+    fit();
+  }
+  /** Leaving a flow that has no junctions: the state has no flow. */
+  function dropEmptyFlow() {
+    const c = chartBlock();
+    const x = c && st.chartFlow && (c.states || []).find((s) => s.name === st.chartFlow);
+    if (x && x.flow && !(x.flow.junctions || []).length && !(x.flow.transitions || []).length) delete x.flow;
   }
   /** Where the line from the centre of box b towards (tx, ty) leaves it. */
   function boxEdge(b, tx, ty) {
@@ -3892,10 +3929,11 @@
       name.textContent = clip(x.name, Math.round(b.w / 8.5));
       svgEl("line", { class: "sep", x1: 0, x2: b.w, y1: 26, y2: 26 }, g);
       let y = 40;
-      for (const k of ["entry", "during", "exit"]) {
-        if (!x[k]) continue;
+      for (const k of ["entry", "during", "exit", "flow"]) {
+        const text = k === "flow" ? flowText(x) : x[k] && `${k}: ${x[k].replace(/\s+/g, " ")}`;
+        if (!text) continue;
         const tx = svgEl("text", { class: "saction", x: 10, y }, g);
-        tx.textContent = clip(`${k}: ${x[k].replace(/\s+/g, " ")}`, Math.round(b.w / 6.3));
+        tx.textContent = clip(text, Math.round(b.w / 6.3));
         y += 14;
       }
       if (x.history && kids) {
@@ -3942,7 +3980,7 @@
   }
   function addFunction(x, y) {
     const c = chartBlock();
-    if (!c || st.chartFn) return;
+    if (!c || st.chartFn || st.chartFlow) return;
     let n = 1;
     while (fnOf(c, `f${n}`)) n++;
     const name = `f${n}`;
@@ -3954,7 +3992,7 @@
   }
   function addState(x, y) {
     const c = chartView();
-    if (c.fn) return toast("A graphical function has junctions only: add a junction", true);
+    if (c.fn) return toast(`A ${c.flowOf ? "flow" : "graphical function"} has junctions only: add a junction`, true);
     chartLayout(c);
     const name = freeNodeName(c, "S");
     const into = stateAt(c, chartBoxes(c), x + SW / 2, y + SH / 2);
@@ -3975,7 +4013,7 @@
   /** Rename graphical function `from` to `to` in every action and guard of chart `chart` and of its functions. */
   function renameCalls(chart, from, to) {
     for (const x of chart.states || []) for (const k of ["entry", "during", "exit"]) if (x[k]) x[k] = renameWord(x[k], from, to);
-    const segs = [...(chart.transitions || []), ...(chart.functions || []).flatMap((f) => f.transitions || [])];
+    const segs = [...(chart.transitions || []), ...(chart.functions || []).flatMap((f) => f.transitions || []), ...(chart.states || []).flatMap((x) => x.flow?.transitions || [])];
     for (const t of segs) for (const k of ["guard", "action"]) if (t[k]) t[k] = renameWord(t[k], from, to);
   }
   function renameNode(c, from, to) {
@@ -4004,11 +4042,24 @@
       });
       const out = c.transitions.filter((t) => t.from === j.name);
       el("div", { class: "info" }, box, c.fn
-        ? `${out.length} segment(s) leave it. The function goes along the first one whose guard holds, running its action; where none does, the function returns.`
+        ? `${out.length} segment(s) leave it. The ${c.flowOf ? "flow" : "function"} goes along the first one whose guard holds, running its action; where none does, the ${c.flowOf ? "flow ends" : "function returns"}.`
         : `${out.length} segment(s) leave it, tried in order. A path from a state through junctions to a state is taken only when every guard on it holds; its actions then run in order.`);
       const row = el("div", { class: "row" }, box);
       if (c.fn && (c.fn.start || c.junctions[0]?.name) !== j.name) el("button", { onclick: () => mutate(() => (c.fn.start = j.name)) }, row, "Make start");
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete junction");
+      return;
+    }
+    if (c.flowOf && !sel) {
+      const f = c.fn;
+      const h = el("h3", {}, box, `Flow of ${c.flowOf}`);
+      el("span", { class: "type" }, h, "Flow");
+      const js = f.junctions.map((j) => [j.name, j.name]);
+      if (js.length) field(box, "Start junction", f.start || js[0][0], (v) => mutate(() => { if (v === js[0][0]) delete f.start; else f.start = v; }), { options: js });
+      const help = el("div", { class: "help" }, box);
+      help.innerHTML = `A flow of junctions inside the state <b>${escHtml(c.flowOf)}</b>: each time its during action runs, the flow runs after it (and before the substates). It starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it ends at a junction where none does. Loops are allowed. Unlike a graphical function, its actions change the chart's outputs and variables and send events, as the state's own actions do; <code>duration(C)</code> measures in the state.`;
+      const row = el("div", { class: "row" }, box);
+      el("button", { onclick: () => enterFn(null) }, row, "Back to the chart");
+      el("button", { onclick: () => { const x = stateOf(c.chart, c.flowOf); st.chartFlow = null; mutate(() => { delete x.flow; st.sel = null; }); } }, row, "Delete flow");
       return;
     }
     if ((sel && sel.kind === "fn") || (c.fn && !sel)) {
@@ -4075,6 +4126,11 @@
       const row = el("div", { class: "row" }, box);
       const up = x.parent ? stateOf(c, x.parent) : c;
       if (up && !up.parallel && initialOf(c, x.parent) !== x) el("button", { onclick: () => mutate(() => (up.initial = x.name)) }, row, "Make initial");
+      el("button", { title: "A flow of junctions that runs after the during action, and can change outputs and variables", onclick: () => {
+        if (flowText(x)) return enterFlow(x.name);
+        mutate(() => { x.flow = { junctions: [{ name: "a", pos: [80, 80] }, { name: "b", pos: [320, 80] }], transitions: [{ from: "a", to: "b" }] }; });
+        enterFlow(x.name);
+      } }, row, flowText(x) ? "Open flow" : "Add flow");
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete state");
       return;
     }
@@ -4096,7 +4152,7 @@
           }, { placeholder: "1", hint: `taken from the n-th time ${t.event} comes while the state is active, counted from when it was entered: after(n, ${t.event})` });
         }
       }
-      field(box, "Guard", t.guard || "", (v) => mutate(() => setOrDelete(t, "guard", v.trim() || undefined)), { placeholder: "e.g. speed > 10", hint: c.fn ? "a condition on the function's inputs and variables" : "a condition on inputs, outputs, variables and t" });
+      field(box, "Guard", t.guard || "", (v) => mutate(() => setOrDelete(t, "guard", v.trim() || undefined)), { placeholder: "e.g. speed > 10", hint: c.fn && !c.flowOf ? "a condition on the function's inputs and variables" : "a condition on inputs, outputs, variables and t" });
       const num = (k, hint) => field(box, `${k} [s]`, t[k] ?? "", (v) => {
         const n = v.trim() === "" ? undefined : parseNum(v);
         if (n !== undefined && !(n >= 0)) throw new Error("must be ≥ 0");
@@ -4107,7 +4163,7 @@
         num("before", "only while the state has been active less than this long (with an event: a press within 0.5 s)");
         num("every", "periodically; a self-transition with every keeps the state (an \"on every\" action)");
       }
-      field(box, "Action", t.action || "", (v) => mutate(() => setOrDelete(t, "action", v.trim() ? v : undefined)), { textarea: 2, hint: segment ? (c.fn ? "runs when the function goes along this segment" : "runs (after the actions before it on the path) when the whole path is taken") : "runs when the transition is taken" });
+      field(box, "Action", t.action || "", (v) => mutate(() => setOrDelete(t, "action", v.trim() ? v : undefined)), { textarea: 2, hint: segment ? (c.fn ? `runs when the ${c.flowOf ? "flow" : "function"} goes along this segment${c.flowOf ? "; it can change outputs and variables and send events" : ""}` : "runs (after the actions before it on the path) when the whole path is taken") : "runs when the transition is taken" });
       const same = c.transitions.filter((x) => x.from === t.from);
       const k = same.indexOf(t);
       el("label", {}, box, "Priority");
@@ -4134,7 +4190,7 @@
     chartSettings(box, c, diagram());
     const help = el("div", { class: "help" }, box);
     help.innerHTML = `<b>How to</b><br>Add states with the palette; drop one onto a state, or drag it there, to make it a substate. Drag the dot on a state's right edge onto another state (or onto itself) to add a transition. Click a state or a transition to edit its actions, guard and timing.<br>
-      A <b>junction</b> branches a transition: the segments leaving it are tried in order (an if / elseif / else), and the path is taken only when it reaches a state. A <b>function</b> is a flow of junctions that actions and guards call by name; double-click it to edit it. Inputs and outputs written as <code>u[3]</code>, and variables with a vector value, are vectors: index them as <code>u(k)</code>.<br>
+      A <b>junction</b> branches a transition: the segments leaving it are tried in order (an if / elseif / else), and the path is taken only when it reaches a state. A <b>function</b> is a flow of junctions that actions and guards call by name; double-click it to edit it. A state's <b>flow</b> (Add flow, in its properties) runs after its during action and can change outputs and variables. Inputs and outputs written as <code>u[3]</code>, and variables with a vector value, are vectors: index them as <code>u(k)</code>.<br>
       Actions are Numera code over the inputs, outputs, variables and <code>t</code>; <code>send(name)</code> sends a local or output event. The chart runs every Ts: in each active state, the first enabled transition leaving it is taken (exits, action, entries); otherwise its during action runs and then its substates.<br>
       After a simulation the active states are highlighted; the bar at the top plays the run.<br><kbd>Esc</kbd> goes back to the diagram.`;
     el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => exitChart() }, null, "Back to the diagram"));
@@ -4529,7 +4585,7 @@
       switchTab((cur + (e.key === "PageDown" ? 1 : -1) + tabs.length) % tabs.length);
     }
     else if (e.key === "Delete" || e.key === "Backspace") { if (st.sel) { e.preventDefault(); deleteSelection(); } }
-    else if (e.key === "Escape") { if (st.chart) { if (st.sel) { st.sel = null; render(); } else if (st.chartFn) enterFn(null); else exitChart(); } else if (st.stack.length) { st.stack.pop(); st.sel = null; render(); fit(); } else if (st.sel) { st.sel = null; render(); } }
+    else if (e.key === "Escape") { if (st.chart) { if (st.sel) { st.sel = null; render(); } else if (st.chartFn || st.chartFlow) enterFn(null); else exitChart(); } else if (st.stack.length) { st.stack.pop(); st.sel = null; render(); fit(); } else if (st.sel) { st.sel = null; render(); } }
   }
 
   // ------------------------------------------------------------ toolbar actions
@@ -5233,7 +5289,7 @@
   const tabs = [{ s: null }];
   let cur = 0;
   let followGen = 0;
-  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted", "fixed", "fixedError"])];
+  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted", "fixed", "fixedError"])];
   /** An untouched new diagram, which the next one opened replaces. */
   const pristine = () => !st.dirty && !st.path && !st.undo?.length;
   function captureTab() {
@@ -5393,7 +5449,7 @@
   }
 
   // ------------------------------------------------------------ moving to another window
-  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet"];
+  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet"];
 
   /** Everything the editor needs to go on in another window. */
   function stateNow() {
