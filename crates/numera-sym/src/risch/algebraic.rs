@@ -1,0 +1,872 @@
+//! The Risch algorithm for algebraic functions of one radical (Trager's plan, steps (a)
+//! to (c) for rational places).
+//!
+//! The integrand lies in `K = ℚ(x)[Y]/(Yⁿ − G)`, with `G` a polynomial whose factors
+//! have multiplicities below `n` and coprime to `n` together (so `Yⁿ − G` is
+//! irreducible). The integrand's own radical `b^(1/n)` is `σ·Y` with `σ ∈ ℚ(x)`.
+//!
+//! In the basis `1, Y, …, Yⁿ⁻¹` the derivation is diagonal: `(a·Yᵏ)' = (a' + k·G'/(n·G)·a)·Yᵏ`.
+//! The automorphism `Y ↦ ζ·Y` (`ζ` a primitive `n`-th root of unity) commutes with it, so
+//! if `∫ f = v₀ + Σ cᵢ·log vᵢ` (Liouville) then each component `aₖ·Yᵏ` of `f` is
+//! `(bₖ·Yᵏ)'` plus the `Yᵏ`-component of the logarithmic part, with `bₖ ∈ ℚ(x)`:
+//!
+//! - `k = 0` is a rational integral, always elementary;
+//! - for `k ≥ 1` the rational part is the solution of the Risch differential equation
+//!   `b' + k·G'/(n·G)·b = aₖ` in `ℚ(x)`, which takes the place of Hermite reduction in
+//!   the integral basis (its poles, also at the ramified places and at infinity, come out
+//!   of the same degree bounds);
+//! - a logarithmic differential whose residues are all zero is zero (write it with
+//!   coefficients independent over ℚ: each `vᵢ` then has no zeros or poles, so it is a
+//!   constant). So when every residue of `aₖ·Yᵏ·dx` is zero and the equation has no
+//!   solution, `∫ f` is not elementary. The residues are computed at the places over
+//!   the roots of the denominator (in `ℚ(α)`, `α` a root of each irreducible factor) and
+//!   over infinity; at a ramified place where `Yᵏ` has a fractional exponent there is
+//!   none.
+//! - otherwise, for a square root (`n = 2`) with every nonzero residue at a place with
+//!   rational coordinates: the residues span one line `c·ℤ`, and the logarithmic part is
+//!   `c/m·log((p + q·Y)/(p − q·Y))` for a function `p + q·Y` with zeros of order
+//!   `m·q_P` at the places `P` (Trager's step (d): the divisor must be torsion; `m` is
+//!   searched up to a bound). Then the remainder goes through the equation above.
+//!
+//! Each answer is checked numerically against the integrand before it is returned.
+
+use super::*;
+
+/// `ℚ(x)[Y]/(Yⁿ − G)` and the way back to the integrand's radical `base^(1/n) = σ·Y`.
+struct Field {
+    n: usize,
+    g: R,
+    sigma: R,
+    base: Expr,
+    /// The base as a quotient of polynomials, for the answer.
+    shown: Expr,
+    x: Expr,
+}
+
+/// An element `Σ aₖ·Yᵏ`, `k < n`.
+type Elt = Vec<R>;
+
+impl Field {
+    fn zero(&self) -> Elt {
+        vec![R::zero(); self.n]
+    }
+    fn constant(&self, r: R) -> Elt {
+        let mut v = self.zero();
+        v[0] = r;
+        v
+    }
+    fn add(&self, a: &Elt, b: &Elt) -> Elt {
+        a.iter().zip(b).map(|(p, q)| p.add(q)).collect()
+    }
+    fn scale(&self, a: &Elt, r: &R) -> Elt {
+        a.iter().map(|p| p.mul(r)).collect()
+    }
+    fn mul(&self, a: &Elt, b: &Elt) -> Elt {
+        let mut out = self.zero();
+        for (i, p) in a.iter().enumerate() {
+            if p.is_zero() {
+                continue;
+            }
+            for (j, q) in b.iter().enumerate() {
+                if q.is_zero() {
+                    continue;
+                }
+                let t = p.mul(q);
+                if i + j >= self.n {
+                    out[i + j - self.n] = out[i + j - self.n].add(&t.mul(&self.g));
+                } else {
+                    out[i + j] = out[i + j].add(&t);
+                }
+            }
+        }
+        out
+    }
+    /// `Yᵐ = G^⌊m/n⌋·Y^(m mod n)` for any integer `m`.
+    fn y_pow(&self, m: i64) -> Elt {
+        let n = self.n as i64;
+        let mut v = self.zero();
+        v[m.rem_euclid(n) as usize] = self.g.powi(m.div_euclid(n));
+        v
+    }
+    /// `1/a`, through `s·a + t·(Yⁿ − G) = 1`.
+    fn inv(&self, a: &Elt) -> Option<Elt> {
+        let ap = Pl::new(a.clone());
+        if ap.is_zero() {
+            return None;
+        }
+        let mut m = vec![self.g.neg()];
+        m.resize(self.n, R::zero());
+        m.push(R::one());
+        let (s, _, g) = ext_euclid(&ap, &Pl::new(m));
+        if g.deg() != 0 || s.0.len() > self.n {
+            return None;
+        }
+        let mut out = self.zero();
+        for (i, c) in s.0.into_iter().enumerate() {
+            out[i] = c;
+        }
+        Some(out)
+    }
+    fn powi(&self, a: &Elt, k: i64) -> Option<Elt> {
+        let b = if k < 0 { self.inv(a)? } else { a.clone() };
+        let mut acc = self.constant(R::one());
+        for _ in 0..k.unsigned_abs() {
+            acc = self.mul(&acc, &b);
+        }
+        Some(acc)
+    }
+    /// The derivation: `(Σ aₖ·Yᵏ)' = Σ (aₖ' + k·G'/(n·G)·aₖ)·Yᵏ`.
+    fn d(&self, ctx: &Ctx, a: &Elt) -> Elt {
+        let lg = ctx.d(&self.g).div(&self.g);
+        a.iter()
+            .enumerate()
+            .map(|(k, c)| ctx.d(c).add(&c.mul(&lg).scale(&Num::rat(k as i128, self.n as i128))))
+            .collect()
+    }
+    fn conv(&self, ctx: &mut Ctx, e: &Expr) -> Option<Elt> {
+        if e.free_of(&self.x) {
+            return Some(self.constant(ctx.conv(e)?));
+        }
+        match e.node() {
+            Node::Add(v) => {
+                let mut acc = self.zero();
+                for t in v {
+                    acc = self.add(&acc, &self.conv(ctx, t)?);
+                }
+                Some(acc)
+            }
+            Node::Mul(v) => {
+                let mut acc = self.constant(R::one());
+                for t in v {
+                    acc = self.mul(&acc, &self.conv(ctx, t)?);
+                }
+                Some(acc)
+            }
+            Node::Pow(b, k) if *b == self.base && !k.is_integer() => {
+                // base^(m/n) = σᵐ·Yᵐ
+                let m = k.as_num()?.mul(Num::int(self.n as i128)).as_integer()?;
+                if m.abs() > 64 * self.n as i128 {
+                    return None;
+                }
+                Some(self.scale(&self.y_pow(m as i64), &self.sigma.powi(m as i64)))
+            }
+            Node::Pow(b, k) if k.is_integer() => {
+                let k = k.as_num()?.as_integer()?;
+                if k.abs() > 64 {
+                    return None;
+                }
+                let b = self.conv(ctx, b)?;
+                self.powi(&b, k as i64)
+            }
+            _ => Some(self.constant(ctx.conv(e)?)),
+        }
+    }
+    /// `Yᵏ` as an expression: `base^(k/n)/σᵏ`.
+    fn y_expr(&self, ctx: &Ctx, k: i64) -> Expr {
+        Expr::pow(self.shown.clone(), Expr::num(Num::rat(k as i128, self.n as i128))) * ctx.expr(&self.sigma.powi(-k))
+    }
+    fn expr(&self, ctx: &Ctx, a: &Elt) -> Expr {
+        Expr::add(
+            a.iter()
+                .enumerate()
+                .filter(|(_, c)| !c.is_zero())
+                .map(|(k, c)| if k == 0 { ctx.expr(c) } else { ctx.expr(c) * self.y_expr(ctx, k as i64) })
+                .collect(),
+        )
+    }
+}
+
+/// The radical of `e`: one base `b` (rational in `x`) under fractional exponents with
+/// common denominator `n`.
+fn find_radical(e: &Expr, x: &Expr, base: &mut Option<Expr>, n: &mut i128) -> Option<()> {
+    if e.free_of(x) {
+        return Some(());
+    }
+    match e.node() {
+        Node::Sym(_) => Some(()),
+        Node::Add(v) | Node::Mul(v) => v.iter().try_for_each(|t| find_radical(t, x, base, n)),
+        Node::Pow(b, k) if k.free_of(x) && !matches!(b.node(), Node::Const(Const::E)) => {
+            if k.is_integer() {
+                return find_radical(b, x, base, n);
+            }
+            let q = k.as_num().filter(|q| q.is_exact())?;
+            if !rational_in(b, x) || base.as_ref().is_some_and(|b0| b0 != b) {
+                return None;
+            }
+            *base = Some(b.clone());
+            *n = Num::int(*n).lcm(q.denom()).as_integer()?;
+            (*n <= 12).then_some(())
+        }
+        _ => None,
+    }
+}
+
+fn rational_in(e: &Expr, x: &Expr) -> bool {
+    e.free_of(x)
+        || match e.node() {
+            Node::Sym(_) => true,
+            Node::Add(v) | Node::Mul(v) => v.iter().all(|t| rational_in(t, x)),
+            Node::Pow(b, k) => k.is_integer() && rational_in(b, x),
+            _ => false,
+        }
+}
+
+fn to_upoly(p: &Rp) -> Option<UPoly> {
+    Some(UPoly::new(p.0.iter().map(|c| c.as_num()).collect::<Option<_>>()?))
+}
+fn from_upoly(p: &UPoly) -> Rp {
+    Pl::new(p.0.iter().map(|c| R::num(c.clone())).collect())
+}
+
+/// The field for the radical of `f`, with `f` in it.
+fn field_of(ctx: &mut Ctx, f: &Expr, x: &Expr) -> Option<(Field, Elt)> {
+    let (mut base, mut n) = (None, 1);
+    find_radical(f, x, &mut base, &mut n)?;
+    let base = base?;
+    let n = n as usize;
+    if n < 2 {
+        return None;
+    }
+    let b = ctx.conv(&base)?;
+    // b = N/D: (N·Dⁿ⁻¹)^(1/n) = D·b^(1/n)
+    let (num, den) = frac(&b, XV);
+    let g0 = num.mul(&(0..n - 1).fold(one_p(), |acc, _| acc.mul(&den)));
+    let g0u = to_upoly(&g0)?;
+    if g0u.deg() == 0 {
+        return None;
+    }
+    // pull out n-th powers: G0 = Hⁿ·G
+    let mut h = UPoly::constant(Num::ONE);
+    let mut common = n;
+    for (p, e) in g0u.squarefree() {
+        for _ in 0..e / n {
+            h = h.mul(&p);
+        }
+        if e % n != 0 {
+            common = gcd_usize(common, e % n);
+        }
+    }
+    if common != 1 {
+        // a perfect power under the root (Yⁿ − G reducible)
+        return None;
+    }
+    let mut hn = UPoly::constant(Num::ONE);
+    for _ in 0..n {
+        hn = hn.mul(&h);
+    }
+    let (gq, rem) = g0u.divrem(&hn);
+    if !rem.is_zero() {
+        return None;
+    }
+    let g = from_poly(&from_upoly(&gq), XV);
+    // base^(1/n) = H·Y/D... with Y = G^(1/n): b^(1/n) = (G0)^(1/n)/D = H·Y/D
+    let sigma = from_poly(&from_upoly(&h), XV).div(&from_poly(&den, XV));
+    let shown = ctx.expr(&b);
+    let field = Field { n, g, sigma, base, shown, x: x.clone() };
+    let e = field.conv(ctx, f)?;
+    Some((field, e))
+}
+
+fn gcd_usize(a: usize, b: usize) -> usize {
+    if b == 0 {
+        a
+    } else {
+        gcd_usize(b, a % b)
+    }
+}
+
+// ------------------------------------------------------------------ residues
+
+/// `p(α + t)` as a polynomial in `t`.
+fn shifted<F: Fld>(p: &Rp, alpha: &F, lift: &dyn Fn(&R) -> F) -> Pl<F> {
+    let lin = Pl::new(vec![alpha.clone(), lift(&R::one())]);
+    let mut acc: Pl<F> = Pl::zero();
+    for c in p.0.iter().rev() {
+        acc = acc.mul(&lin).add(&Pl::new(vec![lift(c)]));
+    }
+    acc
+}
+
+fn coef<F: Fld>(a: &[F], i: usize, zero: &F) -> F {
+    a.get(i).cloned().unwrap_or_else(|| zero.clone())
+}
+fn ser_mul<F: Fld>(a: &[F], b: &[F], m: usize, zero: &F) -> Vec<F> {
+    (0..m).map(|k| (0..=k).fold(zero.clone(), |acc, i| acc.fadd(&coef(a, i, zero).fmul(&coef(b, k - i, zero))))).collect()
+}
+fn ser_inv<F: Fld>(a: &[F], m: usize, zero: &F) -> Vec<F> {
+    let a0 = a[0].finv();
+    let mut out: Vec<F> = Vec::with_capacity(m);
+    for k in 0..m {
+        if k == 0 {
+            out.push(a0.clone());
+            continue;
+        }
+        let s = (1..=k).fold(zero.clone(), |acc, i| acc.fadd(&coef(a, i, zero).fmul(&out[k - i])));
+        out.push(s.fmul(&a0).fneg());
+    }
+    out
+}
+/// `(a/a₀)^r` to order `m`, by the binomial series.
+fn ser_pow<F: Fld>(a: &[F], r: &Num, m: usize, zero: &F, lift: &dyn Fn(&R) -> F) -> Vec<F> {
+    let a0i = a[0].finv();
+    let mut u: Vec<F> = (0..m).map(|i| coef(a, i, zero).fmul(&a0i)).collect();
+    u[0] = zero.clone();
+    let mut out: Vec<F> = vec![zero.clone(); m];
+    out[0] = lift(&R::one());
+    let mut term = out.clone();
+    let mut binom = Num::ONE;
+    for j in 1..m {
+        term = ser_mul(&term, &u, m, zero);
+        binom = binom.mul(r.sub(Num::int(j as i128 - 1))).div(Num::int(j as i128));
+        let b = lift(&R::num(binom.clone()));
+        for (o, t) in out.iter_mut().zip(&term) {
+            *o = o.fadd(&t.fmul(&b));
+        }
+    }
+    out
+}
+
+/// The residue at `t = 0` of `num(t)/den(t)·(h(t)/h(0))^r`, with `h(0) ≠ 0`.
+fn laurent_residue<F: Fld>(num: &Pl<F>, den: &Pl<F>, h: &Pl<F>, r: &Num, lift: &dyn Fn(&R) -> F) -> Option<F> {
+    let zero = lift(&R::zero());
+    let m = den.0.iter().take_while(|c| c.fis_zero()).count();
+    if m == 0 || num.is_zero() {
+        return Some(zero);
+    }
+    let rest = &den.0[m..];
+    if h.is_zero() || h.0[0].fis_zero() || m > 40 {
+        return None;
+    }
+    let inv = ser_inv(rest, m, &zero);
+    let pw = ser_pow(&h.0, r, m, &zero, lift);
+    let s = ser_mul(&ser_mul(&num.0, &inv, m, &zero), &pw, m, &zero);
+    Some(s[m - 1].clone())
+}
+
+/// A nonzero residue of `a·Yᵏ·dx`. Over a root `α` of an irreducible factor `P` of the
+/// denominator, `a·Yᵏ` has residue `ρ·βᵏ` at the place with `Y(α) = β`, `ρ ∈ ℚ(α)` (`v`:
+/// its coordinates in `1, α, …`); over infinity, `ρ·λᵏ` at the place where
+/// `Y ~ λ·x^(δ/n)` (`P` is `None`).
+#[derive(Clone, Debug)]
+struct Res {
+    p: Option<UPoly>,
+    v: Vec<Num>,
+}
+impl Res {
+    /// The rational root, for a factor of degree 1.
+    fn alpha(&self) -> Option<Num> {
+        let p = self.p.as_ref()?;
+        (p.deg() == 1).then(|| p.0[0].div(&p.0[1]).neg())
+    }
+}
+
+/// The places with a nonzero residue of `a·Yᵏ·dx`, or `None` if unknown.
+fn residues(field: &Field, a: &R, k: usize) -> Option<Vec<Res>> {
+    let n = field.n;
+    let mut out = Vec::new();
+    let (an, ad) = frac(a, XV);
+    let (gp, _) = frac(&field.g, XV);
+    let r = Num::rat(k as i128, n as i128);
+    let adu = to_upoly(&ad)?;
+    let (_, fs) = factor_upoly(&adu);
+    for (pf, mult) in fs {
+        let pr = from_upoly(&pf);
+        // the multiplicity of the factor in G
+        let mut e = 0;
+        let mut h = gp.clone();
+        loop {
+            let (q, rem) = h.divrem(&pr);
+            if !rem.is_zero() {
+                break;
+            }
+            h = q;
+            e += 1;
+        }
+        if !(e * k).is_multiple_of(n) {
+            // a fractional power of the local parameter: no residue
+            continue;
+        }
+        let s = e * k / n;
+        if mult <= s {
+            continue;
+        }
+        // ã = a·P^s: numerator an·P^s, denominator ad
+        let mut anum = an.clone();
+        for _ in 0..s {
+            anum = anum.mul(&pr);
+        }
+        if pf.deg() == 1 {
+            let alpha = pf.0[0].div(&pf.0[1]).neg();
+            let lift = |c: &R| c.clone();
+            let al = R::num(alpha.clone());
+            let rho = laurent_residue(&shifted(&anum, &al, &lift), &shifted(&ad, &al, &lift), &shifted(&h, &al, &lift), &r, &lift)?;
+            if !rho.is_zero() {
+                out.push(Res { p: Some(pf.monic()), v: vec![rho.as_num()?] });
+            }
+        } else {
+            let f = std::rc::Rc::new(pr.monic());
+            let lift = |c: &R| Alg { c: Pl::new(vec![c.clone()]), f: f.clone() };
+            let al = Alg { c: Pl::new(vec![R::zero(), R::one()]), f: f.clone() };
+            let rho = laurent_residue(&shifted(&anum, &al, &lift), &shifted(&ad, &al, &lift), &shifted(&h, &al, &lift), &r, &lift)?;
+            if !rho.fis_zero() {
+                let mut v: Vec<Num> = rho.c.0.iter().map(|c| c.as_num()).collect::<Option<_>>()?;
+                v.resize(pf.deg(), Num::ZERO);
+                out.push(Res { p: Some(pf.monic()), v });
+            }
+        }
+    }
+    // infinity: x = 1/s, a·Yᵏ·dx = −a(1/s)·s^(−δk/n − 2)·(Ĝ(s)/lc)^(k/n)·lc^(k/n)·ds
+    let delta = gp.deg() as usize;
+    if (delta * k).is_multiple_of(n) {
+        let s0 = (delta * k / n) as i64;
+        let rev = |p: &Rp| Pl::new(p.0.iter().rev().cloned().collect::<Vec<_>>());
+        let v = ad.deg() - an.deg() - s0 - 2;
+        if v < 0 {
+            let num = rev(&an).neg();
+            let den = rev(&ad).shift((-v) as usize);
+            let lift = |c: &R| c.clone();
+            let rho = laurent_residue(&num, &den, &rev(&gp), &r, &lift)?;
+            if !rho.is_zero() {
+                out.push(Res { p: None, v: vec![rho.as_num()?] });
+            }
+        }
+    }
+    Some(out)
+}
+
+// ------------------------------------------------------------------ logarithmic part
+
+/// For `n = 2`: `c/m·log(w)`, `w = (p + q·Y)/(p − q·Y)`, whose residues are those of
+/// `a·Y·dx` (places with rational coordinates only). Returns `c/m` and `p + q·Y`.
+fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
+    if field.n != 2 {
+        return None;
+    }
+    let (gp, _) = frac(&field.g, XV);
+    let gu = to_upoly(&gp)?;
+    let delta = gu.deg();
+    // the places and residues ρ_P at the place with Y = +β (or Y ~ +λ·x^(δ/2))
+    let mut fin: Vec<(Num, Num, Num)> = Vec::new(); // (α, β, residue at (α, β))
+    let mut inf: Option<(Num, Num)> = None; // (λ, residue at ∞₊)
+    for r in res {
+        match (&r.p, r.alpha()) {
+            (Some(_), Some(alpha)) => {
+                let beta = rat_sqrt(&gu.eval(alpha.clone()))?;
+                fin.push((alpha.clone(), beta.clone(), r.v[0].mul(&beta)));
+            }
+            (None, _) => {
+                let lam = rat_sqrt(&gu.lc())?;
+                inf = Some((lam.clone(), r.v[0].mul(&lam)));
+            }
+            _ => return None,
+        }
+    }
+    // the residues as c·(integers)
+    let all: Vec<Num> = fin.iter().map(|f| f.2.clone()).chain(inf.iter().map(|i| i.1.clone())).collect();
+    if all.is_empty() {
+        return None;
+    }
+    let num_g = all.iter().fold(Num::ZERO, |acc, r| acc.gcd(r.numer()));
+    let den_l = all.iter().fold(Num::ONE, |acc, r| acc.lcm(r.denom()));
+    let c = num_g.div(&den_l);
+    let qs: Vec<i64> = all.iter().map(|r| r.div(&c).as_integer().map(|v| v as i64)).collect::<Option<_>>()?;
+    let qf = &qs[..fin.len()];
+    let qinf = if inf.is_some() { qs[fin.len()] } else { 0 };
+    let lam = inf.as_ref().map(|i| i.0.clone());
+    for m in 1..=12i64 {
+        let big_m: i64 = qf.iter().map(|q| m * q.abs()).sum();
+        let mq = m * qinf;
+        if big_m > 48 {
+            continue;
+        }
+        // the pole orders of p + q·Y: for odd δ one ramified place at infinity, where
+        // ord p ≥ −M and ord(q·Y) = −2·deg q − δ ≥ −M; for even δ two places ∞±, with
+        // pole orders (M ∓ m·q∞)/2
+        let (dmax, dq) = if delta % 2 == 1 {
+            if mq != 0 {
+                continue;
+            }
+            (big_m / 2, (big_m - delta as i64).div_euclid(2))
+        } else {
+            if (big_m + mq.abs()) % 2 != 0 || (mq != 0 && lam.is_none()) {
+                continue;
+            }
+            let dmax = (big_m + mq.abs()) / 2;
+            (dmax, dmax - delta as i64 / 2)
+        };
+        if dq < 0 {
+            continue;
+        }
+        let np = (dmax + 1) as usize;
+        let nq = (dq + 1) as usize;
+        let mut rows: Vec<Vec<Num>> = Vec::new();
+        // zeros of p + q·Y of order m·|q_P| at the place (α, ±β)
+        for ((alpha, beta, _), q) in fin.iter().zip(qf) {
+            let order = (m * q.abs()) as usize;
+            let sign = if *q > 0 { beta.clone() } else { beta.neg() };
+            // Y(α + t) = sign·(G(α + t)/G(α))^(1/2)
+            let lift = |c: &R| c.clone();
+            let al = R::num(alpha.clone());
+            let gs = shifted(&gp, &al, &lift);
+            let ys: Vec<Num> = ser_pow(&gs.0, &Num::rat(1, 2), order, &R::zero(), &lift).iter().map(|c| c.as_num().map(|v| v.mul(&sign))).collect::<Option<_>>()?;
+            // (α + t)^i
+            let mut powers: Vec<Vec<Num>> = Vec::new();
+            let mut cur = vec![Num::ONE];
+            for _ in 0..np.max(nq) {
+                powers.push(cur.clone());
+                let mut next = vec![Num::ZERO; cur.len() + 1];
+                for (i, c) in cur.iter().enumerate() {
+                    next[i] = next[i].add(c.mul(alpha));
+                    next[i + 1] = next[i + 1].add(c);
+                }
+                cur = next;
+            }
+            for t in 0..order {
+                let mut row = vec![Num::ZERO; np + nq];
+                for (i, slot) in row.iter_mut().enumerate().take(np) {
+                    *slot = powers[i].get(t).cloned().unwrap_or(Num::ZERO);
+                }
+                for i in 0..nq {
+                    let s = (0..=t).fold(Num::ZERO, |acc, j| acc.add(powers[i].get(j).cloned().unwrap_or(Num::ZERO).mul(&ys[t - j])));
+                    row[np + i] = s;
+                }
+                rows.push(row);
+            }
+        }
+        // at infinity: p + q·Y has a pole of order dmax − |mq| at ∞ with Y ~ s·λ·x^(δ/2),
+        // s the sign of mq
+        if mq != 0 {
+            let lam = lam.clone()?;
+            let sgn = if mq > 0 { lam.clone() } else { lam.neg() };
+            let half = (delta / 2) as i64;
+            let cut = mq.unsigned_abs() as usize;
+            // Y = sgn·x^(δ/2)·S(1/x), S = (Ĝ(s)/lc)^(1/2)
+            let rev = Pl::new(gp.0.iter().rev().cloned().collect::<Vec<_>>());
+            let lift = |c: &R| c.clone();
+            let ss: Vec<Num> = ser_pow(&rev.0, &Num::rat(1, 2), cut + nq + 1, &R::zero(), &lift).iter().map(|c| c.as_num()).collect::<Option<_>>()?;
+            // the coefficient of x^e for e in dmax − cut + 1 ..= dmax must vanish
+            for e in (dmax - cut as i64 + 1)..=dmax {
+                let mut row = vec![Num::ZERO; np + nq];
+                if e >= 0 && (e as usize) < np {
+                    row[e as usize] = Num::ONE;
+                }
+                for i in 0..nq {
+                    // q_i·x^(i + half − j)·S_j: j = i + half − e
+                    let j = i as i64 + half - e;
+                    if j >= 0 && (j as usize) < ss.len() {
+                        row[np + i] = sgn.mul(&ss[j as usize]);
+                    }
+                }
+                rows.push(row);
+            }
+        }
+        let Some(sol) = nullvector(rows, np + nq) else { continue };
+        let p = Pl::new(sol[..np].iter().map(|c| R::num(c.clone())).collect::<Vec<_>>());
+        let q = Pl::new(sol[np..].iter().map(|c| R::num(c.clone())).collect::<Vec<_>>());
+        if q.is_zero() {
+            continue;
+        }
+        // integer coefficients, positive leading one (w = v/v̄ does not change)
+        let cs: Vec<Num> = sol.iter().filter(|c| !c.is_zero()).cloned().collect();
+        let l = cs.iter().fold(Num::ONE, |acc, c| acc.lcm(c.denom()));
+        let g = cs.iter().fold(Num::ZERO, |acc, c| acc.gcd(c.mul(&l).numer()));
+        let mut k = l.div(&g);
+        if q.lc().as_num().is_some_and(|c| c.is_negative()) {
+            k = k.neg();
+        }
+        let kr = R::num(k);
+        return Some((c.div(Num::int(m as i128)), vec![from_poly(&p, XV).mul(&kr), from_poly(&q, XV).mul(&kr)]));
+    }
+    None
+}
+
+/// A nonzero vector in the null space of `rows` (`m` columns), if there is one.
+fn nullvector(mut rows: Vec<Vec<Num>>, m: usize) -> Option<Vec<Num>> {
+    let mut pivots = Vec::new();
+    let mut r = 0;
+    for col in 0..m {
+        let Some(p) = (r..rows.len()).find(|&i| !rows[i][col].is_zero()) else { continue };
+        rows.swap(r, p);
+        let inv = rows[r][col].recip();
+        for v in rows[r].iter_mut() {
+            *v = v.mul(&inv);
+        }
+        for i in 0..rows.len() {
+            if i != r && !rows[i][col].is_zero() {
+                let f = rows[i][col].clone();
+                let pivot = rows[r].clone();
+                for (a, b) in rows[i].iter_mut().zip(&pivot) {
+                    *a = a.sub(f.mul(b));
+                }
+            }
+        }
+        pivots.push(col);
+        r += 1;
+        if r == rows.len() {
+            break;
+        }
+    }
+    let free = (0..m).find(|c| !pivots.contains(c))?;
+    let mut v = vec![Num::ZERO; m];
+    v[free] = Num::ONE;
+    for (i, &pc) in pivots.iter().enumerate() {
+        v[pc] = rows[i][free].neg();
+    }
+    Some(v)
+}
+
+// ------------------------------------------------------------------ the algorithm
+
+/// `∫ f dx` for `f` in one radical extension of `ℚ(x)`: an answer (checked), a proof, or
+/// "cannot tell".
+pub(super) fn algebraic(f: &Expr, x: &Expr) -> Verdict {
+    let Ok((mut ctx, _)) = Ctx::build(x, &Expr::zero(), &[], &[], &[]) else { return Verdict::Unknown };
+    let Some((field, e)) = field_of(&mut ctx, f, x) else { return Verdict::Unknown };
+    if let Some(v) = mobius(&mut ctx, &field, &e, f, x) {
+        return v;
+    }
+    // a proof needs the integrand over ℚ (no constants kept as symbols)
+    let exact = ctx.params.is_empty();
+    let mut terms = Vec::new();
+    let mut unknown = false;
+    let mut proof = false;
+    if !e[0].is_zero() {
+        match ctx.integrate(&e[0], 0) {
+            Yes(i) => terms.push(ctx.int_expr(&i)),
+            _ => unknown = true,
+        }
+    }
+    let lg = ctx.d(&field.g).div(&field.g);
+    for (k, a) in e.iter().enumerate().skip(1) {
+        if a.is_zero() {
+            continue;
+        }
+        let r = lg.scale(&Num::rat(k as i128, field.n as i128));
+        match ctx.rde(&r, a, 0) {
+            Yes(b) => terms.push(field.expr(&ctx, &{
+                let mut v = field.zero();
+                v[k] = b;
+                v
+            })),
+            No if exact => match residues(&field, a, k) {
+                Some(res) if res.is_empty() => {
+                    trace("algebraic: no rational part and no residues");
+                    proof = true;
+                }
+                Some(res) if k == 1 && field.n == 2 => {
+                    let mut cands = literal_candidates(&field, &mut ctx, f);
+                    if let Some((_, v)) = log_part(&field, &res) {
+                        cands.push(v);
+                    }
+                    let Some((logs, rem)) = match_logs(&field, &ctx, a, &res, &cands) else {
+                        unknown = true;
+                        continue;
+                    };
+                    match ctx.rde(&r, &rem, 0) {
+                        Yes(b) => {
+                            let mut bv = field.zero();
+                            bv[1] = b;
+                            terms.push(field.expr(&ctx, &bv));
+                            for (c, v) in logs {
+                                let vb = vec![v[0].clone(), v[1].neg()];
+                                terms.push(Expr::num(c) * positive_log(&field.expr(&ctx, &v), &field.expr(&ctx, &vb), &field, &ctx, x));
+                            }
+                        }
+                        // the logarithmic part is fixed by the residues (two with the same
+                        // residues differ by one with none, which is 0): the rest must be
+                        // the derivative of b·Y
+                        No if residues(&field, &rem, 1).is_some_and(|r| r.is_empty()) => {
+                            trace("algebraic: a logarithmic part, and the rest is not elementary");
+                            proof = true;
+                        }
+                        _ => unknown = true,
+                    }
+                }
+                _ => unknown = true,
+            },
+            _ => unknown = true,
+        }
+    }
+    if BROKEN.with(|b| b.get()) || mpoly::timed_out() {
+        return Verdict::Unknown;
+    }
+    if proof {
+        return Verdict::NonElementary(Vec::new());
+    }
+    if unknown {
+        return Verdict::Unknown;
+    }
+    let g = Expr::add(terms);
+    if crate::check::antiderivative(f, &g, x) == Some(true) {
+        Verdict::Found(g)
+    } else {
+        trace("algebraic: an answer that does not check");
+        Verdict::Unknown
+    }
+}
+
+/// A radical of a linear fractional function, `b = (α·x + β)/(γ·x + δ)`: the curve has
+/// genus 0 and `t = b^(1/n)` makes the integrand rational,
+/// `x = (δ·tⁿ − β)/(α − γ·tⁿ)`. The rational integral is always elementary.
+fn mobius(ctx: &mut Ctx, field: &Field, e: &Elt, f: &Expr, x: &Expr) -> Option<Verdict> {
+    let b = ctx.conv(&field.base)?;
+    let (num, den) = frac(&b, XV);
+    if num.deg() > 1 || den.deg() > 1 || (num.deg() < 1 && den.deg() < 1) {
+        return None;
+    }
+    let c = |p: &Rp, i: usize| p.0.get(i).cloned().unwrap_or_else(R::zero);
+    let (al, be, ga, de) = (c(&num, 1), c(&num, 0), c(&den, 1), c(&den, 0));
+    if al.mul(&de).sub(&be.mul(&ga)).is_zero() {
+        return None;
+    }
+    // with t in the variable of x
+    let t = R::var(XV);
+    let tn = t.powi(field.n as i64);
+    let big_x = de.mul(&tn).sub(&be).div(&al.sub(&ga.mul(&tn)));
+    let dx = ctx.d(&big_x);
+    // Y = b^(1/n)/σ = t/σ(X)
+    let y = t.div(&subst(&field.sigma, XV, &big_x));
+    let mut g = R::zero();
+    for (k, a) in e.iter().enumerate() {
+        if !a.is_zero() {
+            g = g.add(&subst(a, XV, &big_x).mul(&y.powi(k as i64)));
+        }
+    }
+    let g = g.mul(&dx);
+    let Yes(i) = ctx.integrate(&g, 0) else { return Some(Verdict::Unknown) };
+    if BROKEN.with(|b| b.get()) || mpoly::timed_out() {
+        return Some(Verdict::Unknown);
+    }
+    let root = Expr::pow(field.shown.clone(), Expr::num(Num::rat(1, field.n as i128)));
+    // the answer in t, written with t = root
+    ctx.levs[0].expr = root;
+    let big_g = ctx.int_expr(&i);
+    ctx.levs[0].expr = x.clone();
+    Some(if crate::check::antiderivative(f, &big_g, x) == Some(true) {
+        Verdict::Found(big_g)
+    } else {
+        trace("algebraic: a rational substitution gave an answer that does not check");
+        Verdict::Unknown
+    })
+}
+
+/// `log(v/v̄)`, or `log(−v/v̄)` when that is the one real on the part of the line where
+/// the radical is (the two differ by the constant `iπ`).
+fn positive_log(v: &Expr, vb: &Expr, field: &Field, ctx: &Ctx, x: &Expr) -> Expr {
+    let w = v.clone() / vb.clone();
+    let root = field.y_expr(ctx, 1);
+    for p in [1.3, 2.1, 0.7, 3.7, 0.4, -0.6, -1.4, 5.3] {
+        let pt = crate::eval::Complex::real(p);
+        let real = |e: &Expr| crate::check::value_at(e, x, pt).filter(|z| z.re.is_finite() && z.im.abs() < 1e-12 * (1.0 + z.re.abs()));
+        if real(&root).is_none() {
+            continue;
+        }
+        match real(&w) {
+            Some(z) if z.re < 0.0 => return (v.clone() / vb.neg()).log(),
+            Some(z) if z.re > 0.0 => return w.log(),
+            _ => {}
+        }
+    }
+    w.log()
+}
+
+/// Sums with the radical in them in the integrand (`√(x⁵ + 2) + 1`), as candidates `v`
+/// for logarithms `log(v/v̄)` (`n = 2`).
+fn literal_candidates(field: &Field, ctx: &mut Ctx, f: &Expr) -> Vec<Elt> {
+    fn walk(e: &Expr, base: &Expr, out: &mut Vec<Expr>) {
+        if matches!(e.node(), Node::Add(_)) && e.contains(base) && !out.contains(e) {
+            out.push(e.clone());
+        }
+        for a in e.args() {
+            walk(&a, base, out);
+        }
+    }
+    let mut sums = Vec::new();
+    walk(f, &field.base, &mut sums);
+    let mut out: Vec<Elt> = Vec::new();
+    for s in sums.into_iter().take(8) {
+        if let Some(v) = field.conv(ctx, &s) {
+            if !v[1].is_zero() && !v[0].is_zero() {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// Constants `c_j` with `a·Y − Σ c_j·(log w_j)'` free of residues, `w_j = v_j/v̄_j`, and that
+/// difference (its `Y` coefficient).
+fn match_logs(field: &Field, ctx: &Ctx, a: &R, res: &[Res], cands: &[Elt]) -> Option<(Vec<(Num, Elt)>, R)> {
+    let mut ls: Vec<(R, Vec<Res>)> = Vec::new();
+    for v in cands {
+        let vb = vec![v[0].clone(), v[1].neg()];
+        let w = field.mul(v, &field.inv(&vb)?);
+        let dl = field.mul(&field.d(ctx, &w), &field.inv(&w)?);
+        if !dl[0].is_zero() {
+            return None;
+        }
+        let r = residues(field, &dl[1], 1)?;
+        ls.push((dl[1].clone(), r));
+    }
+    // one equation for each place and coordinate
+    let mut keys: Vec<Option<UPoly>> = Vec::new();
+    for r in res.iter().chain(ls.iter().flat_map(|l| l.1.iter())) {
+        if !keys.contains(&r.p) {
+            keys.push(r.p.clone());
+        }
+    }
+    let find = |rs: &[Res], key: &Option<UPoly>, i: usize| rs.iter().find(|r| r.p == *key).map(|r| r.v.get(i).cloned().unwrap_or(Num::ZERO)).unwrap_or(Num::ZERO);
+    let m = ls.len();
+    let mut rows = Vec::new();
+    for key in &keys {
+        let d = key.as_ref().map_or(1, |p| p.deg());
+        for i in 0..d {
+            let mut row: Vec<Num> = ls.iter().map(|l| find(&l.1, key, i)).collect();
+            row.push(find(res, key, i));
+            rows.push(row);
+        }
+    }
+    let c = particular_solution(rows, m)?;
+    let mut rem = a.clone();
+    let mut logs = Vec::new();
+    for ((cj, (l, _)), v) in c.into_iter().zip(&ls).zip(cands) {
+        if !cj.is_zero() {
+            rem = rem.sub(&l.mul(&R::num(cj.clone())));
+            logs.push((cj, v.clone()));
+        }
+    }
+    Some((logs, rem))
+}
+
+/// A solution of the augmented system (`m` unknowns), free unknowns set to 0.
+fn particular_solution(mut rows: Vec<Vec<Num>>, m: usize) -> Option<Vec<Num>> {
+    let mut r = 0;
+    let mut pivots = Vec::new();
+    for col in 0..m {
+        let Some(p) = (r..rows.len()).find(|&i| !rows[i][col].is_zero()) else { continue };
+        rows.swap(r, p);
+        let pv = rows[r][col].recip();
+        for v in rows[r].iter_mut() {
+            *v = v.mul(&pv);
+        }
+        for i in 0..rows.len() {
+            if i != r && !rows[i][col].is_zero() {
+                let f = rows[i][col].clone();
+                let pr = rows[r].clone();
+                for (v, p) in rows[i].iter_mut().zip(pr) {
+                    *v = v.sub(f.mul(p));
+                }
+            }
+        }
+        pivots.push(col);
+        r += 1;
+    }
+    if rows[r..].iter().any(|row| !row[m].is_zero()) {
+        return None;
+    }
+    let mut out = vec![Num::ZERO; m];
+    for (i, &pc) in pivots.iter().enumerate() {
+        out[pc] = rows[i][m].clone();
+    }
+    Some(out)
+}
