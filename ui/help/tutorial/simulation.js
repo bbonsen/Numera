@@ -4,7 +4,7 @@
 // for code the reader can run (data-fig="tut-…" when it draws, so the picture is shown). Sample
 // files it uses belong in examples/tutorial/. A part with empty html is left out of the page.
 (window.NUMERA_TUTORIAL ||= []).push({
-  order: 5,
+  order: 8,
   id: "simulation",
   title: "A simulation model",
   html: ``,
