@@ -4,8 +4,13 @@
 //! loaded from a TZif file in `/usr/share/zoneinfo` (or `$TZDIR`): its list of transitions,
 //! and the POSIX rule in the file's footer (`CET-1CEST,M3.5.0,M10.5.0/3`) for times after the
 //! last listed transition. No crate and no bundled database: macOS, Linux and the BSDs ship
-//! the files. Where they are missing (Windows), named zones give an error with a hint to use
-//! a fixed offset. `"local"` is the zone of `$TZ` or `/etc/localtime`.
+//! the files. Windows has no such files; there the zones come from the ICU library Windows
+//! ships (`icu.dll`, see [`icu`]). Where neither is found, named zones give an error with a
+//! hint to use a fixed offset. `"local"` is the zone of `$TZ` or `/etc/localtime` (or ICU's).
+//! `NUMERA_TZ_SOURCE=icu` uses ICU even where there are files, and `none` neither (to test
+//! those paths).
+
+mod icu;
 
 use crate::error::{Error, Result};
 use std::cell::RefCell;
@@ -261,8 +266,20 @@ fn parse_tzif(data: &[u8]) -> Option<Kind> {
     Some(Kind::Tzif { times, idx, types, footer })
 }
 
+/// `NUMERA_TZ_SOURCE`: "icu" skips the files, "none" also ICU (a computer with neither).
+fn source_is(s: &str) -> bool {
+    std::env::var("NUMERA_TZ_SOURCE").is_ok_and(|v| v.eq_ignore_ascii_case(s))
+}
+
+fn icu_first() -> bool {
+    source_is("icu") || source_is("none")
+}
+
 fn zoneinfo_dirs() -> Vec<std::path::PathBuf> {
     let mut v = Vec::new();
+    if icu_first() {
+        return v;
+    }
     if let Ok(d) = std::env::var("TZDIR") {
         v.push(d.into());
     }
@@ -280,9 +297,12 @@ fn local_name() -> Option<String> {
             return Some(tz);
         }
     }
-    let target = std::fs::read_link("/etc/localtime").ok()?;
-    let s = target.to_string_lossy();
-    s.find("zoneinfo/").map(|i| s[i + 9..].to_string())
+    let from_link = || {
+        let target = std::fs::read_link("/etc/localtime").ok()?;
+        let s = target.to_string_lossy();
+        s.find("zoneinfo/").map(|i| s[i + 9..].to_string())
+    };
+    if icu_first() { icu::local_name() } else { from_link().or_else(icu::local_name) }
 }
 
 /// A fixed offset from text such as `+02:00`, `-0530`, `UTC+2`, `GMT-3`, `Z`.
@@ -339,8 +359,9 @@ pub fn names() -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if let Some(root) = zoneinfo_dirs().into_iter().find(|d| d.is_dir()) {
-        walk(&root, &root, &mut out);
+    match zoneinfo_dirs().into_iter().find(|d| d.is_dir()) {
+        Some(root) => walk(&root, &root, &mut out),
+        None => out = icu::names(),
     }
     out.sort();
     out.dedup();
@@ -389,8 +410,15 @@ fn load(name: &str) -> Result<Zone> {
     if let Some(p) = parse_posix(&lookup).filter(|p| p.dst.is_some() || lookup.bytes().any(|b| b.is_ascii_digit())) {
         return Ok(Zone { name: shown, kind: Kind::Tzif { times: vec![], idx: vec![], types: vec![p.std.clone()], footer: Some(Box::new(p)) } });
     }
-    if !dirs.iter().any(|d| d.is_dir()) {
-        return Err(Error::msg(format!("cannot look up the time zone \"{name}\": this computer has no time zone database")).hint("use a fixed offset such as \"+01:00\" or \"UTC\""));
+    if let Some(kind) = icu::zone(&lookup) {
+        return Ok(Zone { name: shown, kind });
+    }
+    if !dirs.iter().any(|d| d.is_dir()) && !icu::available() {
+        return Err(Error::msg(format!("cannot look up the time zone \"{name}\": this computer has no time zone database")).hint(if cfg!(windows) {
+            "Windows 10 version 1903 or later has one (icu.dll); here, use a fixed offset such as \"+01:00\" or \"UTC\""
+        } else {
+            "use a fixed offset such as \"+01:00\" or \"UTC\""
+        }));
     }
     Err(Error::msg(format!("unknown time zone \"{name}\"")).hint(hint))
 }
@@ -531,6 +559,32 @@ mod tests {
         // without a time zone database (Windows) the hint is to use a fixed offset
         let hint = zone("Mars/Olympus_Mons").unwrap_err().hint.unwrap();
         assert!(hint.contains("Europe/Amsterdam") || hint.contains("fixed offset"), "{hint}");
+    }
+
+    /// The ICU path (Windows) against the TZif files, where both are there (macOS).
+    #[test]
+    fn icu_matches_tzif() {
+        if !icu::available() || !std::path::Path::new("/usr/share/zoneinfo/Europe/Amsterdam").exists() {
+            return;
+        }
+        let names = icu::names();
+        assert!(names.iter().any(|n| n == "Europe/Amsterdam"), "{} names", names.len());
+        assert!(icu::zone("Mars/Olympus_Mons").is_none(), "an unknown name is not GMT");
+        for name in ["Europe/Amsterdam", "America/New_York", "Asia/Kolkata", "Australia/Sydney", "Europe/London", "America/Sao_Paulo", "Pacific/Chatham", "Africa/Casablanca"] {
+            let files = load(name).unwrap();
+            let ours = Zone { name: name.into(), kind: icu::zone(name).unwrap() };
+            // every 5 days and 7 hours from 1950 to 2080
+            let mut t = t("1950-01-01");
+            while t < 3_471_292_800.0 {
+                assert_eq!(ours.offset(t), files.offset(t), "{name} at {t}");
+                assert_eq!(ours.is_dst(t), files.is_dst(t), "{name} DST at {t}");
+                t += 5.0 * 86_400.0 + 7.0 * 3600.0;
+            }
+        }
+        let z = Zone { name: "Europe/Amsterdam".into(), kind: icu::zone("Europe/Amsterdam").unwrap() };
+        assert_eq!((z.abbr(t("2024-01-15")), z.abbr(t("2024-07-15"))), ("CET".into(), "CEST".into()));
+        let k = Zone { name: "Asia/Kolkata".into(), kind: icu::zone("Asia/Kolkata").unwrap() };
+        assert_eq!(k.abbr(t("2024-01-15")), "+0530");
     }
 
     /// Uses the system database where there is one.

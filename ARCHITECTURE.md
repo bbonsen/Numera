@@ -1437,8 +1437,14 @@ zone gives the clock time shown, the parts (`hour`, `day`…), `dateshift` and `
 time; giving an unzoned datetime a zone keeps its clock time. Local times skipped by a DST
 change move forward by the gap; repeated ones are the first. Zoned and unzoned datetimes do
 not mix. `tzoffset` and `timezones` list offsets and names. Plots, table columns and MAT
-files use the clock time. Windows has no TZif files: named zones there give a hint to use
-an offset.
+files use the clock time. Windows has no TZif files: there the zones come from the ICU
+library Windows ships (`icu.dll`, Windows 10 1903 and later; `tz/icu.rs`), loaded at run
+time with no crate and no bundled data. Each change of offset from 1800 to 2400 is read
+into the same transition list a TZif file gives. Names ICU does not know are an error,
+never GMT. ICU has abbreviations only for the present rules (`CET`, `EDT`), and gives the
+numeric form elsewhere (`+0530`). With neither source, named zones give an error with a
+hint to use an offset. `NUMERA_TZ_SOURCE=icu` (or `none`) tests those paths on other
+systems, and a unit test checks ICU against the TZif files on macOS.
 
 Not done: lazy queries, out-of-core data, `.xls`/`.ods`, zones in table columns,
 calendar durations (`calmonths`), categorical types, `missing` strings, regular expressions,
