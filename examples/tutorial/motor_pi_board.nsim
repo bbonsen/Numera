@@ -1,0 +1,29 @@
+{
+  "name": "motor_pi_board",
+  "dt": 0.001,
+  "t_end": 3,
+  "solver": "rk4",
+  "target": { "board": "nucleo_f446re", "tuning": true },
+  "blocks": [
+    { "id": "setpoint", "pos": [40, 40], "type": "step", "time": 1, "before": 1, "after": 2 },
+    { "id": "sensor", "pos": [40, 220], "type": "analog_in", "pin": "PA0", "scale": 1, "sim_input": true },
+    { "id": "control", "pos": [260, 120], "type": "subsystem", "blocks": [
+        { "id": "sp", "pos": [40, 40], "type": "inport" },
+        { "id": "speed", "pos": [40, 200], "type": "inport" },
+        { "id": "error", "pos": [220, 120], "type": "sum", "signs": "+-" },
+        { "id": "kp", "pos": [420, 60], "type": "gain", "k": 0.4 },
+        { "id": "ki", "pos": [420, 180], "type": "discrete_integrator", "k": 3, "ts": 0.01 },
+        { "id": "drive", "pos": [620, 120], "type": "sum", "signs": "++" },
+        { "id": "limit", "pos": [800, 120], "type": "saturation", "lower": 0, "upper": 1 },
+        { "id": "duty", "pos": [980, 120], "type": "outport" }
+      ],
+      "connections": [ ["sp", "error:1"], ["speed", "error:2"], ["error", "kp"], ["error", "ki"],
+        ["kp", "drive:1"], ["ki", "drive:2"], ["drive", "limit"], ["limit", "duty"] ] },
+    { "id": "bridge", "pos": [500, 120], "type": "pwm_out", "pin": "PA8", "frequency": 20000 },
+    { "id": "motor", "pos": [500, 260], "type": "transfer_fn", "num": [4], "den": [0.5, 1] },
+    { "id": "both", "pos": [720, 260], "type": "mux", "inputs": 2 },
+    { "id": "view", "pos": [880, 260], "type": "scope" }
+  ],
+  "connections": [ ["setpoint", "control:1"], ["sensor", "control:2"], ["control", "bridge"], ["control", "motor"],
+    ["motor", "sensor"], ["setpoint", "both:1"], ["motor", "both:2"], ["both", "view"] ]
+}
