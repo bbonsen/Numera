@@ -2799,7 +2799,8 @@
       }
       mutate(() => setOrDelete(b, "params", Object.keys(out).length ? out : undefined));
     }, { textarea: 3, placeholder: ps.length ? ps.slice(0, 3).map((p) => `${p.name} = ${p.start ?? 0}`).join("\n") : "name = value",
-      hint: ps.length ? `its parameters: ${ps.map((p) => p.name).join(", ")}` : "this FMU has no Real parameters" });
+      hint: (ps.length ? `its parameters: ${ps.map((p) => p.name).join(", ")}` : "this FMU has no Real parameters")
+        + ((info?.settable_clocks || []).length ? `; the intervals of its clocks, in seconds: ${info.settable_clocks.map((c) => c.interval == null ? `${c.name} (needed)` : `${c.name} (${c.interval} s)`).join(", ")}` : "") });
   }
 
   // ------------------------------------------------------------ block libraries
