@@ -55,8 +55,9 @@ fn vars(v3: bool) -> String {
     s
 }
 
-/// The ball as an FMU file: FMI 2 or 3, Model Exchange and Co-Simulation, C sources only.
-fn ball(v3: bool) -> std::path::PathBuf {
+/// The ball as an FMU file: FMI 2 or 3, Model Exchange and Co-Simulation, C sources only; one
+/// file per test (`tag`), written whole before it appears, as the tests run in parallel.
+fn ball(v3: bool, tag: &str) -> std::path::PathBuf {
     let src = include_str!("fmu_ball/ball.c");
     let (desc, source) = if v3 {
         let d = format!(
@@ -99,8 +100,9 @@ fn ball(v3: bool) -> std::path::PathBuf {
     };
     let d = std::env::temp_dir().join(format!("numera_fmu_events_{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
-    let p = d.join(if v3 { "ball3.fmu" } else { "ball2.fmu" });
-    let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+    let p = d.join(format!("{tag}_{}.fmu", if v3 { "ball3" } else { "ball2" }));
+    let part = d.join(format!("{tag}_{}.fmu.part", if v3 { "ball3" } else { "ball2" }));
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&part).unwrap());
     let o = zip::write::SimpleFileOptions::default();
     z.start_file("modelDescription.xml", o).unwrap();
     z.write_all(desc.as_bytes()).unwrap();
@@ -111,6 +113,7 @@ fn ball(v3: bool) -> std::path::PathBuf {
         z.write_all(br#"<fmiBuildDescription fmiVersion="3.0"><BuildConfiguration modelIdentifier="ball"><SourceFileSet><SourceFile name="ball.c"/></SourceFileSet></BuildConfiguration></fmiBuildDescription>"#).unwrap();
     }
     z.finish().unwrap();
+    std::fs::rename(&part, &p).unwrap();
     p
 }
 
@@ -164,7 +167,7 @@ fn model_exchange_events_match_the_exact_ball() {
         return;
     }
     for v3 in [false, true] {
-        let p = ball(v3);
+        let p = ball(v3, "model_exchange_events_match_the_exact_ball");
         let f = fmu::get(&p).unwrap();
         assert_eq!(f.desc.n_event_indicators, 1);
         assert_eq!((f.inputs.len(), f.outputs.len()), (2, 5), "Integer and Boolean ports count");
@@ -195,7 +198,7 @@ fn integer_and_boolean_inputs_and_parameters() {
     if fmu::export::c_compiler().is_none() {
         return;
     }
-    let p = ball(false);
+    let p = ball(false, "integer_and_boolean_inputs_and_parameters");
     // Boolean input off: `hon` is 0; an Integer parameter stops the ball at its first bounce
     let off = r#"{"id":"on","type":"constant","value":0}"#;
     let r = host(&p, K3, off, r#","interface":"me","params":{"limit":1,"e":0.5}"#, "dopri45");
@@ -210,7 +213,7 @@ fn integer_and_boolean_inputs_and_parameters() {
     assert_eq!(at(&r, "total", 0.5), 3.0);
     // Co-Simulation: Integer and Boolean values each step, bounces inside the FMU's own steps
     for v3 in [false, true] {
-        let r = host(&ball(v3), K3, ON, r#","interface":"cs","ts":0.01"#, "rk4");
+        let r = host(&ball(v3, "integer_and_boolean_inputs_and_parameters"), K3, ON, r#","interface":"cs","ts":0.01"#, "rk4");
         assert_eq!(at(&r, "total", 1.0), 4.0, "v3={v3}");
         assert_eq!(at(&r, "tick", 0.6), 0.0, "v3={v3}");
         assert_eq!(at(&r, "tick", 0.8), 1.0, "v3={v3}");
@@ -230,7 +233,7 @@ fn model_exchange_events_between_the_triggers_of_a_triggered_subsystem() {
         return;
     }
     for v3 in [false, true] {
-        let p = ball(v3);
+        let p = ball(v3, "model_exchange_events_between_the_triggers_of_a_triggered_subsystem");
         for solver in ["dopri45", "rk4"] {
             let json = format!(
                 r#"{{"name":"trig","dt":0.001,"t_end":1.5,"solver":"{solver}","rtol":1e-9,"atol":1e-10,

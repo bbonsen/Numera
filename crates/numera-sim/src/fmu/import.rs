@@ -155,8 +155,11 @@ impl Fmu {
             .get_or_init(|| {
                 let here = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
                 let cc = c_compiler().ok_or_else(|| format!("`{}` has no binary for this computer ({here}); its C sources need a C compiler (cc, gcc or clang)", self.file.display()))?;
+                // built under another name and renamed when complete: nothing loads half a binary
                 let out = self.dir.join(format!("built_{}.{}", b.ident, lib_ext()));
-                build_shared(cc, &self.dir.join("sources"), &b.sources, &out).map_err(|e| format!("`{}`: compiling its sources: {e}", self.file.display()))?;
+                let part = self.dir.join(format!("building_{}.{}", b.ident, lib_ext()));
+                build_shared(cc, &self.dir.join("sources"), &b.sources, &part).map_err(|e| format!("`{}`: compiling its sources: {e}", self.file.display()))?;
+                std::fs::rename(&part, &out).map_err(|e| format!("`{}`: cannot place its built binary: {e}", self.file.display()))?;
                 Ok(out)
             })
             .clone()
@@ -419,7 +422,9 @@ impl Instance {
         // each instance loads its own copy, so that FMUs keeping their state in static
         // variables (one instance per process) can run in several simulations at once
         let copy = scratch_dir("instance")?.join(src.file_name().unwrap_or_default());
-        std::fs::copy(&src, &copy).map_err(|e| format!("cannot copy the FMU's binary: {e}"))?;
+        // copied under another name and renamed when complete
+        let part = copy.with_extension("part");
+        std::fs::copy(&src, &part).and_then(|_| std::fs::rename(&part, &copy)).map_err(|e| format!("cannot copy the FMU's binary: {e}"))?;
         let lib = Lib::open(&copy)?;
         let api = Api { v: fmu.desc.version, lib };
         let iface = if me { fmu.desc.me.as_ref() } else { fmu.desc.cs.as_ref() }.expect("checked");
