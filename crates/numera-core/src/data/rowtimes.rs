@@ -161,6 +161,14 @@ fn table2timetable(a: &[Value]) -> Result<Table> {
     }
 }
 
+/// The step of a timetable's equally spaced row times; None if they are not.
+pub(super) fn regular_step(t: &Table) -> Option<f64> {
+    match isregular(t).ok()?.get(1)? {
+        Value::Time(d) if d.secs.data[0].is_finite() => Some(d.secs.data[0]),
+        _ => None,
+    }
+}
+
 /// `[tf, dt] = isregular(TT)`: whether the row times are equally spaced, and the step.
 fn isregular(t: &Table) -> Result<Vec<Value>> {
     if !t.row_times {
@@ -439,6 +447,11 @@ pub(crate) fn register(it: &mut Interpreter) {
         Some(Value::Table(t)) => {
             let mut t = (**t).clone();
             t.row_times = false;
+            // the row times' name is a column now; a second dimension name stays
+            t.dim_names = match t.dim_names.get(1) {
+                Some(d) if d != "Variables" => vec!["Row".into(), d.clone()],
+                _ => Vec::new(),
+            };
             Ok(vec![Value::Table(Rc::new(t))])
         }
         _ => Err(Error::msg("timetable2table needs a timetable")),

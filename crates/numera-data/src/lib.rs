@@ -286,10 +286,18 @@ pub(crate) fn from_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<T
         }
     }
     let json = |key: &str| meta.get(key).and_then(|s| crate::json::parse(s).ok()).map(|j| crate::json::to_value(&j));
-    if let Some(numera_core::value::Value::Strs(d)) = json(DIM_NAMES_KEY) {
-        if d.data.len() == 2 {
-            t.dim_names = d.data.clone();
+    // JSON text arrays read back as a cell of text (or a string array)
+    let dims: Option<Vec<String>> = match json(DIM_NAMES_KEY) {
+        Some(numera_core::value::Value::Strs(d)) => Some(d.data.clone()),
+        Some(numera_core::value::Value::Cell(c)) => c.data.iter().map(|v| v.text().map(String::from)).collect(),
+        _ => None,
+    };
+    if let Some(mut d) = dims.filter(|d| d.len() == 2) {
+        // a timetable's: its first name is the row times' column, read as a variable
+        if meta.contains_key(ROW_TIMES_KEY) {
+            d[0] = "Row".into();
         }
+        t.dim_names = if d == ["Row", "Variables"] { Vec::new() } else { d };
     }
     if let Some(v) = json(USER_DATA_KEY) {
         t.user_data = Some(Box::new(v));
@@ -309,6 +317,24 @@ pub const TABLE_DESCRIPTION_KEY: &str = "numera.description";
 pub const DIM_NAMES_KEY: &str = "numera.dimension_names";
 /// Schema metadata: `UserData`, as JSON (left out when it has no JSON form).
 pub const USER_DATA_KEY: &str = "numera.user_data";
+/// Schema metadata: the name of a timetable's row times, its first column. Reading gives a
+/// table, as MATLAB's parquetread does; `parquetread(f, "OutputType", "auto")` and
+/// `readtimetable` use it.
+pub const ROW_TIMES_KEY: &str = "numera.row_times";
+
+/// The row times a Parquet or Arrow file was written with (a timetable's), if any; only the
+/// schema is read.
+pub fn stored_row_times(path: &Path) -> Option<String> {
+    let schema = if lazy::is_parquet(path) {
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(open(path).ok()?).ok()?.schema().clone()
+    } else {
+        match arrow::ipc::reader::FileReader::try_new(open(path).ok()?, None) {
+            Ok(r) => r.schema(),
+            Err(_) => arrow::ipc::reader::StreamReader::try_new(open(path).ok()?, None).ok()?.schema(),
+        }
+    };
+    schema.metadata().get(ROW_TIMES_KEY).cloned()
+}
 
 fn to_batch(t: &Table) -> Result<RecordBatch> {
     use std::collections::HashMap;
@@ -324,6 +350,9 @@ fn to_batch(t: &Table) -> Result<RecordBatch> {
     };
     if !t.description.is_empty() {
         meta.insert(TABLE_DESCRIPTION_KEY.to_string(), t.description.clone());
+    }
+    if t.row_times {
+        meta.insert(ROW_TIMES_KEY.to_string(), t.names[0].clone());
     }
     if t.dim_names.len() == 2 {
         meta.insert(DIM_NAMES_KEY.to_string(), crate::json::encode(&numera_core::strings::value(1, 2, t.dim_names.clone()), false, true)?);

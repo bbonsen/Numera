@@ -347,6 +347,55 @@ fn options(a: &[Value], allowed: &[&str]) -> Result<Opts> {
     Ok(o)
 }
 
+/// What `"OutputType"` asks for, and the row times `"RowTimes"` names.
+#[derive(Clone)]
+enum Output {
+    Table,
+    Timetable(Option<String>),
+    Auto,
+}
+
+/// `"OutputType"` and `"RowTimes"` taken out of the options; the other options.
+fn output_type(a: &[Value]) -> Result<(Output, Vec<Value>)> {
+    let mut rest = Vec::new();
+    let (mut kind, mut row_times) = (None, None);
+    for kv in a.chunks(2) {
+        let key = text(&kv[0]).map(|s| s.to_lowercase()).unwrap_or_default();
+        match (key.as_str(), kv.get(1)) {
+            ("outputtype", Some(v)) => kind = Some(text(v).map(|s| s.to_lowercase()).ok_or_else(|| Error::msg("OutputType is \"table\", \"timetable\" or \"auto\""))?),
+            ("rowtimes", Some(v)) => row_times = Some(text(v).ok_or_else(|| Error::msg("RowTimes names the column of row times"))?.to_string()),
+            _ => rest.extend(kv.iter().cloned()),
+        }
+    }
+    let out = match kind.as_deref() {
+        None if row_times.is_some() => Output::Timetable(row_times),
+        None | Some("table") => Output::Table,
+        Some("timetable") => Output::Timetable(row_times),
+        Some("auto") => Output::Auto,
+        Some(k) => return Err(Error::msg(format!("unknown OutputType \"{k}\"")).hint("use table, timetable or auto")),
+    };
+    Ok((out, rest))
+}
+
+/// A table read from `path` as `out` asks: a table, or a timetable whose row times are the
+/// named column, the one the file was written with, or the first time column.
+fn as_output(t: Table, path: &Path, out: Output) -> Result<Table> {
+    let stored = || crate::stored_row_times(path).filter(|n| t.names.contains(n));
+    let name = match out {
+        Output::Table => return Ok(t),
+        Output::Auto => match stored() {
+            Some(n) => Some(n),
+            None => return Ok(t),
+        },
+        Output::Timetable(n) => n.or_else(stored),
+    };
+    let c = match name {
+        Some(n) => t.col_index(&n)?,
+        None => t.cols.iter().position(|c| matches!(c, numera_core::data::Column::Time(..))).ok_or_else(|| Error::msg("the file has no datetime or duration column for the row times"))?,
+    };
+    numera_core::data::rowtimes::with_row_times(t, c, "OutputType \"timetable\"")
+}
+
 /// Stack the results of `scantable`'s function: tables by rows, numbers by rows.
 fn stack(parts: Vec<Value>) -> Result<Value> {
     if parts.iter().all(|v| matches!(v, Value::Table(_))) {
@@ -459,17 +508,52 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "parquetread",
-        "T = parquetread(\"file.parquet\") — read a Parquet file as a table. Options: \"SelectedVariableNames\", [\"a\" \"b\"]\n  (only these columns are read from disk) and \"RowFilter\", @(T) T.price > 100 (keep the rows where it is true; the file is\n  read a chunk at a time, so only the kept rows need to fit in memory); \"ReadSize\", rows per chunk (100000)",
+        "T = parquetread(\"file.parquet\") — read a Parquet file as a table. Options: \"SelectedVariableNames\", [\"a\" \"b\"]\n  (only these columns are read from disk) and \"RowFilter\", @(T) T.price > 100 (keep the rows where it is true; the file is\n  read a chunk at a time, so only the kept rows need to fit in memory); \"ReadSize\", rows per chunk (100000);\n  \"OutputType\", \"timetable\" (row times: the column a timetable was written with, the first time column, or \"RowTimes\", \"t\"),\n  or \"auto\" (a timetable only if one was written)",
         |it, a, _| {
             let file = a.first().and_then(text).ok_or_else(|| Error::msg("give the file name: parquetread(\"sales.parquet\")"))?;
             let path = Path::new(&file);
             if !is_parquet(path) {
                 return Err(Error::msg("parquetread reads .parquet files").hint("for CSV use readtable, or scantable for files too large for memory"));
             }
-            let o = options(&a[1..], &["selectedvariablenames", "rowfilter", "readsize"])?;
-            Ok(vec![Value::Table(Rc::new(read_filtered(it, path, o)?))])
+            let (out, rest) = output_type(&a[1..])?;
+            let o = options(&rest, &["selectedvariablenames", "rowfilter", "readsize"])?;
+            let t = read_filtered(it, path, o)?;
+            Ok(vec![Value::Table(Rc::new(as_output(t, path, out)?))])
         },
     );
+    it.register(
+        "featherread",
+        "T = featherread(\"file.feather\") — read a Feather (Arrow IPC) file as a table; \"OutputType\" and \"RowTimes\" as in parquetread",
+        |_, a, _| {
+            let file = a.first().and_then(text).ok_or_else(|| Error::msg("give the file name: featherread(\"data.feather\")"))?;
+            let path = Path::new(&file);
+            let (out, rest) = output_type(&a[1..])?;
+            if let Some(k) = rest.first() {
+                return Err(Error::msg(format!("featherread has no option {}", text(k).map_or_else(|| k.type_name().to_string(), |t| format!("\"{t}\"")))).hint("the options are OutputType and RowTimes"));
+            }
+            Ok(vec![Value::Table(Rc::new(as_output(crate::read_ipc(path)?, path, out)?))])
+        },
+    );
+    for (name, exts, write) in [
+        ("parquetwrite", "parquet", crate::write_parquet as fn(&Table, &Path) -> Result<()>),
+        ("featherwrite", "feather", crate::write_ipc),
+    ] {
+        it.register(
+            name,
+            if name == "parquetwrite" {
+                "parquetwrite(\"file.parquet\", T) — write a table or timetable to a Parquet file (as writetable does): units, descriptions and\n  a timetable's row times (its first column) go in the file's metadata"
+            } else {
+                "featherwrite(\"file.feather\", T) — write a table or timetable to a Feather (Arrow IPC) file (as writetable does)"
+            },
+            move |_, a, _| {
+                let (Some(file), Some(Value::Table(t))) = (a.first().and_then(text), a.get(1)) else {
+                    return Err(Error::msg(format!("give {name}(\"file.{exts}\", T)")));
+                };
+                write(t, Path::new(&file))?;
+                Ok(vec![])
+            },
+        );
+    }
     it.register(
         "scantable",
         "R = scantable(\"file\", fn) — read a CSV or Parquet file a chunk of rows at a time (for files larger than memory):\n  fn gets each chunk as a table and returns a table or numbers; R stacks the results by rows.\n  e.g. scantable(\"big.csv\", @(T) T(T.price > 100, :)) keeps some rows; scantable(\"big.csv\", @(T) [height(T) sum(T.price)])\n  gives per-chunk counts and sums to add up. Options \"ReadSize\", rows per chunk (100000), \"SelectedVariableNames\", [\"a\" \"b\"]",

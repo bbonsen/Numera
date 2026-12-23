@@ -147,3 +147,27 @@ fn mat_files_keep_timetables_and_time_columns() {
     assert_eq!(run(&mut it, "disp(class(B.t)); disp(B.t(2))"), "datetime\n2024-05-01 01:00\n");
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn parquet_and_feather_timetables() {
+    let d = temp_dir("pqtt");
+    let mut it = interp();
+    let tt = r#"x = [1; 2; 3]; TT = timetable(x, "TimeStep", minutes(15), "StartTime", datetime(2024, 1, 1)); TT.Properties.DimensionNames = ["When" "Data"];"#;
+    let p = d.join("a.parquet").display().to_string();
+    let f = d.join("a.feather").display().to_string();
+    run(&mut it, &format!("{tt} parquetwrite(\"{p}\", TT); featherwrite(\"{f}\", TT);"));
+    // a table by default, as MATLAB's parquetread; the row times first
+    assert_eq!(run(&mut it, &format!("A = parquetread(\"{p}\"); disp(class(A)); disp(colnames(A)); disp(A.Properties.DimensionNames)")), "table\nWhen, x\n\"Row\"    \"Data\"\n");
+    // OutputType timetable or auto, RowTimes
+    assert_eq!(run(&mut it, &format!("A = parquetread(\"{p}\", \"OutputType\", \"auto\"); disp(class(A)); disp(A.Properties.DimensionNames)")), "timetable\n\"When\"    \"Data\"\n");
+    assert_eq!(run(&mut it, &format!("disp(class(parquetread(\"{p}\", \"OutputType\", \"timetable\", \"SelectedVariableNames\", [\"x\" \"When\"])))")), "timetable\n");
+    assert_eq!(run(&mut it, &format!("disp(class(parquetread(\"{p}\", \"RowTimes\", \"When\")))")), "timetable\n");
+    assert_eq!(run(&mut it, &format!("disp(class(featherread(\"{f}\"))); disp(class(featherread(\"{f}\", \"OutputType\", \"auto\"))); disp(class(readtimetable(\"{f}\")))")), "table\ntimetable\ntimetable\n");
+    // a table written as a table stays one with auto
+    let q = d.join("b.parquet").display().to_string();
+    assert_eq!(run(&mut it, &format!("parquetwrite(\"{q}\", timetable2table(TT)); disp(class(parquetread(\"{q}\", \"OutputType\", \"auto\")))")), "table\n");
+    // dimension names of a table come back (they were lost before)
+    let r = d.join("c.parquet").display().to_string();
+    assert_eq!(run(&mut it, &format!("T = table(\"x\", [1; 2]); T.Properties.DimensionNames = [\"R\" \"Data\"]; writetable(T, \"{r}\"); disp(readtable(\"{r}\").Properties.DimensionNames)")), "\"R\"    \"Data\"\n");
+    std::fs::remove_dir_all(&d).ok();
+}

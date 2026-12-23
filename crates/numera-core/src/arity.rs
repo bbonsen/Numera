@@ -60,7 +60,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "geotiffwrite" => 3,
         "fill" | "addCustomBasemap" => return Some(None),
         "removeCustomBasemap" | "parquetinfo" => 1,
-        "parquetread" | "scantable" | "lazytable" => return Some(None),
+        "parquetread" | "scantable" | "lazytable" | "featherread" => return Some(None),
+        "parquetwrite" | "featherwrite" => 2,
         // lazy tables (numera-data lazytable.rs)
         "gather" | "explain" => 1,
         "where" | "select" => 2,
@@ -68,6 +69,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "timetable" | "readtimetable" => return Some(None),
         "istable" | "istabular" | "istimetable" | "isregular" | "timetable2table" => 1,
         "table2timetable" | "timerange" => 3,
+        "varfun" | "rowfun" | "outerjoin" => return Some(None),
+        "lag" => 2,
         // files by identifier, paths and JSON (fileio.rs, numera-data json.rs)
         "fclose" | "fgetl" | "feof" | "frewind" | "ftell" | "fileparts" | "jsondecode" => 1,
         "fgets" => 2,
