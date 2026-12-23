@@ -778,4 +778,111 @@ ans = 2×1 timetable
 ans =
 
    2   3   4</pre>
+
+<pre class="ex" data-fn="varfun">T = table("site", ["a"; "b"; "a"; "b"], "temp", [3; 18; 5; 20] * unit("°C"), "rain", [12; 0; 8; 1]);
+varfun(@mean, T, "InputVariables", ["temp" "rain"])
+varfun(@max, T, "GroupingVariables", "site")</pre>
+<pre class="out">ans = 1×2 table
+
+    mean_temp (°C)    mean_rain
+    ──────────────    ─────────
+              11.5         5.25
+ans = 2×4 table
+
+    site    GroupCount    max_temp (°C)    max_rain
+    ────    ──────────    ─────────────    ────────
+    a                2                5          12
+    b                2               20           1</pre>
+
+<pre class="ex" data-fn="rowfun">T = table("w", [2; 3; 4] * unit("m"), "h", [1; 2; 5] * unit("m"));
+A = rowfun(@(w, h) w * h, T, "OutputVariableNames", "area")
+% per group, with two outputs
+G = table("g", ["x"; "y"; "x"], "v", [1; 5; 3]);
+rowfun(@(v) deal(min(v), max(v)), G, "InputVariables", "v", "GroupingVariables", "g", "OutputVariableNames", ["lo" "hi"])</pre>
+<pre class="out">A = 3×1 table
+
+    area (m^2)
+    ──────────
+             2
+             6
+            20
+ans = 2×4 table
+
+    g    GroupCount    lo    hi
+    ─    ──────────    ──    ──
+    x             2     1     3
+    y             1     5     5</pre>
+
+<pre class="ex" data-fn="lag">x = [5; 7; 6; 9];
+TT = timetable(x, "TimeStep", hours(1), "StartTime", datetime(2024, 5, 1));
+TT.change = TT.x - lag(TT).x       % the change since the hour before
+lag(TT, hours(2)).x'</pre>
+<pre class="out">TT = 4×2 timetable
+
+          Time          x    change
+    ────────────────    ─    ──────
+          2024-05-01    5       NaN
+    2024-05-01 01:00    7         2
+    2024-05-01 02:00    6        -1
+    2024-05-01 03:00    9         3
+ans =
+
+   NaN   NaN     5     7</pre>
+
+<pre class="ex" data-fn="outerjoin">orders = table("id", [1; 2; 3], "qty", [4; 1; 2]);
+stock = table("id", [2; 3; 4], "place", ["A3"; "B1"; "C2"]);
+outerjoin(orders, stock)                      % both key columns
+outerjoin(orders, stock, "MergeKeys", true)   % one key column</pre>
+<pre class="out">ans = 4×4 table
+
+    id_orders    qty    id_stock    place
+    ─────────    ───    ────────    ─────
+            1      4         NaN
+            2      1           2    A3
+            3      2           3    B1
+          NaN    NaN           4    C2
+ans = 4×3 table
+
+    id    qty    place
+    ──    ───    ─────
+     1      4
+     2      1    A3
+     3      2    B1
+     4    NaN    C2</pre>
+
+<pre class="ex" data-fn="parquetwrite">x = [1.5; 2.5; 2.0];
+TT = timetable(x, "TimeStep", minutes(10), "StartTime", datetime(2024, 1, 1, 8, 0, 0));
+parquetwrite("log.parquet", TT);
+class(parquetread("log.parquet"))                        % a table, as in MATLAB
+A = parquetread("log.parquet", "OutputType", "auto")     % a timetable again</pre>
+<pre class="out">ans = table
+A = 3×1 timetable
+
+          Time           x
+    ────────────────    ───
+    2024-01-01 08:00    1.5
+    2024-01-01 08:10    2.5
+    2024-01-01 08:20      2</pre>
+
+<pre class="ex" data-fn="featherread">T = table("city", ["Oslo"; "Rome"], "temp", [3.5; 18] * unit("°C"));
+featherwrite("cities.feather", T);
+B = featherread("cities.feather")
+B.temp</pre>
+<pre class="out">B = 2×2 table
+
+    city    temp (°C)
+    ────    ─────────
+    Oslo          3.5
+    Rome           18
+ans (°C) =
+
+   3.5000
+       18</pre>
+
+<pre class="ex" data-fn="featherwrite">t = datetime(2024, 3, 1) + days(0:2)';
+level = [1.2; 1.5; 1.4] * unit("m");
+featherwrite("levels.feather", timetable(t, level));
+TT = featherread("levels.feather", "OutputType", "timetable");
+TT.Properties.TimeStep</pre>
+<pre class="out">ans = 24:00:00</pre>
 `);

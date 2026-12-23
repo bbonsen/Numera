@@ -12,6 +12,7 @@ pub mod csv;
 pub mod reshape;
 pub mod timetable;
 pub mod rowtimes;
+pub mod apply;
 
 use crate::error::{Error, Result};
 use std::cmp::Ordering;

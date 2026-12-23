@@ -45,7 +45,7 @@
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
     ["Files", "fopen fclose fgetl fgets feof frewind ftell fseek fprintf textscan fullfile fileparts jsondecode jsonencode"],
-    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary innerjoin join removevars renamevars addvars movevars stack unstack timetable table2timetable timetable2table readtimetable istimetable istable istabular isregular timerange retime synchronize parquetread parquetinfo scantable lazytable where select gather explain save load"],
+    ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary varfun rowfun innerjoin join outerjoin removevars renamevars addvars movevars stack unstack timetable table2timetable timetable2table readtimetable istimetable istable istabular isregular timerange lag retime synchronize parquetread parquetwrite featherread featherwrite parquetinfo scantable lazytable where select gather explain save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac symsum harmonic pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
@@ -374,7 +374,12 @@ T.v(end)                         % a quantity again</pre>
   whose rows have times. <code>TT.t</code> reads them; <code>TT(:, 1)</code> and <code>width</code> count only the variables;
   <code>TT(timerange("2024-03-01", "2024-03-02"), :)</code> selects rows by time; <code>TT{:, "x"}</code> gives the values.
   <code>TT.Properties</code> adds <code>RowTimes</code>, <code>StartTime</code>, <code>TimeStep</code> and <code>SampleRate</code>;
-  <code>isregular(TT)</code> checks the spacing. retime, synchronize, sorting, joins and <code>save</code>/<code>load</code> keep it a timetable.</li>
+  <code>isregular(TT)</code> checks the spacing. retime, synchronize, sorting, joins and <code>save</code>/<code>load</code> keep it a timetable;
+  <code>lag(TT)</code> shifts its data a time step. <code>parquetwrite</code>/<code>featherwrite</code> mark it in the file, and
+  <code>parquetread(f, "OutputType", "auto")</code> reads it back as a timetable (a table by default, as in MATLAB).</li>
+  <li>Functions over tables: <code>varfun(@mean, T)</code> of each variable, <code>rowfun(@(a, b) a + b, T)</code> of each row, both
+  with <code>"GroupingVariables"</code>; <code>outerjoin(A, B)</code> keeps the rows without a match (<code>"MergeKeys", true</code>,
+  <code>"Type", "left"</code>).</li>
 </ul>`,
     },
     {

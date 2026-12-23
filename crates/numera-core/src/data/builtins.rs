@@ -663,6 +663,7 @@ pub fn register(it: &mut Interpreter) {
     super::reshape::register(it);
     super::timetable::register(it);
     super::rowtimes::register(it);
+    super::apply::register(it);
     it.register("removevars", "removevars(T, \"a, b\") — the table without these columns (their units and descriptions go too)", |_, a, _| {
         let t = table_arg(&a, 0, "removevars")?;
         // "a, b", ["a" "b"] or {'a', 'b'}
@@ -672,6 +673,9 @@ pub fn register(it: &mut Interpreter) {
             _ => str_arg(&a, 1, "the column names")?.to_string(),
         };
         let cols = t.col_list(&list)?;
+        if t.row_times && cols.contains(&0) {
+            return Err(Error::msg(format!("removevars cannot remove the row times `{}` of a timetable", t.names[0])).hint("timetable2table(TT) turns them into a variable that can be removed"));
+        }
         table_val(t.remove_cols(&cols))
     });
 }

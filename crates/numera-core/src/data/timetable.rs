@@ -643,7 +643,14 @@ fn synchronize(it: &mut Interpreter, a: &[Value]) -> Result<Table> {
     // one time column (the first table's); a column name in several tables gets the name of
     // its table (the variable passed in), or its position, as a suffix: T_indoor, T_outdoor
     let tag = |k: usize| it.input_name(k).map(String::from).unwrap_or_else(|| (k + 1).to_string());
-    let tags: Vec<String> = (0..tables.len()).map(tag).collect();
+    let mut tags: Vec<String> = (0..tables.len()).map(tag).collect();
+    // one table passed twice, synchronize(A, A): its columns are told apart by position
+    let names = tags.clone();
+    for (k, t) in tags.iter_mut().enumerate() {
+        if names.iter().filter(|n| *n == t).count() > 1 {
+            *t = (k + 1).to_string();
+        }
+    }
     let time_name = parts[0].names[cols[0]].clone();
     let count = |n: &str| parts.iter().enumerate().filter(|(k, p)| p.names.iter().enumerate().any(|(c, m)| c != cols[*k] && m == n)).count() + usize::from(n == time_name);
     let mut out = Table { names: vec![time_name.clone()], cols: vec![parts[0].cols[cols[0]].clone()], description: parts[0].description.clone(), user_data: parts[0].user_data.clone(), row_times: parts[0].row_times && cols[0] == 0, ..Default::default() };
