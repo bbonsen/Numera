@@ -1,11 +1,13 @@
 //! An FMU in a model: unpacked, its description read, its binary for this computer loaded (or
 //! its C sources compiled into one), and instances that the FMU block drives — stepped at
-//! its sample time (Co-Simulation) or evaluated at the solver's points (Model Exchange).
+//! its sample time (Co-Simulation), evaluated at the solver's points (Model Exchange), or
+//! with their model partitions activated at the ticks of their clocks (FMI 3 Scheduled
+//! Execution).
 
 use super::desc::{Causality, Desc, Kind, Var, Version};
 use super::dl::Lib;
 use super::export::{build_shared, c_compiler, lib_ext, platform, scratch_dir};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 
@@ -25,9 +27,10 @@ pub struct Fmu {
     pub file: PathBuf,
     /// Where it is unpacked.
     pub dir: PathBuf,
-    /// The binary per interface (Co-Simulation, Model Exchange).
+    /// The binary per interface (Co-Simulation, Model Exchange, Scheduled Execution).
     cs_lib: Option<Binary>,
     me_lib: Option<Binary>,
+    se_lib: Option<Binary>,
     /// Which variables are the block's inputs and outputs (indices into `desc.vars`).
     pub inputs: Vec<usize>,
     pub outputs: Vec<usize>,
@@ -106,23 +109,29 @@ impl Fmu {
             let more = if arrays.len() > 3 { format!(" and {} more", arrays.len() - 3) } else { String::new() };
             return Err(format!("`{}` has array variables ({}{more}): Numera runs FMUs of scalar variables only", file.display(), arrays[..arrays.len().min(3)].join(", ")));
         }
-        let mut f = Fmu { inputs: Vec::new(), outputs: Vec::new(), cs_lib: None, me_lib: None, file: file.to_path_buf(), dir, desc };
-        f.inputs = f.desc.of(Causality::Input).into_iter().filter(|&i| f.desc.vars[i].kind != Kind::Other).collect();
+        let mut f = Fmu { inputs: Vec::new(), outputs: Vec::new(), cs_lib: None, me_lib: None, se_lib: None, file: file.to_path_buf(), dir, desc };
+        // a triggered input clock is an input too: it ticks when that input rises
+        let triggered = |v: &Var| v.clock.as_ref().is_some_and(|c| c.variability == "triggered");
+        f.inputs = f.desc.of(Causality::Input).into_iter().filter(|&i| f.desc.vars[i].kind != Kind::Other || triggered(&f.desc.vars[i])).collect();
         f.outputs = f.desc.of(Causality::Output).into_iter().filter(|&i| f.desc.vars[i].kind != Kind::Other).collect();
-        for cs in [true, false] {
-            let iface = if cs { f.desc.cs.clone() } else { f.desc.me.clone() };
+        for which in [Iface::Cs, Iface::Me, Iface::Se] {
+            let iface = match which {
+                Iface::Cs => f.desc.cs.clone(),
+                Iface::Me => f.desc.me.clone(),
+                Iface::Se => f.desc.se.clone(),
+            };
             let Some(iface) = iface else { continue };
             let b = f.binary(&iface.model_identifier, &iface.sources);
             if b.found.is_none() && b.sources.is_empty() {
                 continue;
             }
-            if cs {
-                f.cs_lib = Some(b);
-            } else {
-                f.me_lib = Some(b);
-            }
+            *match which {
+                Iface::Cs => &mut f.cs_lib,
+                Iface::Me => &mut f.me_lib,
+                Iface::Se => &mut f.se_lib,
+            } = Some(b);
         }
-        if f.cs_lib.is_none() && f.me_lib.is_none() {
+        if f.cs_lib.is_none() && f.me_lib.is_none() && f.se_lib.is_none() {
             let here = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
             return Err(format!("`{}` has no binary for this computer ({here}) and no C sources", file.display()));
         }
@@ -146,8 +155,13 @@ impl Fmu {
     }
 
     /// The binary of an interface: found, or compiled from the sources (once).
-    fn library(&self, me: bool) -> Result<PathBuf, String> {
-        let b = if me { self.me_lib.as_ref() } else { self.cs_lib.as_ref() }.ok_or_else(|| format!("the FMU has no {} interface", if me { "Model Exchange" } else { "Co-Simulation" }))?;
+    fn library(&self, iface: Iface) -> Result<PathBuf, String> {
+        let b = match iface {
+            Iface::Cs => self.cs_lib.as_ref(),
+            Iface::Me => self.me_lib.as_ref(),
+            Iface::Se => self.se_lib.as_ref(),
+        }
+        .ok_or_else(|| format!("the FMU has no {} interface", iface.name()))?;
         if let Some(p) = &b.found {
             return Ok(p.clone());
         }
@@ -165,22 +179,39 @@ impl Fmu {
             .clone()
     }
 
-    /// Whether a block with this `interface` (`"cs"`, `"me"` or none) uses Model Exchange.
-    pub fn model_exchange(&self, interface: Option<&str>) -> Result<bool, String> {
+    /// The interface a block with this `interface` (`"cs"`, `"me"`, `"se"` or none: the
+    /// first of them the FMU has) runs.
+    pub fn iface(&self, interface: Option<&str>) -> Result<Iface, String> {
+        let has = |i: Iface| match i {
+            Iface::Cs => self.cs_lib.is_some(),
+            Iface::Me => self.me_lib.is_some(),
+            Iface::Se => self.se_lib.is_some(),
+        };
+        let others = |not: Iface| {
+            let v: Vec<String> = [Iface::Cs, Iface::Me, Iface::Se].into_iter().filter(|&i| i != not && has(i)).map(|i| format!("\"{}\"", i.code())).collect();
+            if v.is_empty() { String::new() } else { format!(" (use interface {})", v.join(" or ")) }
+        };
         match interface.map(str::trim) {
-            None | Some("") => {
-                if self.has(false) {
-                    Ok(false)
-                } else if self.has(true) {
-                    Ok(true)
+            None | Some("") => [Iface::Cs, Iface::Me, Iface::Se].into_iter().find(|&i| has(i)).ok_or_else(|| "the FMU has no interface Numera can run".into()),
+            Some(i) => {
+                let want = [Iface::Cs, Iface::Me, Iface::Se].into_iter().find(|w| i.eq_ignore_ascii_case(w.code())).ok_or_else(|| format!("the interface must be \"cs\", \"me\" or \"se\", not \"{i}\""))?;
+                if has(want) {
+                    Ok(want)
                 } else {
-                    Err("the FMU has no interface Numera can run".into())
+                    Err(format!("the FMU has no {} interface{}", want.name(), others(want)))
                 }
             }
-            Some(i) if i.eq_ignore_ascii_case("cs") => self.has(false).then_some(false).ok_or_else(|| "the FMU has no Co-Simulation interface (use interface \"me\")".into()),
-            Some(i) if i.eq_ignore_ascii_case("me") => self.has(true).then_some(true).ok_or_else(|| "the FMU has no Model Exchange interface (use interface \"cs\")".into()),
-            Some(i) => Err(format!("the interface must be \"cs\" or \"me\", not \"{i}\"")),
         }
+    }
+
+    /// Whether a block with this `interface` uses Model Exchange.
+    pub fn model_exchange(&self, interface: Option<&str>) -> Result<bool, String> {
+        Ok(self.iface(interface)? == Iface::Me)
+    }
+
+    /// Whether the FMU runs Scheduled Execution.
+    pub fn has_se(&self) -> bool {
+        self.se_lib.is_some()
     }
 
     pub fn has(&self, me: bool) -> bool {
@@ -227,6 +258,36 @@ impl Fmu {
     }
 }
 
+/// An FMU interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Iface {
+    /// Co-Simulation: the FMU steps itself.
+    Cs,
+    /// Model Exchange: Numera's solver integrates the FMU's states.
+    Me,
+    /// FMI 3 Scheduled Execution: Numera activates the FMU's model partitions at the ticks of
+    /// its input clocks.
+    Se,
+}
+
+impl Iface {
+    fn name(self) -> &'static str {
+        match self {
+            Iface::Cs => "Co-Simulation",
+            Iface::Me => "Model Exchange",
+            Iface::Se => "Scheduled Execution",
+        }
+    }
+    /// The block's `interface` value.
+    fn code(self) -> &'static str {
+        match self {
+            Iface::Cs => "cs",
+            Iface::Me => "me",
+            Iface::Se => "se",
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the C interfaces
 
 type Comp = *mut c_void;
@@ -268,11 +329,26 @@ unsafe fn log_to(env: *mut c_void, status: c_int, msg: *const c_char) {
     if env.is_null() || msg.is_null() || status < 2 {
         return;
     }
-    let cell = &*(env as *const RefCell<Vec<String>>);
+    let cell = &(*(env as *const Env)).log;
     if let Ok(mut v) = cell.try_borrow_mut() {
         v.push(CStr::from_ptr(msg).to_string_lossy().into_owned());
     }
 }
+
+/// What the FMU's callbacks reach: its messages, and whether it announced a clock change
+/// (Scheduled Execution's `clockUpdate`).
+struct Env {
+    log: RefCell<Vec<String>>,
+    updated: Cell<bool>,
+}
+
+unsafe extern "C" fn clock_update(env: *mut c_void) {
+    if !env.is_null() {
+        (*(env as *const Env)).updated.set(true);
+    }
+}
+/// Numera runs one model partition at a time, so nothing preempts one.
+extern "C" fn no_preemption() {}
 
 /// The functions of a loaded binary.
 struct Api {
@@ -288,7 +364,6 @@ impl Api {
     }
 }
 
-/// A running instance of an FMU.
 /// A periodic input clock: it ticks at `t0 + shift + k·interval`.
 #[derive(Debug, Clone)]
 struct ClockIn {
@@ -296,6 +371,7 @@ struct ClockIn {
     interval: f64,
     shift: f64,
     k: u64,
+    priority: i64,
 }
 
 impl ClockIn {
@@ -304,44 +380,91 @@ impl ClockIn {
     }
 }
 
+/// Scheduled Execution: an input clock that ticks when block input `port` rises above 0.
+#[derive(Debug, Clone)]
+struct Triggered {
+    vr: u32,
+    port: usize,
+    priority: i64,
+    before: f64,
+}
+
+/// Scheduled Execution: an input clock the FMU schedules itself (it gives the interval from
+/// the tick that sets it), and when it ticks next.
+#[derive(Debug, Clone)]
+struct Countdown {
+    vr: u32,
+    priority: i64,
+    at: Option<f64>,
+}
+
+/// The clocks of an FMU that Numera runs: the periodic input clocks, the triggered and the
+/// countdown ones (Scheduled Execution), and the output clocks.
+#[derive(Debug, Default)]
+struct ClockPlan {
+    periodic: Vec<ClockIn>,
+    triggered: Vec<Triggered>,
+    countdown: Vec<Countdown>,
+    outs: Vec<u32>,
+}
+
 /// The clocks of an FMU's interface that Numera can run: FMI 3 Co-Simulation with event
-/// mode, input clocks periodic with their interval in the description. A clear error for the
-/// others.
-fn clock_plan(fmu: &Fmu, me: bool, event_mode: bool) -> Result<(Vec<ClockIn>, Vec<u32>), String> {
+/// mode (periodic input clocks with their interval in the description) and Scheduled
+/// Execution (also triggered and countdown input clocks). A clear error for the others.
+fn clock_plan(fmu: &Fmu, iface: Iface, event_mode: bool) -> Result<ClockPlan, String> {
     let clocks: Vec<&Var> = fmu.desc.vars.iter().filter(|v| v.clock.is_some()).collect();
+    let mut plan = ClockPlan::default();
     if clocks.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(plan);
     }
     let names = clocks.iter().take(3).map(|v| format!("`{}`", v.name)).collect::<Vec<_>>().join(", ");
-    if me {
+    let se = iface == Iface::Se;
+    if iface == Iface::Me {
+        let mut use_ = Vec::new();
+        if fmu.has(false) && fmu.desc.cs.as_ref().is_some_and(|c| c.has_event_mode) {
+            use_.push("\"cs\"");
+        }
+        if fmu.se_lib.is_some() {
+            use_.push("\"se\"");
+        }
         return Err(format!(
-            "the FMU has clocks ({names}), which Numera runs only in Co-Simulation with event mode, not with Model Exchange{}",
-            if fmu.has(false) && fmu.desc.cs.as_ref().is_some_and(|c| c.has_event_mode) { ": use interface \"cs\"" } else { "" }
+            "the FMU has clocks ({names}), which Numera runs in Co-Simulation with event mode and in Scheduled Execution, not with Model Exchange{}",
+            if use_.is_empty() { String::new() } else { format!(": use interface {}", use_.join(" or ")) }
         ));
     }
-    if !event_mode {
+    if !se && !event_mode {
         return Err(format!("the FMU has clocks ({names}), but its Co-Simulation interface has no event mode (hasEventMode), which Numera needs to tick them"));
     }
-    let mut ins = Vec::new();
-    let mut outs = Vec::new();
     for v in clocks {
         let c = v.clock.as_ref().expect("a clock");
         match v.causality {
             Causality::Input => {
-                let Some((interval, shift)) = c.periodic() else {
-                    let why = if matches!(c.variability.as_str(), "constant" | "fixed" | "tunable") { format!("a {} interval not given in the description", c.variability) } else { format!("a {} interval", if c.variability.is_empty() { "missing" } else { c.variability.as_str() }) };
-                    return Err(format!(
-                        "input clock `{}` has {why}: Numera ticks only periodic input clocks (constant, fixed or tunable, with intervalDecimal or intervalCounter in the description); triggered, countdown and changing input clocks are not supported",
-                        v.name
-                    ));
-                };
-                ins.push(ClockIn { vr: v.vr, interval, shift, k: 0 });
+                if let Some((interval, shift)) = c.periodic() {
+                    plan.periodic.push(ClockIn { vr: v.vr, interval, shift, k: 0, priority: c.priority });
+                    continue;
+                }
+                let port = fmu.inputs.iter().position(|&i| fmu.desc.vars[i].vr == v.vr);
+                match (c.variability.as_str(), port) {
+                    ("triggered", Some(port)) if se => plan.triggered.push(Triggered { vr: v.vr, port, priority: c.priority, before: 0.0 }),
+                    ("countdown", _) if se => plan.countdown.push(Countdown { vr: v.vr, priority: c.priority, at: None }),
+                    (var, _) => {
+                        let why = if matches!(var, "constant" | "fixed" | "tunable") { format!("a {var} interval not given in the description") } else { format!("a {} interval", if var.is_empty() { "missing" } else { var }) };
+                        let what = if se {
+                            "Numera ticks periodic input clocks (constant, fixed or tunable, with intervalDecimal or intervalCounter in the description), triggered ones (from an input of the block) and countdown ones; changing input clocks are not supported"
+                        } else if fmu.se_lib.is_some() {
+                            "in Co-Simulation Numera ticks only periodic input clocks (constant, fixed or tunable, with intervalDecimal or intervalCounter in the description): use interface \"se\" (Scheduled Execution) for triggered and countdown clocks"
+                        } else {
+                            "in Co-Simulation Numera ticks only periodic input clocks (constant, fixed or tunable, with intervalDecimal or intervalCounter in the description); triggered, countdown and changing input clocks need Scheduled Execution, which this FMU does not have"
+                        };
+                        return Err(format!("input clock `{}` has {why}: {what}", v.name));
+                    }
+                }
             }
-            Causality::Output => outs.push(v.vr),
+            Causality::Output => plan.outs.push(v.vr),
             _ => {}
         }
     }
-    Ok((ins, outs))
+    Ok(plan)
 }
 
 pub struct Instance {
@@ -376,12 +499,19 @@ pub struct Instance {
     /// their last tick (they hold between ticks).
     clocks_in: Vec<ClockIn>,
     clocks_out: Vec<u32>,
+    /// Scheduled Execution: the instance activates model partitions instead of stepping;
+    /// its triggered and countdown input clocks; whether initialization is over (inputs set
+    /// before that tick nothing).
+    se: bool,
+    triggered: Vec<Triggered>,
+    countdown: Vec<Countdown>,
+    running: bool,
     ins_clocks: Vec<Vec<u32>>,
     outs_clocks: Vec<Vec<u32>>,
     last_u: Vec<f64>,
     clocked_out: Vec<f64>,
     clock_t0: f64,
-    log: Box<RefCell<Vec<String>>>,
+    env: Box<Env>,
     _cb: Box<Callbacks2>,
     _copy: PathBuf,
 }
@@ -418,7 +548,14 @@ impl Instance {
     /// Instantiate and initialize: Model Exchange (`me`) or Co-Simulation, starting at `t0`
     /// with the parameters `params` (value reference, value) and the inputs `u0`.
     pub fn new(fmu: &Fmu, me: bool, t0: f64, params: &[(Kind, u32, f64)], u0: &[f64]) -> Result<Instance, String> {
-        let src = fmu.library(me)?;
+        Instance::start(fmu, if me { Iface::Me } else { Iface::Cs }, t0, params, u0)
+    }
+
+    /// Instantiate and initialize the interface `iface`, as [`Instance::new`].
+    pub fn start(fmu: &Fmu, iface: Iface, t0: f64, params: &[(Kind, u32, f64)], u0: &[f64]) -> Result<Instance, String> {
+        let me = iface == Iface::Me;
+        let se = iface == Iface::Se;
+        let src = fmu.library(iface)?;
         // each instance loads its own copy, so that FMUs keeping their state in static
         // variables (one instance per process) can run in several simulations at once
         let copy = scratch_dir("instance")?.join(src.file_name().unwrap_or_default());
@@ -427,15 +564,20 @@ impl Instance {
         std::fs::copy(&src, &part).and_then(|_| std::fs::rename(&part, &copy)).map_err(|e| format!("cannot copy the FMU's binary: {e}"))?;
         let lib = Lib::open(&copy)?;
         let api = Api { v: fmu.desc.version, lib };
-        let iface = if me { fmu.desc.me.as_ref() } else { fmu.desc.cs.as_ref() }.expect("checked");
-        let name = CString::new(iface.model_identifier.clone()).unwrap_or_default();
+        let desc_iface = match iface {
+            Iface::Cs => fmu.desc.cs.as_ref(),
+            Iface::Me => fmu.desc.me.as_ref(),
+            Iface::Se => fmu.desc.se.as_ref(),
+        }
+        .expect("checked");
+        let name = CString::new(desc_iface.model_identifier.clone()).unwrap_or_default();
         let token = CString::new(fmu.desc.token.clone()).unwrap_or_default();
         let resources = fmu.dir.join("resources");
-        let log: Box<RefCell<Vec<String>>> = Box::new(RefCell::new(Vec::new()));
-        let env = &*log as *const RefCell<Vec<String>> as *mut c_void;
+        let log: Box<Env> = Box::new(Env { log: RefCell::new(Vec::new()), updated: Cell::new(false) });
+        let env = &*log as *const Env as *mut c_void;
         let cb = Box::new(Callbacks2 { logger: log2, allocate: calloc, free, step_finished: std::ptr::null_mut(), env });
-        let event_mode = !me && api.v == Version::V3 && fmu.desc.cs.as_ref().is_some_and(|c| c.has_event_mode);
-        let (clocks_in, clocks_out) = clock_plan(fmu, me, event_mode)?;
+        let event_mode = iface == Iface::Cs && api.v == Version::V3 && fmu.desc.cs.as_ref().is_some_and(|c| c.has_event_mode);
+        let plan = clock_plan(fmu, iface, event_mode)?;
         let comp = unsafe {
             match api.v {
                 Version::V2 => {
@@ -449,6 +591,11 @@ impl Instance {
                     if me {
                         let f = api.f::<unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, bool, bool, *mut c_void, Log3) -> Comp>("fmi3InstantiateModelExchange")?;
                         f(name.as_ptr(), token.as_ptr(), path.as_ptr(), false, false, env, log3)
+                    } else if se {
+                        type Update = unsafe extern "C" fn(*mut c_void);
+                        type Lock = extern "C" fn();
+                        let f = api.f::<unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, bool, bool, *mut c_void, Log3, Update, Lock, Lock) -> Comp>("fmi3InstantiateScheduledExecution")?;
+                        f(name.as_ptr(), token.as_ptr(), path.as_ptr(), false, false, env, log3, clock_update, no_preemption, no_preemption)
                     } else {
                         let f = api.f::<unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, bool, bool, bool, bool, *const u32, usize, *mut c_void, Log3, *mut c_void) -> Comp>(
                             "fmi3InstantiateCoSimulation",
@@ -461,7 +608,7 @@ impl Instance {
             }
         };
         if comp.is_null() {
-            let msgs = log.borrow().join("; ");
+            let msgs = log.log.borrow().join("; ");
             if let Some(dir) = copy.parent() {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -488,14 +635,18 @@ impl Instance {
             next_time: None,
             discrete_u: Vec::new(),
             event_mode,
-            clocks_in,
-            clocks_out,
+            clocks_in: plan.periodic,
+            clocks_out: plan.outs,
+            se,
+            triggered: plan.triggered,
+            countdown: plan.countdown,
+            running: false,
             ins_clocks: fmu.inputs.iter().map(|&i| fmu.desc.vars[i].clocks.clone()).collect(),
             outs_clocks: fmu.outputs.iter().map(|&i| fmu.desc.vars[i].clocks.clone()).collect(),
             last_u: u0.to_vec(),
             clocked_out: fmu.outputs.iter().map(|&i| fmu.desc.vars[i].start.unwrap_or(0.0)).collect(),
             clock_t0: t0,
-            log,
+            env: log,
             _cb: cb,
             _copy: copy,
         };
@@ -541,6 +692,10 @@ impl Instance {
         if me {
             it.prev_ind = it.indicators()?;
         }
+        for c in &mut it.triggered {
+            c.before = u0.get(c.port).copied().unwrap_or(0.0);
+        }
+        it.running = true;
         Ok(it)
     }
 
@@ -548,7 +703,7 @@ impl Instance {
         if status <= 1 {
             return Ok(());
         }
-        let msgs = std::mem::take(&mut *self.log.borrow_mut());
+        let msgs = std::mem::take(&mut *self.env.log.borrow_mut());
         Err(format!("{what} failed{}", if msgs.is_empty() { String::new() } else { format!(": {}", msgs.join("; ")) }))
     }
 
@@ -670,7 +825,105 @@ impl Instance {
         }
         // a clocked input goes to the FMU only when its clock ticks
         let vars: Vec<(Kind, u32)> = self.ins.iter().zip(&self.ins_clocks).map(|(&(k, r), c)| if c.is_empty() { (k, r) } else { (Kind::Other, r) }).collect();
-        self.set_vars(&vars, u, &[Kind::Real, Kind::Integer, Kind::Boolean])
+        self.set_vars(&vars, u, &[Kind::Real, Kind::Integer, Kind::Boolean])?;
+        if self.se && self.running {
+            // the ticks of this time, with these inputs: the triggered input clocks whose input
+            // rose above 0, and the periodic and countdown ones due now, all by priority
+            let mut rose: Vec<(i64, u32)> = Vec::new();
+            for c in &mut self.triggered {
+                let now = u.get(c.port).copied().unwrap_or(0.0);
+                if now > 0.0 && c.before <= 0.0 {
+                    rose.push((c.priority, c.vr));
+                }
+                c.before = now;
+            }
+            let t = self.time;
+            self.run_ticks(t, true, rose)?;
+        }
+        Ok(())
+    }
+
+    /// Scheduled Execution: run the model partition of input clock `vr` at `t`, with the
+    /// inputs it clocks; read the outputs it clocks, and, when the FMU announced it, the output
+    /// clocks that ticked (with their outputs) and the countdown clocks it set.
+    fn activate(&mut self, vr: u32, t: f64) -> Result<(), String> {
+        let vars: Vec<(Kind, u32)> = self.ins.iter().zip(&self.ins_clocks).map(|(&(k, r), c)| if c.contains(&vr) { (k, r) } else { (Kind::Other, r) }).collect();
+        let u = self.last_u.clone();
+        if u.len() == vars.len() {
+            self.set_vars(&vars, &u, &[Kind::Real, Kind::Integer, Kind::Boolean])?;
+        }
+        unsafe {
+            let f = self.api.f::<unsafe extern "C" fn(Comp, u32, f64) -> c_int>("fmi3ActivateModelPartition")?;
+            self.check(f(self.comp, vr, t), "fmi3ActivateModelPartition")?;
+        }
+        let mut active = vec![vr];
+        if self.env.updated.replace(false) {
+            if !self.clocks_out.is_empty() {
+                let mut on = vec![false; self.clocks_out.len()];
+                unsafe {
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *mut bool) -> c_int>("fmi3GetClock")?;
+                    self.check(f(self.comp, self.clocks_out.as_ptr(), on.len(), on.as_mut_ptr()), "fmi3GetClock")?;
+                }
+                active.extend(self.clocks_out.iter().zip(&on).filter(|(_, &b)| b).map(|(&v, _)| v));
+            }
+            if !self.countdown.is_empty() {
+                let vrs: Vec<u32> = self.countdown.iter().map(|c| c.vr).collect();
+                let mut iv = vec![0.0; vrs.len()];
+                let mut q: Vec<c_int> = vec![0; vrs.len()];
+                unsafe {
+                    let f = self.api.f::<unsafe extern "C" fn(Comp, *const u32, usize, *mut f64, *mut c_int) -> c_int>("fmi3GetIntervalDecimal")?;
+                    self.check(f(self.comp, vrs.as_ptr(), vrs.len(), iv.as_mut_ptr(), q.as_mut_ptr()), "fmi3GetIntervalDecimal")?;
+                }
+                // fmi3IntervalChanged = 2: the clock ticks that long after this tick
+                for (c, (&i, &q)) in self.countdown.iter_mut().zip(iv.iter().zip(&q)) {
+                    if q == 2 {
+                        if !(i >= 0.0 && i.is_finite()) {
+                            return Err(format!("the FMU set countdown clock {} to an interval of {i}", c.vr));
+                        }
+                        c.at = Some(t + i);
+                    }
+                }
+            }
+        }
+        self.read_outputs_of(&active)
+    }
+
+    /// Scheduled Execution: run every tick of the input clocks due before `t` (`at_t`: by
+    /// `t`, with the triggered clocks `now` ticking at `t`), in time order and, at one time, by
+    /// priority: the periodic clocks, and the countdown clocks the FMU set.
+    fn run_ticks(&mut self, t: f64, at_t: bool, mut now: Vec<(i64, u32)>) -> Result<(), String> {
+        let tol = 1e-12 * t.abs().max(1.0);
+        let t0 = self.clock_t0;
+        for _ in 0..1_000_000 {
+            if self.ended.is_some() {
+                return Ok(());
+            }
+            let te = self.clocks_in.iter().map(|c| c.next(t0)).chain(self.countdown.iter().filter_map(|c| c.at)).chain((!now.is_empty()).then_some(t)).reduce(f64::min);
+            let Some(te) = te.filter(|&te| if at_t { te <= t + tol } else { te < t - tol }) else { return Ok(()) };
+            let tol_e = 1e-12 * te.abs().max(1.0);
+            let mut due: Vec<(i64, u32)> = Vec::new();
+            if (te - t).abs() <= tol {
+                due.append(&mut now);
+            }
+            for c in &mut self.clocks_in {
+                if c.next(t0) <= te + tol_e {
+                    due.push((c.priority, c.vr));
+                    c.k += 1;
+                }
+            }
+            for c in &mut self.countdown {
+                if c.at.is_some_and(|a| a <= te + tol_e) {
+                    due.push((c.priority, c.vr));
+                    c.at = None;
+                }
+            }
+            due.sort();
+            self.time = self.time.max(te);
+            for (_, vr) in due {
+                self.activate(vr, te)?;
+            }
+        }
+        Err("the FMU's clocks tick without end at one time".into())
     }
 
     /// The next time an event is due: the FMU's next time event or the next tick of an input
@@ -719,6 +972,13 @@ impl Instance {
             }
             active.extend(self.clocks_out.iter().zip(&on).filter(|(_, &b)| b).map(|(&v, _)| v));
         }
+        let active = active.clone();
+        self.read_outputs_of(&active)
+    }
+
+    /// Read the outputs clocked by the clocks in `active` (they hold until their clock ticks
+    /// again).
+    fn read_outputs_of(&mut self, active: &[u32]) -> Result<(), String> {
         if active.is_empty() {
             return Ok(());
         }
@@ -931,6 +1191,12 @@ impl Instance {
     /// at the FMU's time events, and an event the FMU asks for at the end of a step is handled
     /// (its discrete states updated) before the next.
     pub fn step_to(&mut self, t: f64) -> Result<(), String> {
+        if self.se {
+            // the ticks before `t`; those at `t` run when its inputs are set
+            self.run_ticks(t, false, Vec::new())?;
+            self.time = self.time.max(t);
+            return Ok(());
+        }
         if self.event_mode {
             while self.ended.is_none() {
                 let tol = 1e-12 * t.abs().max(1.0);
@@ -965,7 +1231,7 @@ impl Instance {
                         let mut terminated = 0;
                         // fmi2StatusKind: fmi2LastSuccessfulTime = 2, fmi2Terminated = 3
                         if gb(self.comp, 3, &mut terminated) <= 1 && terminated != 0 {
-                            self.log.borrow_mut().clear();
+                            self.env.log.borrow_mut().clear();
                             let last = self.api.f::<unsafe extern "C" fn(Comp, c_int, *mut f64) -> c_int>("fmi2GetRealStatus")?;
                             let mut at = t;
                             if last(self.comp, 2, &mut at) > 1 {

@@ -261,28 +261,100 @@ pub fn impulse(g: &Lti, t: &[f64]) -> Result<Matrix> {
     Ok(y)
 }
 
-/// Step-response characteristics: (overshoot %, rise time 10–90 %, settling time 2 %, peak, peak time, final value).
-pub fn step_info(y: &[f64], t: &[f64], yfinal: f64) -> [f64; 6] {
-    let (mut peak, mut tpeak) = (0.0f64, 0.0);
-    for (v, tt) in y.iter().zip(t) {
-        if v.abs() > peak.abs() {
-            peak = *v;
-            tpeak = *tt;
+/// The characteristics of a step response, as MATLAB's `stepinfo` gives them (times in the
+/// units of `t`, Overshoot and Undershoot in percent of the step `yfinal - yinit`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepInfo {
+    pub rise_time: f64,
+    pub transient_time: f64,
+    pub settling_time: f64,
+    pub settling_min: f64,
+    pub settling_max: f64,
+    pub overshoot: f64,
+    pub undershoot: f64,
+    pub peak: f64,
+    pub peak_time: f64,
+}
+
+impl StepInfo {
+    /// What an unstable response gives: NaN, but an infinite peak at an infinite time.
+    pub fn unstable() -> StepInfo {
+        let n = f64::NAN;
+        StepInfo { rise_time: n, transient_time: n, settling_time: n, settling_min: n, settling_max: n, overshoot: n, undershoot: n, peak: f64::INFINITY, peak_time: f64::INFINITY }
+    }
+}
+
+/// The first time `t` after which `e` stays at or below `tol`: 0 if it always does, NaN if it
+/// is still above at the end; between samples it is interpolated unless `staircase`.
+fn settle_time(e: &[f64], t: &[f64], tol: f64, staircase: bool) -> f64 {
+    match e.iter().rposition(|v| *v > tol) {
+        None => t[0],
+        Some(i) if i + 1 == e.len() => f64::NAN,
+        Some(i) if staircase => t[i + 1],
+        Some(i) => {
+            let f = ((e[i] - tol) / (e[i] - e[i + 1])).clamp(0.0, 1.0);
+            t[i] + f * (t[i + 1] - t[i])
         }
     }
-    let os = if yfinal != 0.0 { ((peak - yfinal) / yfinal * 100.0).max(0.0) } else { f64::NAN };
-    let cross = |frac: f64| y.iter().zip(t).find(|(v, _)| (**v - frac * yfinal) * yfinal.signum() >= 0.0).map(|(_, tt)| *tt);
-    let rise = match (cross(0.1), cross(0.9)) {
-        (Some(a), Some(b)) => b - a,
-        _ => f64::NAN,
+}
+
+/// Step-response characteristics of the samples `y` at times `t`, rising from `yinit` to
+/// `yfinal`: the rise time between the fractions `rise` of the step, the settling time once
+/// the error |y - yfinal| stays within `st` of the step and the transient time once it stays
+/// within `st` of its own largest value. `staircase` (a discrete system) takes times at the
+/// samples instead of interpolating between them.
+pub fn step_info(y: &[f64], t: &[f64], yfinal: f64, yinit: f64, st: f64, rise: (f64, f64), staircase: bool) -> StepInfo {
+    let nan = f64::NAN;
+    let mut info = StepInfo { rise_time: nan, transient_time: nan, settling_time: nan, settling_min: nan, settling_max: nan, overshoot: nan, undershoot: nan, peak: nan, peak_time: nan };
+    if y.is_empty() || !yfinal.is_finite() {
+        return info;
+    }
+    let (mut k, mut peak) = (0, -1.0f64);
+    for (i, v) in y.iter().enumerate() {
+        if v.abs() > peak {
+            (k, peak) = (i, v.abs());
+        }
+    }
+    (info.peak, info.peak_time) = (peak, t[k]);
+    if !staircase && k > 0 && k + 1 < y.len() {
+        // between samples: the top of the parabola through the three around the peak
+        let (a, b, c) = (y[k - 1].abs(), peak, y[k + 1].abs());
+        let (h0, h1) = (t[k] - t[k - 1], t[k + 1] - t[k]);
+        if (h0 - h1).abs() <= 1e-9 * h0 && a - 2.0 * b + c < 0.0 {
+            let off = 0.5 * (a - c) / (a - 2.0 * b + c);
+            info.peak_time = t[k] + off * h0;
+            info.peak = b - 0.25 * (a - c) * off;
+        }
+    }
+    let e: Vec<f64> = y.iter().map(|v| (v - yfinal).abs()).collect();
+    let emax = e.iter().cloned().fold(0.0, f64::max);
+    info.transient_time = settle_time(&e, t, st * emax, staircase);
+    let d = yfinal - yinit;
+    if d == 0.0 {
+        return info;
+    }
+    info.settling_time = settle_time(&e, t, st * d.abs(), staircase);
+    // the response as a fraction of the step: 0 at yinit, 1 at yfinal
+    let z: Vec<f64> = y.iter().map(|v| (v - yinit) / d).collect();
+    let zmax = z.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let zmin = z.iter().cloned().fold(f64::INFINITY, f64::min);
+    info.overshoot = 100.0 * (zmax - 1.0).max(0.0);
+    info.undershoot = 100.0 * (-zmin).max(0.0);
+    let reach = |frac: f64| -> Option<(usize, f64)> {
+        let i = z.iter().position(|v| *v >= frac)?;
+        if i == 0 || staircase {
+            return Some((i, t[i]));
+        }
+        let f = ((frac - z[i - 1]) / (z[i] - z[i - 1])).clamp(0.0, 1.0);
+        Some((i, t[i - 1] + f * (t[i] - t[i - 1])))
     };
-    let band = 0.02 * yfinal.abs();
-    let settle = match y.iter().rposition(|v| (v - yfinal).abs() > band) {
-        Some(i) if i + 1 < t.len() => t[i + 1],
-        Some(_) => f64::NAN,
-        None => 0.0,
-    };
-    [os, rise, settle, peak, tpeak, yfinal]
+    if let (Some((_, lo)), Some((i, hi))) = (reach(rise.0), reach(rise.1)) {
+        info.rise_time = hi - lo;
+        // the smallest and largest value once the response has risen
+        info.settling_min = y[i..].iter().cloned().fold(f64::INFINITY, f64::min);
+        info.settling_max = y[i..].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    }
+    info
 }
 
 // ------------------------------------------------------------ frequency response

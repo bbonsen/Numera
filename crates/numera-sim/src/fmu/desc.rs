@@ -67,6 +67,9 @@ pub struct Clock {
     pub variability: String,
     pub interval: Option<f64>,
     pub shift: f64,
+    /// Which clock's model partition runs first when several tick at once: the smaller
+    /// number (Scheduled Execution).
+    pub priority: i64,
 }
 
 impl Clock {
@@ -78,7 +81,7 @@ impl Clock {
     }
 }
 
-/// One interface (`CoSimulation` or `ModelExchange`).
+/// One interface (`CoSimulation`, `ModelExchange` or `ScheduledExecution`).
 #[derive(Clone, Debug, Default)]
 pub struct Interface {
     pub model_identifier: String,
@@ -97,6 +100,9 @@ pub struct Desc {
     pub token: String,
     pub cs: Option<Interface>,
     pub me: Option<Interface>,
+    /// FMI 3 Scheduled Execution: the importer activates the model partition of each input
+    /// clock.
+    pub se: Option<Interface>,
     pub vars: Vec<Var>,
     pub n_event_indicators: usize,
     /// The derivatives of the continuous states, in the states' order (indices into `vars`).
@@ -138,6 +144,7 @@ impl Desc {
             token: String::new(),
             cs: None,
             me: None,
+            se: None,
             vars: Vec::new(),
             n_event_indicators: 0,
             derivatives: Vec::new(),
@@ -185,6 +192,12 @@ impl Desc {
                     d.model_name = attr(&e, "modelName").unwrap_or_default();
                     d.token = attr(&e, if d.version == Version::V2 { "guid" } else { "instantiationToken" }).unwrap_or_default();
                     d.n_event_indicators = attr(&e, "numberOfEventIndicators").and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                "ScheduledExecution" => {
+                    d.se = Some(Interface {
+                        model_identifier: attr(&e, "modelIdentifier").ok_or_else(|| bad(&"ScheduledExecution without modelIdentifier"))?,
+                        ..Default::default()
+                    });
                 }
                 "CoSimulation" | "ModelExchange" => {
                     let iface = Interface {
@@ -279,11 +292,8 @@ impl Desc {
                 d.output_deps = out3.into_iter().filter_map(|(vr, deps)| Some((by_vr(vr)?, deps.map(|v| v.into_iter().filter_map(by_vr).collect())))).collect();
             }
         }
-        if d.cs.is_none() && d.me.is_none() {
-            if xml.contains("<ScheduledExecution") {
-                return Err("the FMU has only the Scheduled Execution interface (its model partitions are scheduled by the importer), which Numera does not run: it runs Co-Simulation (with periodic clocks in event mode) and Model Exchange".into());
-            }
-            return Err(bad(&"neither CoSimulation nor ModelExchange"));
+        if d.cs.is_none() && d.me.is_none() && d.se.is_none() {
+            return Err(bad(&"neither CoSimulation, ModelExchange nor ScheduledExecution"));
         }
         Ok(d)
     }
@@ -325,6 +335,7 @@ fn var_of(e: &BytesStart, _v3: bool) -> Result<Var, String> {
         variability: attr(e, "intervalVariability").unwrap_or_default(),
         interval: num("intervalDecimal").or_else(|| num("intervalCounter").map(|c| c / resolution)),
         shift: num("shiftDecimal").or_else(|| num("shiftCounter").map(|c| c / resolution)).unwrap_or(0.0),
+        priority: attr(e, "priority").and_then(|s| s.trim().parse().ok()).unwrap_or(0),
     });
     let clocks = attr(e, "clocks").map(|s| s.split_whitespace().filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
     Ok(Var { name, vr, causality, real: false, kind: Kind::Other, start: None, description: attr(e, "description").unwrap_or_default(), derivative: None, fixed, discrete, array: false, clock, clocks })

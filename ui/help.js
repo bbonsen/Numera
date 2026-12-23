@@ -1659,12 +1659,17 @@ and its outputs are those of its last step; with <b>Model Exchange</b> the model
 matches the FMU's model as closely as the solver allows (its state and time events included). An FMI 3.0 co-simulation with
 an <b>event mode</b> (<code>hasEventMode</code>) runs in it: its steps stop at the FMU's time events, and the events it asks for at
 the end of a step are handled before the next. Its <b>clocks</b> run there too: periodic input clocks (an interval in the
-description) tick at their times with their clocked inputs, and clocked outputs change only when their clock ticks; triggered
-and countdown input clocks are not supported. Set its parameters by
+description) tick at their times with their clocked inputs, and clocked outputs change only when their clock ticks. An FMI 3.0
+FMU with <b>Scheduled Execution</b> (interface <code>"se"</code>, the default when it has neither of the others) runs its model
+partitions at the ticks of its input clocks, in time order and, at one time, by priority: periodic clocks at their times, a
+<b>triggered</b> clock when its input of the block rises above 0 (it is a port, in the order of the FMU's inputs), and a
+<b>countdown</b> clock when the FMU set it to tick. Each partition gets the inputs its clock clocks, and the outputs show what
+the ticks before a sample did (those at the sample's own time run with its inputs, as the next step of a co-simulation).
+Changing input clocks are not supported. Set its parameters by
 name under <b>parameters</b>. The FMU's binary for this computer is used, or its C sources are compiled (cc, gcc or clang). An FMU runs
 its own code: open FMUs only from people you trust. An FMU block has no generated C and cannot be linearized. When the FMU
-ends the simulation (terminateSimulation), it is not called again and its outputs hold. FMUs with array variables and FMI 3's
-Scheduled Execution interface are not supported.</p>
+ends the simulation (terminateSimulation), it is not called again and its outputs hold. FMUs with array variables are not
+supported.</p>
 <p><b>Exporting an FMU.</b> <code>numera fmu model.nsim -o model.fmu</code> (or <code>fmuexport("model.nsim", "model.fmu")</code> in code)
 makes an FMU of a model from its generated C: its inports are the FMU's inputs, its outports its outputs, its step size <b>dt</b>.
 <code>--fmi 3</code> (<code>"FMI", 3</code>) for FMI 3.0, <code>--me</code> (<code>"ModelExchange", true</code>) adds Model Exchange for

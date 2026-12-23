@@ -124,8 +124,9 @@ fn reference_fmus_match_their_results() {
             }
         }
     }
-    // arrays (StateSpace) and scheduled execution (Clocks) are refused, by name
-    for (model, says) in [("StateSpace", "array variables"), ("Clocks", "Scheduled Execution")] {
+    // arrays (StateSpace) are refused, by name (Clocks, Scheduled Execution, runs: tests/fmu_clocks.rs)
+    {
+        let (model, says) = ("StateSpace", "array variables");
         let fmu = dir.join("3.0").join(format!("{model}.fmu"));
         match fmu::host_model(&fmu).and_then(|j| prepare_model(&j, None, None).map_err(|e| e.to_string())) {
             Ok(_) => failures.push(format!("3.0 {model}: opened")),

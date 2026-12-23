@@ -12,7 +12,7 @@ pub mod import;
 
 pub use desc::{Desc, Version};
 pub use export::{export, ExportOptions, Exported};
-pub use import::{Fmu, Instance};
+pub use import::{Fmu, Iface, Instance};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

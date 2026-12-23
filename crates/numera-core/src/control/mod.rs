@@ -719,26 +719,111 @@ fn rlocus(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
     Ok(vec![])
 }
 
-fn stepinfo(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let g = sys_arg(&a, 0)?;
-    g.require_siso("stepinfo")?;
-    if !analysis::is_stable(&g)? {
-        return Err(Error::msg("stepinfo needs a stable system: this one's step response does not settle"));
+/// MATLAB's stepinfo struct for one response.
+fn stepinfo_fields(i: &analysis::StepInfo) -> Vec<Value> {
+    [i.rise_time, i.transient_time, i.settling_time, i.settling_min, i.settling_max, i.overshoot, i.undershoot, i.peak, i.peak_time]
+        .into_iter()
+        .map(Value::scalar)
+        .collect()
+}
+
+const STEPINFO_FIELDS: [&str; 9] = ["RiseTime", "TransientTime", "SettlingTime", "SettlingMin", "SettlingMax", "Overshoot", "Undershoot", "Peak", "PeakTime"];
+
+/// S = stepinfo(sys | y, t[, yfinal[, yinit]], options): a struct (array for MIMO systems
+/// and several responses) of step-response characteristics.
+fn stepinfo(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+    if nargout > 1 {
+        return Err(Error::msg("stepinfo returns one struct").hint("S = stepinfo(sys); S.Overshoot, S.RiseTime, S.SettlingTime, ..."));
     }
-    let tf = analysis::default_tfinal(&g)? * 2.0;
-    let t = analysis::time_vector(&g, Some(&Matrix::scalar(tf)))?;
-    let y = analysis::step(&g, &t)?;
-    let yf = g.dcgain()?.data[0];
-    let info = analysis::step_info(&y.data, &t, yf);
-    if nargout > 0 {
-        return Ok(info.iter().map(|v| Value::scalar(*v)).collect());
+    // options: name-value pairs after the positional arguments
+    let at = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
+    let (pos, opts) = a.split_at(at);
+    let (mut st, mut rise) = (0.02, (0.1, 0.9));
+    let mut k = 0;
+    while k < opts.len() {
+        let key = opts[k].as_str()?.to_lowercase();
+        let v = opts.get(k + 1).ok_or_else(|| Error::msg(format!("stepinfo: option \"{key}\" needs a value")))?.to_matrix()?.data;
+        match key.as_str() {
+            "settlingtimethreshold" => match v[..] {
+                [x] if x > 0.0 && x < 1.0 => st = x,
+                _ => return Err(Error::msg("stepinfo: SettlingTimeThreshold is a fraction between 0 and 1").hint("e.g. stepinfo(sys, \"SettlingTimeThreshold\", 0.05) for 5 %")),
+            },
+            "risetimelimits" => match v[..] {
+                [lo, hi] if (0.0..1.0).contains(&lo) && lo < hi && hi <= 1.0 => rise = (lo, hi),
+                _ => return Err(Error::msg("stepinfo: RiseTimeLimits are two fractions [lo hi] with 0 ≤ lo < hi ≤ 1").hint("e.g. stepinfo(sys, \"RiseTimeLimits\", [0.05 0.95])")),
+            },
+            _ => return Err(Error::msg(format!("stepinfo: unknown option \"{key}\"")).hint("the options are \"SettlingTimeThreshold\" and \"RiseTimeLimits\"")),
+        }
+        k += 2;
     }
-    let f = |x: f64| lti::fmt_c(x);
-    it.print(&format!(
-        "  Overshoot:     {} %\n  Rise time:     {} s\n  Settling time: {} s\n  Peak:          {}\n  Peak time:     {} s\n  Final value:   {}\n",
-        f(info[0]), f(info[1]), f(info[2]), f(info[3]), f(info[4]), f(info[5])
-    ));
-    Ok(vec![])
+    let (infos, rows, cols) = if let Some(Value::Sys(_)) = pos.first() {
+        at_most("stepinfo", 1, pos.len())?;
+        let g = sys_arg(pos, 0)?;
+        let (ny, nu) = g.io();
+        if !analysis::is_stable(&g)? {
+            (vec![analysis::StepInfo::unstable(); ny * nu], ny, nu)
+        } else {
+            let tf = analysis::default_tfinal(&g)? * 2.0;
+            let t: Vec<f64> = if g.is_discrete() {
+                (0..=((tf / g.ts).round() as usize)).map(|k| k as f64 * g.ts).collect()
+            } else {
+                (0..=4000).map(|k| k as f64 * tf / 4000.0).collect()
+            };
+            let dc = g.dcgain()?;
+            let mut v = Vec::new();
+            for j in 0..nu {
+                let y = analysis::step(&lti::index(&g, &(0..ny).collect::<Vec<_>>(), &[j])?, &t)?;
+                for i in 0..ny {
+                    let yi: Vec<f64> = (0..t.len()).map(|r| y.get(r, i)).collect();
+                    v.push(analysis::step_info(&yi, &t, dc.get(i, j), 0.0, st, rise, g.is_discrete()));
+                }
+            }
+            (v, ny, nu)
+        }
+    } else {
+        at_most("stepinfo", 4, pos.len())?;
+        if pos.len() < 2 {
+            return Err(Error::msg("stepinfo needs a system, or a response y with its times t").hint("stepinfo(sys) or stepinfo(y, t)"));
+        }
+        let ym = pos[0].to_matrix()?;
+        let t = pos[1].to_matrix()?.data;
+        // a vector is one response; a matrix has one per column
+        let (n, m) = if ym.rows == 1 || ym.cols == 1 { (ym.numel(), 1) } else { (ym.rows, ym.cols) };
+        if n != t.len() || n == 0 {
+            return Err(Error::msg(format!("stepinfo: y has {n} samples and t {} times", t.len())));
+        }
+        if t.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(Error::msg("stepinfo: the times t must increase"));
+        }
+        let per_col = |v: Option<&Value>, what: &str| -> Result<Option<Vec<f64>>> {
+            let Some(v) = v else { return Ok(None) };
+            let d = v.to_matrix()?.data;
+            match d.len() {
+                1 => Ok(Some(vec![d[0]; m])),
+                l if l == m => Ok(Some(d)),
+                _ => Err(Error::msg(format!("stepinfo: {what} is one value, or one per response ({m})"))),
+            }
+        };
+        let yfinal = per_col(pos.get(2), "yfinal")?;
+        let yinit = per_col(pos.get(3), "yinit")?;
+        let v = (0..m)
+            .map(|c| {
+                let y = &ym.data[c * n..(c + 1) * n];
+                let yf = yfinal.as_ref().map_or(y[n - 1], |v| v[c]);
+                let y0 = yinit.as_ref().map_or(0.0, |v| v[c]);
+                analysis::step_info(y, &t, yf, y0, st, rise, false)
+            })
+            .collect();
+        (v, m, 1)
+    };
+    let s = crate::containers::StructArray {
+        rows,
+        cols,
+        fields: STEPINFO_FIELDS.iter().map(|f| f.to_string()).collect(),
+        elems: infos.iter().map(stepinfo_fields).collect(),
+        ..Default::default()
+    };
+    Ok(vec![crate::containers::struct_val(s)])
 }
 
 /// `(A, B)` from `f(A, B, ...)` or `f(sys, ...)`; returns the index of the next argument.
@@ -1014,7 +1099,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "stepinfo",
-        "stepinfo(sys) — print overshoot, rise time (10–90 %), settling time (2 %), peak and final value;\n  [os, tr, ts, peak, tpeak, yfinal] = stepinfo(sys) returns them",
+        "S = stepinfo(sys) — step-response characteristics as a struct: RiseTime (10 % to 90 % of the step), TransientTime,\n  SettlingTime (the error stays within 2 % of the step), SettlingMin and SettlingMax (once risen), Overshoot and\n  Undershoot (percent of the step), Peak (largest |y|) and PeakTime. A MIMO system gives a struct array, one per\n  output and input; an unstable one NaN, with Peak and PeakTime Inf. S = stepinfo(y, t) for a sampled response\n  (a matrix: one per column), from yinit = 0 to yfinal = y(end); stepinfo(y, t, yfinal, yinit) sets them.\n  Options: \"SettlingTimeThreshold\", 0.05 (5 %); \"RiseTimeLimits\", [0.05 0.95]. TransientTime is the settling time\n  relative to the largest error instead of the step",
         stepinfo,
     );
     it.register(
