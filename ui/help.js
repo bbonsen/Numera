@@ -40,7 +40,7 @@
     ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot pdeplot3D initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap medfilt1 sgolay sgolayfilt rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title xlabel ylabel zlabel legend grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text xline yline xregion yregion grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -595,7 +595,13 @@ subplot(1, 2, 2); stem(0:10, 0.8.^(0:10)); title("stem")</pre>
 <p><code>hold on</code> adds the next plot to the current one; <code>hold off</code> starts fresh.</p>
 <p><code>title</code>, <code>ylabel</code>, <code>legend</code> and the like change the last plot, also from a later
 cell or console line. The handles <code>h = plot(x, y)</code> gives also stand for the figure: <code>figure(h)</code> goes
-back to it, and <code>saveas(h, "plot.png")</code> saves it.</p>
+back to it, and <code>saveas(h, "plot.png")</code> saves it. <code>sgtitle</code> titles all the subplots together, and
+<code>subtitle</code> adds a smaller line under a title.</p>
+<h3>Reference lines, bands and text</h3>
+<p><code>xline(x)</code> and <code>yline(y)</code> draw a line across the plot at that x or y, with a line spec and a label:
+<code>yline(100, "r--", "limit")</code>. <code>xregion(x1, x2)</code> and <code>yregion(y1, y2)</code> shade a band.
+<code>text(x, y, "peak")</code> writes at a point (<code>$…$</code> is typeset as math; <code>text(x, y, z, …)</code> in a 3-D plot).
+They all add to the current plot without <code>hold on</code>; positions may be datetimes or quantities in the axis's unit.</p>
 <h3>Lines and points in 3-D</h3>
 <pre class="ex" data-fig="plots-plot3">t = linspace(0, 6*pi, 300);
 plot3(sin(t), cos(t), t / (2*pi), "LineWidth", 2, "DisplayName", "helix")
@@ -632,9 +638,11 @@ u = N(:, 3) + N(:, 1).^2;
 tetramesh(E, N, u, "SliceX", 0, "SliceZ", [0.5 1.5])
 colorbar("Label", "u")</pre>
 <p><code>tetramesh(T, X, c)</code> draws the outside of a mesh of tetrahedra (<code>T</code>: m×4 point numbers, or m×10 for quadratic ones,
-<code>X</code>: n×3 points) coloured by <code>c</code>, one value per point or per tetrahedron. With
+<code>X</code>: n×3 points) coloured by <code>c</code>: one value per point (blended across the faces) or one per tetrahedron (each drawn flat in
+its colour, also on slices; <code>pdeplot3D</code>'s <code>"ColorMapData"</code> takes one per element the same way). With
 <code>"SliceX"</code>, <code>"SliceY"</code> or <code>"SliceZ"</code> and one or more positions it draws the cuts through
-the mesh at those planes instead, with <code>c</code> interpolated on them. <code>clim</code>, <code>zlim</code> and the
+the mesh at those planes instead, with <code>c</code> interpolated on them; slices that cross are cut where they meet, so
+each part is drawn in front of or behind the other as it should be (so are two surfaces that cross under <code>hold on</code>). <code>clim</code>, <code>zlim</code> and the
 Edit dialog work as for any 3-D plot.</p>
 <h3>Numbered figures</h3>
 <p>As in MATLAB, <code>figure(n)</code> makes figure n current, creating it if there is none, and the next
@@ -858,7 +866,7 @@ writetable(where(L, @(T) T.fare > 50), "big_fares.parquet")    % written a chunk
 <p>A datetime or duration column can be grouped by the <code>year</code>, <code>quarter</code>, <code>month</code>, <code>week</code>,
 <code>day</code>, <code>hour</code>, <code>minute</code> or <code>second</code> it falls in, on a lazy table or one in memory; the group
 column holds the start of each bin. A numeric column is grouped by bin edges: <code>groupsummary(L, "fare", [0 10 20 50],
-"mean", "tip")</code> makes the bins [0, 10), [10, 20) and [20, 50], named in <code>disc_fare</code> by their lower edges;
+"mean", "tip")</code> makes the bins [0, 10), [10, 20) and [20, 50], named so (in that order) in <code>disc_fare</code>;
 rows outside the edges are left out. <code>writetable(L, file)</code> runs the plan and writes CSV, TSV, Parquet or Arrow
 files a chunk at a time, so the result never has to fit in memory (a plan with a <code>groupsummary</code>,
 <code>sortrows</code> or <code>tail</code> writes what it kept at the end).</p>

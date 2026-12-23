@@ -66,6 +66,14 @@ T = [1 2 4 8; 1 2 6 8; 1 3 4 8; 1 3 7 8; 1 5 6 8; 1 5 7 8];
 tetramesh(T, X, X(:, 1) + X(:, 3))
 colorbar("Label", "x + z")</pre>
 
+<pre class="ex" data-fig="fn-tetramesh-2">% one value per tetrahedron: each is drawn flat in its colour
+X = [0 0 0; 1 0 0; 0 1 0; 1 1 0; 0 0 1; 1 0 1; 0 1 1; 1 1 1];
+T = [1 2 4 8; 1 2 6 8; 1 3 4 8; 1 3 7 8; 1 5 6 8; 1 5 7 8];
+tetramesh(T, X, 1:6, "SliceZ", 0.5)
+colormap(jet(6))
+colorbar("Label", "tetrahedron")
+title("The cube's six tetrahedra, cut at z = 0.5")</pre>
+
 <pre class="ex" data-fig="fn-colormap">[X, Y] = meshgrid(linspace(-3, 3, 40));
 surf(X, Y, sin(X) .* cos(Y))
 colormap("plasma")
@@ -440,4 +448,50 @@ R.YWorldLimits</pre>
 
      0   500
 </pre>
+
+<pre class="ex" data-fig="fn-xline">t = linspace(0, 10, 200);
+plot(t, sin(t) .* exp(-t/5), "LineWidth", 2)
+xline(pi, "r--", "\$t = \\pi\$")
+xline([2 6], ":", ["start", "stop"], "LabelOrientation", "horizontal")
+title("Vertical reference lines")</pre>
+
+<pre class="ex" data-fig="fn-yline">rng(1);
+y = 20 + 2 * randn(1, 40);
+plot(y, "o-")
+yline(mean(y), "-", "mean", "LineWidth", 2)
+yline(mean(y) + [-2 2] * std(y), "--", "±2σ", "Color", "r")
+title("Readings with their mean and spread")</pre>
+
+<pre class="ex" data-fig="fn-xregion">t = 0:0.1:24;
+load = 50 + 30 * sin((t - 8) * pi / 12);
+plot(t, load)
+xregion([0 22], [6 24])                 % two night bands
+xlabel("hour"); ylabel("load (MW)")
+title("Night hours shaded")</pre>
+
+<pre class="ex" data-fig="fn-yregion">t = linspace(0, 60, 300);
+T = 37 + 1.5 * sin(t / 6) .* exp(-t / 40);
+plot(t, T, "LineWidth", 2)
+yregion(36.5, 37.5, "FaceColor", "g", "FaceAlpha", 0.15)
+xlabel("minutes"); ylabel("°C")
+title("Temperature and its target band")</pre>
+
+<pre class="ex" data-fig="fn-text">x = linspace(0, 2*pi, 100);
+plot(x, sin(x))
+[m, k] = max(sin(x));
+text(x(k), m, "maximum", "HorizontalAlignment", "center", "VerticalAlignment", "bottom")
+text([pi 2*pi], [0 0], ["π", "2π"], "HorizontalAlignment", "center", ...
+     "VerticalAlignment", "top", "Color", "r")
+text(4.5, 0.6, "\$\\sin x\$ in one period", "FontSize", 12)</pre>
+
+<pre class="ex" data-fig="fn-subtitle">x = 0:0.5:10;
+plot(x, x.^2, "s-")
+title("Distance fallen")
+subtitle("g = 2 m/s² on this planet")
+xlabel("time (s)"); ylabel("distance (m)")</pre>
+
+<pre class="ex" data-fig="fn-sgtitle">x = linspace(0, 2*pi, 100);
+subplot(1, 2, 1); plot(x, sin(x)); title("sin")
+subplot(1, 2, 2); plot(x, cos(x)); title("cos")
+sgtitle("Two waves, a quarter period apart")</pre>
 `);

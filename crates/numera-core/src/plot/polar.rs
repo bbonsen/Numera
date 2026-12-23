@@ -1,11 +1,10 @@
 //! Polar axes: series x is the angle in radians, y the radius.
 
 use super::{fmt_tick, style, ticks, Dash, Figure, Marker, PlotKind};
-use crate::tex::{svg_label, Anchor};
 use std::fmt::Write;
 
 pub(crate) fn draw(fig: &Figure, s: &mut String, top: f64, w: f64, h: f64) {
-    let head = if fig.title.is_some() { 40.0 } else { 16.0 };
+    let head = if fig.has_heading() { 40.0 + fig.subtitle_room() } else { 16.0 };
     let entries = !fig.legend_entries().is_empty() && fig.legend_loc != super::LegendLoc::Hidden;
     let r = ((w - if entries { 200.0 } else { 60.0 }).min(h - head - 30.0) / 2.0).max(20.0);
     let (cx, cy) = (if entries { r + 40.0 } else { w / 2.0 }, top + head + (h - head - 14.0) / 2.0);
@@ -62,7 +61,5 @@ pub(crate) fn draw(fig: &Figure, s: &mut String, top: f64, w: f64, h: f64) {
     s.push_str("</g>");
     let lw = super::legend_width(&fig.legend_entries());
     fig.draw_legend(s, cx + r + 30.0, top + head, lw + 8.0, h - head);
-    if let Some(t) = &fig.title {
-        s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
-    }
+    fig.draw_heading(s, w / 2.0, top + 24.0);
 }

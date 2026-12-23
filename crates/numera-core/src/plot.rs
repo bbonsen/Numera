@@ -8,7 +8,9 @@
 //! contourf, imagesc/heatmap and the colorbar), `marks` (histogram, errorbar, boxplot,
 //! quiver), `pie`, `polar` and `surface` (surf/mesh).
 
+pub mod annot;
 mod colormap;
+mod cross;
 mod decimate;
 pub mod export;
 pub mod geo;
@@ -164,6 +166,14 @@ pub struct Figure {
     pub geo: Option<geo::GeoAxes>,
     /// Text labels at points in data units (`pdegplot`'s edge labels, `pdemesh`'s numbers).
     pub texts: Vec<(f64, f64, String)>,
+    /// A second line under the title (`subtitle`).
+    pub subtitle: Option<String>,
+    /// Lines across the axes at one x or y (`xline`, `yline`).
+    pub refs: Vec<annot::RefLine>,
+    /// Shaded bands across the axes (`xregion`, `yregion`).
+    pub regions: Vec<annot::Region>,
+    /// Text placed with `text(x, y, "…")`.
+    pub notes: Vec<annot::Note>,
 }
 
 /// Colours of the axes, grid, text and background.
@@ -378,7 +388,7 @@ pub(crate) enum Glyph {
 impl Figure {
     /// True when there is nothing to draw (an unused `subplot` cell).
     pub fn is_blank(&self) -> bool {
-        self.series.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none()
+        self.series.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none() && self.refs.is_empty() && self.regions.is_empty() && self.notes.is_empty()
     }
 
     /// The style of series `i` (defaults if none was set).
@@ -494,6 +504,10 @@ impl Figure {
             self.set_surface_view(az, el);
         }
         self.texts.extend(other.texts);
+        self.refs.extend(other.refs);
+        self.regions.extend(other.regions);
+        self.notes.extend(other.notes);
+        self.subtitle = self.subtitle.take().or(other.subtitle);
         self.title = self.title.take().or(other.title);
         self.xunit = self.xunit.take().or(other.xunit);
         self.yunit = self.yunit.take().or(other.yunit);
@@ -548,7 +562,7 @@ impl Figure {
             return crate::tex::display_svg(m);
         }
         let mut s = String::new();
-        let head = if self.title.is_some() { 30.0 } else { 0.0 };
+        let head = if self.has_heading() { 30.0 + self.subtitle_room() } else { 0.0 };
         if let Some((m, n)) = self.grid_layout {
             let (m, n) = (m.max(1), n.max(1));
             // a row with stacked panels in a cell (a Bode diagram) gets 220 px per panel
@@ -588,10 +602,37 @@ impl Figure {
         s
     }
 
+    /// Is there a title or subtitle above the plot?
+    pub(crate) fn has_heading(&self) -> bool {
+        self.title.is_some() || self.subtitle.is_some()
+    }
+
+    /// The extra height a subtitle takes under the title.
+    pub(crate) fn subtitle_room(&self) -> f64 {
+        if self.subtitle.is_some() { 17.0 } else { 0.0 }
+    }
+
+    /// The title, with its baseline at y, and the subtitle under it.
+    pub(crate) fn draw_heading(&self, s: &mut String, cx: f64, y: f64) {
+        if let Some(t) = &self.title {
+            s.push_str(&svg_label(t, &format!("translate({cx:.1} {y:.1})"), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
+        }
+        self.draw_subtitle(s, cx, y);
+    }
+
+    /// The subtitle, under a title with its baseline at y.
+    fn draw_subtitle(&self, s: &mut String, cx: f64, y: f64) {
+        if let Some(t) = &self.subtitle {
+            let y = if self.title.is_some() { y + 17.0 } else { y };
+            s.push_str(&svg_label(t, &format!("translate({cx:.1} {y:.1})"), 12.0, Anchor::Middle, "nm:sub", ""));
+        }
+    }
+
     fn draw_title(&self, s: &mut String, w: f64) {
         if let Some(t) = &self.title {
             s.push_str(&svg_label(t, &format!("translate({:.1} 22)", w / 2.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
         }
+        self.draw_subtitle(s, w / 2.0, 22.0);
     }
 
     /// Draw one plot (of whatever kind) into the box [0, w] × [top, top + h]. `path` names
@@ -647,6 +688,9 @@ impl Figure {
                 ys.extend([ty(c), ty(d)]);
             }
         }
+        let (rx, ry) = annot::extents(self);
+        xs.extend(rx.into_iter().map(tx));
+        ys.extend(ry.into_iter().map(ty));
         let fold = |v: &[f64]| {
             v.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)))
         };
@@ -840,7 +884,7 @@ impl Figure {
         let ylab_chars = self.axis_ticks(false, probe.y0, probe.y1).2.iter().map(|l| l.chars().count()).max().unwrap_or(0);
         let ml = if self.axes_off { 12.0 } else { 64f64.max(36.0 + 6.8 * ylab_chars as f64) };
         let mr = if self.axes_off { 12.0 } else { 20.0 } + if cbar.is_some() { 70.0 } else { 0.0 } + if cbar.is_some() && self.clabel.is_some() { 18.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
-        let (mt, mb) = (top + if self.title.is_some() { 40.0 } else if self.axes_off { 12.0 } else { 20.0 }, if self.axes_off { 12.0 } else { 52.0 });
+        let (mt, mb) = (top + if self.has_heading() { 40.0 + self.subtitle_room() } else if self.axes_off { 12.0 } else { 20.0 }, if self.axes_off { 12.0 } else { 52.0 });
         let pw = (w - ml - mr).max(10.0);
         let ph = (h - (mt - top) - mb).max(10.0);
         let ax = self.make_axes(ml, mt, pw, ph);
@@ -909,6 +953,7 @@ impl Figure {
                 _ => {}
             }
         }
+        annot::draw_regions(self, &ax, s);
         for (i, ser) in self.series.iter().enumerate() {
             let g = self.style(i).open_group(s);
             self.draw_series(s, &ax, i, ser);
@@ -929,7 +974,9 @@ impl Figure {
                 let _ = write!(s, r##"<text x="{px:.1}" y="{:.1}" text-anchor="middle" fill="nm:ink" font-size="11">{}</text>"##, py + 4.0, esc(t));
             }
         }
+        annot::draw_lines(self, &ax, s);
         s.push_str("</g>");
+        annot::draw_notes(self, &ax, s);
         if !self.axes_off {
             let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="nm:frame"/>"##);
         }
@@ -942,9 +989,7 @@ impl Figure {
         // an outside legend goes to the right of the colorbar
         let lpw = if outside && cbar.is_some() { pw + 70.0 + if self.clabel.is_some() { 18.0 } else { 0.0 } } else { pw };
         self.draw_legend(s, ml, mt, lpw, ph);
-        if let Some(t) = &self.title {
-            s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
-        }
+        self.draw_heading(s, ml + pw / 2.0, top + 24.0);
         if let Some(t) = self.axis_label(true).filter(|_| !self.axes_off) {
             s.push_str(&svg_label(&t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + h - 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }

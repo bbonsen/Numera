@@ -348,6 +348,13 @@ impl Interpreter {
         self.plot_state.last_number = max.unwrap_or(0);
     }
 
+    /// The whole current figure, not its subplot cell (`sgtitle`).
+    pub(crate) fn current_figure(&mut self) -> Result<&mut Figure> {
+        self.current_axes()?;
+        let i = self.figures.iter().rposition(|f| f.math.is_none()).expect("a figure");
+        Ok(&mut self.figures[i])
+    }
+
     /// The figure (or subplot cell) that `title`, `xlim`, `legend`… change.
     pub(crate) fn current_axes(&mut self) -> Result<&mut Figure> {
         if let Some(n) = self.plot_state.selected {
@@ -1822,20 +1829,11 @@ fn tetramesh(a: Vec<Value>) -> Result<Figure> {
     let p: Vec<[f64; 3]> = (0..n).map(|r| [x.get(r, 0), x.get(r, 1), x.get(r, 2)]).collect();
     let rows: Vec<Vec<f64>> = (0..t.rows).map(|r| (0..t.cols).map(|c| t.get(r, c)).collect()).collect();
     let (tets, per) = tets_of(&rows, n, "tetrahedron")?;
-    let c: Vec<f64> = match c {
-        None => vec![],
-        Some(c) if c.numel() == n => c.data.clone(),
-        Some(c) if c.numel() == t.rows => {
-            // one value per tetrahedron: the mean over those at each point
-            let (mut sum, mut cnt) = (vec![0.0; n], vec![0usize; n]);
-            for (k, e) in tets.iter().enumerate() {
-                for &q in e {
-                    sum[q] += c.data[k / per];
-                    cnt[q] += 1;
-                }
-            }
-            sum.iter().zip(&cnt).map(|(s, &k)| if k > 0 { s / k as f64 } else { f64::NAN }).collect()
-        }
+    // one value per point, or per tetrahedron (each drawn flat in its value); a point count wins a tie
+    let (c, flat): (Vec<f64>, bool) = match c {
+        None => (vec![], false),
+        Some(c) if c.numel() == n => (c.data.clone(), false),
+        Some(c) if c.numel() == t.rows => ((0..tets.len()).map(|k| c.data[k / per]).collect(), true),
         Some(c) => return Err(Error::msg(format!("give one value per point ({n}) or per tetrahedron ({}), got {}", t.rows, c.numel()))),
     };
     let mut fig = Figure { grid: true, ..Default::default() };
@@ -1844,6 +1842,7 @@ fn tetramesh(a: Vec<Value>) -> Result<Figure> {
     if !parts.slices.is_empty() && c.is_empty() {
         return Err(Error::msg("slices show values: give tetramesh(T, X, c, \"SliceX\", x0)"));
     }
+    parts.flat = flat;
     parts.draw(&mut fig, &p, &tets, &c, None);
     Ok(fig)
 }
@@ -1889,6 +1888,8 @@ struct SolidParts {
     mesh: Option<bool>,
     face_labels: bool,
     data: Option<Value>,
+    /// `c` holds one value per tetrahedron, each drawn flat.
+    flat: bool,
 }
 
 impl SolidParts {
@@ -1920,7 +1921,7 @@ impl SolidParts {
     /// grey with the faces' `regions` outlined.
     fn draw(&self, fig: &mut Figure, p: &[[f64; 3]], tets: &[[usize; 4]], c: &[f64], outside: Option<(&[[usize; 3]], &[usize])>) {
         let mut layers: Vec<Surface> = if self.slices.is_empty() {
-            let mut sf = crate::plot::tets::surface(p, tets, c);
+            let mut sf = if self.flat { crate::plot::tets::surface_by_element(p, tets, c) } else { crate::plot::tets::surface(p, tets, c) };
             if let Some((tri, regions)) = outside {
                 sf.tri = tri.to_vec();
                 sf.regions = regions.to_vec();
@@ -1934,7 +1935,8 @@ impl SolidParts {
             sf.smooth = self.mesh == Some(false) || (self.mesh.is_none() && !c.is_empty());
             vec![sf]
         } else {
-            self.slices.iter().map(|&(axis, at)| crate::plot::tets::slice(p, tets, c, axis, at)).collect()
+            let cut = if self.flat { crate::plot::tets::slice_by_element } else { crate::plot::tets::slice };
+            self.slices.iter().map(|&(axis, at)| cut(p, tets, c, axis, at)).collect()
         };
         if self.face_labels {
             if let (Some((tri, regions)), Some(first)) = (outside, layers.first_mut()) {
@@ -2027,7 +2029,7 @@ pub(crate) fn solid_plot(a: &[Value], which: &str) -> Option<Result<Figure>> {
     };
     Some((|| {
         let n = p.len();
-        let (tets, _) = tets_of(&rows, n, "element")?;
+        let (tets, per) = tets_of(&rows, n, "element")?;
         let mut fig = Figure { grid: true, axis_equal: true, ..Default::default() };
         let mut parts = SolidParts::default();
         apply_options(&mut fig, &a[start..], |_, key, val| parts.option(key, val))?;
@@ -2038,10 +2040,16 @@ pub(crate) fn solid_plot(a: &[Value], which: &str) -> Option<Result<Figure>> {
             None => vec![],
             Some(u) => {
                 let u = u.to_matrix()?;
-                if u.numel() != n {
-                    return Err(Error::msg(format!("ColorMapData needs one value per node ({n}), got {}", u.numel())).hint("results.NodalSolution(:, i) for equation i of a system"));
+                if u.numel() == n {
+                    u.data
+                } else if u.numel() == rows.len() {
+                    // one value per element (a material, an error estimate), each drawn flat
+                    parts.flat = true;
+                    (0..tets.len()).map(|k| u.data[k / per]).collect()
+                } else {
+                    return Err(Error::msg(format!("ColorMapData needs one value per node ({n}) or per element ({}), got {}", rows.len(), u.numel()))
+                        .hint("results.NodalSolution(:, i) for equation i of a system"));
                 }
-                u.data
             }
         };
         if !parts.slices.is_empty() && c.is_empty() {
@@ -2333,6 +2341,7 @@ fn register_export(it: &mut Interpreter) {
 
 pub fn register(it: &mut Interpreter) {
     register_export(it);
+    crate::plot_annot::register(it);
     for (name, kind, help) in [
         ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\").\n  f = plot(...) also gives the figure's number, for figure(f) or saveas(f, \"plot.png\")."),
         ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot.\n  scatter(x, y, s, c) sizes each marker (area in points², 36 is the usual size; one or one per point) and colours it:\n  c is one colour (\"r\", [1 0 0]), one value per point (through the colormap; colorbar shows the scale) or N×3 RGB rows.\n  Then a marker (\"^\", \"s\", \"d\") and \"filled\" for solid markers (outlines otherwise)"),
@@ -2427,7 +2436,7 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "tetramesh",
-        "tetramesh(T, X) / tetramesh(T, X, c) — the outside of a mesh of tetrahedra (T: m×4 point numbers, or m×10 for quadratic ones; X: n×3 points), coloured\n  by c (one value per point, or per tetrahedron) through the colormap, else by height. \"SliceX\", x0 (also \"SliceY\", \"SliceZ\",\n  one value or several) draws the cuts through the mesh at those planes instead, with c on them; \"view\", [az el]",
+        "tetramesh(T, X) / tetramesh(T, X, c) — the outside of a mesh of tetrahedra (T: m×4 point numbers, or m×10 for quadratic ones; X: n×3 points), coloured\n  by c through the colormap (one value per point, or one per tetrahedron, each drawn flat), else by height. \"SliceX\", x0 (also \"SliceY\", \"SliceZ\",\n  one value or several) draws the cuts through the mesh at those planes instead, with c on them; \"view\", [az el]",
         |it, a, _| {
             let fig = tetramesh(a)?;
             it.check_hold_units(&fig)?;
@@ -2437,7 +2446,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "pdeplot3D",
-        "pdeplot3D(model) / pdeplot3D(results.Mesh) — the outside of a 3-D PDE mesh; pdeplot3D(model, \"ColorMapData\", u) colours it by a\n  value per node (u = results.NodalSolution, or a column of it). Also pdeplot3D(nodes, elements, …) with Nodes 3×Np and Elements\n  4×Ne or 10×Ne. \"Mesh\", \"on\" outlines the triangles; \"SliceX\", x0 (\"SliceY\", \"SliceZ\", one value or several) draws cuts through\n  the solid with u on them instead; \"view\", [az el]. pdegplot(model) and pdemesh(model) draw a 3-D model's faces and mesh.",
+        "pdeplot3D(model) / pdeplot3D(results.Mesh) — the outside of a 3-D PDE mesh; pdeplot3D(model, \"ColorMapData\", u) colours it by a\n  value per node (u = results.NodalSolution, or a column of it) or one per element (each drawn flat). Also pdeplot3D(nodes, elements, …) with Nodes 3×Np and Elements\n  4×Ne or 10×Ne. \"Mesh\", \"on\" outlines the triangles; \"SliceX\", x0 (\"SliceY\", \"SliceZ\", one value or several) draws cuts through\n  the solid with u on them instead; \"view\", [az el]. pdegplot(model) and pdemesh(model) draw a 3-D model's faces and mesh.",
         |it, a, _| {
             let fig = solid_plot(&a, "pdeplot3D").unwrap_or_else(|| Err(Error::msg("pdeplot3D needs a model, results or mesh, or nodes and elements")))?;
             it.push_figure(fig);

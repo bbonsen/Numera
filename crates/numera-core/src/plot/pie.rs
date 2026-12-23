@@ -7,7 +7,7 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write;
 
 pub(crate) fn draw(fig: &Figure, p: &Pie, s: &mut String, top: f64, w: f64, h: f64) {
-    let head = if fig.title.is_some() { 36.0 } else { 8.0 };
+    let head = if fig.has_heading() { 36.0 + fig.subtitle_room() } else { 8.0 };
     let (cx, cy) = (w / 2.0, top + head + (h - head) / 2.0);
     let r = ((w.min(h - head)) / 2.0 - 40.0).max(20.0);
     let total: f64 = p.values.iter().filter(|v| v.is_finite() && **v > 0.0).sum();
@@ -46,7 +46,5 @@ pub(crate) fn draw(fig: &Figure, p: &Pie, s: &mut String, top: f64, w: f64, h: f
             a0 = a1;
         }
     }
-    if let Some(t) = &fig.title {
-        s.push_str(&svg_label(t, &format!("translate({:.1} {:.1})", w / 2.0, top + 24.0), 15.0, Anchor::Middle, "nm:ink", r#" font-weight="600""#));
-    }
+    fig.draw_heading(s, w / 2.0, top + 24.0);
 }

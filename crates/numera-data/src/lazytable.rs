@@ -235,7 +235,9 @@ impl LazyTable {
                 }
                 Step::Group { by, bins, methods, data } => {
                     let mut names = binned_names(by, bins);
-                    let mut numeric: Vec<bool> = by.iter().map(|b| s.index(b).map(|i| s.numeric[i]).unwrap_or(true)).collect();
+                    // a column binned by edges holds the bins' names, "[0, 10)"
+                    let edges = |k: usize| bins.get(if bins.len() == 1 { 0 } else { k }).is_some_and(|u| u.trim().starts_with("edges:"));
+                    let mut numeric: Vec<bool> = by.iter().enumerate().map(|(k, b)| !edges(k) && s.index(b).map(|i| s.numeric[i]).unwrap_or(true)).collect();
                     names.push("GroupCount".into());
                     numeric.push(true);
                     for m in methods.iter().filter(|m| *m != "count") {
@@ -929,10 +931,11 @@ fn apply(it: &mut Interpreter, step: &Step, t: Table) -> Result<Table> {
             t
         }
         Step::Group { by, bins, methods, data } => {
+            let given = by;
             let (t, by) = t.with_time_bins(by, bins)?;
             let b: Vec<usize> = by.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
             let d: Vec<usize> = data.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
-            t.group_summary(&b, methods, &d)?
+            t.group_summary(&b, methods, &d)?.label_edge_bins(given, bins)
         }
     })
 }
@@ -1133,7 +1136,7 @@ impl Agg {
         let mut t = Table::new(names, cols)?;
         t.units = numera_core::data::summary_units(&self.units, &self.by, &self.methods, &self.data);
         let order: Vec<(usize, bool)> = (0..self.by.len()).map(|c| (c, false)).collect();
-        Ok(t.sort_by(&order))
+        Ok(t.sort_by(&order).label_edge_bins(&self.by, &self.bins))
     }
 }
 
