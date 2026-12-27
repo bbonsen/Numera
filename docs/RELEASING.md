@@ -46,6 +46,11 @@ tag stops before building anything when the macOS (certificate and notarization)
 or update-signing secrets are missing, so a release can no longer come out unsigned by accident. A manual run of
 the workflow may still build unsigned, as a dry run.
 
+**macOS without signing.** When Apple's certificate or API key is set but not accepted, build the
+macOS files with an ad-hoc signature and leave the secrets alone:
+`gh workflow run release.yml -f tag=vX.Y.Z -f platforms=macos -f macos_unsigned=true`. Say in the
+release notes that macOS asks for *Open Anyway*.
+
 **Hardening.** The workflow's actions are pinned by commit (Dependabot proposes updates), the
 GitHub token reaches only the steps that create or upload the release, and release jobs restore
 no build cache.

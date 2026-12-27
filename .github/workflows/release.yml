@@ -13,7 +13,8 @@ name: Release
 # unsigned, as before. Each job writes which artifacts were signed to its log and summary.
 # Once the repository variable SIGNING_REQUIRED is "true", a release from a pushed tag stops
 # before building when any platform's signing secrets are missing; a manual run may still
-# build unsigned (review GR-3).
+# build unsigned (review GR-3). A manual run with macos_unsigned skips Apple signing and
+# notarization while the secrets are set, for when a certificate or API key is not accepted.
 #
 # Automatic updates: with the TAURI_SIGNING_PRIVATE_KEY secret (a minisign key made with
 # `tauri signer generate`, separate from the certificates above) each app job also builds the
@@ -38,6 +39,10 @@ on:
         type: choice
         options: [all, windows-linux, macos]
         default: all
+      macos_unsigned:
+        description: "Build macOS without the Developer ID certificate and notarization, even when their secrets are set"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -48,8 +53,8 @@ env:
   SIGNING_REQUIRED: ${{ vars.SIGNING_REQUIRED == 'true' && github.event_name == 'push' }}
   # Which kinds of signing are configured ("true"/"false"); the secrets themselves are only
   # handed to the steps that need them.
-  HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
-  HAS_APPLE_NOTARY: ${{ (secrets.APPLE_API_ISSUER != '' && secrets.APPLE_API_KEY != '' && secrets.APPLE_API_PRIVATE_KEY != '') || (secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '') }}
+  HAS_APPLE_CERT: ${{ !inputs.macos_unsigned && secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
+  HAS_APPLE_NOTARY: ${{ !inputs.macos_unsigned && ((secrets.APPLE_API_ISSUER != '' && secrets.APPLE_API_KEY != '' && secrets.APPLE_API_PRIVATE_KEY != '') || (secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '')) }}
   HAS_WINDOWS_PFX: ${{ secrets.WINDOWS_CERTIFICATE != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
   HAS_AZURE_SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_SIGNING_PROFILE != '' }}
   HAS_GPG_KEY: ${{ secrets.GPG_PRIVATE_KEY != '' }}
@@ -208,7 +213,7 @@ jobs:
             cfg="$RUNNER_TEMP/tauri-signing.json"
             echo '{"bundle":{"macOS":{"signingIdentity":"-"}}}' > "$cfg"
             echo "NUMERA_TAURI_ARGS=--config $cfg" >> "$GITHUB_ENV"
-            echo "No Apple signing secrets: the app gets an ad-hoc signature and is not notarized."
+            echo "No Apple signing (no secrets, or macos_unsigned was chosen): the app gets an ad-hoc signature and is not notarized."
             exit 0
           fi
           {
