@@ -53,7 +53,8 @@
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
   const isMac = navigator.platform.toUpperCase().includes("MAC");
-  const MOD = isMac ? "⌘" : "Ctrl";
+  // the static pages are the same for every reader: they set NUMERA_MOD to name both keys
+  const MOD = window.NUMERA_MOD || (isMac ? "⌘" : "Ctrl");
 
   // The tutorial: worked examples from start to finish, one part per file in ui/help/tutorial/
   // (each pushes { order, id, title, html } to window.NUMERA_TUTORIAL; parts with no html are left out).
@@ -1019,7 +1020,7 @@ arrays of objects with the same keys struct arrays, other arrays cells; <code>nu
 <h3>Regular expressions</h3>
 <pre class="ex">regexp('x=12, y=345', '\\d+', 'match')
 tok = regexp('key=value', '(\\w+)=(\\w+)', 'tokens', 'once')
-n = regexp('2024-03-01', '(?<year>\\d+)-(?<month>\\d+)', 'names')
+n = regexp('2024-03-01', '(?&lt;year&gt;\\d+)-(?&lt;month&gt;\\d+)', 'names')
 regexprep('hello world', '(\\w+) (\\w+)', '$2 $1')</pre>
 <p>MATLAB's syntax: lookaround, backreferences, named tokens and the word anchors <code>\\&lt;</code> and <code>\\&gt;</code>.
 Positions count characters from 1.</p>`,
@@ -2069,6 +2070,8 @@ citation-style: ieee
       if (e.target.closest("[data-close]")) return close();
       const go = e.target.closest("[data-goto]");
       if (go) {
+        // on the web, a click that asks for a new tab or window opens the static page there
+        if (st.site && (e.ctrlKey || e.metaKey || e.shiftKey)) return;
         e.preventDefault();
         show(go.dataset.goto);
         return;
@@ -2174,6 +2177,7 @@ citation-style: ieee
     }
     if (!html) html = `<p class="help-none">Nothing matches “${esc(q)}”.</p>`;
     nav.innerHTML = html;
+    linkPages(nav);
     markCurrent();
   }
 
@@ -2237,20 +2241,18 @@ citation-style: ieee
     </section>`;
   }
 
-  function show(target, fromHistory) {
-    st.current = target;
-    // on the web the address names the page, so links to it and the back button work
-    if (st.site && !fromHistory && location.hash !== "#" + target) history.pushState(null, "", "#" + target);
-    const page = $(".help-page", st.root);
+  // The page `target` names, as HTML: "guide:<id>", "tut:<id>", "group:<name>", "fn:<name>", or "fn:"
+  // for all functions. The window shows it, and scripts/help-site.mjs writes it to a file.
+  function pageHtml(target) {
     const [kind, arg] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
     if (kind === "guide") {
       const g = GUIDES.find((x) => x.id === arg) || GUIDES[0];
-      page.innerHTML = `<h2>${esc(g.title)}</h2>${exampleBlocks(g.html)}`;
+      return `<h2>${esc(g.title)}</h2>${exampleBlocks(g.html)}`;
     } else if (kind === "tut") {
       const i = TUTORIAL.findIndex((p) => p.id === arg);
       const p = TUTORIAL[i], prev = TUTORIAL[i - 1], next = TUTORIAL[i + 1];
       const step = (x, cls, label) => x ? `<a href="#" class="${cls}" data-goto="tut:${x.id}"><span>${label}</span>${esc(x.title)}</a>` : "";
-      page.innerHTML = p
+      return p
         ? `<div class="crumb"><a href="#" data-goto="guide:tutorial">Tutorial</a> · part ${i + 1} of ${TUTORIAL.length}</div>
           <h2>${esc(p.title)}</h2>${exampleBlocks(p.html)}
           <nav class="tut-steps" aria-label="Tutorial parts">${step(prev, "prev", "Previous")}${step(next, "next", "Next")}</nav>`
@@ -2258,16 +2260,16 @@ citation-style: ieee
     } else if (kind === "group") {
       const fns = st.functions.filter((f) => groupOf(f.name) === arg);
       const intro = arg === MINE ? `<p>Function files on your search path: your library folder, your <code>addpath</code> folders and the current folder. Their help is the comment right after the <code>function</code> line.</p>` : "";
-      page.innerHTML = `<h2>${esc(arg)}</h2>${intro}` + fns.map((f) => fnCard(f, false)).join("");
+      return `<h2>${esc(arg)}</h2>${intro}` + fns.map((f) => fnCard(f, false)).join("");
     } else if (kind === "fn" && arg) {
       const f = st.byName.get(arg);
       if (!f) {
-        page.innerHTML = `<h2>${esc(arg)}</h2><p>There is no function called <code>${esc(arg)}</code>, built in or as <code>${esc(arg)}.nm</code> on the search path.
+        return `<h2>${esc(arg)}</h2><p>There is no function called <code>${esc(arg)}</code>, built in or as <code>${esc(arg)}.nm</code> on the search path.
           Try searching, or see <a href="#" data-goto="fn:">all functions</a>. To add your own, save <code>${esc(arg)}.nm</code> in your library folder (<code>userpath</code>); see <a href="#" data-goto="guide:path">Your functions and packages</a>.</p>`;
       } else {
         const g = groupOf(f.name);
         const related = st.functions.filter((x) => x.name !== f.name && groupOf(x.name) === g).slice(0, 40);
-        page.innerHTML = `<div class="crumb"><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></div>
+        return `<div class="crumb"><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></div>
           <h2><code>${esc(f.name)}</code></h2>${fnCard(f, true).replace(/<h3>[\s\S]*?<\/h3>/, "")}${f.user ? "" : fnExample(f.name)}
           ${f.user ? `<p class="fn-file">${f.script ? "Script" : "Function"} file <code>${esc(f.file)}</code>${f.package ? ` in package <b>${esc(f.package)}</b>` : ""}</p>` : ""}
           <p${st.site ? " hidden" : ""}><button class="insert" data-insert="${esc(f.name)}${f.script ? "" : "("}">Use in the console</button>${f.user && window.NumeraApp?.openFile ? ` <button class="insert" data-open="${esc(f.file)}">Open the file</button>` : ""}</p>
@@ -2283,11 +2285,50 @@ citation-style: ieee
         html += `<h3><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></h3><dl class="fn-index">` +
           fns.map((f) => `<dt><a href="#" data-goto="fn:${f.name}"><code>${f.name}</code></a></dt><dd>${esc(parse(f).desc)}</dd>`).join("") + "</dl>";
       }
-      page.innerHTML = html;
+      return html;
     }
+  }
+
+  // The static page of `target` on the web, relative to the site's root: "fn/bode.html". Names that
+  // differ only in case (Inf and inf) get a number, so they are two files on every file system.
+  const slug = (t) => t.toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  function pagePath(target) {
+    const [kind, arg] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
+    if (kind === "guide") return `guide/${arg}.html`;
+    if (kind === "tut") return `tutorial/${arg}.html`;
+    if (kind === "group") return `topic/${slug(arg)}.html`;
+    if (!arg) return "functions.html";
+    if (!st.fileNames) {
+      const seen = new Map();
+      st.fileNames = new Map(st.functions.map((f) => f.name).sort().map((name) => {
+        const n = (seen.get(name.toLowerCase()) || 0) + 1;
+        seen.set(name.toLowerCase(), n);
+        return [name, n > 1 ? `${name}-${n}` : name];
+      }));
+    }
+    return st.fileNames.has(arg) ? `fn/${st.fileNames.get(arg)}.html` : null;
+  }
+
+  // On the web every link also has the address of its static page: for search engines, and to open
+  // it in a new tab or copy it. A plain click stays in this page.
+  function linkPages(el) {
+    if (!st.site) return;
+    for (const a of el.querySelectorAll("a[data-goto]")) {
+      const path = pagePath(a.dataset.goto);
+      if (path) a.setAttribute("href", path);
+    }
+  }
+
+  function show(target, fromHistory) {
+    st.current = target;
+    // on the web the address names the page, so links to it and the back button work
+    if (st.site && !fromHistory && location.hash !== "#" + target) history.pushState(null, "", "#" + target);
+    const page = $(".help-page", st.root);
+    page.innerHTML = pageHtml(target);
+    linkPages(page);
     page.scrollTop = 0;
     // the tutorial's parts are listed in the contents while one of its pages is open
-    const inTutorial = target === "guide:tutorial" || kind === "tut";
+    const inTutorial = target === "guide:tutorial" || target.startsWith("tut:");
     if (inTutorial !== !!st.navTutorial && !$("#helpSearch").value.trim()) renderNav();
     markCurrent();
   }
@@ -2311,6 +2352,7 @@ citation-style: ieee
   function setFunctions(list) {
     st.functions = [...list].sort((a, b) => a.name.localeCompare(b.name));
     st.byName = new Map(st.functions.map((f) => [f.name, f]));
+    st.fileNames = null;
     if (isOpen()) renderNav();
   }
 
@@ -2340,5 +2382,21 @@ citation-style: ieee
     window.addEventListener("popstate", () => show(fromHash(), true));
   }
 
-  window.NumeraHelp = { open, close, isOpen, setFunctions, site, onRun: (fn) => (st.runInConsole = fn), groups: GROUPS };
+  // For the static pages (scripts/help-site.mjs, no document there): every page of the help with its
+  // address, title and first sentence (as HTML), in the order of the contents, and its HTML.
+  function pages(functions) {
+    st.site = true;
+    setFunctions(functions);
+    const list = [
+      ...GUIDES.map((g) => ({ target: `guide:${g.id}`, title: g.title, summary: firstSentence(g.html) })),
+      ...TUTORIAL.map((p) => ({ target: `tut:${p.id}`, title: p.title, summary: firstSentence(p.html) })),
+      { target: "fn:", title: "Function reference", summary: "" },
+      ...allGroups().map((g) => ({ target: `group:${g}`, title: g, names: st.functions.filter((f) => groupOf(f.name) === g).map((f) => f.name) }))
+        .filter((g) => g.names.length),
+      ...st.functions.map((f) => ({ target: `fn:${f.name}`, title: f.name, summary: esc(parse(f).desc) })),
+    ];
+    return list.map((p) => ({ ...p, path: pagePath(p.target), html: pageHtml(p.target) }));
+  }
+
+  window.NumeraHelp = { pages, open, close, isOpen, setFunctions, site, onRun: (fn) => (st.runInConsole = fn), groups: GROUPS };
 })();

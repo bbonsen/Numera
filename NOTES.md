@@ -72,7 +72,10 @@ page lists the parts in `ui/help/tutorial/*.js`, one part per file in `order`; e
 `examples/tutorial/`. A new file there must also be listed in `ui/index.html`
 (`ui/tests/help-parts.test.mjs` checks this). `node scripts/help-site.mjs` builds the web version of
 the help in `site/` (`numera functions` gives its function reference); the **Help site** workflow
-publishes it at <https://bbonsen.github.io/Numera/> for every version tag.
+publishes it at <https://bbonsen.github.io/Numera/> for every version tag. The site has every page twice, from
+the same text (`pageHtml` in `ui/help.js`): in the interactive help (`#fn:bode`), and as a plain file that needs no
+JavaScript (`fn/bode.html`), listed in `sitemap.xml`, for search engines and AI crawlers. The script fails on a link
+to a page or function that does not exist.
 
 ### Downloads
 

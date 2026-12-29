@@ -70,6 +70,12 @@ jobs:
         # Node 24 takes files or globs, not a folder
         # .github/scripts: the release scripts, and a check of the updater key in tauri.conf.json
         run: node --test "ui/tests/*.test.mjs" ".github/scripts/*.test.mjs"
+      - name: Help site
+        # fails on a broken link in the help, before a release publishes it
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p numera-cli
+          NUMERA=target/debug/numera node scripts/help-site.mjs site
 
   esp-idf:
     # The ESP32 projects built with ESP-IDF in Espressif's own image. Allowed to fail until its
