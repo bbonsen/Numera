@@ -235,7 +235,7 @@ impl Interp3 {
             num += vol * v[i];
             den += vol;
         }
-        Ok((den > 0.0 && num.is_finite()).then(|| num / den))
+        Ok((den > 0.0 && num.is_finite()).then_some(num / den))
     }
 
     /// The unit normal of a hull face pointing inside (towards the opposite corner), and the
