@@ -1853,8 +1853,9 @@ and every widget has a name and value for screen readers.</p>
 widgets are stacked, at least half as wide as the window, in the order of the grid; move them in a wider window.</p>
 <p>The dashboard is drawn at the screen's rate from the run's latest values (about ten times a second), never at every step, so it does
 not slow the simulation. Live blocks (<b>Live in</b>, <b>Live out</b>) read and send values over a connection by its name, MQTT or HTTP
-for example: choose it in the block's properties (<b>Connections…</b>); during a run a dot on the block shows whether it is connected
-(green), waiting for data (yellow) or failed (red).</p>`,
+for example: choose it in the block's properties (<b>Connections…</b>); during a run a dot on the block shows whether it is live
+(green), not live in this run (gray: it runs as in a simulation, for example when reading or writing was not allowed) or failed (red);
+its properties say why.</p>`,
     },
     {
       id: "physical",

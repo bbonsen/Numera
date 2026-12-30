@@ -2705,7 +2705,7 @@
   }
   // ------------------------------------------------------------ controls (knob, slider, toggle, push button)
   // Set in the diagram or from the dashboard. While a real-time run is under way the value goes
-  // to it at once (simulate_model_set; before that existed: as a parameter change).
+  // to it at once (the kernel's live_set; without it, as a parameter change).
   let noSetCall = false;
   const flatId = (b) => [...st.stack, b.id].join("__");
   /** Turn, slide or press control `b` (found by its flattened id `flat`) to `v`; `phase` is
@@ -2725,10 +2725,11 @@
       st.fixed = null;
     }
     if (b.type === "push_button") { st.held ??= new Set(); if (v) st.held.add(flat); else st.held.delete(flat); }
-    const out = b.type === "toggle" ? (model ? b.on ?? 1 : b.off ?? 0) : b.type === "push_button" ? (v ? b.on ?? 1 : b.off ?? 0) : v;
+    // the runner takes a position (clamped, rounded to step) or a state (anything but 0: on)
+    const out = b.type === "toggle" ? model : b.type === "push_button" ? (v ? 1 : 0) : v;
     if (st.job && st.jobRealtime) {
       if (!noSetCall) {
-        call("simulate_model_set", { job: st.job, block: flat, value: out }).catch((err) => {
+        call("live_set", { job: st.job, block: flat, value: out }).catch((err) => {
           if (/unknown command|not a command|no command/i.test(String(err))) { noSetCall = true; rtSync(); }
         });
       } else rtSync();
@@ -2778,9 +2779,14 @@
   // kernel's connections.rs); the model holds the name only, never an address or password.
   const LIVE_BLOCKS = new Set(["live_in", "live_out"]);
   const LIVE_KEYS = ["connection", "topic", "field", "timeout", "period", "qos", "retain", "method", "safe"];
-  const LIVE_STATE = { connected: "connected", waiting: "connected, no data yet", error: "error", off: "not live in this run (simulated)" };
-  /** The state of a live block in the run under way or the last one, or null. */
-  const liveState = (b) => (st.live?.live || st.result?.live)?.[[...st.stack, b.id].join("__")] || null;
+  const LIVE_STATE = { on: "live", error: "error", off: "not live in this run (simulated)" };
+  /** The state of a live block in the run under way or the last one, or null: the poll's
+   *  `realtime.live` is a list of `{ block, connection, input, state: on | off | error, message }`. */
+  const liveState = (b) => {
+    const list = st.live?.realtime?.live || st.result?.realtime?.live;
+    const id = [...st.stack, b.id].join("__");
+    return Array.isArray(list) ? list.find((x) => x.block === id) || null : null;
+  };
   function liveProps(box, b) {
     const isIn = b.type === "live_in";
     const conn = field(box, "Connection", b.connection || "", (v) => mutate(() => (b.connection = v)), {
@@ -5217,10 +5223,10 @@
         st.poll = call("simulate_model_poll", names.length ? { job, signals: names } : { job });
         const p = await st.poll;
         if (gone()) return;
-        const liveNow = JSON.stringify(p.live || null);
+        const liveNow = JSON.stringify(p.realtime?.live || null);
         if ((p.values && Object.keys(p.values).length) || liveNow !== st.liveSeen) {
           if (p.values && Object.keys(p.values).length) st.values = p.values;
-          if (liveNow !== st.liveSeen) { st.liveSeen = liveNow; if (st.live && p.live) st.live.live = p.live; }
+          if (liveNow !== st.liveSeen) { st.liveSeen = liveNow; if (st.live && p.realtime) st.live.realtime = { ...(st.live.realtime || {}), ...p.realtime }; }
           if (st.mode !== "dash") renderDiagram();
         }
         dashTake(p);

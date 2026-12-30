@@ -82,10 +82,9 @@ body.model-window { display: block; }
 .me-block.slider .me-icon.me-ctl { cursor: ew-resize; }
 .me-block.toggle .me-icon.me-ctl, .me-block.push_button .me-icon.me-ctl { cursor: pointer; }
 .me-icon .ctl-fill { stroke: var(--accent); stroke-width: 2.4; }
-.me-live-state.connected { color: var(--ok); }
+.me-live-state.on { color: var(--ok); }
 .me-live-dot { fill: var(--muted); stroke: var(--panel); stroke-width: 1.5; }
-.me-live-dot.connected { fill: var(--ok); }
-.me-live-dot.waiting { fill: #f5b83d; }
+.me-live-dot.on { fill: var(--ok); }
 .me-live-dot.error { fill: var(--error); }
 .me-live-state.error { color: var(--error); }
 
