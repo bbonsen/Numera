@@ -275,6 +275,8 @@ pub struct Compiled {
     pub tap_of: HashMap<usize, usize>,
     /// Sample time of each discrete block.
     pub sample_time: Vec<Option<f64>>,
+    /// The offset of each discrete block's sample hits (0 for the others).
+    pub sample_offset: Vec<f64>,
     /// State-space realisation of `transfer_fn` / `state_space` / `discrete_tf` blocks.
     pub ss: HashMap<usize, Ss>,
     /// Axes of the lookup tables (and the time axis of `from_workspace` / `from_file`).
@@ -779,6 +781,7 @@ impl Compiled {
         let mut mode_offset = vec![0; nb];
         let mut modes_per_elem = vec![0; nb];
         let mut sample_time = vec![None; nb];
+        let mut sample_offset = vec![0.0; nb];
         let (mut n_states, mut n_dstates, mut n_modes) = (0, 0, 0);
         for (i, b) in model.blocks.iter().enumerate() {
             let w = width(i);
@@ -790,6 +793,13 @@ impl Compiled {
                     return Err(format!("{}: sample time must be > 0", b.id));
                 }
                 sample_time[i] = Some(ts);
+            }
+            if let Some(off) = b.ts_offset {
+                match sample_time[i] {
+                    None => return Err(format!("{}: a sample-time offset (ts_offset) needs a discrete block with a sample time", b.id)),
+                    Some(ts) if !(0.0..ts).contains(&off) => return Err(format!("{}: the sample-time offset {off} must be at least 0 and less than the sample time {ts}", b.id)),
+                    Some(_) => sample_offset[i] = off,
+                }
             }
             n_states += match &b.kind {
                 BlockKind::Integrator { .. } => w,
@@ -1056,6 +1066,7 @@ impl Compiled {
             n_modes,
             tap_of,
             sample_time,
+            sample_offset,
             ss,
             axes,
             data_cols,
@@ -1210,13 +1221,7 @@ impl Compiled {
             let s = self.outs[i][0];
             rs.ghold[self.sig_off[s]..self.sig_off[s] + self.sig_w[s]].fill(y0);
         }
-        for (i, b) in self.model.blocks.iter().enumerate() {
-            if let BlockKind::Merge { y0, .. } = &b.kind {
-                for k in 0..self.width(i) {
-                    rs.held[self.out_idx(i, k)] = y0.get(k);
-                }
-            }
-        }
+        rs.held = self.initial_held();
         let user = self.model.blocks.iter().any(|b| matches!(b.kind, BlockKind::Script { .. } | BlockKind::Chart { .. } | BlockKind::Fmu { .. }));
         if user {
             match self.runtime() {
@@ -1472,16 +1477,33 @@ impl Compiled {
         rs.pending_resets.push(g);
     }
 
-    /// The run-time state at the start, without the interpreter of user code.
-    fn initial_run_state_plain(&self) -> RunState {
+    /// The held outputs at the start: a merge's initial output, and the initial state of a
+    /// unit delay, discrete integrator or rate limiter, which it puts out until its first
+    /// sample hit (later than 0 with a sample-time offset, or in a triggered subsystem).
+    pub fn initial_held(&self) -> Vec<f64> {
         let mut held = vec![0.0; self.ny];
+        let xd0 = self.initial_discrete_state();
         for (i, b) in self.model.blocks.iter().enumerate() {
-            if let BlockKind::Merge { y0, .. } = &b.kind {
-                for k in 0..self.width(i) {
-                    held[self.out_idx(i, k)] = y0.get(k);
+            match &b.kind {
+                BlockKind::Merge { y0, .. } => {
+                    for k in 0..self.width(i) {
+                        held[self.out_idx(i, k)] = y0.get(k);
+                    }
                 }
+                BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::RateLimiter { .. } => {
+                    for k in 0..self.width(i) {
+                        held[self.out_idx(i, k)] = xd0[self.dstate_offset[i] + k];
+                    }
+                }
+                _ => {}
             }
         }
+        held
+    }
+
+    /// The run-time state at the start, without the interpreter of user code.
+    fn initial_run_state_plain(&self) -> RunState {
+        let held = self.initial_held();
         RunState {
             xd: Vec::new(),
             held,
@@ -2013,7 +2035,7 @@ impl Compiled {
                         rs.held[at] = match &b.kind {
                             BlockKind::Zoh { .. } => u(0),
                             BlockKind::RandomNumber { distribution, mean, variance, min, max, seed, .. } => {
-                                let n = (t / self.sample_time[i].unwrap_or(1.0)).round() as u64;
+                                let n = ((t - self.sample_offset[i]) / self.sample_time[i].unwrap_or(1.0)).round() as u64;
                                 random_value(*distribution, *mean, *variance, *min, *max, *seed, n)
                             }
                             BlockKind::RateLimiter { rising, falling, .. } => {
@@ -2449,6 +2471,21 @@ impl Compiled {
                 Some(ts) => crate::timing::step_divisor(*ts, dt).ok_or_else(|| {
                     format!("{}: sample time {ts} must be a whole multiple of the step dt = {dt} for fixed-step solvers and code generation", self.model.blocks[i].id)
                 }),
+            })
+            .collect()
+    }
+
+    /// For fixed-step execution: each discrete block's sample-time offset as a whole number of
+    /// base steps `dt` (0 for other blocks).
+    pub fn step_offsets(&self) -> Result<Vec<u64>, String> {
+        let dt = self.model.dt;
+        self.sample_offset
+            .iter()
+            .enumerate()
+            .map(|(i, &off)| {
+                crate::timing::step_offset(off, dt).ok_or_else(|| {
+                    format!("{}: sample-time offset {off} must be a whole multiple of the step dt = {dt} for fixed-step solvers and code generation", self.model.blocks[i].id)
+                })
             })
             .collect()
     }
@@ -3059,6 +3096,7 @@ pub(crate) enum Segment {
 /// false, the step whose point it saw is completed and the run pauses.
 pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>, carry: Option<Carry>) -> Result<Segment, String> {
     let div = c.step_divisors()?;
+    let doff = c.step_offsets()?;
     let nx = c.n_states;
     let dt = c.model.dt;
     let mut sim = Sim::new(c, Upd::MINOR, observer);
@@ -3085,7 +3123,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
         }
         let t = step as f64 * dt;
         for (i, d) in div.iter().enumerate() {
-            sim.rs.hit[i] = crate::timing::is_hit(step as u64, *d);
+            sim.rs.hit[i] = crate::timing::is_hit(step as u64, *d, doff[i]);
         }
         sim.eval(t, &x, Upd::ALL);
         if c.major_resets(&sim.y, &mut sim.rs, &mut x) {
@@ -3212,7 +3250,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
     };
 
     // distinct sample rates and, per rate, the index of its next hit
-    let mut rates: Vec<f64> = Vec::new();
+    let mut rates: Vec<(f64, f64)> = Vec::new();
     let mut rate_of = vec![usize::MAX; m.blocks.len()];
     // blocks of triggered subsystems sample at the trigger events instead
     let mut by_trigger = vec![false; m.blocks.len()];
@@ -3228,8 +3266,9 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
             continue;
         }
         if let Some(ts) = ts {
-            let r = rates.iter().position(|r| (r - ts).abs() <= 1e-12 * ts).unwrap_or_else(|| {
-                rates.push(*ts);
+            let off = c.sample_offset[i];
+            let r = rates.iter().position(|(r, o)| (r - ts).abs() <= 1e-12 * ts && (o - off).abs() <= 1e-12 * ts).unwrap_or_else(|| {
+                rates.push((*ts, off));
                 rates.len() - 1
             });
             rate_of[i] = r;
@@ -3261,8 +3300,8 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
         }
         // ---- major time point: sample hits and mode updates at t ----
         let mut any_hit = false;
-        for (r, ts) in rates.iter().enumerate() {
-            if crate::timing::is_due(rate_k[r], *ts, t) {
+        for (r, &(ts, off)) in rates.iter().enumerate() {
+            if crate::timing::is_due(rate_k[r], ts, off, t) {
                 any_hit = true;
                 rate_k[r] += 1;
                 for (i, &ri) in rate_of.iter().enumerate() {
@@ -3306,7 +3345,7 @@ fn run_adaptive<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResu
         let stop = rates
             .iter()
             .enumerate()
-            .map(|(r, ts)| crate::timing::hit_time(rate_k[r], *ts))
+            .map(|(r, &(ts, off))| crate::timing::hit_time(rate_k[r], ts, off))
             .fold(t_end, f64::min);
         let mut jac = None;
         let (t1, step, hh) = loop {

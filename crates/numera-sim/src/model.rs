@@ -640,11 +640,15 @@ pub struct Block {
     /// [`BlockKind::Condition`] block that decides when they execute (never in a file).
     #[serde(skip)]
     pub cond: Option<String>,
+    /// The offset of a discrete block's sample hits: it runs at `ts_offset + k·ts`, k = 0, 1, …
+    /// (0 ≤ `ts_offset` < ts; before its first hit its outputs are their initial values).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_offset: Option<f64>,
 }
 
 impl Block {
     pub fn new(id: &str, kind: BlockKind) -> Block {
-        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: None, cond: None }
+        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: None, cond: None, ts_offset: None }
     }
 }
 
@@ -1987,7 +1991,7 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
                 Some(c) => Some(pre(&c)),
                 None => cond_id.clone().or_else(|| b.cond.clone()),
             };
-            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: ib.bus_type, cond });
+            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: ib.bus_type, cond, ts_offset: ib.ts_offset });
         }
         if let (Some(control), Some(cid)) = (control, &cond_id) {
             if let Some(t) = trigger.filter(|_| !control.has_trigger()) {

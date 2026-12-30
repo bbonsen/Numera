@@ -1838,7 +1838,15 @@ reached (a numeric `op` is a snapshot time); charts are held in their states, so
 are those of the plant around each mode. A triggered subsystem's continuous states are
 linearized as held (their inputs come from the held sample).
 
-Not yet: Function blocks with vector code in C, bus signals, sample-time offsets; for charts:
+Checked in round 12: bus signals are done (virtual and nonvirtual buses, bus types, C structs:
+§8.2 "Buses"). Since round 12, script blocks with vector inputs, outputs, parameters and state
+generate C (C arrays through the chart translator, `script_c` in `codegen.rs`), and discrete
+blocks take a **sample-time offset** (`ts_offset`: hits at `offset + k·ts`, `timing.rs`'s
+`is_hit`/`c_hit`/`hit_time` with the offset, the adaptive solvers' rates keyed by sample time
+and offset, the initial state of unit delays, discrete integrators and rate limiters held as
+their output until the first hit; SIL tests `generated_c_matches_simulation_vector_scripts`,
+`…_sample_time_offsets`). Not yet: offsets inside fixed-point subsystems (the firmware session's
+`fixed.rs` counts its own hits); for charts:
 the vector that a graphical function returns used as a
 whole in C outside an assignment or vector expression (`sum(f(u))`), flows in a state's entry
 and exit (only after `during`).

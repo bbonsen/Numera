@@ -453,7 +453,13 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     // the rate limiter's helper mirrors the simulator's
     debug_assert_eq!(rate_limit(f64::NAN, 1.0, -1.0, 1.0), 1.0);
     let div = c.step_divisors()?;
+    let doff = c.step_offsets()?;
     let model = &c.model;
+    // the C of a fixed-point subsystem holds its outputs from 0 until their first hit, not from
+    // the blocks' initial values, which a hit after 0 would show
+    if let Some(b) = model.blocks.iter().zip(&doff).find(|(b, o)| **o > 0 && fixed.contains(&b.id)).map(|(b, _)| b) {
+        return Err(format!("{}: sample-time offsets inside a fixed-point subsystem are not supported in generated C yet", b.id));
+    }
     let name = c_name(model);
     let target = model.target.as_ref().filter(|t| t.tuning);
     let tuning = target.map(|_| name.as_str());
@@ -582,7 +588,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     // the triggered subsystem it is in
     let hit = |i: usize| match c.trigger_of(i) {
         Some(g) => format!("y[{}] != 0.0", c.out_idx(g, 0)),
-        None => c_hit(div[i]),
+        None => c_hit(div[i], doff[i]),
     };
     // conditional subsystems whose continuous states are reset when they are enabled
     let group_resets: Vec<usize> = model
@@ -1406,7 +1412,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                                 crate::model::Distribution::Normal => (1, *mean, *variance),
                                 crate::model::Distribution::Uniform => (0, *min, *max),
                             };
-                            format!("nm_random({normal}, {}, {}, {}ULL, K / {}UL)", c_num(a), c_num(bb), seed.round() as i64 as u64, div[i])
+                            format!("nm_random({normal}, {}, {}, {}ULL, {})", c_num(a), c_num(bb), seed.round() as i64 as u64, crate::timing::c_hit_index(div[i], doff[i]))
                         }
                         BlockKind::RateLimiter { rising, falling, .. } => {
                             let ts = c.sample_time[i].unwrap_or(0.0);
@@ -1592,10 +1598,15 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     for &g in &group_resets {
         let _ = writeln!(s, "    GR{g} = 0;");
     }
+    // what merges, unit delays, discrete integrators and rate limiters put out before their first hit
+    let held0 = c.initial_held();
     for (i, b) in model.blocks.iter().enumerate() {
-        if let BlockKind::Merge { y0, .. } = &b.kind {
+        if matches!(b.kind, BlockKind::Merge { .. } | BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::RateLimiter { .. }) {
             for k in 0..c.width(i) {
-                let _ = writeln!(s, "    H[{}] = {};", c.out_idx(i, k), c_num(y0.get(k)));
+                let q = c.out_idx(i, k);
+                if held0[q] != 0.0 || matches!(b.kind, BlockKind::Merge { .. }) {
+                    let _ = writeln!(s, "    H[{q}] = {};", c_num(held0[q]));
+                }
             }
         }
     }
@@ -1790,7 +1801,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             BlockKind::Script { .. } | BlockKind::Chart { .. } => {
                 // commit the pending state
                 let n = match &b.kind {
-                    BlockKind::Script { state, .. } => state.len(),
+                    BlockKind::Script { state, .. } => state.values().map(|v| v.len()).sum(),
                     _ => c.charts[&i].size(),
                 };
                 if n == 0 || div[i] == 0 {
@@ -2080,27 +2091,27 @@ fn script_c(c: &Compiled, i: usize, when: &str, par: &Params) -> Result<String, 
     let b = &c.model.blocks[i];
     let BlockKind::Script { inputs, outputs, code, params, state, .. } = &b.kind else { unreachable!() };
     let id = &b.id;
-    let scalar = |w: usize, what: &str, n: &str| -> Result<(), String> {
-        if w == 1 {
-            Ok(())
-        } else {
-            Err(format!("{id}: code generation supports scalar script variables; {what} `{n}` has {w} elements"))
+    // every variable with more than one element is a C array (`v_<name>[w]`)
+    let mut vectors = HashMap::new();
+    let mut note = |n: &str, w: usize| {
+        if w > 1 {
+            vectors.insert(n.to_string(), w);
         }
     };
     for (p, n) in inputs.iter().enumerate() {
-        scalar(c.sig_w[c.inputs[i][p]], "input", n)?;
+        note(n, c.sig_w[c.inputs[i][p]]);
     }
     for (p, n) in outputs.iter().enumerate() {
-        scalar(c.sig_w[c.outs[i][p]], "output", n)?;
+        note(n, c.sig_w[c.outs[i][p]]);
     }
     for (n, v) in params.iter() {
-        scalar(v.len(), "parameter", n)?;
+        note(n, v.len());
     }
     for (n, v) in state.iter() {
-        scalar(v.len(), "state variable", n)?;
+        note(n, v.len());
     }
     let od = c.dstate_offset[i];
-    let ns = state.len();
+    let ns: usize = state.values().map(|v| v.len()).sum();
     let sampled = c.sample_time[i].is_some();
     let mut s = String::new();
     let ind = if sampled { 2 } else { 1 };
@@ -2110,42 +2121,61 @@ fn script_c(c: &Compiled, i: usize, when: &str, par: &Params) -> Result<String, 
     }
     let _ = writeln!(s, "{pad}{{  /* {id} (script) */");
     let mut known = std::collections::HashSet::new();
+    // a variable of `w` elements from `elem(k)`
+    let decl = |s: &mut String, n: &str, w: usize, elem: &dyn Fn(usize) -> String| {
+        if w > 1 {
+            let vals: Vec<String> = (0..w).map(elem).collect();
+            let _ = writeln!(s, "{pad}    real_t v_{n}[{w}] = {{{}}};", vals.join(", "));
+        } else {
+            let _ = writeln!(s, "{pad}    real_t v_{n} = {};", elem(0));
+        }
+    };
     for (p, n) in inputs.iter().enumerate() {
-        let _ = writeln!(s, "{pad}    real_t v_{n} = y[{}];", c.in_idx(i, p, 0));
+        decl(&mut s, n, c.sig_w[c.inputs[i][p]], &|k| format!("y[{}]", c.in_idx(i, p, k)));
         known.insert(n.clone());
     }
     for (n, v) in params.iter() {
-        let _ = writeln!(s, "{pad}    real_t v_{n} = {};", par.element(n, v, 0));
+        decl(&mut s, n, v.len(), &|k| par.element(n, v, k));
         known.insert(n.clone());
     }
-    for (j, n) in state.keys().enumerate() {
-        let _ = writeln!(s, "{pad}    real_t v_{n} = XD[{}];", od + j);
+    let mut at = od;
+    for (n, v) in state.iter() {
+        let a = at;
+        decl(&mut s, n, v.len(), &|k| format!("XD[{}]", a + k));
         known.insert(n.clone());
+        at += v.len();
     }
-    for n in outputs {
-        let _ = writeln!(s, "{pad}    real_t v_{n} = 0.0;");
+    for (p, n) in outputs.iter().enumerate() {
+        decl(&mut s, n, c.sig_w[c.outs[i][p]], &|_| "0.0".into());
         known.insert(n.clone());
     }
     let voids: String = known.iter().map(|n| format!("(void)v_{n}; ")).collect();
     let _ = writeln!(s, "{pad}    {}", voids.trim_end());
     let stmts = crate::script::parse(code, &format!("{id}: code"))?;
-    crate::script::CTranslator::scalar(&known, id).block(&stmts, ind + 1, &mut s)?;
+    let funcs = HashMap::new();
+    crate::script::CTranslator { known: &known, what: id, vectors: &vectors, funcs: &funcs }.block(&stmts, ind + 1, &mut s)?;
+    let elem = |n: &str, k: usize| if vectors.contains_key(n) { format!("v_{n}[{k}]") } else { format!("v_{n}") };
+    let dest = if sampled { "H" } else { "y" };
     for (p, n) in outputs.iter().enumerate() {
-        let at = c.sig_off[c.outs[i][p]];
-        if sampled {
-            let _ = writeln!(s, "{pad}    H[{at}] = v_{n};");
-        } else {
-            let _ = writeln!(s, "{pad}    y[{at}] = v_{n};");
+        let sg = c.outs[i][p];
+        for k in 0..c.sig_w[sg] {
+            let _ = writeln!(s, "{pad}    {dest}[{}] = {};", c.sig_off[sg] + k, elem(n, k));
         }
     }
-    for (j, n) in state.keys().enumerate() {
-        let _ = writeln!(s, "{pad}    XD[{}] = v_{n};", od + ns + j);
+    let mut at = od + ns;
+    for (n, v) in state.iter() {
+        for k in 0..v.len() {
+            let _ = writeln!(s, "{pad}    XD[{}] = {};", at + k, elem(n, k));
+        }
+        at += v.len();
     }
     let _ = writeln!(s, "{pad}}}");
     if sampled {
         let _ = writeln!(s, "    }}");
         for &sg in &c.outs[i] {
-            let _ = writeln!(s, "    y[{0}] = H[{0}];", c.sig_off[sg]);
+            for k in 0..c.sig_w[sg] {
+                let _ = writeln!(s, "    y[{0}] = H[{0}];", c.sig_off[sg] + k);
+            }
         }
     }
     Ok(s)

@@ -1663,6 +1663,18 @@ the state: each time its during action runs, the flow runs after it, at each jun
 unlike a function, its actions change the chart's outputs and variables and send events. Write a chart's inputs and outputs as
 <code>u, pos[3]</code> to make <code>pos</code> a vector of 3, and give a variable a vector value such as <code>[0 0 0]</code>; the code
 indexes them as <code>pos(k)</code>.</p>
+<p><b>Script blocks.</b> A <b>Script</b> block (in <b>Custom</b>) runs your own Numera code: its inputs, parameters and state
+variables are variables of the code, which sets its outputs (give <b>Output widths</b> for vector outputs). With a <b>ts</b> it
+runs at its sample hits and keeps its state variables between them; without one it is evaluated continuously. The simulator runs
+the whole language; generated C takes a subset: numbers, arithmetic, comparisons, <code>if</code>, <code>for</code>,
+<code>while</code>, <code>switch</code> and the common math functions, and vector inputs, outputs, parameters and states as C
+arrays (<code>u(k)</code>, <code>u(end)</code>, <code>y = K .* u + 1</code> element by element, <code>sum</code>,
+<code>min</code>, <code>max</code>, <code>numel</code> of a vector).</p>
+<p><b>Sample-time offsets.</b> A discrete block (unit delay, zero-order hold, discrete integrator or transfer function, rate
+limiter, random number, a script block, chart or table with a <b>ts</b>) runs at <code>0, ts, 2·ts, …</code>; its <b>ts
+offset</b> moves that to <code>offset, offset + ts, …</code> (0 ≤ offset &lt; ts, in a model file <code>"ts_offset"</code>), so
+blocks of one rate can run at staggered times. Before its first hit a block puts out its initial value. With a fixed-step
+solver and in generated C the offset must be a whole number of steps <code>dt</code>; the adaptive solvers stop at the hits.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
 inputs and parameters, such as <code>temp &gt; hot</code>), decisions in columns with T, F or – (either) per condition (click a cell
 to change it), and per decision the numbered actions it runs (<code>speed = 2;</code>). Each run the first decision whose column

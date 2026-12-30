@@ -1571,7 +1571,7 @@
       }
       const below = [...Array(nInputs(b)).keys()].some((k) => portAt(b, "in", k)[2] === "bottom") || [...Array(nOutputs(b)).keys()].some((k) => portAt(b, "out", k)[2] === "bottom");
       const idt = svgEl("text", below ? { class: "bid", x: w + 2, y: h + 10 } : { class: "bid", x: w / 2, y: h + 15, "text-anchor": "middle" }, g);
-      idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}` : "");
+      idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}${b.ts_offset ? ` +${b.ts_offset}` : ""}` : "");
       const il = inLabels(b), ol = outLabels(b);
       for (let k = 0; k < nInputs(b); k++) {
         const [x, y, side] = inXY(b, k);
@@ -2214,6 +2214,14 @@
     }
   }
 
+  /** The offset of a discrete block's sample hits (`ts_offset`). */
+  function offsetField(box, b) {
+    field(box, "ts offset", b.ts_offset ?? "", (s) => {
+      const v = s.trim() === "" ? undefined : parseNum(s);
+      if (v !== undefined && !(v >= 0)) throw new Error("must be ≥ 0");
+      mutate(() => setOrDelete(b, "ts_offset", v || undefined));
+    }, { placeholder: "0", hint: "the first sample hit, in s: it runs at offset + k·ts (0 ≤ offset < ts); until then its outputs are their initial values" });
+  }
   /** Properties of script and chart blocks. */
   function userProps(box, b, d) {
     const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
@@ -2231,6 +2239,7 @@
       field(box, "Output widths", vecText(b.output_widths || []), (s) => { const v = parseVec(s); mutate(() => setOrDelete(b, "output_widths", v)); }, { placeholder: "1 each", hint: "elements of each output, e.g. 1 3" });
       field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
         { placeholder: "continuous", hint: PARAM_HINT.script_ts });
+      if (b.ts !== undefined) offsetField(box, b);
       return;
     }
     field(box, "Events", eventsText(b.events), (s) => { const v = parseEvents(s); mutate(() => { setOrDelete(b, "events", v); prune(d); }); }, { hint: PARAM_HINT.events });
@@ -2274,6 +2283,7 @@
     field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
     field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
       { placeholder: "dt", hint: "how often it runs (s); its outputs hold in between" });
+    offsetField(box, b);
   }
   /** Settings of a whole chart: the top-level states, the state output, exact triggers. */
   function chartSettings(box, b, d) {
@@ -2557,7 +2567,7 @@
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
-      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
+      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "ts_offset", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
         const def = DEFAULTS[b.type]?.[k];
         const val = b[k] ?? def;
@@ -2610,6 +2620,7 @@
       if (DISCRETE.has(b.type)) {
         field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => { if (v === undefined) delete b.ts; else b.ts = v; }); },
           { placeholder: `dt = ${st.model.dt}`, hint: PARAM_HINT.ts });
+        offsetField(box, b);
       }
       if (b.type === "led") {
         field(box, "Colours", (b.colors?.length ? b.colors : LED_COLORS[b.style === "levels" ? "levels" : "onoff"]).join(" "), (s) => {
