@@ -869,4 +869,59 @@ mod tests {
         assert_eq!(p["links"][0]["writes"], json!(["a"]));
         assert!(plan(&m, None, &Wires::default()).unwrap()["links"].as_array().unwrap().is_empty());
     }
+
+    /// Not a test: a broker, an HTTP server and a sensor on 127.0.0.1 for trying live runs in
+    /// the app by hand. `NUMERA_BENCH=<folder> cargo test -p numera-kernel --lib live_bench --
+    /// --ignored`: writes `ports.json` there; a file `cmd` holding `down` or `up` takes the
+    /// broker away or brings it back; `seen.txt` lists what was published and posted.
+    #[test]
+    #[ignore]
+    fn live_bench() {
+        let dir = PathBuf::from(std::env::var("NUMERA_BENCH").expect("NUMERA_BENCH=<folder>"));
+        let b = broker::start(Some(("ada", "pw")));
+        let posted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let p2 = posted.clone();
+        let start = Instant::now();
+        let srv = crate::http::tests::server(move |m, path, _, body| {
+            if m == "GET" {
+                let t = start.elapsed().as_secs_f64();
+                (200, format!(r#"{{"outside": {:.2}}}"#, 5.0 + 3.0 * (t / 5.0).sin()))
+            } else {
+                p2.lock().unwrap().push(format!("{m} {path} {body}"));
+                (204, String::new())
+            }
+        });
+        std::fs::write(dir.join("ports.json"), json!({ "mqtt": b.port, "http": srv.port }).to_string()).unwrap();
+        let addr = connections::parse_address(&b.url(), "mqtt").unwrap();
+        let sensor = mqtt::Client::connect(mqtt::Options::new(addr).with_login("ada", Some("pw"))).unwrap();
+        let mut last = Instant::now();
+        while start.elapsed() < Duration::from_secs(1800) {
+            std::thread::sleep(Duration::from_millis(200));
+            let t = start.elapsed().as_secs_f64();
+            let _ = sensor.publish("plant/temp", format!("{:.2}", 20.0 + 4.0 * (t / 3.0).sin()).as_bytes(), 0, false);
+            if let Ok(c) = std::fs::read_to_string(dir.join("cmd")) {
+                let _ = std::fs::remove_file(dir.join("cmd"));
+                match c.trim() {
+                    "down" => {
+                        b.down.store(true, std::sync::atomic::Ordering::SeqCst);
+                        b.kick_all();
+                    }
+                    "up" => b.down.store(false, std::sync::atomic::Ordering::SeqCst),
+                    _ => {}
+                }
+            }
+            if last.elapsed() > Duration::from_secs(1) {
+                last = Instant::now();
+                let st = b.state.lock().unwrap();
+                let mut text = format!("down {}\nconnects {}\n", b.down.load(std::sync::atomic::Ordering::SeqCst), st.connects.len());
+                for p in st.published.iter().filter(|p| p.0 != "plant/temp").rev().take(30).collect::<Vec<_>>().into_iter().rev() {
+                    text += &format!("mqtt {} {} qos{} retain{}\n", p.0, String::from_utf8_lossy(&p.1), p.2, p.3);
+                }
+                for p in posted.lock().unwrap().iter().rev().take(10) {
+                    text += &format!("http {p}\n");
+                }
+                std::fs::write(dir.join("seen.txt"), text).unwrap();
+            }
+        }
+    }
 }

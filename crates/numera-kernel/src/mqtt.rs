@@ -484,6 +484,8 @@ impl Drop for Client {
 
 fn run(sh: &Shared, o: &Options) {
     let mut backoff = Duration::from_millis(250);
+    // once connected, a broker that goes away is being reconnected to, not misconfigured
+    let mut ever = false;
     loop {
         if sh.lock().stop {
             return;
@@ -492,6 +494,7 @@ fn run(sh: &Shared, o: &Options) {
         let r = session(sh, o);
         {
             let mut g = sh.lock();
+            ever |= g.connected;
             g.connected = false;
             for s in &mut g.subs {
                 s.acked = false;
@@ -503,6 +506,14 @@ fn run(sh: &Shared, o: &Options) {
             g.dropped += (before - g.out.len()) as u64;
             match r {
                 Ok(()) => return,
+                // a refused login stays what it is (it stops a run)
+                Err(e) if ever && !e.contains("refuses") && !e.contains("does not allow") => {
+                    g.error = Some(if e.contains("closed the connection") || e.contains("refused") {
+                        format!("lost the broker {}, connecting again…", o.address.origin())
+                    } else {
+                        format!("{e}; connecting again…")
+                    })
+                }
                 Err(e) => g.error = Some(e),
             }
         }
@@ -688,6 +699,8 @@ pub(crate) mod broker {
         pub silent: Arc<AtomicBool>,
         /// No PUBACK while set.
         pub no_ack: Arc<AtomicBool>,
+        /// While set the broker is away: connections are closed as they come.
+        pub down: Arc<AtomicBool>,
     }
 
     impl Broker {
@@ -709,16 +722,22 @@ pub(crate) mod broker {
         let state = Arc::new(Mutex::new(BrokerState::default()));
         let silent = Arc::new(AtomicBool::new(false));
         let no_ack = Arc::new(AtomicBool::new(false));
+        let down = Arc::new(AtomicBool::new(false));
+        let dn = down.clone();
         let login = login.map(|(u, p)| (u.to_string(), p.to_string()));
         let (st, si, na) = (state.clone(), silent.clone(), no_ack.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(s) = stream else { continue };
+                if dn.load(Ordering::SeqCst) {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                    continue;
+                }
                 let (st, si, na, login) = (st.clone(), si.clone(), na.clone(), login.clone());
                 std::thread::spawn(move || serve(s, &st, &si, &na, login));
             }
         });
-        Broker { port, state, silent, no_ack }
+        Broker { port, state, silent, no_ack, down }
     }
 
     fn serve(mut s: TcpStream, st: &Arc<Mutex<BrokerState>>, silent: &AtomicBool, no_ack: &AtomicBool, login: Option<(String, String)>) {
@@ -906,6 +925,19 @@ mod tests {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let none = Connection { settings: json!({ "url": format!("mqtt://127.0.0.1:{free}") }), ..c };
         assert!(test(&none).unwrap_err().contains("cannot reach"));
+    }
+
+    #[test]
+    fn a_broker_away_for_a_while_is_waited_for() {
+        let b = broker::start(None);
+        let c = Client::connect(options(&b)).unwrap();
+        c.wait_connected(Duration::from_secs(5)).unwrap();
+        b.down.store(true, Ordering::SeqCst);
+        b.kick_all();
+        until("away", || c.status().error.as_deref().is_some_and(|e| e.starts_with("lost the broker") && e.ends_with('…')));
+        assert!(!c.status().connected);
+        b.down.store(false, Ordering::SeqCst);
+        until("back", || c.status().connected);
     }
 
     #[test]
