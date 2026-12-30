@@ -449,3 +449,49 @@ fn see_through_solids_show_the_labels_of_faces_behind() {
     assert_eq!(count(""), 3);
     assert_eq!(count(", \"FaceAlpha\", 0.5"), 6);
 }
+
+#[test]
+fn parametric_surfaces_sphere_cylinder_ellipsoid() {
+    // sphere(n): (n+1)×(n+1) points on the unit sphere, poles exact
+    let it = it_after("[X, Y, Z] = sphere(8); r = max(abs(X(:).^2 + Y(:).^2 + Z(:).^2 - 1)); s = size(X); z1 = Z(1, 1); x9 = X(9, 3);");
+    let v = |n: &str| it.get_var(n).unwrap().to_matrix().unwrap().data.clone();
+    assert!(v("r")[0] < 1e-12);
+    assert_eq!(v("s"), vec![9.0, 9.0]);
+    assert_eq!((v("z1")[0], v("x9")[0]), (-1.0, 0.0));
+    // surf of X, Y, Z that are not a meshgrid draws every face of the parametric grid
+    let it = it_after("[X, Y, Z] = sphere(8); surf(X, Y, Z)");
+    let svg = last_svg(&it);
+    assert!(count(&svg, r#"class="face""#) >= 56, "{}", count(&svg, r#"class="face""#));
+    // without outputs each one draws itself
+    for src in ["sphere", "sphere(6)", "cylinder", "cylinder([1 2 1], 12)", "ellipsoid(1, 2, 3, 3, 2, 1, 10)"] {
+        let it = it_after(src);
+        assert!(count(&last_svg(&it), r#"class="face""#) > 10, "{src}");
+    }
+    let it = it_after("[X, Y, Z] = cylinder([2 1], 4); h = Z(:, 1)'; r = X(1, 1); x2 = X(2, 1); s = size(X);");
+    let v = |n: &str| it.get_var(n).unwrap().to_matrix().unwrap().data.clone();
+    assert_eq!(v("h"), vec![0.0, 1.0]);
+    assert_eq!((v("r")[0], v("x2")[0]), (2.0, 1.0));
+    assert_eq!(v("s"), vec![2.0, 5.0]);
+    let it = it_after("[X, Y, Z] = ellipsoid(1, 0, 0, 3, 2, 1); a = [min(X(:)) max(X(:)) max(Y(:)) max(Z(:))];");
+    let a = it.get_var("a").unwrap().to_matrix().unwrap().data.clone();
+    assert!((a[0] + 2.0).abs() < 1e-9 && (a[1] - 4.0).abs() < 1e-9 && (a[2] - 2.0).abs() < 0.02 && (a[3] - 1.0).abs() < 1e-9, "{a:?}");
+    assert!(err("sphere(2)").contains("from 3 to 1000"));
+    assert!(err("ellipsoid(0, 0, 0)").contains("ellipsoid(xc, yc, zc, xr, yr, zr)"));
+    // a meshgrid still makes a height field
+    let it = it_after("[X, Y] = meshgrid(1:3, 1:4); surf(X, Y, X + Y)");
+    let Some(Layer::Surface(sf)) = it.figures[0].layers.first() else { panic!() };
+    assert!(sf.pgrid.is_none() && sf.x.len() == 3 && sf.y.len() == 4);
+}
+
+#[test]
+fn time_axes_in_3d() {
+    // datetimes and durations on any axis of plot3, scatter3 and surf get calendar ticks
+    let svg = last_svg(&it_after("t = datetime(2026, 1, 1) + days(0:9); plot3(t, 1:10, (1:10).^2)"));
+    for d in ["Jan 01", "Jan 05", "Jan 09"] {
+        assert!(svg.contains(&format!(">{d}<")), "{d}: {svg}");
+    }
+    let svg = last_svg(&it_after("scatter3(1:10, (1:10).^2, hours(0:9))"));
+    assert!(svg.contains(">5 h<"), "{svg}");
+    let it = it_after("surf(hours([1 2; 3 4]))");
+    assert!(it.figures[0].ztime.is_some() && it.figures[0].xtime.is_none());
+}

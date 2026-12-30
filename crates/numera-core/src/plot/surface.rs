@@ -140,6 +140,20 @@ pub(crate) fn colour_range(fig: &Figure, layers: &[&Surface]) -> (f64, f64) {
     }
 }
 
+/// Ticks of a 3-D axis and their labels: calendar dates and durations on a time axis, else
+/// round numbers.
+fn ticks3(time: Option<crate::time::TimeKind>, lo: f64, hi: f64) -> (Vec<f64>, Vec<String>) {
+    match time {
+        Some(crate::time::TimeKind::Datetime) => crate::time::date_ticks(lo, hi, 6),
+        Some(crate::time::TimeKind::Duration) => crate::time::duration_ticks(lo, hi, 4),
+        None => {
+            let t = ticks(lo, hi, 5);
+            let l = t.iter().map(|&v| fmt_tick(v)).collect();
+            (t, l)
+        }
+    }
+}
+
 pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, w: f64, h: f64, index: usize) {
     let Some(first) = layers.first() else { return };
     let grids: Vec<&Surface> = layers.iter().copied().filter(|l| l.has_grid() || !l.tri.is_empty()).collect();
@@ -209,9 +223,9 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     }
     // grid lines on the back planes
     let mut g = String::new();
-    let xt: Vec<f64> = ticks(x0, x1, 5);
-    let yt: Vec<f64> = ticks(y0, y1, 5);
-    let zt: Vec<f64> = ticks(z0, z1, 5);
+    let (xt, xl) = ticks3(fig.xtime, x0, x1);
+    let (yt, yl) = ticks3(fig.ytime, y0, y1);
+    let (zt, zl) = ticks3(fig.ztime, z0, z1);
     for &t in &xt {
         let (a, b, c) = (pt(bx(t), -1.0, -zb), pt(bx(t), 1.0, -zb), pt(bx(t), yfar, zb));
         let _ = write!(g, "M{:.1},{:.1}L{:.1},{:.1}", a.0, a.1, b.0, b.1);
@@ -281,12 +295,16 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
         }
     }
     for (group, sf) in grids.iter().enumerate().filter(|(_, g)| g.tri.is_empty()) {
-        let nx = sf.x.len();
-        let p3 = |i: usize, j: usize| [sf.x[i], sf.y[j], sf.z[j * nx + i]];
-        for j in 0..sf.y.len() - 1 {
+        // a height field over a grid, or a parametric surface of points (a sphere)
+        let (rows, nx) = sf.pgrid.unwrap_or((sf.y.len(), sf.x.len()));
+        let p3 = |i: usize, j: usize| match sf.pgrid {
+            Some(_) => [sf.x[j * nx + i], sf.y[j * nx + i], sf.z[j * nx + i]],
+            None => [sf.x[i], sf.y[j], sf.z[j * nx + i]],
+        };
+        for j in 0..rows - 1 {
             for i in 0..nx - 1 {
                 let c = vec![p3(i, j), p3(i + 1, j), p3(i + 1, j + 1), p3(i, j + 1)];
-                if c.iter().any(|q| !q[2].is_finite()) {
+                if c.iter().any(|q| !q.iter().all(|v| v.is_finite())) {
                     continue;
                 }
                 let c = clip_polygon(c, &bounds);
@@ -300,8 +318,8 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
         }
     }
     // faces of different layers that cross are cut where they cross, so each piece sorts on its own
-    // a grid surface is a height field, which never crosses itself
-    for f in split_crossing(faces, |q| [bx(q[0]), by(q[1]), bz(q[2])], |g| grids[g].tri.is_empty()) {
+    // a grid surface is a height field, which never crosses itself (a parametric one may)
+    for f in split_crossing(faces, |q| [bx(q[0]), by(q[1]), bz(q[2])], |g| grids[g].tri.is_empty() && grids[g].pgrid.is_none()) {
         let placed: Vec<((f64, f64), f64)> = f.pts.iter().map(|&q| place(q)).collect();
         let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
         let dark = f.dark.iter().map(|[a, b]| [place(*a).0, place(*b).0]).collect();
@@ -469,21 +487,21 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     // tick labels on the near floor edges and a vertical edge on the left
     let xnear = -xfar;
     let ynear = -yfar;
-    for &t in &xt {
+    for (&t, l) in xt.iter().zip(&xl) {
         let (x, y) = pt(bx(t), ynear * 1.12, -zb);
-        let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub" font-size="11">{}</text>"##, y + 8.0, fmt_tick(t));
+        let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub" font-size="11">{l}</text>"##, y + 8.0);
     }
-    for &t in &yt {
+    for (&t, l) in yt.iter().zip(&yl) {
         let (x, y) = pt(xnear * 1.12, by(t), -zb);
-        let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub" font-size="11">{}</text>"##, y + 8.0, fmt_tick(t));
+        let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub" font-size="11">{l}</text>"##, y + 8.0);
     }
     let left = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
         .into_iter()
         .min_by(|a, b| pt(a.0, a.1, 0.0).0.total_cmp(&pt(b.0, b.1, 0.0).0))
         .unwrap_or((-1.0, -1.0));
-    for &t in &zt {
+    for (&t, l) in zt.iter().zip(&zl) {
         let (x, y) = pt(left.0, left.1, bz(t));
-        let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="nm:sub" font-size="11">{}</text>"##, x - 6.0, y + 4.0, fmt_tick(t));
+        let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="nm:sub" font-size="11">{l}</text>"##, x - 6.0, y + 4.0);
     }
     if let Some(l) = &fig.xlabel {
         let (x, y) = pt(0.0, ynear * 1.35, -zb);

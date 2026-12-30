@@ -225,3 +225,37 @@ fn ticks_commands() {
     let it = it_after("plot(1:10, 1:10); xticks([2 4]); xticks('auto');");
     assert!(it.figures[0].xticklabels.is_empty());
 }
+
+#[test]
+fn ylines_and_bands_belong_to_their_side() {
+    // a yline at 1500 made on the right is drawn on the right axis (0–2000), not off the left one (0–10)
+    let it = it_after(&format!("{TWO} yline(1500, 'Label', 'limit'); yregion(200, 400); xline(5); yyaxis left; yline(5, 'Label', 'half');"));
+    let f = &it.figures[0];
+    assert_eq!(f.refs.iter().filter(|r| !r.vertical).count(), 1, "only the left yline is active now");
+    let svg = f.to_svg();
+    assert!(svg.contains(">limit<") && svg.contains(">half<"), "{svg}");
+    // both horizontal lines are inside the plot area (y between its top and bottom)
+    let ys: Vec<f64> = svg
+        .match_indices("<line x1=\"")
+        .filter_map(|(i, _)| {
+            let t = &svg[i..i + 120];
+            let y1: f64 = t.split("y1=\"").nth(1)?.split('"').next()?.parse().ok()?;
+            let y2: f64 = t.split("y2=\"").nth(1)?.split('"').next()?.parse().ok()?;
+            (y1 == y2 && t.contains("stroke-width=\"1.20\"")).then_some(y1)
+        })
+        .collect();
+    assert_eq!(ys.len(), 2, "{svg}");
+    // 5 of 0–10 on the left is half way up, 1500 of 0–2000 on the right three quarters
+    assert_eq!(ys, vec![184.0, 102.0]);
+}
+
+#[test]
+fn line_handles_follow_their_side() {
+    let it = it_after("yyaxis left; h1 = plot(1:3, 1:3); yyaxis right; h2 = plot(1:3, [10 30 20]); set(h1, 'Color', 'g'); c = get(h1, 'Color'); y = get(h2, 'YData'); yyaxis left; set(h2, 'LineWidth', 4);");
+    let f = &it.figures[0];
+    assert!(!f.right_active());
+    assert_eq!(f.series_color(0), "#16a34a");
+    let other = f.yy.as_ref().unwrap().other.as_ref().unwrap();
+    assert_eq!(other.styles[0].width, Some(4.0));
+    assert_eq!(it.get_var("y").unwrap().to_matrix().unwrap().data, vec![10.0, 30.0, 20.0]);
+}

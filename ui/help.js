@@ -40,7 +40,7 @@
     ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot pdeplot3D initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap medfilt1 sgolay sgolayfilt rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text xline yline xregion yregion annotation grid axis xlim ylim zlim xticks yticks xticklabels yticklabels yyaxis plotyy view set get gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh sphere cylinder ellipsoid plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text xline yline xregion yregion annotation grid axis xlim ylim zlim xticks yticks xticklabels yticklabels yyaxis plotyy view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -635,7 +635,21 @@ zlabel("turns"); zlim([0 2.5])</pre>
 <p><code>plot3(x, y, z, spec)</code> draws lines in space (one per column of matrices), <code>scatter3(x, y, z, s, c)</code> points
 with sizes (areas in points²) and one colour or a value per point. They share the box with <code>surf</code> and
 <code>mesh</code> under <code>hold on</code>; drag the plot in the app to turn it, and set its limits with <code>xlim</code>,
-<code>ylim</code>, <code>zlim</code> or in the Edit plot dialog, which lists its lines too.</p>
+<code>ylim</code>, <code>zlim</code> or in the Edit plot dialog, which lists its lines too. Datetimes and durations may go on
+any of the three axes, which then get calendar ticks.</p>
+<h3>Spheres and other parametric surfaces</h3>
+<pre class="ex" data-fig="plots-sphere">[X, Y, Z] = sphere(24);
+surf(X, Y, Z, "FaceAlpha", 0.6)
+hold on
+[X, Y, Z] = cylinder(0.3, 24);
+surf(X, Y, 2.4*Z - 1.2)
+hold off
+axis equal</pre>
+<p><code>surf(X, Y, Z)</code> and <code>mesh(X, Y, Z)</code> take X and Y from <code>meshgrid</code> for a height field, or
+matrices of any shape the size of Z for a surface that may fold back on itself: each point is joined to its neighbours in
+the rows and columns. <code>[X, Y, Z] = sphere(n)</code>, <code>cylinder(r, n)</code> (r: one radius, or one for each height
+from 0 to 1) and <code>ellipsoid(xc, yc, zc, xr, yr, zr, n)</code> make such matrices; scale and shift them before
+plotting (<code>surf(2*X + 1, 2*Y, 2*Z)</code>). Called without outputs, each one draws itself.</p>
 <h3>Triangles, arrows and level lines in 3-D</h3>
 <pre class="ex" data-fig="plots-trisurf">rng(4); x = 2*rand(200, 1) - 1; y = 2*rand(200, 1) - 1;
 T = delaunay(x, y);

@@ -18,6 +18,37 @@ plot3(cos(t), sin(t), t / (2*pi), "LineWidth", 2)
 xlabel("x"); ylabel("y"); zlabel("turns")
 title("A helix")</pre>
 
+<pre class="ex" data-fig="fn-plot3-2">% datetimes on any axis of a 3-D plot get calendar ticks
+t = datetime(2026, 3, 1) + days(0:30);
+plot3(t, cos((0:30) / 5), sin((0:30) / 5), "LineWidth", 2)
+zlabel("phase")</pre>
+
+<pre class="ex" data-fig="fn-sphere">[X, Y, Z] = sphere(30);
+surf(X, Y, Z)
+hold on
+surf(0.4*X + 1.4, 0.4*Y, 0.4*Z)      % a smaller one beside it
+hold off
+axis equal
+title("Two spheres")</pre>
+
+<pre class="ex" data-fig="fn-cylinder">t = linspace(0, 2*pi, 20);
+[X, Y, Z] = cylinder(1.2 + 0.5*cos(t), 30);   % a radius for each height: a vase
+surf(X, Y, 3*Z)
+axis equal</pre>
+
+<pre class="ex" data-fig="fn-ellipsoid">[X, Y, Z] = ellipsoid(0, 0, 0, 3, 2, 1, 24);
+mesh(X, Y, Z)
+axis equal
+title("Semi-axes 3, 2 and 1")</pre>
+
+<pre class="ex" data-fig="fn-surf-2">% X, Y and Z of any shape give a parametric surface: a torus
+[u, v] = meshgrid(linspace(0, 2*pi, 40), linspace(0, 2*pi, 20));
+X = (2 + cos(v)) .* cos(u);
+Y = (2 + cos(v)) .* sin(u);
+Z = sin(v);
+surf(X, Y, Z, "FaceAlpha", 0.8)
+axis equal</pre>
+
 <pre class="ex" data-fig="fn-scatter3">rng(4);
 x = randn(200, 1); y = randn(200, 1);
 z = x .* y + 0.3 * randn(200, 1);
