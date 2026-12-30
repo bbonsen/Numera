@@ -550,7 +550,7 @@ pub fn write(t: &Table, path: &Path) -> Result<()> {
             match col {
                 Column::Num(v) if v[r].is_finite() => sheet.push_str(&format!(r#"<c r="{at}"><v>{}</v></c>"#, v[r])),
                 Column::Num(_) => {}
-                Column::Str(v) if v[r].is_empty() => {}
+                Column::Str(v) if v[r].is_empty() || numera_core::strings::is_missing(&v[r]) => {}
                 Column::Str(v) => sheet.push_str(&format!(r#"<c r="{at}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, esc(&v[r]))),
                 Column::Time(_, v) if !v[r].is_finite() => {}
                 Column::Time(TimeKind::Datetime, v) => sheet.push_str(&format!(r#"<c r="{at}" s="{}"><v>{}</v></c>"#, date_style[c], v[r] / DAY + 25_569.0)),

@@ -702,6 +702,18 @@ units = 1×2 string array
 withBrackets = extractBetween("x[10]", "[", "]", "Boundaries", "inclusive")</pre>
 <pre class="out">middle = bcd
 withBrackets = [10]</pre>
+<pre class="ex" data-fn="eraseBetween">note = eraseBetween("Total (before tax): 120", "(", ")")
+clean = eraseBetween("Total (before tax): 120", " (", ")", "Boundaries", "inclusive")
+code = eraseBetween("AB-123-X", 3, 7)</pre>
+<pre class="out">note = Total (): 120
+clean = Total: 120
+code = ABX</pre>
+<pre class="ex" data-fn="replaceBetween">masked = replaceBetween("user=ann pass=secret;", "pass=", ";", "****")
+fixed = replaceBetween(["v1.0" "v2.0"], 2, 2, ["3" "4"])</pre>
+<pre class="out">masked = user=ann pass=****;
+fixed = 1×2 string array
+
+    "v3.0"    "v4.0"</pre>
 <pre class="ex" data-fn="insertBefore">insertBefore("12345", 4, ",")
 insertBefore("a+b", "+", " ")</pre>
 <pre class="out">ans = 123,45

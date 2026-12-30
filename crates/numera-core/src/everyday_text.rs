@@ -37,6 +37,8 @@ const SPECS: &[Spec] = &[
     spec("extractBefore", Some(2), "extractBefore(str, pat) — the text before the first pat; extractBefore(str, pos) — the characters before position pos\n  <missing> when pat is not found ('' for characters). str may be a string array or cell array: each element is cut.", extract_before),
     spec("extractAfter", Some(2), "extractAfter(str, pat) — the text after the first pat; extractAfter(str, pos) — the characters after position pos\n  <missing> when pat is not found ('' for characters). str may be a string array or cell array: each element is cut.", extract_after),
     spec("extractBetween", Some(5), "extractBetween(str, startPat, endPat) — the text between startPat and the next endPat (every such piece, as a column)\n  extractBetween(str, startPos, endPos) — characters startPos to endPos, both included\n  Option \"Boundaries\": \"exclusive\" (the default for patterns) or \"inclusive\" (the default for positions)", extract_between),
+    spec("eraseBetween", Some(5), "eraseBetween(str, startPat, endPat) — remove the text between startPat and the next endPat (every such piece)\n  eraseBetween(str, startPos, endPos) — remove characters startPos to endPos, both included\n  Option \"Boundaries\": \"exclusive\" (the default for patterns: the patterns stay) or \"inclusive\" (the default for positions)", erase_between),
+    spec("replaceBetween", Some(6), "replaceBetween(str, startPat, endPat, new) — put new in place of the text between startPat and the next endPat (every such piece)\n  replaceBetween(str, startPos, endPos, new) — in place of characters startPos to endPos, both included\n  Option \"Boundaries\": \"exclusive\" (the default for patterns) or \"inclusive\" (the default for positions)", replace_between),
     spec("insertBefore", Some(3), "insertBefore(str, pat, new) — put new before every pat; insertBefore(str, pos, new) — before the character at pos", insert_before),
     spec("insertAfter", Some(3), "insertAfter(str, pat, new) — put new after every pat; insertAfter(str, pos, new) — after the character at pos", insert_after),
     spec("splitlines", Some(1), "splitlines(str) — split a text at its line ends (\\n, \\r\\n or \\r) into a column\n  A string gives a string array; characters give a cell array.", splitlines),
@@ -80,7 +82,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
 /// The text builtins of this module, which see character rows as they are.
 pub(crate) const RAW_TEXT: &[&str] = &[
     "extractBefore", "extractAfter", "extractBetween", "insertBefore", "insertAfter", "splitlines", "isStringScalar",
-    "convertStringsToChars", "convertCharsToStrings", "count", "reverse", "validatestring",
+    "convertStringsToChars", "convertCharsToStrings", "count", "reverse", "validatestring", "eraseBetween", "replaceBetween",
 ];
 
 pub(crate) fn register(it: &mut Interpreter) {
@@ -267,12 +269,18 @@ fn extract_after(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Val
     extract_side(&a, false)
 }
 
-fn extract_between(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
-    let t = texts(arg(&a, 0)?, "the text")?;
-    let start = where_arg(arg(&a, 1)?, "the start")?;
-    let end = where_arg(arg(&a, 2)?, "the end")?;
+/// Byte ranges in one text.
+type Ranges = Vec<(usize, usize)>;
+
+/// The pieces of text that `extractBetween`, `eraseBetween` and `replaceBetween` work on:
+/// for each text, the byte ranges between the start and the end (patterns: every such
+/// piece; positions: one). The "Boundaries" option is read from argument `opts`.
+fn between(a: &[Value], opts: usize) -> Result<(Texts, Vec<Ranges>)> {
+    let t = texts(arg(a, 0)?, "the text")?;
+    let start = where_arg(arg(a, 1)?, "the start")?;
+    let end = where_arg(arg(a, 2)?, "the end")?;
     let mut inclusive = matches!(start, Where::Pos(_));
-    match a.get(3..).unwrap_or(&[]) {
+    match a.get(opts..).unwrap_or(&[]) {
         [] => {}
         [k, v] if k.text().is_some_and(|k| k.eq_ignore_ascii_case("boundaries")) => {
             inclusive = match v.text().map(str::to_ascii_lowercase).as_deref() {
@@ -284,9 +292,13 @@ fn extract_between(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<V
         _ => return Err(Error::msg("the only option is \"Boundaries\", \"inclusive\" or \"exclusive\"")),
     }
     let n = t.data.len();
-    let mut pieces: Vec<Vec<String>> = Vec::with_capacity(n);
+    let mut ranges = Vec::with_capacity(n);
     for (k, s) in t.data.iter().enumerate() {
-        pieces.push(match (&start, &end) {
+        if crate::strings::is_missing(s) {
+            ranges.push(Vec::new());
+            continue;
+        }
+        ranges.push(match (&start, &end) {
             (Where::Pos(p), Where::Pos(q)) => {
                 let len = nchars(s);
                 let (i, j) = (checked_pos(pos_for(p, k, n)?, 1, len)?, checked_pos(pos_for(q, k, n)?, 1, len)?);
@@ -294,15 +306,14 @@ fn extract_between(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<V
                     return Err(Error::msg(format!("the end position {j} is before the start position {i}")));
                 }
                 let (i, j) = if inclusive { (i - 1, j) } else { (i, j - 1) };
-                let (bi, bj) = (byte_at(s, i), byte_at(s, j.max(i)));
-                vec![s[bi..bj].to_string()]
+                vec![(byte_at(s, i), byte_at(s, j.max(i)))]
             }
             (Where::Pats(sp), Where::Pats(ep)) => {
                 let mut out = Vec::new();
                 let mut from = 0;
                 while let Some((i, j)) = find_first(s, sp, from) {
                     let Some((ei, ej)) = find_first(s, ep, j) else { break };
-                    out.push(if inclusive { s[i..ej].to_string() } else { s[j..ei].to_string() });
+                    out.push(if inclusive { (i, ej) } else { (j, ei) });
                     from = ej;
                 }
                 out
@@ -310,11 +321,55 @@ fn extract_between(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<V
             _ => return Err(Error::msg("give two patterns or two positions, not one of each")),
         });
     }
-    if n == 1 && matches!(t.kind, Kind::Char | Kind::Str) {
+    Ok((t, ranges))
+}
+
+fn extract_between(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let (t, ranges) = between(&a, 3)?;
+    let mut pieces: Vec<Vec<String>> = t.data.iter().zip(&ranges).map(|(s, r)| r.iter().map(|&(i, j)| s[i..j].to_string()).collect()).collect();
+    if pieces.len() == 1 && matches!(t.kind, Kind::Char | Kind::Str) {
         return Ok(vec![t.column(pieces.pop().unwrap_or_default())]);
     }
     // several texts: the first piece of each, in their shape
     let out = pieces.into_iter().map(|p| p.into_iter().next().unwrap_or_default()).collect();
+    Ok(vec![t.back(out)])
+}
+
+/// Each text with every piece between the boundaries replaced by `new(k)` (k: the text).
+fn replace_ranges(t: &Texts, ranges: &[Ranges], new: impl Fn(usize) -> Result<String>) -> Result<Vec<String>> {
+    t.data
+        .iter()
+        .zip(ranges)
+        .enumerate()
+        .map(|(k, (s, r))| {
+            let mut out = String::new();
+            let mut last = 0;
+            for &(i, j) in r {
+                out.push_str(&s[last..i]);
+                out.push_str(&new(k)?);
+                last = j;
+            }
+            out.push_str(&s[last..]);
+            Ok(out)
+        })
+        .collect()
+}
+
+fn erase_between(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let (t, ranges) = between(&a, 3)?;
+    let out = replace_ranges(&t, &ranges, |_| Ok(String::new()))?;
+    Ok(vec![t.back(out)])
+}
+
+fn replace_between(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let (t, ranges) = between(&a, 4)?;
+    let new = texts(arg(&a, 3)?, "the new text")?.data;
+    let n = t.data.len();
+    let out = replace_ranges(&t, &ranges, |k| match new.len() {
+        1 => Ok(new[0].clone()),
+        m if m == n => Ok(new[k].clone()),
+        m => Err(Error::msg(format!("give one new text or one per text ({n}), not {m}"))),
+    })?;
     Ok(vec![t.back(out)])
 }
 

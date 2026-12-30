@@ -339,6 +339,8 @@ pub fn write(t: &Table, delim: char) -> String {
             .zip(&times)
             .map(|(c, tx)| match c {
                 Column::Num(v) => fmt_csv_number(v[r]),
+                // a missing string is an empty field
+                Column::Str(v) if crate::strings::is_missing(&v[r]) => String::new(),
                 Column::Str(v) => quote(&v[r], delim),
                 Column::Time(..) => tx.as_ref().map_or(String::new(), |tx| tx[r].clone()),
                 // complex cells as 3+4i, which reading back recognises
