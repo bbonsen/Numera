@@ -48,7 +48,7 @@
     ["Tables", "table readtable writetable array2table table2array head tail height width colnames summary sortrows groupsummary varfun rowfun innerjoin join outerjoin removevars renamevars addvars movevars stack unstack timetable table2timetable timetable2table readtimetable istimetable istable istabular isregular timerange lag retime synchronize parquetread parquetwrite featherread featherwrite parquetinfo scantable lazytable where select gather explain save load"],
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac symsum harmonic pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
-    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
+    ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred iddata arx tfest hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
     ["Simulation", "simulate findop trim linearize frestimate"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
@@ -1446,7 +1446,7 @@ Analysis: <code>pole</code>, <code>zero</code>, <code>tzero</code>, <code>dcgain
 Design: <code>lqr</code>, <code>place</code>, <code>acker</code>, <code>kalman</code>, <code>lqe</code>, <code>pidtune</code>,
 finite horizon <code>lqrfinite</code>/<code>dlqrfinite</code>; robust: <code>hinfsyn</code>, <code>h2syn</code>, <code>mixsyn</code>, <code>ncfsyn</code>
 (<code>hinfnorm</code>, <code>norm(G, Inf)</code>, <code>icare</code>, <code>idare</code>, <code>lft</code>).
-Models from data: <code>tfest</code>, <code>arx</code>. Reduction: <code>hsvd</code>, <code>balred</code>, <code>minreal</code>.</p>
+Models from data: <code>iddata</code>, <code>tfest</code>, <code>arx</code> (MIMO data too). Reduction: <code>hsvd</code>, <code>balred</code>, <code>minreal</code>.</p>
 <pre class="ex" data-fig="control-robust">k = ureal("k", 4, "PlusMinus", 1);   % uncertain gain 3…5
 D = ultidyn("D", [1 1], "Bound", 0.2);  % unmodeled dynamics
 s = tf("s");

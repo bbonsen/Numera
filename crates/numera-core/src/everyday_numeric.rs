@@ -591,6 +591,12 @@ fn fillmissing(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
 }
 
 pub(crate) fn fill_line(v: &[f64], method: &str) -> Vec<f64> {
+    fill_line_at(v, method, None)
+}
+
+/// fill_line with the values at sample points t (the indices without them).
+pub(crate) fn fill_line_at(v: &[f64], method: &str, t: Option<&[f64]>) -> Vec<f64> {
+    let at = |i: usize| t.map_or(i as f64, |t| t[i]);
     let known: Vec<usize> = (0..v.len()).filter(|&i| !v[i].is_nan()).collect();
     if known.is_empty() {
         return v.to_vec();
@@ -608,7 +614,7 @@ pub(crate) fn fill_line(v: &[f64], method: &str) -> Vec<f64> {
                 "previous" => prev.map_or(f64::NAN, |p| v[p]),
                 "next" => next.map_or(f64::NAN, |n| v[n]),
                 "nearest" => match (prev, next) {
-                    (Some(p), Some(n)) => v[if i - p < n - i { p } else { n }],
+                    (Some(p), Some(n)) => v[if at(i) - at(p) < at(n) - at(i) { p } else { n }],
                     (Some(p), None) => v[p],
                     (None, Some(n)) => v[n],
                     (None, None) => f64::NAN,
@@ -621,7 +627,7 @@ pub(crate) fn fill_line(v: &[f64], method: &str) -> Vec<f64> {
                         (Some(_), None) => (known[known.len() - 2], known[known.len() - 1]),
                         _ => (known[0], known[1]),
                     };
-                    v[p] + (v[n] - v[p]) * (i as f64 - p as f64) / (n as f64 - p as f64)
+                    v[p] + (v[n] - v[p]) * (at(i) - at(p)) / (at(n) - at(p))
                 }
             }
         })

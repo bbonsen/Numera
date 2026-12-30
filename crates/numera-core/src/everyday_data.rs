@@ -8,7 +8,7 @@
 //! `arity.rs` from the same table.
 
 use crate::error::{Error, Result};
-use crate::everyday_numeric::{arg, boolean, dim_at, fill_line, map_lines, mat, mean, median, not_nan, num, rows_of, std_dev, uniform};
+use crate::everyday_numeric::{arg, boolean, dim_at, map_lines, mat, mean, median, not_nan, num, rows_of, std_dev, uniform};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
 use crate::stats::special::{erfc, erfcinv, gammaln};
@@ -55,13 +55,13 @@ const SPECS: &[Spec] = &[
     spec(
         "isoutlier",
         None,
-        "TF = isoutlier(A) — true at the outliers: more than 3 scaled median absolute deviations from the median (scaled MAD = 1.4826·MAD),\n  along the first dimension that is not 1 (each column of a matrix); isoutlier(A, dim) along dim.\n  isoutlier(A, method): \"median\" (default), \"mean\" (3 standard deviations), \"quartiles\" (1.5 interquartile ranges outside the quartiles),\n  \"grubbs\" (Grubbs's test, one at a time, \"ThresholdFactor\" is alpha = 0.05), \"gesd\" (Rosner's generalized extreme\n  Studentized deviate test, alpha as grubbs, at most \"MaxNumOutliers\" = ceil(n/10) outliers). isoutlier(A, \"movmedian\", window) or \"movmean\" use a\n  moving centre and spread. \"ThresholdFactor\", k changes 3 (or 1.5). [TF, L, U, C] = isoutlier(...) also gives the lower and upper\n  thresholds and the centre. NaN is never an outlier. Example: isoutlier([1 2 3 2 50]) gives [0 0 0 0 1].",
+        "TF = isoutlier(A) — true at the outliers: more than 3 scaled median absolute deviations from the median (scaled MAD = 1.4826·MAD),\n  along the first dimension that is not 1 (each column of a matrix); isoutlier(A, dim) along dim.\n  isoutlier(A, method): \"median\" (default), \"mean\" (3 standard deviations), \"quartiles\" (1.5 interquartile ranges outside the quartiles),\n  \"grubbs\" (Grubbs's test, one at a time, \"ThresholdFactor\" is alpha = 0.05), \"gesd\" (Rosner's generalized extreme\n  Studentized deviate test, alpha as grubbs, at most \"MaxNumOutliers\" = ceil(n/10) outliers). isoutlier(A, \"movmedian\", window) or \"movmean\" use a\n  moving centre and spread; with \"SamplePoints\", t the window is in units of t\n  ([t − k/2, t + k/2), or [t − b, t + f] for [b f]). \"ThresholdFactor\", k changes 3 (or 1.5). [TF, L, U, C] = isoutlier(...) also gives the lower and upper\n  thresholds and the centre. NaN is never an outlier. Example: isoutlier([1 2 3 2 50]) gives [0 0 0 0 1].",
         isoutlier,
     ),
     spec(
         "filloutliers",
         None,
-        "B = filloutliers(A, fillmethod) — A with its outliers (as isoutlier finds them) replaced: \"center\" (the centre), \"clip\" (the nearer\n  threshold), \"previous\", \"next\", \"nearest\", \"linear\", or a number. filloutliers(A, fillmethod, findmethod, …) takes isoutlier's\n  method, window, dimension and \"ThresholdFactor\". [B, TF, L, U, C] = filloutliers(...) also gives isoutlier's outputs.\n  Example: filloutliers([1 2 3 2 50], \"linear\") gives [1 2 3 2 1].",
+        "B = filloutliers(A, fillmethod) — A with its outliers (as isoutlier finds them) replaced: \"center\" (the centre), \"clip\" (the nearer\n  threshold), \"previous\", \"next\", \"nearest\", \"linear\", or a number. filloutliers(A, fillmethod, findmethod, …) takes isoutlier's\n  method, window, dimension, \"ThresholdFactor\" and \"SamplePoints\" (\"nearest\" and \"linear\" then fill at\n  the sample points). [B, TF, L, U, C] = filloutliers(...) also gives isoutlier's outputs.\n  Example: filloutliers([1 2 3 2 50], \"linear\") gives [1 2 3 2 1].",
         filloutliers,
     ),
     spec(
@@ -585,11 +585,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                     i += 1;
                 }
                 "samplepoints" => {
-                    let t = arg(&a, i + 1).map_err(|_| Error::msg("smoothdata: SamplePoints needs a vector"))?.to_matrix()?;
-                    if !t.is_vector() || t.data.iter().any(|v| !v.is_finite()) || t.data.windows(2).any(|w| w[1] <= w[0]) {
-                        return Err(Error::msg("smoothdata: the sample points must be finite and increasing"));
-                    }
-                    points = Some(t.data);
+                    points = Some(sample_points(arg(&a, i + 1).map_err(|_| Error::msg("smoothdata: SamplePoints needs a vector"))?, "smoothdata")?);
                     i += 1;
                 }
                 other => return Err(Error::msg(format!("unknown smoothdata method or option \"{other}\""))),
@@ -609,11 +605,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     let mut span: Option<(f64, f64, bool)> = None;
     if let Some(v) = &given {
         if points.is_some() {
-            span = Some(match v.to_matrix()?.data.as_slice() {
-                [k] if *k > 0.0 && k.is_finite() => (k / 2.0, k / 2.0, true),
-                [b, f] if *b >= 0.0 && *f >= 0.0 && b.is_finite() && f.is_finite() => (*b, *f, false),
-                _ => return Err(Error::msg("the window must be a positive length k or [before after]")),
-            });
+            span = Some(span_of(v)?);
         } else {
             window = Some(window_of(v)?);
         }
@@ -658,11 +650,7 @@ fn smoothdata(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
         (0..n)
             .map(|i| {
                 let (lo, hi) = match (span, &points) {
-                    (Some((b, f, open)), Some(t)) => {
-                        let lo = t.partition_point(|&x| x < t[i] - b);
-                        let end = if open { t.partition_point(|&x| x < t[i] + f) } else { t.partition_point(|&x| x <= t[i] + f) };
-                        (lo, end.max(i + 1) - 1)
-                    }
+                    (Some(sp), Some(t)) => span_range(t, i, sp),
                     _ => (i.saturating_sub(before), (i + after).min(n - 1)),
                 };
                 let mut t = Vec::new();
@@ -830,12 +818,39 @@ fn resample(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
 
 // ---------------------------------------------------------------- outliers
 
+/// The SamplePoints option's value: finite and increasing, or an error naming the function.
+fn sample_points(v: &Value, name: &str) -> Result<Vec<f64>> {
+    let t = v.to_matrix()?;
+    if !t.is_vector() || t.data.iter().any(|v| !v.is_finite()) || t.data.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(Error::msg(format!("{name}: the sample points must be finite and increasing")));
+    }
+    Ok(t.data)
+}
+
+/// A moving window in sample-point units: a length k gives [t − k/2, t + k/2) (equal steps
+/// then give the windows of k points), [b f] gives [t − b, t + f]. (before, after, open).
+fn span_of(v: &Value) -> Result<(f64, f64, bool)> {
+    Ok(match v.to_matrix()?.data.as_slice() {
+        [k] if *k > 0.0 && k.is_finite() => (k / 2.0, k / 2.0, true),
+        [b, f] if *b >= 0.0 && *f >= 0.0 && b.is_finite() && f.is_finite() => (*b, *f, false),
+        _ => return Err(Error::msg("the window must be a positive length k or [before after]")),
+    })
+}
+
+/// The first and last index in the window around point i (which is always in it).
+fn span_range(t: &[f64], i: usize, (b, f, open): (f64, f64, bool)) -> (usize, usize) {
+    let lo = t.partition_point(|&x| x < t[i] - b);
+    let end = if open { t.partition_point(|&x| x < t[i] + f) } else { t.partition_point(|&x| x <= t[i] + f) };
+    (lo.min(i), end.max(i + 1) - 1)
+}
+
 struct Outliers {
     tf: Matrix,
     lower: Matrix,
     upper: Matrix,
     center: Matrix,
     dim: usize,
+    points: Option<Vec<f64>>,
 }
 
 /// Consumes isoutlier's method, window, dimension and options from `a[from..]`.
@@ -845,6 +860,7 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
     let mut dim = None;
     let mut factor = None;
     let mut max_out: Option<usize> = None;
+    let mut points: Option<Vec<f64>> = None;
     let mut i = from;
     while i < a.len() {
         match lower_text(&a[i]) {
@@ -853,7 +869,7 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
                 "movmedian" | "movmean" => {
                     method = s;
                     let v = a.get(i + 1).ok_or_else(|| Error::msg(format!("\"{}\" needs a window", method)))?;
-                    window = Some(window_of(v)?);
+                    window = Some(v.clone());
                     i += 1;
                 }
                 "thresholdfactor" => {
@@ -869,7 +885,8 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
                     i += 1;
                 }
                 "samplepoints" => {
-                    return Err(Error::msg(format!("isoutlier: the option \"{s}\" is not supported yet")));
+                    points = Some(sample_points(arg(a, i + 1).map_err(|_| Error::msg("SamplePoints needs a vector"))?, "isoutlier")?);
+                    i += 1;
                 }
                 other => return Err(Error::msg(format!("unknown outlier method or option \"{other}\""))),
             },
@@ -879,6 +896,17 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
     }
     let dim = dim.unwrap_or_else(|| crate::nd::default_dim(m));
     let len = m.dims().get(dim).copied().unwrap_or(1);
+    if let Some(t) = &points {
+        if t.len() != len {
+            return Err(Error::msg(format!("isoutlier: there are {} sample points for {len} values along the dimension", t.len())));
+        }
+    }
+    // the window: in points, or in sample-point units
+    let (window, span) = match (&window, &points) {
+        (Some(v), Some(_)) => (None, Some(span_of(v)?)),
+        (Some(v), None) => (Some(window_of(v)?), None),
+        _ => (None, None),
+    };
     // c: the scale that makes the median absolute deviation estimate a normal standard deviation
     let c = -1.0 / (std::f64::consts::SQRT_2 * erfcinv(1.5));
     let k = factor.unwrap_or(match method.as_str() {
@@ -967,6 +995,17 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
             center.push(limits.2);
             return flags;
         }
+        if let (Some(sp), Some(t)) = (span, &points) {
+            for i in 0..n {
+                let (a, b) = span_range(t, i, sp);
+                let (lo, hi, ce) = bounds(&v[a..=b]);
+                lower.push(lo);
+                upper.push(hi);
+                center.push(ce);
+                flags[i] = f64::from(v[i] < lo || v[i] > hi);
+            }
+            return flags;
+        }
         match window {
             Some((before, after)) => {
                 for i in 0..n {
@@ -991,7 +1030,7 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
     });
     // the thresholds have one value per line, or one per element for a moving method
     let shape_of = |vals: Vec<f64>| -> Matrix {
-        if window.is_some() {
+        if window.is_some() || span.is_some() {
             let mut out = tf.clone();
             out.data = reorder_lines(&tf.dims(), dim, vals);
             out
@@ -1010,6 +1049,7 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
         center: shape_of(center),
         tf,
         dim,
+        points,
     })
 }
 
@@ -1082,7 +1122,7 @@ fn filloutliers(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Valu
                     holes.data[e] = f64::NAN;
                 }
             }
-            let filled = map_lines(&holes, o.dim, n, |v| fill_line(v, meth));
+            let filled = map_lines(&holes, o.dim, n, |v| crate::everyday_numeric::fill_line_at(v, meth, o.points.as_deref()));
             for e in 0..m.numel() {
                 if o.tf.data[e] != 0.0 {
                     b.data[e] = filled.data[e];
