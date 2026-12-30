@@ -4,6 +4,11 @@
 //! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
 
 pub mod ai;
+pub mod connections;
+pub mod http;
+pub mod live_links;
+pub mod mqtt;
+pub mod payload;
 pub mod figures;
 pub mod serial;
 pub mod recovery;
@@ -1489,6 +1494,11 @@ impl Kernel {
                     }
                 }
             }
+            "connections" => connections::list(),
+            "connection_add" => connections::add(args),
+            "connection_set" => connections::set(args),
+            "connection_remove" => connections::remove(args),
+            "connection_test" => connections::test(args),
             "ai_settings" => Ok(ai::get_settings(args)),
             "ai_settings_set" => ai::set_settings(args),
             "ai_request" => self.ai.start(args),
