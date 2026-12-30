@@ -287,3 +287,39 @@ fn modified_incomplete_factorizations_keep_row_or_column_sums() {
     assert_eq!((scalar(&it, "f0"), scalar(&it, "f1")), (0.0, 0.0));
     assert!(scalar(&it, "i1") < scalar(&it, "i0"), "MIC {} vs IC {}", scalar(&it, "i1"), scalar(&it, "i0"));
 }
+
+/// "ilutp" pivots rows: P*A = L*U exactly with droptol 0 (L unit lower with |L| ≤ 1 for
+/// thresh 1, U upper, P a permutation), L*U = A with two outputs, a zero diagonal that stops
+/// "crout" is no obstacle, and the threshold version preconditions gmres well.
+#[test]
+fn ilutp_pivots_rows() {
+    let it = run(r#"
+        n = 6; A = sparse([2:n 1], 1:n, 1:n, n, n);
+        [L, U, P] = ilu(A, struct("type", "ilutp", "droptol", 0)); e0 = full(norm(L*U - P*A, 1));
+        rng(3); n = 300; B = sprandn(n, n, 0.02) + 0.01*speye(n);
+        [L, U, P] = ilu(B, struct("type", "ilutp", "droptol", 0));
+        e1 = full(norm(L*U - P*B, 1) / norm(B, 1));
+        shape = full(max(abs(diag(L) - 1))) == 0 && nnz(triu(L, 1)) == 0 && nnz(tril(U, -1)) == 0;
+        perm = isequal(sort(P*(1:n)'), (1:n)') && nnz(P) == n;
+        lmax = full(max(max(abs(L))));
+        [L2, U2] = ilu(B, struct("type", "ilutp", "droptol", 0)); e2 = full(norm(L2*U2 - B, 1) / norm(B, 1));
+        [L, U] = ilu(B, struct("type", "ilutp", "droptol", 1e-3));
+        [~, fl, ~, its] = gmres(B, B*ones(n, 1), [], 1e-10, 300, L, U); its = its(end);
+        [~, ~, P0] = ilu(B, struct("type", "ilutp", "droptol", 1e-3, "thresh", 0)); p0 = isequal(P0, speye(n));
+    "#);
+    assert_eq!(scalar(&it, "e0"), 0.0);
+    assert!(scalar(&it, "e1") < 1e-13, "{}", scalar(&it, "e1"));
+    assert!(scalar(&it, "e2") < 1e-13, "{}", scalar(&it, "e2"));
+    assert_eq!((scalar(&it, "shape"), scalar(&it, "perm"), scalar(&it, "p0")), (1.0, 1.0, 1.0));
+    assert!(scalar(&it, "lmax") <= 1.0 + 1e-14);
+    assert_eq!(scalar(&it, "fl"), 0.0);
+    assert!(scalar(&it, "its") <= 20.0, "{}", scalar(&it, "its"));
+    let mut it = Interpreter::new();
+    it.eval("A = sparse([2:6 1], 1:6, 1:6, 6, 6);").unwrap();
+    let e = it.eval("ilu(A, struct(\"type\", \"crout\"))").unwrap_err().to_string();
+    assert!(e.contains("zero pivot"), "{e}");
+    let e = it.eval("ilu(A, struct(\"type\", \"ilutp\", \"thresh\", 2))").unwrap_err().to_string();
+    assert!(e.contains("thresh"), "{e}");
+    let e = it.eval("ilu(A, struct(\"type\", \"ilutp\", \"milu\", \"row\"))").unwrap_err().to_string();
+    assert!(e.contains("milu"), "{e}");
+}

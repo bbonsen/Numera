@@ -124,6 +124,11 @@ L0 = ichol(A); Lm = ichol(A, struct("michol", "on"));
 [~, ~, ~, i0] = pcg(A, b, 1e-8, 500, L0, L0');
 [~, ~, ~, i1] = pcg(A, b, 1e-8, 500, Lm, Lm');
 [i0 i1]                         % pcg iterations with IC(0) and MIC(0)</pre>
+<pre class="ex" data-fn="ilu">% a zero on the diagonal stops "crout"; "ilutp" pivots rows: L*U = P*A
+A = sparse([0 2 0; 1 0 3; 0 4 5]);
+[L, U, P] = ilu(A, struct("type", "ilutp", "droptol", 0));
+full(P)                                     % the rows taken in pivot order
+norm(full(L*U - P*A))                       % exact with droptol 0</pre>
 <pre class="ex" data-fn="ilu">% threshold ILU with dropped entries moved to the diagonal (row sums kept)
 A = delsq(numgrid("S", 30)); n = size(A, 1);
 A = A + spdiags(0.5 * ones(n, 1), 1, n, n);       % make it non-symmetric
