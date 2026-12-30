@@ -291,7 +291,7 @@ impl<'a> LiveRun<'a> {
                 let (from, period): (Vec<String>, Option<f64>) = match &p.kind {
                     BlockKind::LiveOut { period, .. } => (vec![b.clone()], *period),
                     BlockKind::CanTransmit { signals, period, .. } => (signals.iter().map(|s| sub(b, &s.name)).collect(), Some(period.unwrap_or(dt))),
-                    BlockKind::SerialTransmit { signals, period } => (signals.iter().map(|s| sub(b, &s.name)).collect(), Some(period.unwrap_or(dt))),
+                    BlockKind::SerialTransmit { signals, period, .. } => (signals.iter().map(|s| sub(b, &s.name)).collect(), Some(period.unwrap_or(dt))),
                     _ => continue,
                 };
                 let at = from.iter().map(|id| c.input_slot(id).ok_or_else(|| format!("internal error: the live output `{id}` has no input"))).collect::<Result<Vec<_>, _>>()?;

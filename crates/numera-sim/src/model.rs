@@ -1525,6 +1525,10 @@ pub enum BlockKind {
         /// Data length; by default as many bytes as the signals need.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<u32>,
+        /// One value per signal, sent once when a real-time run with live CAN ends, stops or
+        /// fails; none sends nothing then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safe: Option<Vec<f64>>,
     },
     /// Quadrature encoder on two pins. Outputs: the angle in rad, 0 at start-up, and the speed
     /// in rad/s over the last step. The simulation port takes the angle.
@@ -1558,6 +1562,10 @@ pub enum BlockKind {
         signals: Vec<SerialSignal>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         period: Option<f64>,
+        /// One value per number, sent once as a line when a real-time run with a live serial
+        /// connection ends, stops or fails; none sends nothing then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safe: Option<Vec<f64>>,
     },
     /// Reads `bytes` bytes from a device on the I²C bus every step, after writing `register`
     /// if there is one, and gives one output per signal; the signals are placed in the bytes as

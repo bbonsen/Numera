@@ -1673,7 +1673,7 @@ impl Kernel {
                     control_ids,
                     live_status: live::Status::default(),
                 });
-                let mut io = job.realtime.is_some().then(|| live::KernelLive::new(grant, trusted, job.controls.clone(), job.live_status.clone()));
+                let mut io = job.realtime.is_some().then(|| live::KernelLive::new(grant, trusted, job.controls.clone(), job.live_status.clone()).with_wires(live::Wires::from_args(args)));
                 self.sim_jobs.insert(id, job.clone());
                 std::thread::Builder::new()
                     .name("numera-sim".into())
@@ -1746,7 +1746,7 @@ impl Kernel {
             }
             "live_plan" => {
                 let model = model_arg(args, &mut self.interp)?;
-                live::plan(&model, args.get("path").and_then(Json::as_str))
+                live::plan(&model, args.get("path").and_then(Json::as_str), &live::Wires::from_args(args))
             }
             "simulate_model_poll" => {
                 let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;

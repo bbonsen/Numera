@@ -513,6 +513,35 @@ two signed 32-bit signals in each, from message 0x600 to the board and from 0x68
 bench uses SocketCAN on Linux (`--can can0`) or CAN frames in UDP datagrams. Live tuning keeps the
 serial port.
 
+Live I/O in the app's own real-time run (`numera-kernel/src/live_links.rs`, round 13). Each
+connection has a thread of its own, so a step only takes what arrived and hands over what to send:
+
+- serial ports (`serial.rs`, now also `COM3` on Windows through kernel32, no extra crate:
+  type-checked for Windows but not yet tried on one), and lines of numbers in UDP datagrams;
+- CAN as 16- or 72-byte datagrams (the desktop target's format), slcan/LAWICEL USB adapters on a
+  serial port (`C`, `S0`–`S8`, `O`, then `t`/`T` frames; classic CAN only), and SocketCAN on Linux.
+
+`LiveLinks` is the engine's `LiveIo` (`numera_sim::live`) for `can_receive`, `can_transmit`,
+`serial_receive` and `serial_transmit`: it decodes and encodes with `firmware::codec`, the
+generated C's DBC packing and number lines (compared bit for bit with that C in its tests), and
+the runner times `new`, `timed_out` and the periods. A run has one serial connection (a stored
+`serial` or `udp` one) and one CAN connection (`can` or `udp`); blocks without one are simulated,
+and nothing is sent anywhere unless the run names it. On stop, error and end each sending block
+with a safe value (its `safe` field, one number per signal, or `set_safe`) sends it once; a port waits (at most 1 s) until those bytes are
+out, then closes. Stored settings: serial `{ port, baud: 115200 }`; udp `{ host: "127.0.0.1",
+port, local_port: 0 }`; can `{ interface }` (SocketCAN) or `{ port, bitrate: 500000 }` (slcan).
+`live_links::test(kind, settings)` opens and closes one without sending anything on a bus;
+`check_settings` and `address` check and show the settings for desktop's stored connections. A
+connection that fails for good (`LiveIo::error`) stops the run.
+
+Adapters that need their maker's driver are not there yet. PEAK (PCAN-USB) needs PCANBasic
+(`PCANBasic.dll` on Windows, `libPCBUSB` on macOS) loaded at run time: `CAN_Initialize(channel,
+bitrate)`, `CAN_Read`/`CAN_Write` of `TPCANMsg`, `CAN_Uninitialize`; on Linux its adapters are
+SocketCAN interfaces already. Kvaser needs CANlib (`canlib32.dll`, `libcanlib.so`): `canOpenChannel`,
+`canSetBusParams`, `canBusOn`, `canRead`/`canWrite`, `canBusOff`, `canClose`. Both would be a
+`Device` like the others, loading the library with `LoadLibrary`/`dlopen` so Numera needs no
+build-time dependency, and both need the user to install the maker's driver and library.
+
 `--lockstep` makes the board's timer the only clock: the bench (run with `--lockstep`) takes a step
 whenever the board's outputs of a step have arrived, and answers at once, so the board's next step
 has its numbers. Then the delay is exactly one step, on the subsystem's inputs, and `expected.nsim`

@@ -12,6 +12,7 @@
 //!   polls and sends run on their own threads and hand over the newest values only.
 
 use crate::connections::{self, Connection};
+use crate::live_links::LiveLinks;
 use crate::{http, mqtt, payload};
 use numera_sim::live::{self as sl, LiveInbox, LiveIo, LivePoint, Loopback, LOOPBACK};
 use numera_sim::BlockKind;
@@ -49,6 +50,51 @@ enum Link {
     MqttOut { client: Arc<mqtt::Client>, topic: String, field: Option<String>, qos: u8, retain: bool },
     HttpIn { poll: http::Poll, at: Option<Instant> },
     HttpOut { send: http::Send },
+    /// A CAN or serial block, served by firmware's [`LiveLinks`] as its point `.0`.
+    Wire(usize),
+}
+
+/// The run's CAN and serial connections by name (`connections: {can, serial}` of the run).
+#[derive(Clone, Debug, Default)]
+pub struct Wires {
+    pub can: Option<String>,
+    pub serial: Option<String>,
+}
+
+impl Wires {
+    pub fn from_args(args: &Json) -> Wires {
+        let name = |k: &str| args.get("connections").and_then(|c| c.get(k)).and_then(Json::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        Wires { can: name("can"), serial: name("serial") }
+    }
+
+    /// "can" or "serial" for the blocks that use the run's connections.
+    fn role(kind: &BlockKind) -> Option<&'static str> {
+        match kind {
+            BlockKind::CanReceive { .. } | BlockKind::CanTransmit { .. } => Some("can"),
+            BlockKind::SerialReceive { .. } | BlockKind::SerialTransmit { .. } => Some("serial"),
+            _ => None,
+        }
+    }
+
+    fn name(&self, role: &str) -> Option<&str> {
+        if role == "can" { self.can.as_deref() } else { self.serial.as_deref() }
+    }
+}
+
+fn role_label(role: &str) -> &'static str {
+    if role == "can" { "CAN" } else { "serial" }
+}
+
+/// The kinds of stored connection each role takes.
+fn role_takes(role: &str, kind: &str) -> bool {
+    matches!((role, kind), ("can", "can" | "udp") | ("serial", "serial" | "udp"))
+}
+
+/// Firmware's CAN and serial links with only the granted points: its point j is ours `map[j]`.
+struct WireSet {
+    links: LiveLinks,
+    map: Vec<usize>,
+    inbox: LiveInbox,
 }
 
 /// One entry of the run's status.
@@ -83,11 +129,19 @@ pub struct KernelLive {
     fatal: Option<String>,
     reported: bool,
     refreshed: Option<Instant>,
+    wires: Wires,
+    wire: Option<WireSet>,
 }
 
 impl KernelLive {
     /// `trusted`: whether the model may connect at all (a file from elsewhere not trusted yet
     /// may not); `grant`: the directions allowed.
+    /// The run's CAN and serial connections, by name.
+    pub fn with_wires(mut self, wires: Wires) -> KernelLive {
+        self.wires = wires;
+        self
+    }
+
     pub fn new(grant: Grant, trusted: bool, controls: Controls, status: Status) -> KernelLive {
         KernelLive {
             grant,
@@ -101,6 +155,8 @@ impl KernelLive {
             control_index: HashMap::new(),
             safe: Vec::new(),
             clients: HashMap::new(),
+            wires: Wires::default(),
+            wire: None,
             fatal: None,
             reported: false,
             refreshed: None,
@@ -150,6 +206,77 @@ impl KernelLive {
         }
     }
 
+    /// Gives firmware's links only the CAN and serial points that may connect, so a port no
+    /// granted block uses is never opened.
+    fn open_wires(&mut self, points: &[LivePoint], served: &mut [bool]) {
+        let mut map: Vec<usize> = (0..points.len()).filter(|&i| matches!(self.links[i], Link::Wire(_))).collect();
+        if map.is_empty() {
+            return;
+        }
+        // served only once a port is open for them
+        for &i in &map {
+            served[i] = false;
+        }
+        let mut stored: [Option<Connection>; 2] = [None, None];
+        for (slot, role) in ["serial", "can"].into_iter().enumerate() {
+            if !map.iter().any(|&i| Wires::role(&points[i].kind) == Some(role)) {
+                continue;
+            }
+            let name = self.wires.name(role).unwrap_or_default().to_string();
+            let problem = match connections::resolve(&name) {
+                Ok(c) if role_takes(role, &c.kind) => {
+                    stored[slot] = Some(c);
+                    None
+                }
+                Ok(c) => Some(format!("\"{name}\" is a {} connection; the {} blocks take {}", c.kind, role_label(role), if role == "can" { "a CAN or UDP one" } else { "a serial or UDP one" })),
+                Err(e) => Some(e),
+            };
+            if let Some(m) = problem {
+                for &i in map.iter().filter(|&&i| Wires::role(&points[i].kind) == Some(role)) {
+                    self.links[i] = Link::Off;
+                    self.entries[i].state = "error";
+                    self.entries[i].message = m.clone();
+                }
+            }
+        }
+        map.retain(|&i| matches!(self.links[i], Link::Wire(_)));
+        if map.is_empty() {
+            return;
+        }
+        fn pair(c: &Option<Connection>) -> Option<(&str, &Json)> {
+            c.as_ref().map(|c| (c.kind.as_str(), &c.settings))
+        }
+        let sub: Vec<LivePoint> = map.iter().map(|&i| points[i].clone()).collect();
+        let opened = LiveLinks::from_stored(pair(&stored[0]), pair(&stored[1])).and_then(|mut l| l.open(&sub).map(|f| (l, f)));
+        let fail = |me: &mut KernelLive, m: String, map: &[usize]| {
+            for &i in map {
+                me.links[i] = Link::Off;
+                me.entries[i].state = "error";
+                me.entries[i].message = m.clone();
+            }
+        };
+        match opened {
+            Ok((links, flags)) => {
+                for (j, &i) in map.iter().enumerate() {
+                    if flags[j] {
+                        let role = Wires::role(&points[i].kind).unwrap_or("can");
+                        let c = stored[if role == "serial" { 0 } else { 1 }].as_ref();
+                        let at = c.map(connections::address_text).unwrap_or_default();
+                        self.links[i] = Link::Wire(j);
+                        served[i] = true;
+                        self.entries[i].what = format!("{} {at}", if points[i].input { "reads from" } else { "sends to" });
+                        self.entries[i].message = self.entries[i].what.clone();
+                    } else {
+                        self.links[i] = Link::Off;
+                        self.entries[i].message = "not served by this connection".into();
+                    }
+                }
+                self.wire = Some(WireSet { links, inbox: LiveInbox::new(&sub), map });
+            }
+            Err(e) => fail(self, e, &map),
+        }
+    }
+
     fn refresh_status(&mut self) {
         for (i, link) in self.links.iter().enumerate() {
             let e = &mut self.entries[i];
@@ -164,9 +291,14 @@ impl KernelLive {
                 }
                 Link::HttpIn { poll, .. } => poll.error(),
                 Link::HttpOut { send } => send.error(),
+                Link::Wire(_) => self.wire.as_ref().and_then(|w| w.links.error()),
                 _ => continue,
             }
             .or_else(|| e.bad.clone());
+            if let (Some(m), Link::Wire(_), None) = (&problem, link, &self.fatal) {
+                // a port that failed (unplugged) stops the run, as on a board
+                self.fatal = Some(m.clone());
+            }
             if let Some(m) = &problem {
                 // a login or access refused for good stops the run
                 let fatal = ["refuses the user name or password", "does not allow this client", "refuses the client id", "(401)", "(403)"];
@@ -221,9 +353,17 @@ impl LiveIo for KernelLive {
                         Err(e) => (Link::Off, "error", e),
                     }
                 }
+            } else if let Some(role) = Wires::role(&p.kind) {
+                // CAN and serial blocks: the run's CAN or serial connection, opened below
+                match self.wires.name(role) {
+                    None => (Link::Off, "off", format!("no {} connection chosen for this run", role_label(role))),
+                    Some(_) if !self.trusted => (Link::Off, "off", "the model is from elsewhere and not trusted: it connects to nothing".into()),
+                    Some(_) if p.input && !self.grant.read => (Link::Off, "off", "reading is not allowed for this run".into()),
+                    Some(_) if !p.input && !self.grant.write => (Link::Off, "off", "writing is not allowed for this run".into()),
+                    Some(_) => (Link::Wire(usize::MAX), "off", String::new()),
+                }
             } else {
-                // CAN and serial blocks: the computer's CAN or serial connection (firmware's part)
-                (Link::Off, "off", "live CAN and serial are not available yet".into())
+                (Link::Off, "off", "not a live block".into())
             };
             served.push(!matches!(link, Link::Off));
             self.safe.push(match &p.kind {
@@ -234,6 +374,7 @@ impl LiveIo for KernelLive {
             self.widths.push(p.width());
             self.entries.push(Entry { block: p.block.clone(), connection: conn, input: p.input, state, what: message.clone(), message, bad: None });
         }
+        self.open_wires(points, &mut served);
         self.refresh_status();
         Ok(served)
     }
@@ -247,6 +388,14 @@ impl LiveIo for KernelLive {
             }
         }
         self.loopback.read(t, inbox);
+        if let Some(w) = &mut self.wire {
+            w.links.read(t, &mut w.inbox);
+            for (j, &i) in w.map.iter().enumerate() {
+                if let Some(v) = w.inbox.take(j) {
+                    inbox.set(i, v);
+                }
+            }
+        }
         for i in 0..self.links.len() {
             let w = self.widths[i];
             match &mut self.links[i] {
@@ -291,6 +440,11 @@ impl LiveIo for KernelLive {
                 }
             }
             Some(Link::HttpOut { send }) => send.send_all(values),
+            Some(&Link::Wire(j)) => {
+                if let Some(w) = &mut self.wire {
+                    w.links.write(t, j, values);
+                }
+            }
             _ => {}
         }
     }
@@ -298,6 +452,9 @@ impl LiveIo for KernelLive {
     fn error(&mut self) -> Option<String> {
         if self.reported {
             return None;
+        }
+        if self.fatal.is_none() {
+            self.fatal = self.wire.as_mut().and_then(|w| w.links.error());
         }
         let e = self.fatal.clone();
         self.reported = e.is_some();
@@ -314,6 +471,17 @@ impl LiveIo for KernelLive {
                 }
                 Link::HttpOut { send } => send.send_all(&v),
                 _ => {}
+            }
+        }
+        // CAN and serial: each transmit block's safe value, then the ports close
+        if let Some(mut w) = self.wire.take() {
+            w.links.close();
+            let errors = w.links.close_errors().join("; ");
+            if !errors.is_empty() {
+                for &i in &w.map {
+                    self.entries[i].state = "error";
+                    self.entries[i].message = errors.clone();
+                }
             }
         }
         // dropping the links sends what waits (a moment for MQTT) and closes them
@@ -334,7 +502,7 @@ impl LiveIo for KernelLive {
 
 /// `live_plan { model, path? }`: what a real-time run of the model would read and write,
 /// without connecting: per point and per connection (for the question before a run).
-pub fn plan(model: &numera_sim::Model, path: Option<&str>) -> Result<Json, String> {
+pub fn plan(model: &numera_sim::Model, path: Option<&str>, wires: &Wires) -> Result<Json, String> {
     let points = sl::plan(model)?;
     let trust = path.filter(|p| !p.is_empty()).map(crate::trust::status).unwrap_or_else(|| json!({ "trusted": true }));
     let mut per: Vec<(String, Json)> = Vec::new();
@@ -360,10 +528,9 @@ pub fn plan(model: &numera_sim::Model, path: Option<&str>) -> Result<Json, Strin
         };
         let conn = p.connection().map(str::to_string);
         list.push(json!({ "block": p.block, "connection": conn, "input": p.input, "topic": topic, "field": field, "width": p.width(), "kind": p.kind.type_name(), "options": extra }));
-        let key = conn.clone().unwrap_or_else(|| match p.kind {
-            BlockKind::CanReceive { .. } | BlockKind::CanTransmit { .. } => "CAN".into(),
-            _ => "serial".into(),
-        });
+        // CAN and serial blocks: the run's connection of their kind, if one was chosen
+        let role = Wires::role(&p.kind);
+        let Some(key) = conn.clone().or_else(|| role.and_then(|r| wires.name(r)).map(str::to_string)) else { continue };
         let i = match per.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
@@ -373,7 +540,14 @@ pub fn plan(model: &numera_sim::Model, path: Option<&str>) -> Result<Json, Strin
                         Ok(c) => json!({ "connection": key, "address": connections::address_text(&c), "exists": true, "kind": c.kind, "reads": [], "writes": [], "warnings": connections::warnings(&c) }),
                         Err(_) => json!({ "connection": key, "address": "", "exists": false, "reads": [], "writes": [], "warnings": [] }),
                     },
-                    None => json!({ "connection": key, "address": "", "exists": true, "kind": key.to_lowercase(), "reads": [], "writes": [], "warnings": ["live CAN and serial are not available yet: these blocks run as in a simulation"] }),
+                    None => match connections::resolve(&key) {
+                        Ok(c) => {
+                            let r = role.unwrap_or("can");
+                            let warnings = if role_takes(r, &c.kind) { vec![] } else { vec![format!("a {} connection; the {} blocks take {}", c.kind, role_label(r), if r == "can" { "a CAN or UDP one" } else { "a serial or UDP one" })] };
+                            json!({ "connection": key, "address": connections::address_text(&c), "exists": role_takes(r, &c.kind), "kind": c.kind, "reads": [], "writes": [], "warnings": warnings })
+                        }
+                        Err(_) => json!({ "connection": key, "address": "", "exists": false, "reads": [], "writes": [], "warnings": [] }),
+                    },
                 };
                 per.push((key.clone(), link));
                 per.len() - 1
@@ -555,7 +729,7 @@ mod tests {
     #[test]
     fn the_plan_says_what_a_run_reads_and_writes() {
         let _s = store("plan", &[("Broker", "mqtt", json!({ "url": "mqtt://10.0.0.7", "username": "u", "password": "secret-pw" }))]);
-        let p = plan(&model("Broker", "plant/temp", "plant/cmd", 1.0), None).unwrap();
+        let p = plan(&model("Broker", "plant/temp", "plant/cmd", 1.0), None, &Wires::default()).unwrap();
         let text = p.to_string();
         assert!(!text.contains("secret-pw"));
         assert_eq!(p["trusted"], true);
@@ -565,7 +739,7 @@ mod tests {
         assert_eq!(l["reads"], json!(["plant/temp"]));
         assert_eq!(l["writes"], json!(["plant/cmd"]));
         assert!(l["warnings"][0].as_str().unwrap().contains("unencrypted"));
-        let p = plan(&model("Missing", "a", "b", 1.0), Some("/private/tmp/x/model.nsim")).unwrap();
+        let p = plan(&model("Missing", "a", "b", 1.0), Some("/private/tmp/x/model.nsim"), &Wires::default()).unwrap();
         assert_eq!(p["links"][0]["exists"], false);
         assert_eq!(p["trusted"], false);
         assert!(p["reason"].as_str().unwrap().contains("temporary"));
@@ -601,5 +775,98 @@ mod tests {
         let plain = k.handle("simulate_model_start", &json!({ "model": m })).unwrap()["job"].clone();
         assert!(k.handle("live_set", &json!({ "job": plain, "block": "knob", "value": 1 })).unwrap_err().contains("real time"));
         let _ = k.handle("simulate_model_stop", &json!({ "job": plain }));
+    }
+
+    fn free_udp() -> u16 {
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Whether something holds UDP port `p` on 127.0.0.1 (a link opened there).
+    fn udp_taken(p: u16) -> bool {
+        std::net::UdpSocket::bind(("127.0.0.1", p)).is_err()
+    }
+
+    #[test]
+    fn can_and_serial_open_only_what_the_grant_allows() {
+        let device = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        device.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let to = device.local_addr().unwrap().port();
+        let (can_port, serial_port) = (free_udp(), free_udp());
+        let _s = store("wires", &[
+            ("Bus", "udp", json!({ "host": "127.0.0.1", "port": to, "local_port": can_port })),
+            ("Line", "udp", json!({ "host": "127.0.0.1", "port": to, "local_port": serial_port })),
+            ("Broker", "mqtt", json!({ "url": "mqtt://127.0.0.1:1" })),
+        ]);
+        let m = numera_sim::prepare_model(&json!({ "name": "w", "dt": 0.01, "t_end": 0.5, "solver": "rk4",
+            "blocks": [
+                { "id": "k", "type": "constant", "value": 2 },
+                { "id": "tx", "type": "can_transmit", "message": 512, "signals": [{ "name": "a", "start": 0, "length": 16, "scale": 0.25 }], "safe": [0] },
+                { "id": "srx", "type": "serial_receive", "signals": [{ "name": "a" }] },
+                { "id": "y", "type": "outport" }],
+            "connections": [["k", "tx"], ["srx", "y"]] }), None, None).unwrap();
+        let wires = Wires { can: Some("Bus".into()), serial: Some("Line".into()) };
+        let points = sl::plan(&m).unwrap();
+        let tx = points.iter().position(|p| p.block == "tx").unwrap();
+        let srx = points.iter().position(|p| p.block == "srx").unwrap();
+
+        // reading only: the serial port (a receive block) opens, the CAN port (only a transmit block) never does
+        let st = Status::default();
+        let mut io = KernelLive::new(Grant { read: true, write: false }, true, Controls::default(), st.clone()).with_wires(wires.clone());
+        let served = io.open(&points).unwrap();
+        assert!(served[srx] && !served[tx]);
+        assert!(!udp_taken(can_port), "a CAN port opened for a block that may not write");
+        assert!(udp_taken(serial_port));
+        assert!(status(&st).iter().any(|e| e.0 == "tx" && e.2.contains("writing is not allowed")));
+        io.close();
+        drop(io);
+        assert!(device.recv(&mut [0u8; 128]).is_err(), "something was sent");
+
+        // not trusted, or no grant: no port at all
+        for (grant, trusted) in [(Grant::default(), true), (Grant { read: true, write: true }, false)] {
+            let mut io = KernelLive::new(grant, trusted, Controls::default(), Status::default()).with_wires(wires.clone());
+            assert!(io.open(&points).unwrap().iter().all(|s| !s));
+            assert!(!udp_taken(can_port) && !udp_taken(serial_port));
+        }
+
+        // reading and writing: frames go out, a line comes in, and the safe value is the last frame
+        let st = Status::default();
+        let mut io = KernelLive::new(Grant { read: true, write: true }, true, Controls::default(), st.clone()).with_wires(wires.clone());
+        let opts = numera_sim::RealTime { speed: 1.0, keep: 10.0, ..Default::default() };
+        let mut sent = false;
+        let (r, stats) = numera_sim::realtime::simulate_realtime_live(&m, &opts, &mut |res, _| {
+            if !sent && res.t.last().is_some_and(|t| *t >= 0.1) {
+                device.send_to(b"\n4.5\n", ("127.0.0.1", serial_port)).unwrap();
+                sent = true;
+            }
+            numera_sim::realtime::Control::Go
+        }, Some(&mut io)).unwrap();
+        assert_eq!(stats.live_points, 2);
+        assert_eq!(r.signals["y"].last().copied(), Some(4.5));
+        let mut frames = Vec::new();
+        let mut buf = [0u8; 128];
+        while let Ok(n) = device.recv(&mut buf) {
+            if let Some(f) = crate::live_links::CanFrame::from_datagram(&buf[..n]) {
+                frames.push(f);
+            }
+        }
+        assert!(frames.len() > 10 && frames.iter().all(|f| f.id == 512), "{} frames", frames.len());
+        assert_eq!(frames[0].data, [8, 0], "2 at 0.25 a bit");
+        assert_eq!(frames.last().unwrap().data, [0, 0], "the safe value");
+
+        // a connection of the wrong kind, or a name that is not stored
+        let st = Status::default();
+        let mut io = KernelLive::new(Grant { read: true, write: true }, true, Controls::default(), st.clone())
+            .with_wires(Wires { can: Some("Broker".into()), serial: Some("Nope".into()) });
+        assert!(io.open(&points).unwrap().iter().all(|s| !s));
+        let s = status(&st);
+        assert!(s.iter().any(|e| e.0 == "tx" && e.1 == "error" && e.2.contains("is a mqtt connection")), "{s:?}");
+        assert!(s.iter().any(|e| e.0 == "srx" && e.1 == "error" && e.2.contains("no connection called")), "{s:?}");
+
+        // the plan names the run's CAN and serial connections
+        let p = plan(&m, None, &wires).unwrap();
+        let names: Vec<&str> = p["links"].as_array().unwrap().iter().map(|l| l["connection"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Bus", "Line"]);
+        assert_eq!(p["links"][0]["writes"], json!(["a"]));
+        assert!(plan(&m, None, &Wires::default()).unwrap()["links"].as_array().unwrap().is_empty());
     }
 }

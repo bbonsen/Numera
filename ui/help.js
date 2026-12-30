@@ -1736,7 +1736,8 @@ and that part of the diagram stays out of the firmware. See <code>examples/motor
 while its chip select pin is low and reads the answer; the write blocks send their inputs. Signals are written as in a DBC file, with the
 bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up. See <code>examples/converters.nsim</code>.</p>
 <p><b>Live tuning.</b> Set <b>Live tuning</b> to yes in the model's board settings, generate and flash the program, and press
-<b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
+<b>Live tuning</b> above the diagram. Choose the serial port (<code>/dev/cu.usb…</code> on macOS, <code>/dev/ttyACM0</code> on Linux,
+<code>COM3</code> and the like on Windows, where it has not been tried on a real computer yet) and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
 appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
 On the command line: <code>numera tune model.nsim</code>. Gains, limits, constants, PID settings and the coefficients of transfer
@@ -1810,6 +1811,13 @@ Passwords and tokens are never shown again, and never go into a model, notebook,
   (<code>simulate("model.nsim", "RealTime", 1)</code>) uses the stored connections and may read and write: code runs only when you
   run it, and a file from elsewhere only once you trust it.</li>
 </ul>
+<p><b>Live CAN and serial.</b> In a real-time run the CAN receive and transmit blocks use the computer's CAN connection chosen for the
+run, and the serial blocks its serial connection: a serial port (<code>COM3</code> on Windows, where it has not been tried on a real
+computer yet), an slcan USB adapter (the usual way to a CAN bus on macOS and Windows; classic CAN, not CAN FD), a SocketCAN
+interface such as <code>can0</code> on Linux, or UDP (a line of numbers, or a CAN frame as the desktop program sends it, in each
+datagram). The messages and lines are read and written exactly as on a board, with the same <b>new</b> and <b>timed out</b>
+outputs; a block without a connection runs as in a simulation. A transmit block's <b>safe</b> (one number per signal) is sent once
+when the run ends, is stopped or fails, before the port closes.</p>
 <p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
 (under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
 As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,

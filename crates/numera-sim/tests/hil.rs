@@ -108,7 +108,7 @@ fn what_cannot_be_a_device_under_test() {
     assert!(err("nothing", &m).contains("no block `nothing`"));
     let mut serial = m.clone();
     if let BlockKind::Subsystem { blocks, .. } = &mut serial.blocks[1].kind {
-        blocks.push(numera_sim::model::Block::new("tx", BlockKind::SerialTransmit { signals: vec![], period: None }));
+        blocks.push(numera_sim::model::Block::new("tx", BlockKind::SerialTransmit { signals: vec![], period: None, safe: None }));
     }
     assert!(err("control", &serial).contains("uses the serial port (tx)"));
     let pins = numera_sim::load_model(&format!("{}/../../examples/tutorial/motor_pi_board.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
@@ -122,7 +122,7 @@ fn what_cannot_be_a_device_under_test() {
     assert!(split_with(&m, "control", &can(vec![], 0x7FF, 0x680)).is_ok(), "two inputs fit one message");
     assert!(split_with(&m, "control", &can(vec![], 0x800, 0x680)).unwrap_err().contains("past 0x7FF"));
     let mut taken = m.clone();
-    taken.blocks.push(numera_sim::model::Block::new("other", BlockKind::CanTransmit { message: 0x680, extended: false, signals: vec![], period: None, bytes: None }));
+    taken.blocks.push(numera_sim::model::Block::new("other", BlockKind::CanTransmit { message: 0x680, extended: false, signals: vec![], period: None, bytes: None, safe: None }));
     assert!(split_with(&taken, "control", &can(vec![], 0x600, 0x680)).unwrap_err().contains("other uses CAN message 0x680"));
     // the Pico has no CAN
     assert!(generate_rig(&split_with(&motor("raspberry_pi_pico"), "control", &HilOptions { link: Link::can(), lockstep: false }).unwrap()).is_err());

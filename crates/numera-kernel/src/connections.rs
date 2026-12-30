@@ -299,7 +299,7 @@ fn view(c: &Connection) -> Json {
 pub fn address_text(c: &Connection) -> String {
     match c.kind.as_str() {
         "mqtt" | "http" => c.str("url").and_then(|u| parse_address(u, &c.kind).ok()).map(|a| a.origin()).unwrap_or_else(|| c.str("url").unwrap_or("").to_string()),
-        _ => crate::live_links::address_text(c),
+        _ => c.settings.as_object().map(|m| crate::live_links::address(&c.kind, m)).unwrap_or_default(),
     }
 }
 
