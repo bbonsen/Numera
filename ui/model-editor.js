@@ -1401,6 +1401,8 @@
         <span class="me-rt hidden" title="Real-time runs">
           <select class="me-rt-speed" aria-label="Speed of real-time runs">${[0.1, 0.25, 0.5, 1, 2, 5, 10].map((v) => `<option value="${v}">×${v}</option>`).join("")}</select>
           <select class="me-rt-end" aria-label="End of real-time runs"><option value="t_end">to t_end</option><option value="stop">until Stop</option></select>
+          <select class="me-rt-bus hidden" data-bus="can" aria-label="CAN connection of real-time runs" title="The CAN bus (or UDP) the CAN blocks use in a real-time run"></select>
+          <select class="me-rt-bus hidden" data-bus="serial" aria-label="Serial connection of real-time runs" title="The serial port (or UDP) the serial blocks use in a real-time run"></select>
         </span>
         ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
         ${barButton("linearize", "Linearize", "The linear model between the linearization points marked on wires (select a wire to mark one)")}
@@ -1576,7 +1578,16 @@
       const t = e.target.closest(".me-results-head .tab");
       if (t) { st.resultTab = t.dataset.tab; renderResults(); }
     });
-    barEl.querySelector(".me-rt").addEventListener("change", () => {
+    barEl.querySelector(".me-rt").addEventListener("change", async (e) => {
+      const bus = e.target.closest?.(".me-rt-bus");
+      if (bus) {
+        // the CAN or serial connection of real-time runs: on this computer, never in the model
+        let v = bus.value;
+        if (v === "@manage") v = (await window.NumeraConnections?.open({ pick: true })) || realtime[bus.dataset.bus] || "";
+        realtime[bus.dataset.bus] = v || undefined;
+        saveRealtime();
+        return busPickers();
+      }
       realtime.speed = Number(barEl.querySelector(".me-rt-speed").value) || 1;
       realtime.forever = barEl.querySelector(".me-rt-end").value === "stop";
       saveRealtime();
@@ -1657,6 +1668,7 @@
     st.root.classList.toggle("chart-mode", !!st.chart);
     renderCrumbs();
     renderMode();
+    busPickers();
     renderDiagram();
     renderProps();
     renderView();
@@ -2738,9 +2750,9 @@
     dash?.refresh();
     if (phase === "end") { if (model !== null) setDirty(true); renderProps(); }
   }
-  /** Does the model read or write a connection (live blocks, or CAN and serial blocks given one)? */
+  /** Does the model read or write a connection through live blocks? (CAN and serial: busConnections) */
   function usesConnections(d) {
-    return (d.blocks || []).some((b) => LIVE_BLOCKS.has(b.type) || (b.connection && /^(can|serial)_/.test(b.type)) || (b.type === "subsystem" && usesConnections(b)));
+    return (d.blocks || []).some((b) => LIVE_BLOCKS.has(b.type) || (b.type === "subsystem" && usesConnections(b)));
   }
   /** A drag, click or hold on a control's picture in the diagram. */
   function ctlPointer(e, b) {
@@ -5128,16 +5140,17 @@
     const probe = dashProbe(model);
     // a real-time run with live blocks connects only as allowed now (desktop's connections.js)
     let grant;
-    if (rt && usesConnections(model)) {
+    const buses = rt ? busConnections(model) : undefined;
+    if (rt && (usesConnections(model) || buses)) {
       let plan = null;
-      try { plan = await call("live_plan", { model, path: st.path || undefined }); } catch (e) { if (!/unknown command|not a command|no command/i.test(String(e))) { st.error = String(e); showResults("plots"); return; } }
+      try { plan = await call("live_plan", { model, path: st.path || undefined, connections: buses }); } catch (e) { if (!/unknown command|not a command|no command/i.test(String(e))) { st.error = String(e); showResults("plots"); return; } }
       if (plan?.links?.length && window.NumeraConnections?.confirmLive) {
         grant = await window.NumeraConnections.confirmLive(plan);
         if (!grant) return;
       }
     }
     try {
-      job = (await call("simulate_model_start", { model: probe.model, path: st.path || undefined, realtime: rt || undefined, live: grant })).job;
+      job = (await call("simulate_model_start", { model: probe.model, path: st.path || undefined, realtime: rt || undefined, live: grant, connections: buses })).job;
     } catch (e) {
       const other = elsewhere();
       if (other) { Object.assign(other, { result: null, live: null, error: String(e), resultsShown: true }); return; }
@@ -5188,7 +5201,35 @@
     barEl.querySelector(".me-rt").classList.toggle("hidden", !realtime.on);
     barEl.querySelector(".me-rt-speed").value = String(realtime.speed);
     barEl.querySelector(".me-rt-end").value = realtime.forever ? "stop" : "t_end";
+    busPickers();
     simulateButton();
+  }
+  // CAN and serial blocks are linked per run (simulate_model_start's `connections`), not per block
+  const BUS_KINDS = { can: ["can", "udp"], serial: ["serial", "udp"] };
+  const usesBus = (d, bus) => (d?.blocks || []).some((b) => b.type.startsWith(`${bus}_`) || (b.type === "subsystem" && usesBus(b, bus)));
+  let busList = null;
+  function busPickers() {
+    for (const sel of barEl?.querySelectorAll(".me-rt-bus") || []) {
+      const bus = sel.dataset.bus, chosen = realtime[bus] || "";
+      sel.classList.toggle("hidden", !realtime.on || !usesBus(st.model, bus));
+      const names = (busList || []).filter((c) => BUS_KINDS[bus].includes(c.kind)).map((c) => c.name);
+      if (chosen && !names.includes(chosen)) names.push(chosen);
+      sel.innerHTML = "";
+      el("option", { value: "" }, sel, `${bus === "can" ? "CAN" : "serial"}: simulated`);
+      for (const n of names) el("option", { value: n }, sel, `${bus === "can" ? "CAN" : "serial"}: ${n}`);
+      el("option", { value: "@manage" }, sel, "Connections…");
+      sel.value = chosen;
+    }
+    if (busList === null && barEl?.querySelector(".me-rt-bus:not(.hidden)")) {
+      busList = [];
+      call("connections", {}).then((r) => { busList = r?.connections || []; busPickers(); }).catch(() => {});
+    }
+  }
+  /** The run's CAN and serial connections, for the model's blocks that use them, or undefined. */
+  function busConnections(model) {
+    const out = {};
+    for (const bus of ["can", "serial"]) if (realtime[bus] && usesBus(model, bus)) out[bus] = realtime[bus];
+    return Object.keys(out).length ? out : undefined;
   }
   // one call at a time; the last model counts
   async function rtSync() {

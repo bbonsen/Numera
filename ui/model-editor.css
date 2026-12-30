@@ -27,6 +27,7 @@ body.model-window { display: block; }
 .me-rt.hidden { display: none; }
 .me-rt select { font: inherit; font-size: 12px; padding: 2px 4px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--text); }
 .me-rt-hint { margin: 0 0 6px; }
+.me-rt select.hidden { display: none; }
 
 .me-body { display: grid; grid-template-columns: 184px 1fr var(--props-col, 250px); min-height: 0; }
 .me.props-collapsed { --props-col: 34px; }
