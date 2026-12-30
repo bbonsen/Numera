@@ -1,0 +1,19 @@
+{
+  "name": "heat_rod",
+  "dt": 1,
+  "t_end": 1800,
+  "solver": "rk4",
+  "notes": [
+    { "text": "An aluminium rod 0.5 m long, 21 nodes", "pos": [20, -90], "size": "large" },
+    { "text": "Left end: 20 kW/m² for 5 of every 20 minutes. Right end: 20 °C", "pos": [20, -50] },
+    { "text": "Temperatures at 0, 0.125, 0.25 and 0.5 m", "pos": [380, 130] }
+  ],
+  "blocks": [
+    { "id": "heater", "type": "pulse", "amplitude": 20000, "period": 1200, "duty": 0.25, "pos": [20, 20] },
+    { "id": "cold", "type": "constant", "value": 20, "pos": [20, 110] },
+    { "id": "rod", "type": "heat1d", "length": 0.5, "nodes": 21, "k": 205, "rho": 2700, "cp": 900,
+      "left": "flux", "right": "temperature", "t0": 20, "points": [0, 0.125, 0.25, 0.5], "pos": [200, 50] },
+    { "id": "T", "type": "scope", "pos": [420, 50] }
+  ],
+  "connections": [["heater", "rod:1"], ["cold", "rod:2"], ["rod", "T"]]
+}

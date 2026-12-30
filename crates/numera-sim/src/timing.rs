@@ -2,7 +2,8 @@
 //! group after [`crate::sources`], [`crate::lookup`] and [`crate::rate`]).
 //!
 //! * A discrete block with sample time `ts` runs every [`step_divisor`] steps of a
-//!   fixed-step run: [`is_hit`] in the simulator, [`c_hit`] in C (the step counter `K`).
+//!   fixed-step run, from step [`step_offset`] of its offset on: [`is_hit`] in the
+//!   simulator, [`c_hit`] in C (the step counter `K`).
 //!   A variable-step run lands on its sample hits: hit k is at [`hit_time`] and is taken
 //!   when [`is_due`] at the step's time; on a fixed grid this agrees with [`is_hit`].
 //! * A transport or variable delay keeps [`delay_len`] samples in C; a variable delay is
@@ -28,26 +29,45 @@ pub fn step_divisor(ts: f64, dt: f64) -> Option<u64> {
     if n < 1.0 || (n * dt - ts).abs() > 1e-9 * ts { None } else { Some(n as u64) }
 }
 
+/// The number of steps `dt` in a sample-time offset `off` (whole, to a relative 1e-9 of
+/// `dt`), or `None` when it is not a whole multiple.
+pub fn step_offset(off: f64, dt: f64) -> Option<u64> {
+    let n = (off / dt).round();
+    if n < 0.0 || (n * dt - off).abs() > 1e-9 * dt.max(off) { None } else { Some(n as u64) }
+}
+
 /// Is step `step` of a fixed-step run a sample hit of a block that runs every `div` steps
-/// (0: a continuous block, never)?
-pub fn is_hit(step: u64, div: u64) -> bool {
-    div > 0 && step.is_multiple_of(div)
+/// from step `off` on (`div` 0: a continuous block, never)?
+pub fn is_hit(step: u64, div: u64, off: u64) -> bool {
+    div > 0 && step >= off && (step - off).is_multiple_of(div)
 }
 
-/// The time of sample hit `k` (counted from 0) of a block with sample time `ts`.
-pub fn hit_time(k: u64, ts: f64) -> f64 {
-    k as f64 * ts
+/// The index of the sample hit at step `step` of a block that runs every `div` steps from step
+/// `off` on (when [`is_hit`]).
+pub fn hit_index(step: u64, div: u64, off: u64) -> u64 {
+    (step - off) / div
 }
 
-/// Is sample hit `k` of a block with sample time `ts` due at time `t` (to a relative 1e-9 of
-/// `ts`)? A variable-step run, which lands on [`hit_time`], counts `k` up when it is.
-pub fn is_due(k: u64, ts: f64, t: f64) -> bool {
-    (hit_time(k, ts) - t).abs() <= 1e-9 * ts
+/// The time of sample hit `k` (counted from 0) of a block with sample time `ts` and offset `off`.
+pub fn hit_time(k: u64, ts: f64, off: f64) -> f64 {
+    off + k as f64 * ts
+}
+
+/// Is sample hit `k` of a block with sample time `ts` and offset `off` due at time `t` (to a
+/// relative 1e-9 of `ts`)? A variable-step run, which lands on [`hit_time`], counts `k` up
+/// when it is.
+pub fn is_due(k: u64, ts: f64, off: f64, t: f64) -> bool {
+    (hit_time(k, ts, off) - t).abs() <= 1e-9 * ts
 }
 
 /// [`is_hit`] in C, for the step counter `K`.
-pub fn c_hit(div: u64) -> String {
-    format!("K % {div}UL == 0")
+pub fn c_hit(div: u64, off: u64) -> String {
+    if off == 0 { format!("K % {div}UL == 0") } else { format!("(K >= {off}UL && (K - {off}UL) % {div}UL == 0)") }
+}
+
+/// [`hit_index`] in C, for the step counter `K`.
+pub fn c_hit_index(div: u64, off: u64) -> String {
+    if off == 0 { format!("K / {div}UL") } else { format!("(K - {off}UL) / {div}UL") }
 }
 
 /// The number of input samples a delay of up to `delay` keeps in C (a step `dt` apart),

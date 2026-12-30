@@ -1155,7 +1155,7 @@ fn ga1_rate_limiter_agrees_bit_for_bit() {
 /// the C's ring buffer reads a fixed-step history as the simulator's time-stamped one does.
 #[test]
 fn ga1_sample_hits_and_delays_agree_bit_for_bit() {
-    use numera_sim::timing::{c_hit, delay_len, is_hit, ring_delay, step_divisor, variable_delay, C_DELAY, C_VDELAY};
+    use numera_sim::timing::{c_hit, c_hit_index, delay_len, hit_index, is_hit, ring_delay, step_divisor, step_offset, variable_delay, C_DELAY, C_VDELAY};
     let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok()) else {
         assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
         return;
@@ -1167,26 +1167,33 @@ fn ga1_sample_hits_and_delays_agree_bit_for_bit() {
     };
     let lit = |x: f64| if x.is_nan() { "NAN".to_string() } else { format!("{x:?}") };
     let (mut calls, mut want) = (String::new(), Vec::new());
-    // sample hits: the step counter against the divisor of a sample time
-    for (ts, dt) in [(0.1, 0.01), (0.05, 0.001), (0.3, 0.1), (1.0, 0.25), (0.02, 0.02)] {
+    // sample hits: the step counter against the divisor of a sample time and its offset
+    for (ts, off, dt) in [(0.1, 0.0, 0.01), (0.05, 0.0, 0.001), (0.3, 0.1, 0.1), (1.0, 0.75, 0.25), (0.02, 0.0, 0.02), (0.1, 0.03, 0.01)] {
         let d = step_divisor(ts, dt).unwrap();
-        for k in [0u64, 1, d - 1, d, d + 1, 2 * d, 7 * d + 3, 1000 * d] {
-            calls += &format!("    {{ unsigned long K = {k}UL; printf(\"%a\\n\", (double)({})); }}\n", c_hit(d));
-            want.push(if is_hit(k, d) { 1.0 } else { 0.0 });
+        let o = step_offset(off, dt).unwrap();
+        for k in [0u64, 1, d - 1, d, d + 1, 2 * d, 7 * d + 3, 1000 * d, o, o + d, o + 5 * d, o.saturating_sub(1)] {
+            calls += &format!("    {{ unsigned long K = {k}UL; printf(\"%a\\n\", (double)({})); }}\n", c_hit(d, o));
+            want.push(if is_hit(k, d, o) { 1.0 } else { 0.0 });
+            if is_hit(k, d, o) {
+                calls += &format!("    {{ unsigned long K = {k}UL; printf(\"%a\\n\", (double)({})); }}\n", c_hit_index(d, o));
+                want.push(hit_index(k, d, o) as f64);
+            }
         }
     }
     assert_eq!(step_divisor(0.15, 0.1), None);
+    assert_eq!(step_offset(0.015, 0.01), None);
     // a variable-step run that lands on the grid takes the same hits as a fixed-step one
-    for (ts, dt) in [(0.1, 0.01), (0.05, 0.001), (0.3, 0.1), (1.0, 0.25), (0.07, 0.01)] {
+    for (ts, off, dt) in [(0.1, 0.0, 0.01), (0.05, 0.0, 0.001), (0.3, 0.2, 0.1), (1.0, 0.25, 0.25), (0.07, 0.0, 0.01), (0.07, 0.06, 0.01)] {
         let d = step_divisor(ts, dt).unwrap();
+        let o = step_offset(off, dt).unwrap();
         let mut k = 0;
         for step in 0..5000u64 {
-            let due = numera_sim::timing::is_due(k, ts, step as f64 * dt);
+            let due = numera_sim::timing::is_due(k, ts, off, step as f64 * dt);
             k += due as u64;
-            assert_eq!(due, is_hit(step, d), "ts = {ts}, dt = {dt}, step {step}");
+            assert_eq!(due, is_hit(step, d, o), "ts = {ts}, off = {off}, dt = {dt}, step {step}");
         }
     }
-    assert!(!is_hit(0, 0), "a continuous block has no sample hits");
+    assert!(!is_hit(0, 0, 0), "a continuous block has no sample hits");
     // variable delays: inside, at and beyond their bounds, NaN
     for case in 0..300 {
         let (lo, hi) = (next() * 0.01, 0.01 + next());
@@ -1486,4 +1493,179 @@ fn a_struct_bus_through_a_fixed_point_subsystem_is_converted_at_its_ports() {
     }
     // oa, on, og (a and n), ob (a and n)
     assert_eq!(names.len(), 6, "{names:?}");
+}
+
+/// Script blocks with vector inputs, outputs, parameters and state, continuous and sampled.
+const VECTOR_SCRIPTS: &str = r#"{"name":"vecscripts","dt":0.01,"t_end":2,"solver":"SOLVER",
+  "blocks":[
+    {"id":"s","type":"sine","frequency":0.8,"amplitude":2},
+    {"id":"c","type":"constant","value":[0.5,-1,2]},
+    {"id":"g","type":"gain","k":[1,2,-1]},
+    {"id":"sum","type":"sum","signs":"++"},
+    {"id":"f","type":"script","inputs":["u","w"],"outputs":["y","m"],"output_widths":[3,1],"params":{"K":[2,-1,0.5]},
+     "code":"y = K .* u + w;\ny(2) = y(2) - u(end);\nm = sum(u) + max(u) * min(y);"},
+    {"id":"acc","type":"script","inputs":["u"],"outputs":["total","last"],"output_widths":[3,1],"state":{"s":[0,1,2],"n":0},"ts":0.05,
+     "code":"n = n + 1;\nfor k = 1:3\n  s(k) = 0.9 * s(k) + 0.1 * u(k) * k;\nend\ntotal = s;\nlast = s(end) + n;"},
+    {"id":"x","type":"integrator","initial":[0,0,0]},
+    {"id":"y_f","type":"outport"},{"id":"y_m","type":"outport"},{"id":"y_t","type":"outport"},{"id":"y_l","type":"outport"},{"id":"y_x","type":"outport"}],
+  "connections":[["s","g"],["g","sum:1"],["c","sum:2"],["sum","f:1"],["s","f:2"],["f:1","y_f"],["f:2","y_m"],
+    ["f:1","acc"],["acc:1","y_t"],["acc:2","y_l"],["f:1","x"],["x","y_x"]]}"#;
+
+#[test]
+fn generated_c_matches_simulation_vector_scripts() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&VECTOR_SCRIPTS.replace("SOLVER", solver)).unwrap();
+        check_sil(&m, &format!("vecscripts_{solver}"));
+    }
+}
+
+/// Sample-time offsets: discrete blocks of one rate at different offsets, a random number and
+/// a script block, against the generated C, and the hits where they belong.
+const OFFSETS: &str = r#"{"name":"offsets","dt":0.01,"t_end":1.5,"solver":"SOLVER",
+  "blocks":[
+    {"id":"r","type":"ramp","slope":1},
+    {"id":"z0","type":"zoh","ts":0.1},
+    {"id":"z3","type":"zoh","ts":0.1,"ts_offset":0.03},
+    {"id":"d","type":"unit_delay","ts":0.1,"ts_offset":0.05,"x0":-1},
+    {"id":"i","type":"discrete_integrator","ts":0.2,"ts_offset":0.07,"x0":0.5},
+    {"id":"rn","type":"random_number","seed":5,"ts":0.05,"ts_offset":0.02},
+    {"id":"f","type":"script","inputs":["u"],"outputs":["y"],"state":{"n":0},"ts":0.1,"ts_offset":0.09,"code":"n = n + 1;\ny = n + u;"},
+    {"id":"y0","type":"outport"},{"id":"y3","type":"outport"},{"id":"yd","type":"outport"},{"id":"yi","type":"outport"},
+    {"id":"yr","type":"outport"},{"id":"yf","type":"outport"}],
+  "connections":[["r","z0"],["r","z3"],["r","d"],["r","i"],["r","f"],["z0","y0"],["z3","y3"],["d","yd"],["i","yi"],["rn","yr"],["f","yf"]]}"#;
+
+#[test]
+fn generated_c_matches_simulation_sample_time_offsets() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&OFFSETS.replace("SOLVER", solver)).unwrap();
+        check_sil(&m, &format!("offsets_{solver}"));
+    }
+}
+
+#[test]
+fn sample_time_offsets_move_the_hits() {
+    for solver in ["rk4", "dopri45"] {
+        let m = parse_model(&OFFSETS.replace("SOLVER", solver)).unwrap();
+        let r = simulate(&m).unwrap();
+        let at = |name: &str, t: f64| {
+            let k = r.t.iter().position(|x| (x - t).abs() < 1e-9).unwrap_or_else(|| panic!("{solver}: no point at {t}"));
+            r.signals[name][k]
+        };
+        // the zoh with offset 0.03 holds 0 (its initial output) until 0.03, then the ramp at 0.03, 0.13, …
+        assert_eq!(at("y3", 0.02), 0.0, "{solver}");
+        assert!((at("y3", 0.03) - 0.03).abs() < 1e-12, "{solver}");
+        assert!((at("y3", 0.12) - 0.03).abs() < 1e-12, "{solver}");
+        assert!((at("y3", 0.13) - 0.13).abs() < 1e-12, "{solver}");
+        assert!((at("y0", 0.12) - 0.1).abs() < 1e-12, "{solver}");
+        // the unit delay keeps its initial value through its first hit at 0.05 and puts out u(0.05) from 0.15
+        assert_eq!(at("yd", 0.1), -1.0, "{solver}");
+        assert!((at("yd", 0.15) - 0.05).abs() < 1e-12, "{solver}");
+        // the script runs first at 0.09: n = 1, y = 1 + 0.09
+        assert_eq!(at("yf", 0.08), 0.0, "{solver}");
+        assert!((at("yf", 0.09) - 1.09).abs() < 1e-12, "{solver}");
+        assert!((at("yf", 0.19) - 2.19).abs() < 1e-12, "{solver}");
+    }
+    // an offset that is not less than the sample time, on a continuous block, or off the grid
+    for (block, want) in [
+        (r#"{"id":"z","type":"zoh","ts":0.1,"ts_offset":0.1}"#, "less than the sample time"),
+        (r#"{"id":"z","type":"gain","k":1,"ts_offset":0.1}"#, "needs a discrete block"),
+        (r#"{"id":"z","type":"zoh","ts":0.1,"ts_offset":0.015}"#, "whole multiple of the step"),
+    ] {
+        let m = parse_model(&format!(r#"{{"name":"o","dt":0.01,"t_end":0.1,"blocks":[{{"id":"c","type":"constant","value":1}},{block},{{"id":"y","type":"outport"}}],"connections":[["c","z"],["z","y"]]}}"#)).unwrap();
+        let e = simulate(&m).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    }
+}
+
+/// A unit delay with a sample-time offset inside a fixed-point subsystem: the model's C runs it
+/// at the offset hits and holds x0 until the first, as the simulation does (within its step).
+#[test]
+fn a_sample_time_offset_inside_a_fixed_point_subsystem() {
+    let json = r#"{"name":"fxoff","dt":0.01,"t_end":1,"solver":"rk4","blocks":[
+ {"id":"r","type":"ramp","slope":2},
+ {"id":"fx","type":"subsystem","fixed_point":{"word":16},"blocks":[
+   {"id":"u","type":"inport"},{"id":"d","type":"unit_delay","ts":0.1,"ts_offset":0.04,"x0":0.75},{"id":"y","type":"outport"}],
+  "connections":[["u","d"],["d","y"]]},
+ {"id":"o","type":"outport"}],
+ "connections":[["r","fx"],["fx","o"]]}"#;
+    let model = parse_model(json).unwrap();
+    let sim = simulate(&model).unwrap();
+    let k = |t: f64| sim.t.iter().position(|x| (x - t).abs() < 1e-9).unwrap();
+    assert_eq!(sim.signals["o"][k(0.1)], 0.75);
+    assert!((sim.signals["o"][k(0.14)] - 0.08).abs() < 1e-12);
+    let Some((names, rows)) = run_generated_c(&model, "fxoff") else { return };
+    let worst = rows.iter().enumerate().map(|(s, row)| (row[1] - sim.signals[&names[0]][s]).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-3, "{worst:e}: {:?} against {:?}", rows[..20].iter().map(|r| r[1]).collect::<Vec<_>>(), &sim.signals[&names[0]][..20]);
+}
+
+/// A heat1d block (a temperature end driven by a sine, a flux end, a source) at its nodes and
+/// at points between them, in generated C.
+const HEAT: &str = r#"{"name":"heat","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"a","type":"sine","amplitude":20,"frequency":0.5,"bias":50},
+ {"id":"b","type":"step","time":1,"final":-3},
+ {"id":"q","type":"constant","value":2},
+ {"id":"h","type":"heat1d","length":0.5,"nodes":6,"k":0.2,"rho":2,"cp":0.5,"right":"flux","source":true,"t0":[20,21,22,23,24,25]},
+ {"id":"hp","type":"heat1d","length":0.5,"nodes":6,"k":0.2,"rho":2,"cp":0.5,"points":[0,0.07,0.25,0.5]},
+ {"id":"T","type":"outport"},{"id":"Tp","type":"outport"}],
+ "connections":[["a","h:1"],["b","h:2"],["q","h:3"],["h","T"],["a","hp:1"],["b","hp:2"],["hp","Tp"]]}"#;
+
+#[test]
+fn generated_c_matches_simulation_heat1d() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&HEAT.replace("SOLVER", solver)).unwrap();
+        check_sil(&m, &format!("heat_{solver}"));
+    }
+}
+
+/// Each element of a nonvirtual (struct) bus in its own fixed-point format, through the model's
+/// struct ports of a fixed-point subsystem (the port conversions in `codegen.rs`) and a delay
+/// inside: a tiny and a large double, an int8, an int16 and a nested bus. The C follows the
+/// simulation within each element's own step.
+const BUS_ELEMENTS: &str = r#"{"name":"buselems","dt":0.01,"t_end":2,"solver":"rk4",
+ "bus_types":{"Inner":[{"name":"c"}],
+   "Mix":[{"name":"small"},{"name":"big"},{"name":"n","type":"int8"},{"name":"m","type":"int16"},{"name":"in","bus":"Inner"}]},
+ "blocks":[
+ {"id":"s","type":"sine","frequency":0.5,"amplitude":0.004,"bias":0.005},
+ {"id":"r","type":"ramp","slope":450},
+ {"id":"rn","type":"ramp","slope":40},
+ {"id":"rm","type":"ramp","slope":-9000},
+ {"id":"w","type":"sine","frequency":1,"amplitude":3},
+ {"id":"bi","type":"bus_creator","inputs":1,"bus_type":"Inner","nonvirtual":true},
+ {"id":"bc","type":"bus_creator","inputs":5,"bus_type":"Mix","nonvirtual":true},
+ {"id":"fx","type":"subsystem","fixed_point":{"word":32},"blocks":[
+   {"id":"u","type":"inport"},{"id":"d","type":"unit_delay","ts":0.05},{"id":"y","type":"outport"}],
+  "connections":[["u","d"],["d","y"]]},
+ {"id":"ob","type":"outport"}],
+ "connections":[["w","bi"],["s","bc:1"],["r","bc:2"],["rn","bc:3"],["rm","bc:4"],["bi","bc:5"],["bc","fx"],["fx","ob"]]}"#;
+
+#[test]
+fn each_element_of_a_struct_bus_keeps_its_own_fixed_point_format_through_the_ports() {
+    let model = parse_model(BUS_ELEMENTS).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let plan = numera_sim::firmware::fixed::plan_fixed(&model, "fx", &numera_sim::firmware::fixed::FixedOptions::of(&fx, false)).unwrap();
+    let y = &plan.outputs[0];
+    assert_eq!(y.tolerances.len(), 5, "{:?}", y.tolerances);
+    // the tiny element is resolved far finer than the large one; the integers are exact
+    assert!(y.tolerances[0] < 1e-6 && y.tolerances[1] > 1e-5, "{:?}", y.tolerances);
+    let fmt: Vec<(i32, u32)> = y.formats.iter().map(|f| (f.frac, f.word)).collect();
+    assert_eq!(fmt[2], (0, 8), "int8 in whole numbers: {fmt:?}");
+    assert_eq!(fmt[3].0, 0, "int16 in whole numbers: {fmt:?}");
+    let code = generate_c(&model).unwrap();
+    let src = &code.files.iter().find(|(n, _)| n == "buselems.c").unwrap().1;
+    // the struct goes in and out through the port functions
+    assert!(src.lines().any(|l| l.trim_start().starts_with("fx_fx_in1(&B")) && src.lines().any(|l| l.contains("fx_fx_out1(&B")), "{src}");
+    let Some((names, rows)) = run_generated_c(&model, "buselems") else { return };
+    let sim = simulate(&model).unwrap();
+    assert_eq!(names.len(), 5, "{names:?}");
+    for (col, name) in names.iter().enumerate() {
+        let tol = y.tolerances[col];
+        let worst = rows.iter().enumerate().map(|(s, row)| (row[col + 1] - sim.signals[name][s]).abs()).fold(0.0, f64::max);
+        assert!(worst <= tol, "{name}: {worst:e} > {tol:e}");
+        if col == 2 || col == 3 {
+            assert_eq!(worst, 0.0, "{name} is an integer element");
+        }
+    }
 }

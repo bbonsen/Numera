@@ -108,6 +108,7 @@
       pid: { kp: 1, ki: 0, kd: 0, n: 100 },
       transport_delay: { delay: 0.1, initial: 0 },
       variable_delay: { max_delay: 1, initial: 0 },
+      heat1d: { length: 1, nodes: 11, k: 1, rho: 1, cp: 1, left: "temperature", right: "temperature", source: false, t0: 0, points: [] },
     }],
     ["Discrete", {
       unit_delay: { x0: 0 },
@@ -168,7 +169,7 @@
     saturation: "Saturation", switch: "Switch", relay: "Relay",
     integrator: "Integrator", limited_integrator: "Limited integrator", derivative: "Derivative", variable_delay: "Variable delay",
     signal_builder: "Signal builder", random_number: "Random number", xy_scope: "XY scope", terminator: "Terminator",
-    to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", pid: "PID", transport_delay: "Transport delay",
+    to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", heat1d: "Heat 1-D", pid: "PID", transport_delay: "Transport delay",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
     scope: "Scope", outport: "Outport", connection_port: "Connection port", probe: "Probe", subsystem: "Subsystem", library_block: "Library block", display: "Display", led: "LED",
     multiport_switch: "Multiport switch",
@@ -228,6 +229,7 @@
     integrator: "1/s, with optional reset",
     transfer_fn: "ratio of polynomials in s",
     state_space: "matrices A, B, C and D",
+    heat1d: "heat conduction in a rod (1-D PDE): temperatures or heat fluxes at its ends in, temperatures out",
     pid: "controller with a filtered derivative",
     unit_delay: "1/z: the previous sample, memory",
     discrete_integrator: "sums its samples, accumulator",
@@ -388,6 +390,8 @@
     "logic.op": ["and", "or", "xor", "not", "nand", "nor"].map((o) => [o, o]),
     "led.style": [["onoff", "on/off"], ["levels", "a colour per value"]],
     distribution: [["normal", "normal (Gaussian)"], ["uniform", "uniform"]],
+    "heat1d.left": [["temperature", "temperature (input TL)"], ["flux", "heat flux in (input qL)"]],
+    "heat1d.right": [["temperature", "temperature (input TR)"], ["flux", "heat flux in (input qR)"]],
   };
   // control ports of a conditional subsystem, on its top edge (after the data inputs)
   const CTL_PORTS = { enabled: ["en"], triggered: ["trig"], enabled_triggered: ["en", "trig"], action: ["act"] };
@@ -398,7 +402,7 @@
   const ifOuts = (b) => [...(b.conditions || []), ...(b.else !== false ? ["else"] : [])];
   const caseOuts = (b) => [...(b.cases || []).map((c) => (Array.isArray(c) ? c.join(",") : String(c))), ...(b.default !== false ? ["default"] : [])];
   // a number or a vector (one value per element of a vector signal)
-  const isVals = (b, k) => (k === "value" && !b.type.endsWith("_in")) || (k === "y0" && b.type === "merge") || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain");
+  const isVals = (b, k) => (k === "value" && !b.type.endsWith("_in")) || (k === "y0" && b.type === "merge") || (k === "x0" && b.type !== "rate_limiter" && b.type !== "state_space") || (k === "k" && b.type === "gain") || (k === "t0" && b.type === "heat1d");
   const PARAM_HINT = {
     "connection_port.side": "The side of the subsystem's block where this port sits. Link to it here; outside, link to the port on the subsystem.",
     signs: "one + or − per input, e.g. +-+",
@@ -406,6 +410,16 @@
     den: "coefficients, highest power first: 0.1 1",
     a: "rows separated by ;  e.g. 0 1; -2 -3",
     ts: "sample time in s (empty: the model's dt)",
+    "heat1d.length": "length L of the rod in m (x from 0 to L)",
+    "heat1d.nodes": "points of the grid, evenly spaced (at least 3); more is finer and stiffer",
+    "heat1d.k": "thermal conductivity in W/(m·K)",
+    "heat1d.rho": "density in kg/m³",
+    "heat1d.cp": "specific heat capacity in J/(kg·K)",
+    "heat1d.left": "the left end (x = 0): its temperature, or the heat flux into the rod in W/m² (0: insulated)",
+    "heat1d.right": "the right end (x = L): its temperature, or the heat flux into the rod in W/m² (0: insulated)",
+    "heat1d.source": "a third input q: heat generated in the rod, W/m³",
+    "heat1d.t0": "initial temperature: one value, or one per node",
+    "heat1d.points": "positions (m) to put out temperatures at, e.g. 0 0.5 1; empty: every node",
     n: "derivative filter coefficient",
     threshold: "pass input 1 when input 2 ≥ threshold, else input 3",
     "led.threshold": "on at or above this value (on/off style)",
@@ -596,6 +610,7 @@
       case "fmu": return fmuOf(b)?.inputs?.length ?? 1;
       case "chart": case "state_table": return (b.inputs || []).length + inEvents(b).length;
       case "truth_table": return (b.inputs || []).length;
+      case "heat1d": return 2 + (b.source ? 1 : 0);
       default: return 1;
     }
   };
@@ -626,6 +641,7 @@
     if (b.type === "variable_delay") return ["u", "d"];
     if (b.type === "xy_scope") return ["x", "y"];
     if (b.type === "lookup2d") return ["row", "col"];
+    if (b.type === "heat1d") return [b.left === "flux" ? "qL" : "TL", b.right === "flux" ? "qR" : "TR", ...(b.source ? ["q"] : [])];
     if (b.type === "script" || b.type === "truth_table") return b.inputs || [];
     if (b.type === "fmu") return fmuOf(b)?.inputs || [];
     if (b.type === "chart" || b.type === "state_table") return [...(b.inputs || []), ...inEvents(b).map((e) => "⚡" + e.name)];
@@ -703,6 +719,7 @@
       case "transfer_fn": return `${poly(b.num, "s")} / ${poly(b.den, "s")}`;
       case "discrete_tf": return `${poly(b.num, "z")} / ${poly(b.den, "z")}`;
       case "state_space": return `ẋ = Ax + Bu`;
+      case "heat1d": return `ρc·Tₜ = (kTₓ)ₓ, ${b.points?.length ? `${b.points.length} points` : `${b.nodes ?? 11} nodes`}`;
       case "pid": return `P${fmt(b.kp ?? 0)} I${fmt(b.ki ?? 0)} D${fmt(b.kd ?? 0)}`;
       case "unit_delay": return "1/z";
       case "discrete_integrator": return "K·T/(z−1)";
@@ -1571,7 +1588,7 @@
       }
       const below = [...Array(nInputs(b)).keys()].some((k) => portAt(b, "in", k)[2] === "bottom") || [...Array(nOutputs(b)).keys()].some((k) => portAt(b, "out", k)[2] === "bottom");
       const idt = svgEl("text", below ? { class: "bid", x: w + 2, y: h + 10 } : { class: "bid", x: w / 2, y: h + 15, "text-anchor": "middle" }, g);
-      idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}` : "");
+      idt.textContent = b.id + (DISCRETE.has(b.type) || (b.type === "script" && b.ts !== undefined) ? ` · Ts ${b.ts ?? st.model.dt}${b.ts_offset ? ` +${b.ts_offset}` : ""}` : "");
       const il = inLabels(b), ol = outLabels(b);
       for (let k = 0; k < nInputs(b); k++) {
         const [x, y, side] = inXY(b, k);
@@ -2214,6 +2231,14 @@
     }
   }
 
+  /** The offset of a discrete block's sample hits (`ts_offset`). */
+  function offsetField(box, b) {
+    field(box, "ts offset", b.ts_offset ?? "", (s) => {
+      const v = s.trim() === "" ? undefined : parseNum(s);
+      if (v !== undefined && !(v >= 0)) throw new Error("must be ≥ 0");
+      mutate(() => setOrDelete(b, "ts_offset", v || undefined));
+    }, { placeholder: "0", hint: "the first sample hit, in s: it runs at offset + k·ts (0 ≤ offset < ts); until then its outputs are their initial values" });
+  }
   /** Properties of script and chart blocks. */
   function userProps(box, b, d) {
     const nm = (k, label) => field(box, label, (b[k] || []).join(", "), (s) => { const v = names(s); mutate(() => { b[k] = v; prune(d); }); });
@@ -2231,6 +2256,7 @@
       field(box, "Output widths", vecText(b.output_widths || []), (s) => { const v = parseVec(s); mutate(() => setOrDelete(b, "output_widths", v)); }, { placeholder: "1 each", hint: "elements of each output, e.g. 1 3" });
       field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
         { placeholder: "continuous", hint: PARAM_HINT.script_ts });
+      if (b.ts !== undefined) offsetField(box, b);
       return;
     }
     field(box, "Events", eventsText(b.events), (s) => { const v = parseEvents(s); mutate(() => { setOrDelete(b, "events", v); prune(d); }); }, { hint: PARAM_HINT.events });
@@ -2274,6 +2300,7 @@
     field(box, "Parameters", assignText(b.params), (s) => { const v = parseAssign(s, true); mutate(() => setOrDelete(b, "params", v)); }, { textarea: 2, hint: PARAM_HINT.params });
     field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : orExpr(parseNum)(s); if (typeof v === "number" && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "ts", v)); },
       { placeholder: "dt", hint: "how often it runs (s); its outputs hold in between" });
+    offsetField(box, b);
   }
   /** Settings of a whole chart: the top-level states, the state output, exact triggers. */
   function chartSettings(box, b, d) {
@@ -2561,7 +2588,7 @@
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
-      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
+      if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "ts_offset", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
         const def = DEFAULTS[b.type]?.[k];
         const val = b[k] ?? def;
@@ -2614,6 +2641,7 @@
       if (DISCRETE.has(b.type)) {
         field(box, "ts", b.ts ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => { if (v === undefined) delete b.ts; else b.ts = v; }); },
           { placeholder: `dt = ${st.model.dt}`, hint: PARAM_HINT.ts });
+        offsetField(box, b);
       }
       if (b.type === "led") {
         field(box, "Colours", (b.colors?.length ? b.colors : LED_COLORS[b.style === "levels" ? "levels" : "onoff"]).join(" "), (s) => {
@@ -3205,7 +3233,7 @@
 
   // names a parameter refers to (candidates for mask parameters); text keys hold names or code
   const NOT_PARAMS = new Set(["id", "type", "pos", "size", "rotation", "shape", "second_in", "signs", "code", "states", "transitions", "events", "inputs", "outputs", "interp", "extrap",
-    "op", "function", "reset", "file", "pin", "pin_b", "pull", "cs", "style", "colors", "distribution", "name", "initial", "library", "block", "copy", "signals", "message"]);
+    "op", "function", "reset", "file", "pin", "pin_b", "pull", "cs", "style", "colors", "distribution", "name", "initial", "library", "block", "copy", "signals", "message", "left", "right"]);
   const KNOWN_NAMES = new Set(["pi", "e", "i", "j", "Inf", "inf", "NaN", "nan", "eps", "true", "false", "end"]);
   function freeNames(blocks, found = new Set()) {
     const scan = (v) => {
