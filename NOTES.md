@@ -330,7 +330,8 @@ and the editor show it), and the watchdog stays fed. The desktop program prints 
 exits with code 3; its library has `<model>_lib_fault()`. The simulator ends with an error in the
 same cases. `src/user.c` holds your
 own code and is never overwritten. The projects are built and tested against simulated registers;
-they have not been run on real boards yet.
+they have not been run on real boards yet. `docs/HARDWARE-CHECKLIST.md` goes through every board in one
+sitting: what to connect, what to run and what you should see.
 
 On the **Raspberry Pi 4** the project is a Linux program (pins are named `GPIO17`): a real-time loop
 that uses the kernel's GPIO, PWM and SocketCAN interfaces, with a `systemd` service that starts it
