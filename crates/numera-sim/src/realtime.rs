@@ -238,7 +238,8 @@ struct InSlot {
     /// The inports of `new` and `timed_out`.
     status: Option<[String; 2]>,
     timeout: Option<f64>,
-    /// Model time of the last value (the start before the first).
+    /// Model time of the last value; one step before the start before the first, so the
+    /// steps without a message count the current one, as the generated C counts them.
     last: f64,
     timed_out: bool,
     /// A control: its values are positions, mapped to its range.
@@ -285,7 +286,7 @@ impl<'a> LiveRun<'a> {
                 if let Some(id) = ids.into_iter().find(|id| c.index_of(id).is_none()) {
                     return Err(format!("internal error: the live input `{id}` has no inport"));
                 }
-                ins.push(InSlot { point: i, to, status, timeout, last: 0.0, timed_out: false, control: live::is_control(&p.kind).then(|| p.kind.clone()) });
+                ins.push(InSlot { point: i, to, status, timeout, last: -dt, timed_out: false, control: live::is_control(&p.kind).then(|| p.kind.clone()) });
             } else {
                 let (from, period): (Vec<String>, Option<f64>) = match &p.kind {
                     BlockKind::LiveOut { period, .. } => (vec![b.clone()], *period),
@@ -322,7 +323,6 @@ impl StepIo for LiveRun<'_> {
         if let Some(e) = self.io.error() {
             return Err(e);
         }
-        let eps = 1e-9 * self.dt;
         for s in &mut self.ins {
             let got = match self.inbox.take(s.point) {
                 Some(v) => {
@@ -343,7 +343,9 @@ impl StepIo for LiveRun<'_> {
                 None => false,
             };
             if let Some([new, timed_out]) = &s.status {
-                let late = s.timeout.is_some_and(|to| t - s.last > to + eps);
+                // as the generated C: timed out when the steps without a message, the current one
+                // included, reach round(timeout / dt)
+                let late = s.timeout.is_some_and(|to| ((t - s.last) / self.dt).round() >= (to / self.dt).round());
                 if late && !s.timed_out {
                     self.counts.timeouts.set(self.counts.timeouts.get() + 1);
                 }
