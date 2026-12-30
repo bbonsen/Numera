@@ -849,8 +849,45 @@ fn result_json(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
         "charts": charts_json(r),
         "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians, "dense_rejected": r.stats.dense_rejected },
         "figures": figures,
+        "figure_ids": figure_ids(c, r),
         "values": sink_values(c, r),
     })
+}
+
+/// The block each of `scope_figures`' figures shows, in the same order ("outports" for the one
+/// of all outports): the dashboard's scope widgets find their scope by it.
+fn figure_ids(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Vec<String> {
+    use numera_sim::BlockKind as K;
+    let mut ids = Vec::new();
+    let mut outs = false;
+    for (id, _) in &r.groups {
+        match c.model.blocks.iter().find(|b| &b.id == id).map(|b| &b.kind) {
+            Some(K::Display { .. } | K::Led { .. } | K::ToWorkspace { .. } | K::ToFile { .. }) => {}
+            Some(K::Outport) => outs = true,
+            _ => ids.push(id.clone()),
+        }
+    }
+    if outs {
+        ids.push("outports".to_string());
+    }
+    ids
+}
+
+/// The last value of each recorded signal a poll asks for by name (`signals`): `[v]` for a
+/// scalar, every element for a vector recorded as `name[1]`, `name[2]`, ….
+fn signal_values(args: &Json, r: &numera_sim::SimResult) -> Json {
+    let mut out = serde_json::Map::new();
+    for name in args.get("signals").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str) {
+        let last = |n: &str| r.signals.get(n).and_then(|s| s.last().copied());
+        let v: Vec<f64> = match last(name) {
+            Some(v) => vec![v],
+            None => (1..).map_while(|k| last(&format!("{name}[{k}]"))).collect(),
+        };
+        if !v.is_empty() {
+            out.insert(name.to_string(), json!(v));
+        }
+    }
+    Json::Object(out)
 }
 
 /// The latest value of every display and LED block (one number per element), by block id
@@ -1719,7 +1756,7 @@ impl Kernel {
                 let window = args.get("window").and_then(Json::as_f64).filter(|w| *w > 0.0).unwrap_or(10.0);
                 let xlim = if speed.is_some() && t_end > window { ((time - window).max(0.0), time.max(window)) } else { (0.0, t_end) };
                 let figures: Vec<String> = numera_sim::scope_figures(&c, &r, Some(xlim), LIVE_POINTS).iter().map(figures::screen_svg).collect();
-                Ok(json!({ "done": false, "time": time, "t_end": if t_end.is_finite() { json!(t_end) } else { Json::Null }, "points": r.t.len(), "figures": figures, "values": sink_values(&c, &r), "charts": charts_json(&r), "realtime": rt }))
+                Ok(json!({ "done": false, "time": time, "t_end": if t_end.is_finite() { json!(t_end) } else { Json::Null }, "points": r.t.len(), "figures": figures, "figure_ids": figure_ids(&c, &r), "values": sink_values(&c, &r), "signal_values": signal_values(args, &r), "charts": charts_json(&r), "realtime": rt }))
             }
             // a real-time run takes the parameters of the edited model between two steps
             "simulate_model_update" => {
@@ -2754,10 +2791,14 @@ mod tests {
         let mut last_time = 0.0;
         for _ in 0..200 {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            let p = k.handle("simulate_model_poll", &json!({ "job": job })).unwrap();
+            // the dashboard asks for recorded signals by name; a vector gives all its elements
+            let p = k.handle("simulate_model_poll", &json!({ "job": job, "signals": ["y", "nothing"] })).unwrap();
             assert_eq!(p["done"], false);
             if let Some(f) = p["figures"].as_array().filter(|f| !f.is_empty()) {
                 assert_eq!(f.len(), 1);
+                assert_eq!(p["figure_ids"], json!(["y"]));
+                assert_eq!(p["signal_values"]["y"].as_array().map(Vec::len), Some(2), "{}", p["signal_values"]);
+                assert!(p["signal_values"].get("nothing").is_none());
                 let t = p["time"].as_f64().unwrap();
                 assert!(t >= last_time);
                 last_time = t;

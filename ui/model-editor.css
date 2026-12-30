@@ -31,6 +31,22 @@ body.model-window { display: block; }
 .me-body { display: grid; grid-template-columns: 184px 1fr var(--props-col, 250px); min-height: 0; }
 .me.props-collapsed { --props-col: 34px; }
 
+/* Diagram or dashboard (dashboard.js, dashboard.css): the dashboard takes the palette's and
+   the canvas's place; the properties stay for the widget selected. */
+.me-mode { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; margin-left: 8px; flex: none; }
+.me-mode button { border: none; border-radius: 0; background: none; padding: 2px 9px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.me-mode button + button { border-left: 1px solid var(--line); }
+.me-mode button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.me.dash-mode .me-body { grid-template-columns: minmax(0, 1fr) var(--props-col, 250px); }
+.me.dash-mode .me-palette, .me.dash-mode .me-canvas-wrap { display: none; }
+@media (max-width: 640px) {
+  /* narrow: the properties go below the dashboard */
+  .me.dash-mode .me-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .me.dash-mode .me-side { max-height: 40vh; border-left: none; border-top: 1px solid var(--line); }
+  .me.dash-mode.props-collapsed .me-props-bar { flex-direction: row; padding: 6px 10px; }
+  .me.dash-mode.props-collapsed .me-props-bar span { writing-mode: horizontal-tb; }
+}
+
 /* palette */
 .me-palette { overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 6px 8px 16px; }
 .me-palette h4 { margin: 10px 0 4px; font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
