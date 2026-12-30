@@ -37,7 +37,10 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
                 Some(u) => crate::units::quantity(Matrix::col_vec(c.clone()), u.clone()),
                 None => Value::Num(Matrix::col_vec(c.clone())),
             }),
-            Column::Str(c) => Ok(crate::strings::column(c.clone())),
+            Column::Str(c) => Ok(match t.categories.get(name) {
+                Some(cats) => super::categorical::from_column(c, cats),
+                None => crate::strings::column(c.clone()),
+            }),
             Column::Time(k, c) => Ok(match t.zones.get(name) {
                 // clock times in the column's zone back to zoned instants
                 Some(z) => Value::Time(std::rc::Rc::new(crate::time::TimeArray { kind: *k, secs: Matrix::col_vec(c.iter().map(|&x| z.to_utc(x)).collect()), zone: Some(z.clone()) })),
@@ -83,7 +86,12 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Value::Quantity(q) => Value::Num(q.value.clone()),
         v => v,
     };
+    let cats = super::categorical::column_cats(&v);
     let col = match &v {
+        _ if cats.is_some() => {
+            let texts = cats.as_ref().expect("categories").0.clone();
+            if texts.len() == 1 && t.ncols() > 0 { Column::Str(vec![texts[0].clone(); t.nrows()]) } else { Column::Str(texts) }
+        }
         Value::Str(s) if t.ncols() > 0 && !s.contains(',') => Column::Str(vec![s.clone(); t.nrows()]),
         Value::Str(s) => Column::Str(split_list(s)),
         Value::Strs(a) => Column::Str(a.data.clone()),
@@ -116,6 +124,10 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Some(z) => t.zones.insert(name.to_string(), z),
         None => t.zones.remove(name),
     };
+    match cats {
+        Some((_, c)) => t.categories.insert(name.to_string(), c),
+        None => t.categories.remove(name),
+    };
     Ok(t)
 }
 
@@ -143,6 +155,9 @@ fn split_list(s: &str) -> Vec<String> {
 /// Column values for a table constructor: vectors become numeric columns,
 /// a comma-separated string a text column.
 fn to_column(v: &Value) -> Result<Column> {
+    if let Some((texts, _)) = super::categorical::column_cats(v) {
+        return Ok(Column::Str(texts));
+    }
     match v {
         Value::Str(s) => Ok(Column::Str(split_list(s))),
         Value::Strs(a) if a.rows == 1 || a.cols == 1 => Ok(Column::Str(a.data.clone())),
@@ -206,6 +221,7 @@ pub(super) fn columns_table(values: &[Value], names: Vec<String>) -> Result<Tabl
     }
     let mut t = Table::new(names, cols)?;
     t.zones = t.names.iter().zip(values).filter_map(|(n, v)| Some((n.clone(), zone_of(v)?))).collect();
+    t.categories = t.names.iter().zip(values).filter_map(|(n, v)| Some((n.clone(), super::categorical::column_cats(v)?.1))).collect();
     t.units = t.names.iter().zip(values).filter_map(|(n, v)| match v {
         Value::Quantity(q) if !q.unit.is_none() => Some((n.clone(), q.unit.clone())),
         _ => None,
@@ -489,6 +505,7 @@ pub fn register(it: &mut Interpreter) {
             let mut cols = Vec::new();
             let mut units = std::collections::BTreeMap::new();
             let mut zones = std::collections::BTreeMap::new();
+            let mut categories = std::collections::BTreeMap::new();
             for p in a.chunks(2) {
                 let name = str_arg(p, 0, "a column name")?.to_string();
                 // a quantity column keeps its unit: table("v", [50; 90] * unit("km/h"))
@@ -502,11 +519,15 @@ pub fn register(it: &mut Interpreter) {
                 if let Some(z) = zone_of(&p[1]) {
                     zones.insert(name.clone(), z);
                 }
+                if let Some((_, c)) = super::categorical::column_cats(&p[1]) {
+                    categories.insert(name.clone(), c);
+                }
                 names.push(name);
             }
             let mut t = Table::new(names, cols)?;
             t.units = units;
             t.zones = zones;
+            t.categories = categories;
             table_val(t)
         },
     );
@@ -627,23 +648,14 @@ pub fn register(it: &mut Interpreter) {
         },
     );
     for (name, left, help) in [
-        ("innerjoin", false, "innerjoin(A, B) / innerjoin(A, B, \"key\") — rows of A and B with equal keys (default: the columns they share)"),
-        ("join", true, "join(A, B) / join(A, B, \"key\") — every row of A, with B's columns where the key matches (NaN or empty text where not);\n  join(s, delimiter) joins a string array into one string"),
+        ("innerjoin", false, "innerjoin(A, B) / innerjoin(A, B, \"key\") — rows of A and B with equal keys (default: the columns they share);\n  options \"Keys\", \"LeftKeys\"/\"RightKeys\" (keys with other names), \"LeftVariables\"/\"RightVariables\" (the columns to keep)"),
+        ("join", true, "join(A, B) / join(A, B, \"key\") — every row of A, with B's columns where the key matches (NaN or empty text where not);\n  options as in innerjoin;\n  join(s, delimiter) joins a string array into one string"),
     ] {
         it.register(name, help, move |_, a, _| {
             if name == "join" && !matches!(a.first(), Some(Value::Table(_))) {
                 return crate::strings::join(&a);
             }
-            let (ta, tb) = (table_arg(&a, 0, name)?, table_arg(&a, 1, name)?);
-            let keys: Vec<String> = match a.get(2) {
-                Some(Value::Str(s)) => s.split([',', ' ']).filter(|x| !x.is_empty()).map(String::from).collect(),
-                Some(_) => return Err(Error::msg("the key must be a column name")),
-                None => ta.names.iter().filter(|n| tb.names.contains(n)).cloned().collect(),
-            };
-            if keys.is_empty() {
-                return Err(Error::msg("the tables share no column to join on").hint(format!("name the key: {name}(A, B, \"id\")")));
-            }
-            table_val(ta.join(&tb, &keys, left)?)
+            table_val(super::apply::join_tables(&a, name, left)?)
         });
     }
     it.register(
@@ -664,6 +676,7 @@ pub fn register(it: &mut Interpreter) {
     super::timetable::register(it);
     super::rowtimes::register(it);
     super::apply::register(it);
+    super::categorical::register(it);
     it.register("removevars", "removevars(T, \"a, b\") — the table without these columns (their units and descriptions go too)", |_, a, _| {
         let t = table_arg(&a, 0, "removevars")?;
         // "a, b", ["a" "b"] or {'a', 'b'}

@@ -205,6 +205,7 @@ impl Interpreter {
         crate::complex::register(&mut it);
         crate::symbolic::register(&mut it);
         crate::time::register(&mut it);
+        crate::calendar::register(&mut it);
         crate::units::register(&mut it);
         crate::stats::register_all(&mut it);
         crate::everyday::register(&mut it);
@@ -1460,6 +1461,7 @@ impl Interpreter {
                     crate::complex::complex_val(z.re.transpose(), im)
                 }
                 Value::Time(t) => t.with_secs(t.secs.transpose()),
+                v if crate::calendar::of(&v).is_some() => crate::calendar::transpose(&v).expect("calendar duration"),
                 v @ (Value::Cell(_) | Value::Struct(_)) if v.dims().len() > 2 => {
                     return Err(Error::msg("Transpose is not defined for arrays with more than two dimensions").hint("use permute(A, [2 1 3]) to swap the first two dimensions"))
                 }
@@ -1714,6 +1716,14 @@ impl Interpreter {
 
     fn index_handle(&mut self, h: &Rc<std::cell::RefCell<crate::handles::Handle>>, args: &[Expr]) -> Result<Value> {
         let keys = self.eval_args(args)?;
+        // an object (T.c(2) on a categorical column, x(2) of a calendar duration)
+        let obj = match &*h.borrow() {
+            crate::handles::Handle::Object(o) => Some(o.clone()),
+            _ => None,
+        };
+        if let Some(o) = obj {
+            return o.0.index(self, keys).unwrap_or_else(|| Err(Error::msg(format!("A {} cannot be indexed", o.0.class()))));
+        }
         let b = h.borrow();
         match (&*b, keys.as_slice()) {
             (crate::handles::Handle::Map(m), [k]) => m.get(k),
@@ -1886,6 +1896,9 @@ impl Interpreter {
             Err(args) => args,
         };
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
+            return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
+        }
+        if let Some(r) = crate::data::categorical::overload(self, name, &args) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(r) = crate::time::overload(self, name, &args, nargout) {
@@ -2613,6 +2626,11 @@ impl Interpreter {
             }
             _ => {}
         }
+        if let Some(c) = cur.as_ref().and_then(crate::data::categorical::of) {
+            // c(k) = "blue": a new categorical array (it is a value, not a handle)
+            let keys = self.eval_args(args)?;
+            return crate::data::categorical::assign(&c, &keys, &rhs);
+        }
         if let Some(Value::Handle(h)) = &cur {
             // m(key) = v changes the map itself (a handle), so every copy sees it
             let keys = self.eval_args(args)?;
@@ -2935,6 +2953,12 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
             }
         }
     }
+    if let Some(r) = crate::calendar::binary(op, a, b) {
+        return r;
+    }
+    if let Some(r) = crate::data::categorical::binary(op, a, b) {
+        return r;
+    }
     if let Some(r) = crate::time::binary(op, a, b) {
         return r;
     }
@@ -3033,6 +3057,7 @@ fn unary(op: UnOp, v: Value) -> Result<Value> {
             _ => unreachable!(),
         },
         UnOp::Not if matches!(v, Value::SparseComplex(_)) => binary(BinOp::Eq, &v, &Value::scalar(0.0))?,
+        UnOp::Neg if crate::calendar::of(&v).is_some() => crate::calendar::negate(&v).expect("calendar duration"),
         UnOp::Neg if matches!(v, Value::Sys(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
         UnOp::Neg if matches!(v, Value::Sym(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,
         UnOp::Neg if matches!(v, Value::Complex(_) | Value::Quantity(_)) => binary(BinOp::MatMul, &Value::scalar(-1.0), &v)?,

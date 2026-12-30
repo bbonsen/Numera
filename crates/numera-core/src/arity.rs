@@ -68,10 +68,18 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "where" | "select" => 2,
         // timetables (data/rowtimes.rs)
         "timetable" | "readtimetable" => return Some(None),
-        "istable" | "istabular" | "istimetable" | "isregular" | "timetable2table" => 1,
+        "istable" | "istabular" | "istimetable" | "timetable2table" => 1,
+        "isregular" => 2,
         "table2timetable" | "timerange" => 3,
-        "varfun" | "rowfun" | "outerjoin" => return Some(None),
+        "varfun" | "rowfun" | "outerjoin" | "innerjoin" | "join" => return Some(None),
         "lag" => 2,
+        "calyears" | "calquarters" | "calmonths" | "calweeks" | "caldays" | "iscalendarduration" => 1,
+        "calendarDuration" => 6,
+        "categorical" => return Some(None),
+        "categories" | "countcats" | "iscategorical" | "isundefined" | "isordinal" => 1,
+        "removecats" => 2,
+        "iscategory" | "addcats" | "reordercats" => 2,
+        "renamecats" | "mergecats" => 3,
         // files by identifier, paths and JSON (fileio.rs, numera-data json.rs)
         "fclose" | "fgetl" | "feof" | "frewind" | "ftell" | "fileparts" | "jsondecode" => 1,
         "fgets" => 2,
@@ -172,7 +180,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "sym" | "collect" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
         "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" | "wcdiskmargin" => 2,
-        "linspace" | "sum" | "mean" | "median" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "innerjoin" | "join" | "matches" | "dateshift" |
+        "linspace" | "sum" | "mean" | "median" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "balred" | "loopsens" | "place" |
         "acker" | "sort" | "conv2" | "fspecial" | "imresize" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
         "combine" | "symsum" | "gbasis" | "contains" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" | "c2d" | "max" | "min" | "std" | "var" |
