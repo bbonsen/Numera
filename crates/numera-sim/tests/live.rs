@@ -371,3 +371,28 @@ fn the_live_plan_of_a_model_lists_its_links_without_running() {
     let bad = parse_model(&PANEL.replace(r#""topic":"y"}"#, r#""topic":"y","method":"GET"}"#)).unwrap();
     assert!(simulate(&bad).unwrap_err().contains("POST or PUT"));
 }
+
+#[test]
+fn a_connection_that_fails_stops_the_run_with_its_error_and_is_closed() {
+    struct Broken(usize, bool);
+    impl LiveIo for Broken {
+        fn open(&mut self, points: &[LivePoint]) -> Result<Vec<bool>, String> {
+            Ok(vec![true; points.len()])
+        }
+        fn read(&mut self, _t: f64, _inbox: &mut LiveInbox) {
+            self.0 += 1;
+        }
+        fn write(&mut self, _t: f64, _point: usize, _values: &[f64]) {}
+        fn error(&mut self) -> Option<String> {
+            (self.0 > 3).then(|| "net: the broker closed the connection".to_string())
+        }
+        fn close(&mut self) {
+            self.1 = true;
+        }
+    }
+    let m = parse_model(PANEL).unwrap();
+    let mut io = Broken(0, false);
+    let e = simulate_realtime_live(&m, &fast(10, 0.01), &mut |_, _| Control::Go, Some(&mut io)).unwrap_err();
+    assert!(e.contains("broker closed"), "{e}");
+    assert!(io.1, "closed after the error");
+}

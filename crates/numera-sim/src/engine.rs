@@ -3139,7 +3139,7 @@ pub(crate) enum Segment {
 /// Live inputs and outputs of a fixed-step run (see [`crate::live`]): `before` each step may
 /// write the run's inport values, `after` it (once its point is recorded) reads its signals.
 pub(crate) trait StepIo {
-    fn before(&mut self, t: f64, rs: &mut RunState);
+    fn before(&mut self, t: f64, rs: &mut RunState) -> Result<(), String>;
     fn after(&mut self, t: f64, y: &[f64]);
 }
 
@@ -3177,7 +3177,7 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
             sim.rs.hit[i] = crate::timing::is_hit(step as u64, *d, doff[i]);
         }
         if let Some(io) = io.as_deref_mut() {
-            io.before(t, &mut sim.rs);
+            io.before(t, &mut sim.rs)?;
         }
         sim.eval(t, &x, Upd::ALL);
         if c.major_resets(&sim.y, &mut sim.rs, &mut x) {

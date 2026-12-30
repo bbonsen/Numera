@@ -317,8 +317,11 @@ fn put(rs: &mut RunState, id: &str, v: &[f64]) {
 }
 
 impl StepIo for LiveRun<'_> {
-    fn before(&mut self, t: f64, rs: &mut RunState) {
+    fn before(&mut self, t: f64, rs: &mut RunState) -> Result<(), String> {
         self.io.read(t, &mut self.inbox);
+        if let Some(e) = self.io.error() {
+            return Err(e);
+        }
         let eps = 1e-9 * self.dt;
         for s in &mut self.ins {
             let got = match self.inbox.take(s.point) {
@@ -351,6 +354,7 @@ impl StepIo for LiveRun<'_> {
         }
         self.counts.overwritten.set(self.inbox.overwritten);
         self.counts.rejected.set(self.inbox.rejected);
+        Ok(())
     }
 
     fn after(&mut self, t: f64, y: &[f64]) {

@@ -117,7 +117,13 @@ pub trait LiveIo {
     /// `live_out` when its input changed or its period came round, a CAN or serial block every
     /// period).
     fn write(&mut self, t: f64, point: usize, values: &[f64]);
-    /// The run ended (or stopped).
+    /// Asked after each `read`: an error that stops the run (a connection that failed for
+    /// good). A connection that is only slow or quiet is no error: its inputs time out.
+    fn error(&mut self) -> Option<String> {
+        None
+    }
+    /// The run ended (or stopped, or failed). Send the `safe` values of the outputs that have
+    /// them (`live_out`, and `can_transmit`/`serial_transmit`), then close the connections.
     fn close(&mut self) {}
 }
 
