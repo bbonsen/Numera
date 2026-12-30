@@ -19,3 +19,6 @@ numera-data = { path = "crates/numera-data" }
 numera-mcp = { path = "crates/numera-mcp" }
 numera-kernel = { path = "crates/numera-kernel" }
 numera-doc = { path = "crates/numera-doc" }
+
+[profile.dev.package.faer]
+opt-level = 3
