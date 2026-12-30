@@ -240,12 +240,37 @@ the API key is used.
 Keep the original `.p12`, `.pfx`, `.p8` and GPG key in a password manager or other safe place;
 GitHub secrets cannot be read back. Secrets are not passed to workflows triggered from forks.
 
+### Checking the secrets: the preflight
+
+After adding or changing a secret, run *Actions → Signing preflight → Run workflow* (or
+`gh workflow run preflight.yml`). It builds and releases nothing and takes about a minute. Each
+check runs only when its secrets are set:
+
+| Check | What it does |
+|---|---|
+| Apple (macOS runner) | imports `APPLE_CERTIFICATE` with `APPLE_CERTIFICATE_PASSWORD` into a keychain of its own; checks that `APPLE_SIGNING_IDENTITY` is a *Developer ID Application* identity, that the certificate holds exactly that identity, and that it has not expired (a warning within 30 days); checks the form of `APPLE_API_ISSUER` (a UUID), `APPLE_API_KEY` (10 characters) and `APPLE_API_PRIVATE_KEY` (a P-256 `.p8`), or of the Apple ID set (and that `APPLE_TEAM_ID` is the identity's team); then asks Apple with `xcrun notarytool history`, which only reads |
+| GPG | imports `GPG_PRIVATE_KEY`, checks it is a secret key that has not expired, signs a test text with `GPG_PASSPHRASE` and verifies the signature |
+| Update key | signs a test file with `TAURI_SIGNING_PRIVATE_KEY` and its password through the Tauri CLI, then checks the signature against `plugins.updater.pubkey` in `tauri.conf.json`, as the installed app would |
+
+A failure names the secret and what is wrong with it, for example "APPLE_API_ISSUER: is not a
+UUID". It never prints a secret's value or a piece of one. The only thing it shows from the
+certificate is the kind of each identity in it (such as *Apple Distribution*). Tick *Skip the
+Apple checks* to leave Apple out.
+
+The Release workflow runs the same preflight as its first job, and builds nothing when it fails.
+It leaves out the Apple checks when macOS is not built (`platforms: windows-linux`) or is built
+with `macos_unsigned`. The scripts are `.github/scripts/preflight-apple.sh`,
+`preflight-gpg.sh` and `preflight-updater.mjs`, and they run on a Mac as well with the secrets in
+the environment; `PREFLIGHT_OFFLINE=1` leaves out the question to Apple.
+
 ## 3. Cutting a release
 
 1. Set the new version in the three places that carry it: `version` in the root `Cargo.toml`
    (`[workspace.package]`), `package.json` and `crates/numera-app/tauri.conf.json`. Commit
    (`cargo build` updates `Cargo.lock`; commit that too).
-2. Tag and push the tag:
+2. If a secret changed since the last release, run the signing preflight first (*Actions →
+   Signing preflight*, see above); the release runs it too, but only after the tag is pushed.
+3. Tag and push the tag:
 
    ```bash
    git tag -a v0.2.0 -m "Numera 0.2.0"
@@ -263,7 +288,7 @@ GitHub secrets cannot be read back. Secrets are not passed to workflows triggere
    their files and tag can no longer change, so a broken release needs a new version number.
    Write the release notes first in `docs/release-notes/<tag>.md` (for example
    `docs/release-notes/v0.3.1.md`); without that file GitHub generates them.
-3. Optional, to build the macOS part on a Mac instead (this also creates the release when it
+4. Optional, to build the macOS part on a Mac instead (this also creates the release when it
    does not exist yet):
 
    ```bash
@@ -416,6 +441,25 @@ Each `signature` is the base64 of a minisign signature (the `.sig` file), whose 
 names the version; the app checks it against its built-in public key before installing.
 
 ## Troubleshooting
+
+0.7.1's macOS job failed four times, each time after a long build, on mistakes that the
+preflight now finds in a minute:
+
+- **"APPLE_SIGNING_IDENTITY: is an "Apple Distribution" identity"**: that certificate is for the
+  App Store. Apps downloaded from elsewhere need a *Developer ID Application* certificate
+  (developer.apple.com → Certificates → +). Export it from Keychain Access with its private key as
+  `.p12`, and set `APPLE_SIGNING_IDENTITY` to its full name. `security find-identity -v -p
+  codesigning` on your Mac lists the exact name.
+- **"APPLE_API_ISSUER: is not a UUID"** (twice in 0.7.1): the issuer is the *Issuer ID* shown
+  above the list of keys in App Store Connect → Users and Access → Integrations → App Store
+  Connect API, like `69a6de7e-…`. It is not the Key ID (`APPLE_API_KEY`), and it is not the team
+  ID.
+- **"GPG_PASSPHRASE: is not set" / "does not unlock GPG_PRIVATE_KEY"**: add the passphrase of
+  that key as `GPG_PASSPHRASE`. Check it locally with
+  `echo test | gpg --pinentry-mode loopback --clearsign --local-user <key id>`.
+- **"Apple does not accept …"**: the form of each value is right, but Apple refused them
+  together. Common causes: a revoked key, a key with too few rights (it needs the *Developer*
+  role), or an issuer from another team.
 
 - **"latest.json lacks a platform"**: that platform's job built without making a `.sig`
   (check its *Update signing setup* log), or its updater artifact is named in a way

@@ -1,0 +1,114 @@
+name: Signing preflight
+
+# Checks the signing secrets in about a minute, before anything is built: the Apple
+# certificate, identity and notarization credentials (Apple is asked, read-only), the GPG key
+# and passphrase, and the update-signing key against the public key in tauri.conf.json. Each
+# check runs only when its secrets are set. The release workflow runs this first and builds
+# nothing when it fails; run it by hand (Actions → Signing preflight → Run workflow) after
+# changing a secret, which releases nothing. Errors name the secret and what is wrong with it,
+# never its value. Scripts: .github/scripts/preflight-*.
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_apple:
+        description: "Skip the Apple checks (as a release with macos_unsigned does)"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      skip_apple:
+        description: "Skip the Apple checks (macOS not built, or built unsigned)"
+        type: boolean
+        default: false
+      ref:
+        description: "What to check out (the release's tag), for the public key in tauri.conf.json"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  # A job's `if` cannot read secrets, so this one says which are set (true/false only).
+  which:
+    name: Which secrets are set
+    runs-on: ubuntu-latest
+    outputs:
+      apple: ${{ steps.set.outputs.apple }}
+      gpg: ${{ steps.set.outputs.gpg }}
+      updater: ${{ steps.set.outputs.updater }}
+    steps:
+      - id: set
+        env:
+          APPLE: ${{ secrets.APPLE_CERTIFICATE != '' || secrets.APPLE_SIGNING_IDENTITY != '' || secrets.APPLE_API_KEY != '' || secrets.APPLE_ID != '' }}
+          GPG: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+          UPDATER: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          CHECK_APPLE: ${{ !inputs.skip_apple }}
+        run: |
+          apple=false; [[ "$APPLE" == true && "$CHECK_APPLE" == true ]] && apple=true
+          echo "apple=$apple" >> "$GITHUB_OUTPUT"
+          echo "gpg=$GPG" >> "$GITHUB_OUTPUT"
+          echo "updater=$UPDATER" >> "$GITHUB_OUTPUT"
+          [[ "$CHECK_APPLE" == true ]] || echo "Apple checks skipped (macos_unsigned, or macOS is not built)."
+          echo "Checking: Apple $apple, GPG $GPG, update key $UPDATER"
+
+  apple:
+    name: Apple certificate and notarization
+    needs: which
+    if: needs.which.outputs.apple == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Check the Apple secrets
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash .github/scripts/preflight-apple.sh
+
+  gpg:
+    name: GPG key and passphrase
+    needs: which
+    if: needs.which.outputs.gpg == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Check the GPG secrets
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: bash .github/scripts/preflight-gpg.sh
+
+  updater:
+    name: Update-signing key
+    needs: which
+    if: needs.which.outputs.updater == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+      - name: Tauri CLI
+        run: npm ci --ignore-scripts
+      - name: Check the update-signing key against tauri.conf.json
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node .github/scripts/preflight-updater.mjs

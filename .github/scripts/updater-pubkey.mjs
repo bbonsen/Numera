@@ -11,10 +11,12 @@
 // release workflow runs --check before it builds anything signed.
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 
-export const CONF = join(dirname(fileURLToPath(import.meta.url)), "../../crates/numera-app/tauri.conf.json");
+// NUMERA_TAURI_CONF points elsewhere, for tests
+export const CONF = process.env.NUMERA_TAURI_CONF || join(dirname(fileURLToPath(import.meta.url)), "../../crates/numera-app/tauri.conf.json");
 
 /**
  * Reads a public key in any of the forms above.
@@ -39,6 +41,35 @@ export function parsePubkey(input) {
   if (raw.subarray(0, 2).toString("latin1") !== "Ed") throw new Error("not an Ed25519 minisign key");
   const keyId = Buffer.from(raw.subarray(2, 10)).reverse().toString("hex").toUpperCase();
   return { pubkey: Buffer.from(lines.join("\n") + "\n", "utf8").toString("base64"), keyId };
+}
+
+/**
+ * Checks a minisign signature (the base64 `.sig` text `tauri signer sign` writes) of `data`
+ * against a public key in the form tauri.conf.json holds, as the updater plugin does: the key
+ * ids must agree, the signature must cover the data (BLAKE2b-512 prehashed for "ED"), and the
+ * global signature must cover the trusted comment.
+ * @returns {{ keyId: string, signedBy: string }}
+ */
+export function verifySignature(pubkeyB64, sigB64, data) {
+  const { keyId } = parsePubkey(pubkeyB64);
+  const lines = Buffer.from(sigB64.trim(), "base64").toString("utf8").split(/\r?\n/);
+  const [, sigLine, trusted, globalLine] = lines;
+  if (!sigLine || !trusted?.startsWith("trusted comment: ") || !globalLine) throw new Error("not a minisign signature");
+  const sig = Buffer.from(sigLine, "base64");
+  if (sig.length !== 74) throw new Error(`the signature is ${sig.length} bytes, not 74`);
+  const alg = sig.subarray(0, 2).toString("latin1");
+  const signedBy = Buffer.from(sig.subarray(2, 10)).reverse().toString("hex").toUpperCase();
+  if (signedBy !== keyId) throw new Error(`signed by key ${signedBy}, but the public key is ${keyId}: they are not a pair`);
+  const pub = Buffer.from(Buffer.from(Buffer.from(pubkeyB64, "base64").toString("utf8").trim().split(/\r?\n/)[1], "base64").subarray(10));
+  const key = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), pub]), format: "der", type: "spki" });
+  const message = alg === "ED" ? createHash("blake2b512").update(data).digest() : alg === "Ed" ? Buffer.from(data) : null;
+  if (!message) throw new Error(`unknown signature algorithm ${JSON.stringify(alg)}`);
+  if (!cryptoVerify(null, message, key, sig.subarray(10))) throw new Error("the signature does not match the data and key");
+  const comment = Buffer.from(trusted.slice("trusted comment: ".length), "utf8");
+  if (!cryptoVerify(null, Buffer.concat([sig.subarray(10), comment]), key, Buffer.from(globalLine, "base64"))) {
+    throw new Error("the trusted comment's signature does not match");
+  }
+  return { keyId, signedBy };
 }
 
 /** The config text with its pubkey replaced; every other byte stays. */
