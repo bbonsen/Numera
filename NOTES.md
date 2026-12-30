@@ -562,6 +562,14 @@ From the language: `[t, y, names] = simulate("motor_speed.nsim")`, and in real t
 `[t, y, names, info] = simulate("motor_speed.nsim", "RealTime", 1, "Duration", 5)`, where `info` holds the
 steps, overruns, latest step and load.
 
+**Live data.** Knobs, sliders, toggles and push buttons are set from the dashboard while a model runs in
+real time; `live_in` and `live_out` blocks take and send values on a live connection of the computer,
+named in the model (its address and passwords stay on the computer), and the CAN and serial blocks use
+the same path. Without a connection they run as in a simulation. The connection `loopback` needs no
+network: `examples/live_dashboard.nsim` runs a room's thermostat whose sensor reading goes through it,
+e.g. `simulate("live_dashboard.nsim", "RealTime", 1, "Duration", 60)`. For programs around the
+simulator: implement `numera_sim::live::LiveIo` and run `realtime::simulate_realtime_live`.
+
 More examples: `digital_control.nsim` (a sampled PI controller in a subsystem, with
 code generation), `bouncing_ball.nsim` (adaptive solver, an integrator reset by a
 zero-crossing event), `cruise_control.nsim` (a 2-D engine map, rate limiter and a

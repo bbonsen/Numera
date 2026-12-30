@@ -117,7 +117,13 @@ pub trait LiveIo {
     /// `live_out` when its input changed or its period came round, a CAN or serial block every
     /// period).
     fn write(&mut self, t: f64, point: usize, values: &[f64]);
-    /// The run ended (or stopped).
+    /// Asked after each `read`: an error that stops the run (a connection that failed for
+    /// good). A connection that is only slow or quiet is no error: its inputs time out.
+    fn error(&mut self) -> Option<String> {
+        None
+    }
+    /// The run ended (or stopped, or failed). Send the `safe` values of the outputs that have
+    /// them (`live_out`, and `can_transmit`/`serial_transmit`), then close the connections.
     fn close(&mut self) {}
 }
 
@@ -148,6 +154,18 @@ pub fn points(model: &Model, widths: &HashMap<String, usize>) -> Vec<LivePoint> 
         out.push(LivePoint { block: b.id.clone(), kind: b.kind.clone(), input, names, initial });
     }
     out
+}
+
+/// The live points of a model without running it (for showing what a run would read and
+/// write before it is allowed to): the model flattened, `live_out` widths from compiling it
+/// when it compiles (else 1). Never opens anything.
+pub fn plan(model: &Model) -> Result<Vec<LivePoint>, String> {
+    let flat = crate::model::flatten(model)?;
+    let widths = match crate::engine::Compiled::new(model) {
+        Ok(c) => flat.blocks.iter().filter(|b| matches!(b.kind, BlockKind::LiveOut { .. })).filter_map(|b| c.width_into(&b.id).map(|w| (b.id.clone(), w))).collect(),
+        Err(_) => HashMap::new(),
+    };
+    Ok(points(&flat, &widths))
 }
 
 fn value_names(w: usize) -> Vec<String> {
@@ -223,9 +241,12 @@ pub fn lower(model: &Model, served: &HashSet<String>) -> Result<Model, String> {
             }
             BlockKind::Toggle { value, on: v_on, off } => blocks.push(as_block(source(Vals::One(if *value { *v_on } else { *off })))),
             BlockKind::PushButton { off, .. } => blocks.push(as_block(source(Vals::One(*off)))),
-            BlockKind::LiveIn { connection, value, status, timeout, period, sim_input, .. } => {
+            BlockKind::LiveIn { connection, value, status, timeout, period, qos, sim_input, .. } => {
                 if connection.trim().is_empty() {
                     return Err(format!("{shown}: live_in needs the name of a connection"));
+                }
+                if *qos > 1 {
+                    return Err(format!("{shown}: qos must be 0 or 1"));
                 }
                 if timeout.is_some_and(|t| t.is_nan() || t <= 0.0) || period.is_some_and(|p| p.is_nan() || p <= 0.0) {
                     return Err(format!("{shown}: timeout and period must be above 0"));
@@ -248,9 +269,15 @@ pub fn lower(model: &Model, served: &HashSet<String>) -> Result<Model, String> {
                     }
                 }
             }
-            BlockKind::LiveOut { connection, period, .. } => {
+            BlockKind::LiveOut { connection, period, qos, method, .. } => {
                 if connection.trim().is_empty() {
                     return Err(format!("{shown}: live_out needs the name of a connection"));
+                }
+                if *qos > 1 {
+                    return Err(format!("{shown}: qos must be 0 or 1"));
+                }
+                if method.as_deref().is_some_and(|m| !m.eq_ignore_ascii_case("post") && !m.eq_ignore_ascii_case("put")) {
+                    return Err(format!("{shown}: method must be POST or PUT"));
                 }
                 if period.is_some_and(|p| p.is_nan() || p <= 0.0) {
                     return Err(format!("{shown}: period must be above 0"));
@@ -279,6 +306,28 @@ pub fn lower(model: &Model, served: &HashSet<String>) -> Result<Model, String> {
         connections.push((src, dst.clone()));
     }
     Ok(Model { blocks, connections, ..model.clone() })
+}
+
+/// Makes the [`LiveIo`] of a real-time run started from the language.
+pub type Factory = Box<dyn Fn() -> Box<dyn LiveIo> + Send + Sync>;
+
+static FACTORY: std::sync::Mutex<Option<Factory>> = std::sync::Mutex::new(None);
+
+/// Install the program's live connections for real-time runs started from the language
+/// (`simulate(..., "RealTime", 1)`); `None` goes back to [`Loopback`] only.
+pub fn set_factory(f: Option<Factory>) {
+    if let Ok(mut g) = FACTORY.lock() {
+        *g = f;
+    }
+}
+
+/// The live connections of a run started from the language: the installed factory's, or
+/// [`Loopback`].
+pub fn new_io() -> Box<dyn LiveIo> {
+    match FACTORY.lock().ok().as_deref().and_then(|f| f.as_ref()) {
+        Some(f) => f(),
+        None => Box::new(Loopback::default()),
+    }
 }
 
 /// The connection `loopback`: what a `live_out` of that connection sends to a topic (and
