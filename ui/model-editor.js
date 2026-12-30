@@ -2457,7 +2457,9 @@
       });
       loadFixed();
     };
-    for (const s of info.signals) {
+    // a bus: a row for each element (`d.a`), in its own format
+    const rows = info.signals.flatMap((s) => (s.elements?.length ? s.elements.map((e) => ({ ...e, width: 1 })) : [s]));
+    for (const s of rows) {
       const own = given[s.name] || {};
       const r = el("tr", { class: own.word != null || own.frac != null ? "own" : "" }, t);
       const name = el("td", {}, r, s.name + (s.width > 1 ? ` (×${s.width})` : ""));
@@ -2501,7 +2503,9 @@
     const m = new Map();
     for (const s of info.signals) {
       if (path && !s.name.startsWith(path + "/")) continue;
-      m.set(path ? s.name.slice(path.length + 1) : s.name, s.q + (s.width > 1 ? ` ×${s.width}` : ""));
+      // a bus shows each element's format
+      const q = s.elements?.length ? s.elements.map((e) => e.q).join(", ") : s.q + (s.width > 1 ? ` ×${s.width}` : "");
+      m.set(path ? s.name.slice(path.length + 1) : s.name, q);
     }
     return m;
   }
