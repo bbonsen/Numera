@@ -5,6 +5,7 @@
 
 pub mod ai;
 pub mod figures;
+pub mod live;
 pub mod serial;
 pub mod recovery;
 pub mod trust;

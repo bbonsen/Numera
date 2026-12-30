@@ -6,6 +6,7 @@
 //! [`generate_project`] then adds the start-up code, the drivers and the main loop that connect
 //! the ports to the pins.
 
+pub mod codec;
 pub mod desktop;
 mod esp32;
 pub mod fixed;
