@@ -2405,10 +2405,11 @@
       if (s.trim() === "" || !Number.isInteger(v) || v < 0 || v > 0x1fffffff) throw new Error("a number such as 0x100 or 256");
       mutate(() => { b.message = v; if (v > 0x7ff) b.extended = true; });
     }, { hint: PARAM_HINT.message });
-    field(box, "Signals", signalsText(b.signals), (s) => { const v = parseSignals(s, b.signals); mutate(() => { b.signals = v; prune(d); }); }, { textarea: 4, hint: PARAM_HINT.signals });
+    field(box, "Signals", signalsText(b.signals), (s) => { const v = parseSignals(s, b.signals); mutate(() => { setSignals(b, v); prune(d); }); }, { textarea: 4, hint: PARAM_HINT.signals });
     if (b.type === "can_receive") startValues(box, b, "message");
     else {
       periodField(box, b);
+      safeField(box, b, "message");
       field(box, "bytes", b.bytes ?? "", (s) => {
         const v = s.trim() === "" ? undefined : parseNum(s);
         if (v !== undefined && !(Number.isInteger(v) && v >= 1 && v <= 8)) throw new Error("1 to 8");
@@ -2454,6 +2455,23 @@
     if (b.type.endsWith("_read")) startValues(box, b, "transfer");
     else periodField(box, b);
   }
+  // safe values (can_transmit, serial_transmit): one per signal, sent once when a real-time run
+  // stops, ends or fails; they follow their signals when signals are added, removed or reordered
+  const SV = () => window.NumeraSafeValues;
+  function setSignals(b, v) {
+    if (b.safe !== undefined && b.type.endsWith("_transmit")) {
+      const r = SV().refitSafe(b.safe, b.signals, v);
+      setOrDelete(b, "safe", r.safe);
+      if (r.added.length) toast(`${b.id}: safe value 0 for the new signal${r.added.length > 1 ? "s" : ""} ${r.added.join(", ")}; check it in the properties`);
+    }
+    b.signals = v;
+  }
+  function safeField(box, b, what) {
+    field(box, "Safe values", SV().safeText(b.safe), (s) => {
+      const v = SV().parseSafe(s, b.signals);
+      mutate(() => setOrDelete(b, "safe", v));
+    }, { placeholder: "none", hint: `one number per signal (${(b.signals || []).map((x) => x.name).join(", ")}), sent in one last ${what} when a real-time run stops, ends or fails: a motor stopped, a valve closed. Empty sends nothing.` });
+  }
   function startValues(box, b, what) {
     field(box, "Start values", (b.signals || []).map((x) => x.value ?? 0).join(" "), (s) => {
       const v = parseVec(s);
@@ -2472,10 +2490,10 @@
     field(box, "Numbers (names)", (b.signals || []).map((x) => x.name).join(", "), (s) => {
       const v = names(s);
       if (!v.length || v.length > 16) throw new Error("1 to 16 names");
-      mutate(() => { b.signals = v.map((name) => b.signals.find((x) => x.name === name) || { name }); prune(d); });
+      mutate(() => { setSignals(b, v.map((name) => b.signals.find((x) => x.name === name) || { name })); prune(d); });
     }, { hint: "in the order of the line, separated by commas" });
     if (b.type === "serial_receive") startValues(box, b, "line");
-    else periodField(box, b);
+    else { periodField(box, b); safeField(box, b, "line"); }
   }
   /** The board and its settings, in the model's properties. */
   function boardProps(box, m) {
@@ -3013,7 +3031,7 @@
       const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", "fixed_point", ...COND_KEYS,
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : []),
-        ...(LIVE_BLOCKS.has(b.type) ? LIVE_KEYS : [])]);
+        ...(LIVE_BLOCKS.has(b.type) ? LIVE_KEYS : []), ...(b.type === "can_transmit" || b.type === "serial_transmit" ? ["safe"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
       if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "ts_offset", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
