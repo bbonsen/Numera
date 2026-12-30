@@ -317,6 +317,46 @@ fn a_nonvirtual_bus_goes_through_a_fixed_point_subsystem() {
     assert_eq!(rows_b, rows, "the board's model computes what the desktop's does");
 }
 
+/// On its own (`numera codegen --fixed`), a port with a nonvirtual bus is a struct of raw values
+/// with a member per element; the replay test passes through them.
+#[test]
+fn on_its_own_a_bus_port_is_a_struct_of_raw_values() {
+    let model = parse_model(BUS_FX).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let code = generate_fixed(&model, "fx", &FixedOptions::of(&fx, false)).unwrap();
+    let h = &code.files[0].1;
+    assert!(h.contains("} fx_fx_Pair_q;") && h.contains("fx_fx_Pair_q u;") && h.contains("fx_fx_Pair_q y;"), "{h}");
+    assert_eq!(code.inputs[0].bus, Some(("fx_fx_Pair_q".to_string(), vec!["a".to_string(), "n".to_string()])));
+    assert!(code.outputs[1].bus.is_none(), "z is a plain vector");
+    assert!(code.files[2].1.contains("fx_fx_U.u.n = in_u[k * 2 + 1];"), "{}", code.files[2].1);
+    // the typedef only once: in the header
+    assert!(!code.files[1].1.contains("typedef"), "{}", code.files[1].1);
+    let Some(cc) = host_cc() else { return };
+    let d = std::env::temp_dir().join(format!("numera_fixed_alone_bus_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, body) in &code.files {
+        std::fs::write(d.join(f), body).unwrap();
+    }
+    let out = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wshadow", "-O2", "-o"])
+        .arg(d.join("replay"))
+        .arg(d.join("fx_fx.c"))
+        .arg(d.join("fx_fx_test.c"))
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(d.join("replay")).output().unwrap();
+    let text = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+    assert!(run.status.success(), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("y: largest error")), "{text}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// The rows of a board project's host harness (`host_test/main.c`): names and values.
 fn run_board_c(model: &numera_sim::model::Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
     let cc = host_cc()?;

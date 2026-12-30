@@ -414,7 +414,8 @@ Numera simulates the model, logs the range of every signal in the subsystem and 
 of `--word` bits (8 to 32, default 16) with as many fraction bits as its range (plus 25 %) leaves; it
 prints them as `Q2.13` and so on. The C (`ctrl_fx.c`, `ctrl_fx.h`) has `ctrl_fx_init()`,
 `ctrl_fx_step()` and the raw values in `ctrl_fx_U` and `ctrl_fx_Y` (value = raw / 2^frac, the fraction
-bits are in the header). It computes in integers only, rounds to the nearest and saturates instead of
+bits are in the header; a port that carries a nonvirtual bus is a struct of raw values there, with a member
+per element: `ctrl_fx_U.u.a`). It computes in integers only, rounds to the nearest and saturates instead of
 wrapping. `ctrl_fx_test.c` replays the simulated inputs and fails when an output differs from the
 simulation by more than its tolerance: one step of its format for every rounding before it, plus a small
 part of its range; a comparison, a sign or a staircase lookup may land on the other side of a threshold
