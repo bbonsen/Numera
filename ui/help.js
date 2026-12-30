@@ -1850,7 +1850,7 @@ out of the firmware.</p>
 in a subsystem is one of its physical ports: link the components inside to it, and outside link to the port of that name on the
 subsystem's block (its <b>side</b> puts it on the left or right). What is linked to it inside and outside is one node, so a network
 can spread over several levels and is simulated, linearized and generated to C as one. <b>Make subsystem</b> adds the connection
-ports itself. Components cannot be in a conditional subsystem: a network always runs. In the file a subsystem has its own
+ports itself. A network in an enabled or action subsystem pauses while the subsystem is off and holds its states, or starts again from its start values when the subsystem resets its states; all of the network must be in that one subsystem, and a triggered subsystem refuses one. A library block made from a subsystem with connection ports has them as its physical ports too. In the file a subsystem has its own
 <code>"links"</code>, and outside its ports are <code>"plant.p"</code>.</p>
 <p><b>From Modelica.</b> <code>importmodelica("circuit.mo", "circuit.nsim")</code> (or <code>numera modelica circuit.mo</code>)
 reads a Modelica model built from Standard Library components that Numera has — resistors, capacitors, sources and sensors,
@@ -1871,8 +1871,8 @@ If-expressions (<code>u = if time &lt; 1 then 1 else 0</code>, with <code>elseif
 <code>if</code> equations whose branches give the same variables, and <code>algorithm</code> sections of assignments
 (<code>y := 0; if c then y := 1; end if;</code>, and <code>for i in 1:n loop s := s + x[i]; end for;</code>) work; they switch without events.
 Whole arrays work in equations and assignments, element by element: <code>der(x) = -k .* x</code>, <code>v = {1, 2, 3} + x</code>,
-<code>total = sum(x)</code>. Of <code>Modelica.Blocks</code>: the sources Constant, Step, Sine, Ramp and Pulse, Gain, Add, Feedback, Product,
-Abs, Sign, Limiter, DeadZone, and FirstOrder, SecondOrder, TransferFunction, Derivative, PI, PID and Integrator (from rest). <code>when</code> conditions may join comparisons
+<code>total = sum(x)</code>. Of <code>Modelica.Blocks</code>: the sources Constant, Step, Sine, Ramp, TimeTable and Pulse, Gain, Add, Add3, Feedback, Product, Max, Min,
+Abs, Sign, Limiter, DeadZone, SlewRateLimiter, FixedDelay, and FirstOrder, SecondOrder, TransferFunction, Derivative, PI, PID, Integrator and LimIntegrator, with their start values (<code>y_start</code>, <code>x_start</code>, <code>initType = InitialState</code> or <code>InitialOutput</code>; a transfer function starts from rest). <code>when</code> conditions may join comparisons
 with <code>and</code>, <code>or</code> and <code>not</code>, with <code>elsewhen</code> branches. <code>record</code>s group parameters and variables (<code>parameter Data d(R = 200)</code>,
 <code>d.R</code>). What is not in this subset is refused with its line. FMUs from other tools run in the <b>FMU</b> block (see Simulation &amp; C code).</p>
 <p>Not yet: live tuning of component parameters; in imported Modelica, nonlinear systems of equations, <code>while</code> loops, matrices and user-defined connectors.

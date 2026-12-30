@@ -1270,10 +1270,10 @@ fn connection_port_mistakes_are_explained() {
     let m = NESTED_RLC.replace("SOLVER", "rk4");
     let e = sim_err(&m.replace(r#"["AM.n","plant.p"]"#, r#"["AM.n","plant.q"]"#));
     assert!(e.contains("subsystem `plant` has no connection port `q`"), "{e}");
-    // a network always runs
+    // a network executes as a whole: not partly in a conditional subsystem
     let e = sim_err(&m.replace(r#""id":"cap","type":"subsystem","#, r#""id":"cap","type":"subsystem","control":"enabled","#)
         .replace(r#"["cap","y2"]"#, r#"["cap","y2"],["VS","cap"]"#));
-    assert!(e.contains("plant/cap/C1: a physical component cannot be in a conditional subsystem"), "{e}");
+    assert!(e.contains("plant/cap/C1 and V1 are joined") && e.contains("put all of it in one conditional subsystem"), "{e}");
     // components are named by their path
     let e = sim_err(&m.replace(r#"{"id":"C1","type":"Capacitor","C":1}"#, r#"{"id":"C1","type":"Mass","m":1}"#));
     assert!(e.contains("plant/cap/C1 has no port `p`") && !e.contains("__"), "{e}");
@@ -1313,4 +1313,88 @@ fn a_directional_valve_moves_a_cylinder_out_and_in() {
     assert!(s1 > 0.095 && s1 < 0.108, "out: {s1}");
     assert!(s2 < s1 - 0.005, "back in: {s1} -> {s2}");
     assert!((s3 - s2).abs() < 0.1 * (s1 - s2), "stops: {s2} -> {s3}");
+}
+
+/// An RC circuit (τ = 0.25 s) in an enabled subsystem, on from 0 to 1 s, off to 2 s and on
+/// again to 3 s. While it is off the network pauses: the capacitor keeps its charge and the
+/// output holds. With `reset_states` it starts again from an empty capacitor at 2 s.
+pub const ENABLED_RC: &str = r#"{"name":"enabled_rc","dt":0.001,"t_end":3,"solver":"SOLVER","rtol":1e-9,"atol":1e-12,
+  "blocks":[{"id":"en","type":"pulse","amplitude":1,"period":2,"duty":0.5},
+    {"id":"rc","type":"subsystem","control":"enabled"RESET,
+     "blocks":[{"id":"V","type":"ConstantVoltage","V":1},{"id":"R","type":"Resistor","R":1},{"id":"C","type":"Capacitor","C":0.25},
+       {"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"v","type":"outport"}],
+     "connections":[["VS","v"]],
+     "links":[["V.p","R.p"],["R.n","C.p"],["C.n","G.p"],["V.n","G.p"],["VS.p","C.p"],["VS.n","G.p"]]},
+    {"id":"v","type":"scope"},
+    {"id":"tf","type":"subsystem","control":"enabled"RESET,
+     "blocks":[{"id":"one","type":"constant","value":1},{"id":"G","type":"transfer_fn","num":[1],"den":[0.25,1]},{"id":"y","type":"outport"}],
+     "connections":[["one","G"],["G","y"]]},
+    {"id":"w","type":"scope"}],
+  "connections":[["en","rc"],["rc","v"],["en","tf"],["tf","w"]]}"#;
+
+/// A triggered subsystem runs only at its triggers: a network there is refused, by name.
+#[test]
+fn a_network_in_a_triggered_subsystem_is_refused() {
+    let json = ENABLED_RC.replace("SOLVER", "rk4").replace(r#""control":"enabled"RESET"#, r#""control":"triggered","trigger":"rising""#);
+    let e = parse_model(&json).and_then(|m| simulate(&m).map(|_| ())).unwrap_err();
+    assert!(e.contains("a physical network cannot be in a triggered subsystem (rc)"), "{e}");
+}
+
+#[test]
+fn a_network_in_an_enabled_subsystem_pauses_and_resets() {
+    let tau = 0.25;
+    let held = |t: f64| {
+        let on = t.min(1.0) + (t - 2.0).max(0.0);
+        1.0 - (-on / tau).exp()
+    };
+    let reset = |t: f64| if t < 2.0 { held(t) } else { 1.0 - (-(t - 2.0) / tau).exp() };
+    for solver in ["rk4", "dopri45", "rodas4"] {
+        for (flag, want) in [("", &held as &dyn Fn(f64) -> f64), (r#","reset_states":true"#, &reset)] {
+            let r = sim(&ENABLED_RC.replace("SOLVER", solver).replace("RESET", flag));
+            // as the same RC written as a transfer function in the same kind of subsystem
+            let same = r.signals["v"].iter().zip(&r.signals["w"]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(same < 1e-12, "{solver}{flag}: {same} from the blocks");
+            let mut worst: f64 = 0.0;
+            for (k, &t) in r.t.iter().enumerate() {
+                // away from the switching instants, where a point may sit on either side
+                if [1.0, 2.0].iter().any(|s| (t - s).abs() < 2e-3) {
+                    continue;
+                }
+                worst = worst.max((r.signals["v"][k] - want(t)).abs());
+            }
+            // fixed steps sample the enable signal at the steps: one step of charging at most
+            let tol = if solver == "rk4" { 1e-4 } else { 1e-8 };
+            assert!(worst < tol, "{solver}{flag}: {worst}");
+        }
+    }
+}
+
+/// A library block with connection ports: an RC stage (R and C inside, ports `a` and `b`)
+/// used by its copy, linked from the model like a subsystem: τ = R C = 0.5 s.
+pub const LIBRARY_RC: &str = r#"{"name":"lib_rc","dt":0.001,"t_end":2,"solver":"rk4",
+  "blocks":[{"id":"V","type":"ConstantVoltage","V":2},{"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"v","type":"scope"},
+    {"id":"stage","type":"library_block","library":"absent_lib","block":"rc","params":{"R":5},
+     "copy":{"name":"rc","mask":{"params":[{"name":"R","default":1},{"name":"C","default":0.1}]},
+       "blocks":[{"id":"a","type":"connection_port"},{"id":"b","type":"connection_port","side":"right"},
+         {"id":"R1","type":"Resistor","R":"R"},{"id":"C1","type":"Capacitor","C":"C"}],
+       "connections":[],
+       "links":[["a.p","R1.p"],["R1.n","C1.p"],["C1.n","b.p"]]}}],
+  "connections":[["VS","v"]],
+  "links":[["V.p","stage.a"],["stage.b","G.p"],["V.n","G.p"],["VS.p","stage.a"],["VS.n","G.p"]]}"#;
+
+#[test]
+fn a_library_block_has_connection_ports() {
+    // the sensor reads the source (2 V); a second sensor across C shows the charge
+    let json = LIBRARY_RC.replace(r#""connections":[["VS","v"]],"#, r#""connections":[["VS","v"],["PS","w"]],"#)
+        .replace(r#"{"id":"v","type":"scope"},"#, r#"{"id":"v","type":"scope"},{"id":"w","type":"scope"},{"id":"AM","type":"CurrentSensor"},{"id":"PS","type":"probe","signal":"AM.i"},"#)
+        .replace(r#"["V.p","stage.a"]"#, r#"["V.p","AM.p"],["AM.n","stage.a"]"#);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    // a connection port's side is a known key, in a library block's copy as in a subsystem
+    assert!(unknown_keys(&v).is_empty(), "{:?}", unknown_keys(&v));
+    let m = prepare_model(&v, None, None).unwrap();
+    let r = simulate(&m).unwrap();
+    // the current into the stage: 2/5 e^(-t/0.5)
+    let e = max_err(&r, "w", |t| 0.4 * (-t / 0.5).exp());
+    assert!(e < 1e-6, "{e}");
+    assert!((r.signals["v"].last().unwrap() - 2.0).abs() < 1e-12);
 }

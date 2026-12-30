@@ -939,8 +939,10 @@ end Loop;
         assert!((r.signals["ya"][k] - 3.0 - y).abs() < 1e-8, "a({t})");
         assert!((r.signals["yl"][k] - (y * y).min(1.0)).abs() < 1e-7, "lim({t})");
     }
-    let e = modelica::import("model M\n Modelica.Blocks.Continuous.FirstOrder p(k = 2, T = 1, y_start = 1);\nend M;").unwrap_err();
-    assert!(e.contains("from rest"), "{e}");
+    // with a start value it is a state space (blocks_with_start_values_and_more_sources)
+    let m = modelica::import("model M\n Modelica.Blocks.Continuous.FirstOrder p(k = 2, T = 1, y_start = 1);\nend M;").unwrap();
+    assert_eq!(m["blocks"][0]["type"], "state_space");
+    assert_eq!(m["blocks"][0]["x0"], serde_json::json!([1.0]));
 }
 
 /// The output of the equations block that computes the variable `x`.
@@ -1208,4 +1210,91 @@ end Arrays;
     // arrays of different lengths are named
     let e = modelica::import("model B\n  Real x[2](start = {1, 1}), y[3];\nequation\n  der(x) = -x;\n  y = x;\nend B;").unwrap_err();
     assert!(e.contains("the arrays `y` and `x` have 3 and 2 elements"), "{e}");
+}
+
+/// Modelica.Blocks with start values (they become state spaces with MSL's equations), and
+/// Ramp, TimeTable, Add3, Max, Min, SlewRateLimiter, LimIntegrator and FixedDelay, against
+/// their exact responses.
+#[test]
+fn blocks_with_start_values_and_more_sources() {
+    let src = r#"
+model Blocks3
+  Modelica.Blocks.Sources.Constant one(k = 1);
+  Modelica.Blocks.Sources.Constant zero(k = 0);
+  Modelica.Blocks.Continuous.FirstOrder fo(k = 2, T = 0.5, y_start = 1, initType = Modelica.Blocks.Types.Init.InitialOutput);
+  Modelica.Blocks.Continuous.SecondOrder so(k = 1, w = 2, D = 0.5, y_start = 1, yd_start = 0);
+  Modelica.Blocks.Continuous.PI pi(k = 2, T = 0.5, x_start = 1);
+  Modelica.Blocks.Continuous.PID pid(k = 1, Ti = 0.5, Td = 0.1, Nd = 10, xi_start = 0.5, xd_start = 1);
+  Modelica.Blocks.Continuous.Derivative de(k = 1, T = 0.1, x_start = 0.5);
+  Modelica.Blocks.Sources.Ramp ra(height = 2, duration = 1, offset = 0.5, startTime = 0.2);
+  Modelica.Blocks.Sources.TimeTable tt(table = [0, 0; 1, 2; 2, 1], offset = 1);
+  Modelica.Blocks.Sources.Sine sn(amplitude = 2, f = 1);
+  Modelica.Blocks.Math.Add3 a3;
+  Modelica.Blocks.Math.Max mx;
+  Modelica.Blocks.Math.Min mn;
+  Modelica.Blocks.Sources.Step st(startTime = 0.5);
+  Modelica.Blocks.Nonlinear.SlewRateLimiter sr(Rising = 1);
+  Modelica.Blocks.Sources.Constant two(k = 2);
+  Modelica.Blocks.Continuous.LimIntegrator li(outMax = 1);
+  Modelica.Blocks.Nonlinear.FixedDelay fd(delayTime = 0.3);
+equation
+  connect(one.y, fo.u);
+  connect(zero.y, so.u);
+  connect(one.y, pi.u);
+  connect(one.y, pid.u);
+  connect(one.y, de.u);
+  connect(one.y, a3.u1);
+  connect(sn.y, a3.u2);
+  connect(ra.y, a3.u3);
+  connect(sn.y, mx.u1);
+  connect(one.y, mx.u2);
+  connect(sn.y, mn.u1);
+  connect(one.y, mn.u2);
+  connect(st.y, sr.u);
+  connect(two.y, li.u);
+  connect(sn.y, fd.u);
+end Blocks3;
+"#;
+    let mut m = modelica::import(src).unwrap();
+    m["dt"] = serde_json::json!(1e-3);
+    m["t_end"] = serde_json::json!(3.0);
+    m["solver"] = serde_json::json!("rk4");
+    let ids = ["fo", "so", "pi", "pid", "de", "ra", "tt", "a3", "mx", "mn", "sr", "li", "fd"];
+    for id in ids {
+        add_scope(&mut m, &format!("s_{id}"), id);
+    }
+    let r = simulate(&parse_model(&m.to_string()).unwrap()).unwrap();
+    let at = |id: &str, t: f64| r.signals[&format!("s_{id}")][r.t.iter().position(|&x| x >= t - 1e-12).unwrap()];
+    let sine = |t: f64| 2.0 * (2.0 * std::f64::consts::PI * t).sin();
+    let ramp = |t: f64| 0.5 + 2.0 * ((t - 0.2) / 1.0).clamp(0.0, 1.0);
+    let s3 = 3f64.sqrt();
+    for t in [0.0, 0.1, 0.35, 0.8, 1.3, 2.0, 2.7] {
+        let close = |id: &str, want: f64, tol: f64| assert!((at(id, t) - want).abs() < tol, "{id}({t}) = {}, expected {want}", at(id, t));
+        close("fo", 2.0 - (-t / 0.5f64).exp(), 1e-9);
+        close("so", (-t).exp() * ((s3 * t).cos() + (s3 * t).sin() / s3), 1e-9);
+        close("pi", 2.0 * (2.0 + 2.0 * t), 1e-9);
+        close("pid", 1.5 + 2.0 * t, 1e-9);
+        close("de", 5.0 * (-10.0 * t).exp(), 1e-7);
+        close("ra", ramp(t), 1e-12);
+        let tt = if t <= 1.0 { 2.0 * t } else { 2.0 - (t - 1.0) };
+        close("tt", 1.0 + tt, 1e-12);
+        close("a3", 1.0 + sine(t) + ramp(t), 1e-12);
+        close("mx", sine(t).max(1.0), 1e-12);
+        close("mn", sine(t).min(1.0), 1e-12);
+        close("sr", (t - 0.5).clamp(0.0, 1.0), 2e-3);
+        close("li", (2.0 * t).min(1.0), 1e-9);
+        close("fd", if t < 0.3 { 0.0 } else { sine(t - 0.3) }, 2e-2);
+    }
+    // the table extrapolates through its last two points: 1 + (1 - (3 - 2)) = 1 at 3 s
+    assert!((r.signals["s_tt"].last().unwrap() - 1.0).abs() < 1e-9);
+    for (decl, says) in [
+        ("Modelica.Blocks.Continuous.FirstOrder f(initType = Modelica.Blocks.Types.Init.SteadyState);", "SteadyState depends on the input"),
+        ("Modelica.Blocks.Continuous.PI f(initType = Modelica.Blocks.Types.Init.InitialOutput, y_start = 1);", "InitialOutput depends on the input"),
+        ("Modelica.Blocks.Continuous.TransferFunction f(b = {1}, a = {1, 1}, x_start = {1});", "transfer function is imported starting from rest"),
+        ("Modelica.Blocks.Sources.Ramp f(duration = 0);", "duration > 0"),
+        ("Modelica.Blocks.Sources.TimeTable f(table = [0, 1; 0, 2]);", "times must increase"),
+    ] {
+        let e = modelica::import(&format!("model E\n  {decl}\nend E;")).unwrap_err();
+        assert!(e.contains(says), "{decl}: {e}");
+    }
 }

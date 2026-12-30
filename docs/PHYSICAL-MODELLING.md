@@ -199,8 +199,9 @@ simulation, as the other blocks are.
   its own `"links"`. `side` (`left`, `right`) is editor data. `model::flatten` takes the
   subsystems' links along (ids prefixed `sub__`, probe signals too) and joins what meets at a
   connection port, inside and outside, into direct links (`join_ports`), so lowering sees one
-  network whatever the levels; connection ports left on the top level are dropped. Components in
-  conditional subsystems are refused: a network always runs.
+  network whatever the levels; connection ports left on the top level are dropped. A network in
+  a conditional subsystem is gated with it (round 12): all its components must be in the same
+  one, and the network's blocks take the subsystem's condition.
 
 ## 4. Libraries (first versions)
 
@@ -1005,7 +1006,8 @@ in the repository.
   (`k s / (T s + 1)`; T = 0 is refused), `TransferFunction` (`b`, `a`), `PI` and `PID` (as
   Numera's pid: `kp = k`, `ki = k/Ti`, `kd = k Td`, filter `N = Nd/Td`), `Abs`, `Sign`,
   `DeadZone` and `Pulse` (`width` in percent; an offset or a limited `nperiod` is refused).
-  All of these start from rest, as Numera's blocks do; a start value is refused by name.
+  All of these start from rest, as Numera's blocks do; a start value is refused by name
+  (round 12 imports them).
 - **Hydraulic**: `DoubleActingCylinder` has two compressible chambers:
   `(V0 + A_a s)/β ṗ_a = q_a − A_a ṡ`, `(V0 + A_b (L − s))/β ṗ_b = q_b + A_b ṡ`, and the force
   `p_b A_b − p_a A_a` on the flange. `DirectionalValve` is a 4/3 valve with a closed centre,
@@ -1019,12 +1021,44 @@ in the repository.
     against a spring (0.08 m), and a 4/3 valve driving one out at the orifice limit
     (≈ 0.107 m/s), back in, and stopping at the closed centre.
 
+### Round 12 as built: networks in conditional subsystems, library ports, start values
+
+- **Networks in conditional subsystems**: `lower` no longer refuses components with a `cond`.
+  A network's components must all share one condition (one conditional subsystem, or none);
+  otherwise the message names a component inside and one outside. The `PhysicalNetwork` block
+  and its `PhysicalTap` take that condition, so the engine's gating applies as for any block:
+  while the subsystem is off the network's states are frozen and its outputs held; on enable
+  they continue, or with `reset_states` start again from their start values (the network's
+  `x0`, consistent with them). Generated C gates the network the same way. No engine or
+  codegen changes were needed. A triggered subsystem refuses a network, naming a component and
+  the subsystem: it runs only at its triggers, while a network's states move between them.
+- **Connection ports on library blocks**: the editor reads a library block's ports from its
+  copy (`portDiagram`), so connection ports in the definition are drawn as square ports on the
+  symbol, in the domain colour of what they reach, and links attach to `inst.port`. *Save as
+  library block* keeps the subsystem's `links`. `unknown_keys` knows a connection port's `side`.
+- **Modelica start values**: FirstOrder, SecondOrder, Derivative, PI and PID with `y_start`,
+  `yd_start`, `x_start`, `xi_start`, `xd_start` or `initType = InitialState`/`InitialOutput`
+  become a `state_space` block with MSL's own states and equations (PI: `y = k (x + u)`,
+  `ẋ = u/T`; PID: `y = k (u + xi + Td/Tf (u − xd))`, `ẋi = u/Ti`, `ẋd = (u − xd)/Tf`,
+  `Tf = Td/Nd`; Derivative: `y = k/T (u − x)`, `ẋ = (u − x)/T`). Without start values they stay
+  Numera's own blocks. `SteadyState`, `InitialOutput` for blocks whose output depends on the
+  input, and TransferFunction start values are refused by name.
+- **More of `Modelica.Blocks`**: `Ramp` with all its parameters and `TimeTable` (`[t, y; …]`,
+  linear, extrapolated through the end points; `startTime` must be 0) as signal builders,
+  `Add3`, `Max`, `Min`, `SlewRateLimiter` (Falling = −Rising by default), `FixedDelay` and
+  `LimIntegrator` (outMin = −outMax by default).
+- **Tests**: an RC network in an enabled subsystem against the same circuit as blocks and its
+  exact solution, held and reset, under rk4, dopri45 and rodas4; the generated C against the
+  simulation for an enabled RC and an enabled half-wave rectifier, held and reset (SIL); a
+  library block with connection ports against the exact current; every new Modelica block and
+  start value against its exact response, and the refusals.
+
 ### Networks across subsystems as built
 
 - **Simulator**: `BlockKind::ConnectionPort` and `links` on `Subsystem` (and on library blocks,
   whose expansion keeps them); `flatten` joins the links through the ports (§3.9); `lower` no
   longer refuses components inside subsystems, shows their paths with `/` in messages, and
-  refuses those in conditional subsystems.
+  refused those in conditional subsystems (until round 12).
 - **Editor**: the Connection port block; a subsystem's block shows its connection ports as
   square ports after its signal ports, named, in the domain colour of what they reach inside.
   *Make subsystem* gives each link across the edge a connection port, on the side of what it

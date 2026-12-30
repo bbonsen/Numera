@@ -164,12 +164,6 @@ pub fn lower(model: &Model) -> Result<Model, String> {
             return Err(format!("{id}: the probe {signal}: there is no physical component {comp}"));
         }
     }
-    for &i in &phys {
-        if model.blocks[i].cond.is_some() {
-            let shown = model.blocks[i].id.replace(PATH_SEP, "/");
-            return Err(format!("{shown}: a physical component cannot be in a conditional subsystem (a network always runs)"));
-        }
-    }
     // group the components by links
     let mut parent: Vec<usize> = (0..phys.len()).collect();
     fn find(p: &mut [usize], mut a: usize) -> usize {
@@ -270,13 +264,42 @@ pub fn lower(model: &Model) -> Result<Model, String> {
             no += 1;
         }
         let first = &model.blocks[phys[members[0]]];
+        // a network in a conditional subsystem executes with it: it pauses while the
+        // subsystem is off (its outputs held) and holds or resets its states when it is on
+        // again, as the subsystem says; all of it must be in the same one
+        if let Some(&k) = members.iter().find(|&&k| model.blocks[phys[k]].cond != first.cond) {
+            let shown = |b: &Block| b.id.replace(PATH_SEP, "/");
+            let (a, b) = (&model.blocks[phys[k]], first);
+            let (inside, outside) = if a.cond.is_some() { (a, b) } else { (b, a) };
+            return Err(format!(
+                "{} and {} are joined but {} is in a conditional subsystem and {} is not in the same one: a network executes as a whole, so put all of it in one conditional subsystem (or none)",
+                shown(inside), shown(outside), shown(inside), shown(outside)
+            ));
+        }
+        // a triggered subsystem runs its blocks only at its triggers, while a network's
+        // states move continuously (between triggers it would need the network solved with
+        // its inputs held, which is not built)
+        let mut c = first.cond.clone();
+        while let Some(id) = c {
+            let Some(g) = model.blocks.iter().find(|b| b.id == id) else { break };
+            if matches!(g.kind, BlockKind::Condition { control, .. } if control.has_trigger()) {
+                let sub = id.rsplit_once(PATH_SEP).map_or(id.as_str(), |(p, _)| p).replace(PATH_SEP, "/");
+                return Err(format!(
+                    "{}: a physical network cannot be in a triggered subsystem ({sub}): use an enabled subsystem, or keep the network outside and sample its outputs there",
+                    first.id.replace(PATH_SEP, "/")
+                ));
+            }
+            c = g.cond.clone();
+        }
         let net = Arc::new(net);
         let mut nb = Block::new(&net_id, BlockKind::PhysicalNetwork(net.clone()));
         nb.pos = first.pos;
+        nb.cond = first.cond.clone();
         replaced.insert(phys[members[0]], nb);
         if let Some(t) = &tap_id {
             let mut tb = Block::new(t, BlockKind::PhysicalTap { net, of: net_id.clone() });
             tb.pos = first.pos;
+            tb.cond = first.cond.clone();
             taps.push((tb, net_id.clone()));
         }
     }

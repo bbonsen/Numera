@@ -1479,3 +1479,30 @@ fn a_struct_bus_through_a_fixed_point_subsystem_is_converted_at_its_ports() {
     // oa, on, og (a and n), ob (a and n)
     assert_eq!(names.len(), 6, "{names:?}");
 }
+
+/// Networks in enabled subsystems: an RC that pauses (and, with `reset_states`, starts again
+/// empty) and a half-wave rectifier whose diode switches modes only while it runs.
+#[test]
+fn generated_c_matches_simulation_network_in_enabled_subsystem() {
+    for solver in ["rk4", "ros2"] {
+        for reset in ["", r#","reset_states":true"#] {
+            let json = r#"{"name":"enabled_net","dt":0.001,"t_end":3,"solver":"SOLVER",
+              "blocks":[{"id":"en","type":"pulse","amplitude":1,"period":0.8,"duty":0.6,"delay":0.05},
+                {"id":"rc","type":"subsystem","control":"enabled"RESET,
+                 "blocks":[{"id":"V","type":"ConstantVoltage","V":1},{"id":"R","type":"Resistor","R":1},{"id":"C","type":"Capacitor","C":0.25},
+                   {"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"v","type":"outport"}],
+                 "connections":[["VS","v"]],
+                 "links":[["V.p","R.p"],["R.n","C.p"],["C.n","G.p"],["V.n","G.p"],["VS.p","C.p"],["VS.n","G.p"]]},
+                {"id":"s","type":"sine","amplitude":5,"frequency":3},
+                {"id":"rect","type":"subsystem","control":"enabled"RESET,
+                 "blocks":[{"id":"u","type":"inport"},{"id":"V","type":"SignalVoltage"},{"id":"D","type":"Diode","Ron":1},{"id":"R","type":"Resistor","R":100},
+                   {"id":"C","type":"Capacitor","C":1e-3},{"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"y","type":"outport"}],
+                 "connections":[["u","V"],["VS","y"]],
+                 "links":[["V.p","D.p"],["D.n","R.p"],["D.n","C.p"],["R.n","G.p"],["C.n","G.p"],["V.n","G.p"],["VS.p","C.p"],["VS.n","G.p"]]},
+                {"id":"vc","type":"outport"},{"id":"vr","type":"outport"}],
+              "connections":[["en","rc"],["rc","vc"],["s","rect:1"],["en","rect:2"],["rect","vr"]]}"#;
+            let m = parse_model(&json.replace("SOLVER", solver).replace("RESET", reset)).unwrap();
+            check_sil(&m, &format!("phys_enabled_{solver}{}", reset.len()));
+        }
+    }
+}

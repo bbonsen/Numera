@@ -526,7 +526,7 @@
       const w = blockW(b), h = blockH(b), side = ROT_SIDE[cportSide(b) === "right" ? "left" : "right"][rotOf(b) / 90];
       return [side === "left" ? 0 : side === "right" ? w : w / 2, side === "top" ? 0 : side === "bottom" ? h : h / 2, side];
     }
-    if (b?.type === "subsystem") {
+    if (hasCports(b)) {
       for (const side of ["left", "right"]) {
         const k = cportsOn(b, side).findIndex((x) => x.id === name);
         if (k >= 0) return portAt(b, side === "left" ? "in" : "out", k, true);
@@ -544,7 +544,10 @@
   const isCport = (b) => b?.type === "connection_port";
   const cportSide = (b) => (b.side === "right" ? "right" : "left");
   /** A subsystem's connection ports on one side ("left" or "right"), in block order. */
-  const cportsOn = (b, side) => (b?.type === "subsystem" ? (b.blocks || []).filter((x) => isCport(x) && cportSide(x) === side) : []);
+  /** The diagram whose connection ports a block shows: a subsystem's own, a library block's copy of its definition. */
+  const portDiagram = (b) => (b?.type === "subsystem" ? b : b?.type === "library_block" ? b.copy : null);
+  const hasCports = (b) => !!portDiagram(b);
+  const cportsOn = (b, side) => (portDiagram(b)?.blocks || []).filter((x) => isCport(x) && cportSide(x) === side);
   /** The domain of connection port `id` of diagram `d`: that of what it is linked to inside. */
   function cportDomain(d, id, seen = new Map()) {
     const done = seen.get(d) || new Set();
@@ -555,7 +558,7 @@
       if (k < 0 || k > 1) continue;
       const { id: oid, port } = PH.linkEnd(l[1 - k]), o = (d.blocks || []).find((x) => x.id === oid);
       const dom = !o ? undefined : isComp(o) ? comp(o)?.ports.find((p) => p.name === port)?.domain
-        : o.type === "subsystem" ? cportDomain(o, port, seen) : isCport(o) ? cportDomain(d, oid, seen) : undefined;
+        : hasCports(o) ? cportDomain(portDiagram(o), port, seen) : isCport(o) ? cportDomain(d, oid, seen) : undefined;
       if (dom) return dom;
     }
     return undefined;
@@ -564,11 +567,11 @@
   function pportsOf(b, d) {
     if (isComp(b)) return comp(b)?.ports || [];
     if (isCport(b)) return [{ name: "p", domain: cportDomain(d, b.id) }];
-    if (b?.type === "subsystem") return [...cportsOn(b, "left"), ...cportsOn(b, "right")].map((x) => ({ name: x.id, domain: cportDomain(b, x.id) }));
+    if (hasCports(b)) return [...cportsOn(b, "left"), ...cportsOn(b, "right")].map((x) => ({ name: x.id, domain: cportDomain(portDiagram(b), x.id) }));
     return [];
   }
   /** Whether there are physical components anywhere in these blocks. */
-  const anyComp = (blocks) => (blocks || []).some((b) => isComp(b) || (b.type === "subsystem" && anyComp(b.blocks)));
+  const anyComp = (blocks) => (blocks || []).some((b) => isComp(b) || (hasCports(b) && anyComp(portDiagram(b).blocks)));
 
   const nInputs = (b) => {
     if (isComp(b)) return comp(b)?.inputs.length ?? 0;
@@ -1594,7 +1597,7 @@
         svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
         if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k], ROUTE_LABELS.has(b.type) ? Math.max(6, Math.round((blockW(b) - 30) / 5.7)) : 6);
       }
-      if (isCport(b) || b.type === "subsystem") drawPports(g, b, d, linked);
+      if (isCport(b) || hasCports(b)) drawPports(g, b, d, linked);
       if (sel) {
         for (const c of ["nw", "ne", "sw", "se"]) {
           svgEl("rect", { class: `me-size ${c}`, x: (c[1] === "e" ? w : 0) - 4, y: (c[0] === "s" ? h : 0) - 4, width: 8, height: 8, rx: 1.5, "data-size": c }, g);
@@ -1717,7 +1720,7 @@
       const q = svgEl("rect", { class: "me-pport" + (linked.has(`${b.id}.${p.name}`) ? " connected" : ""), x: at[0] - 4, y: at[1] - 4, width: 8, height: 8, rx: 1, "data-pport": p.name }, g);
       q.style.fill = PH.DOMAIN_COLOR[p.domain] || "";
       svgEl("title", {}, q).textContent = `${b.id}.${p.name}${p.domain ? ` (${p.domain})` : ""}`;
-      if (b.type === "subsystem") portLabel(g, at[0], at[1], at[2], p.name);
+      if (hasCports(b)) portLabel(g, at[0], at[1], at[2], p.name);
     }
   }
 
@@ -3308,6 +3311,8 @@
       dt: st.model.dt, t_end: st.model.t_end, ...(st.model.solver ? { solver: st.model.solver } : {}),
       blocks: JSON.parse(JSON.stringify(sub.blocks)),
       connections: JSON.parse(JSON.stringify(sub.connections || [])),
+      // physical links, with the connection ports that are the block's physical ports
+      ...(sub.links?.length ? { links: JSON.parse(JSON.stringify(sub.links)) } : {}),
     };
     try {
       const r = await call("save_library_block", { library, block: def, path: st.path || "" });
@@ -3330,7 +3335,7 @@
   /** The mask of a library block file: what instances show and set. */
   function maskProps(box, m) {
     if (st.locked) el("div", { class: "warn" }, box, "This block belongs to a locked library: it opens read-only, and Save is refused. Use Save as… to keep a changed copy elsewhere.");
-    el("div", { class: "info" }, box, "This is a block of a library: its inports and outports are the block's ports, and its parameters are set on each instance. Save to update the library; models pick up the change when opened or simulated.");
+    el("div", { class: "info" }, box, "This is a block of a library: its inports and outports are the block's ports (its connection ports its physical ports), and its parameters are set on each instance. Save to update the library; models pick up the change when opened or simulated.");
     const mask = m.mask;
     const set = (k) => (s) => mutate(() => setOrDelete(mask, k, s.trim() ? s.trim() : undefined));
     field(box, "Block title", mask.title || "", set("title"));
