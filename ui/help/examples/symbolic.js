@@ -96,10 +96,20 @@ symsum(nchoosek(2*k, k)/((k + 1)*4^k), k, 1, Inf)</pre>
 <pre class="out">ans = 2^n
 ans = nchoosek(2*n, n)
 ans = 1</pre>
+<pre class="ex" data-fn="symsum">syms k n
+symsum(nchoosek(n, k)/(k + 1), k, 0, n)
+symsum(nchoosek(2*n, k), k, 0, n)</pre>
+<pre class="out">ans = (2*2^n - 1)/(n + 1)
+ans = nchoosek(2*n, n)/2 + 4^n/2</pre>
 <pre class="ex" data-fn="int">syms x
 F = int(1/(x*(x^2 + 1)^(1/3)), x)
 abs(double(subs(diff(F, x) - 1/(x*(x^2 + 1)^(1/3)), x, 2))) &lt; 1e-12</pre>
 <pre class="out">F = -log((x^2 + 1)^(2/3) + (x^2 + 1)^(1/3) + 1)/4 + sqrt(3)*atan(sqrt(3)*(x^2 + 1)^(1/3)/((x^2 + 1)^(1/3) + 2))/2 + log((x^2 + 1)^(1/3) - 1)/2
+ans = 1</pre>
+<pre class="ex" data-fn="int">syms x
+F = int(x*(x^3 + 1)^(1/3), x)
+abs(double(subs(diff(F, x) - x*(x^3 + 1)^(1/3), x, 2))) &lt; 1e-12</pre>
+<pre class="out">F = x^2*(x^3 + 1)^(1/3)/3 - log((x^3 + 1)^(1/3) - x)/9 + log(x^2 + x*(x^3 + 1)^(1/3) + (x^3 + 1)^(2/3))/18 + sqrt(3)*atan(sqrt(3)*(x^3 + 1)^(1/3)/(2*x + (x^3 + 1)^(1/3)))/9
 ans = 1</pre>
 <pre class="ex" data-fn="harmonic">syms k n
 harmonic(sym(10))
@@ -133,6 +143,11 @@ S = solve([x + y == 3, x - y == 1], [x y]);
 <pre class="out">ans =
 
   [2, 1]</pre>
+<pre class="ex" data-fn="solve">syms x a
+[s, p, c] = solve(x^(1/3) == a, x, 'ReturnConditions', true)</pre>
+<pre class="out">s = a^3
+p = [](0×0 sym)
+c = -pi/3 &lt; angle(a) &amp; angle(a) &lt;= pi/3</pre>
 <pre class="ex" data-fig="fn-dsolve">syms y(t)
 sol = dsolve(diff(y, t, 2) + 0.4*diff(y, t) + 4*y == 0, y(0) == 1, subs(diff(y, t), t, 0) == 0)
 f = matlabFunction(sol);
