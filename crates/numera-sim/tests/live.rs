@@ -51,7 +51,7 @@ impl LiveIo for Fake {
 
 /// As fast as the computer can: the pacing never waits.
 fn fast(steps: usize, dt: f64) -> RealTime {
-    RealTime { speed: 1e9, duration: Some(steps as f64 * dt), ..RealTime::default() }
+    RealTime { speed: 1e9, duration: Some(steps as f64 * dt), keep: 1e9 }
 }
 
 const PANEL: &str = r#"{"name":"panel","dt":0.01,"t_end":1,"solver":"euler",
@@ -292,4 +292,71 @@ fn the_cost_of_live_data_per_step() {
     println!("live data: {:.2} µs more per step for 40 points ({:.2} µs a step without)", per_step * 1e6, plain / steps as f64 * 1e6);
     // generous: a debug build on a busy computer; the point is that nothing is compiled again
     assert!(per_step < 200e-6, "{:.1} µs per step", per_step * 1e6);
+}
+
+#[test]
+fn the_live_dashboard_example_runs_without_hardware_or_network() {
+    let path = format!("{}/../../examples/live_dashboard.nsim", env!("CARGO_MANIFEST_DIR"));
+    let m = load_model(&path).unwrap();
+    // a simulation: the reading is the room's temperature (its simulated input), held at 21
+    let r = simulate(&m).unwrap();
+    let room = &r.signals["temperature"];
+    assert!(room[3000..].iter().all(|v| (v - 21.0).abs() < 0.6), "{:?}", &room[3000..3010]);
+    // live, with the loopback connection and a dashboard that turns the setpoint down to 16
+    // after 60 s and holds the window open between 200 and 230 s
+    struct Panel {
+        lb: Loopback,
+        points: Vec<LivePoint>,
+    }
+    impl LiveIo for Panel {
+        fn open(&mut self, points: &[LivePoint]) -> Result<Vec<bool>, String> {
+            self.points = points.to_vec();
+            let mut on = self.lb.open(points)?;
+            for (i, p) in points.iter().enumerate() {
+                on[i] |= numera_sim::live::is_control(&p.kind);
+            }
+            Ok(on)
+        }
+        fn read(&mut self, t: f64, inbox: &mut LiveInbox) {
+            self.lb.read(t, inbox);
+            let at = |id: &str| self.points.iter().position(|p| p.block == id).unwrap();
+            if (t - 60.0).abs() < 1e-6 {
+                inbox.set(at("setpoint"), &[16.0]);
+            }
+            if (t - 200.0).abs() < 1e-6 {
+                inbox.set(at("window"), &[1.0]);
+            }
+            if (t - 230.0).abs() < 1e-6 {
+                inbox.set(at("window"), &[0.0]);
+            }
+        }
+        fn write(&mut self, t: f64, point: usize, values: &[f64]) {
+            self.lb.write(t, point, values);
+        }
+    }
+    let mut io = Panel { lb: Loopback::default(), points: Vec::new() };
+    let (r, s) = simulate_realtime_live(&m, &fast(3000, 0.1), &mut |_, _| Control::Go, Some(&mut io)).unwrap();
+    assert_eq!(s.live_points, 5);
+    let room = &r.signals["temperature"];
+    let at = |t: f64| room[(t / 0.1).round() as usize];
+    // warms to about 21, then to about 16 after the setpoint went down; the window cools it
+    assert!((at(55.0) - 21.0).abs() < 1.0, "{}", at(55.0));
+    assert!((at(195.0) - 16.0).abs() < 1.0, "{}", at(195.0));
+    assert!(at(229.0) < at(199.0) - 1.0, "{} {}", at(199.0), at(229.0));
+    assert!(s.live_received > 300, "the sensor's messages: {}", s.live_received);
+}
+
+#[test]
+fn simulate_in_real_time_from_the_language_takes_the_loopback_connection() {
+    let path = format!("{}/../../examples/live_dashboard.nsim", env!("CARGO_MANIFEST_DIR"));
+    let mut it = numera_core::Interpreter::new();
+    numera_sim::register(&mut it);
+    // 20 model seconds at 400 times real time: about 0.05 s
+    let out = it.eval(&format!(r#"[t, y, names, info] = simulate("{path}", "RealTime", 400, "Duration", 20); disp([info.live_points, info.live_received > 30, info.live_sent > 30])"#)).unwrap();
+    assert!(out.split_whitespace().collect::<Vec<_>>().ends_with(&["2", "1", "1"]), "{out}");
+    // without live connections the reading is the room itself (its simulated input)
+    let out = it.eval(&format!(r#"[t, y, names, info] = simulate("{path}", "RealTime", 400, "Duration", 2, "Live", false); disp(info.live_points)"#)).unwrap();
+    assert!(out.trim().ends_with('0'), "{out}");
+    let e = it.eval(&format!(r#"simulate("{path}", "Live", false)"#)).unwrap_err().to_string();
+    assert!(e.contains("real-time"), "{e}");
 }

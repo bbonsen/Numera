@@ -281,6 +281,28 @@ pub fn lower(model: &Model, served: &HashSet<String>) -> Result<Model, String> {
     Ok(Model { blocks, connections, ..model.clone() })
 }
 
+/// Makes the [`LiveIo`] of a real-time run started from the language.
+pub type Factory = Box<dyn Fn() -> Box<dyn LiveIo> + Send + Sync>;
+
+static FACTORY: std::sync::Mutex<Option<Factory>> = std::sync::Mutex::new(None);
+
+/// Install the program's live connections for real-time runs started from the language
+/// (`simulate(..., "RealTime", 1)`); `None` goes back to [`Loopback`] only.
+pub fn set_factory(f: Option<Factory>) {
+    if let Ok(mut g) = FACTORY.lock() {
+        *g = f;
+    }
+}
+
+/// The live connections of a run started from the language: the installed factory's, or
+/// [`Loopback`].
+pub fn new_io() -> Box<dyn LiveIo> {
+    match FACTORY.lock().ok().as_deref().and_then(|f| f.as_ref()) {
+        Some(f) => f(),
+        None => Box::new(Loopback::default()),
+    }
+}
+
 /// The connection `loopback`: what a `live_out` of that connection sends to a topic (and
 /// field), the `live_in` blocks of the same topic take in the next step. It serves nothing
 /// else.

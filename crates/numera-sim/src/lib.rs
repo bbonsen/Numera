@@ -667,12 +667,13 @@ pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
 }
 
 /// The options of `simulate` after the model: `"RealTime", speed` and `"Duration", seconds`.
-fn realtime_options(a: &[Value]) -> Result<Option<RealTime>, Error> {
+fn realtime_options(a: &[Value]) -> Result<Option<(RealTime, bool)>, Error> {
     if !a.len().is_multiple_of(2) {
         return Err(Error::msg("simulate: options come in pairs, such as \"RealTime\", 1"));
     }
     let mut rt: Option<RealTime> = None;
     let mut duration = None;
+    let mut live = None;
     for pair in a.chunks(2) {
         let name = pair[0].as_str()?.to_ascii_lowercase();
         let v = &pair[1];
@@ -686,15 +687,16 @@ fn realtime_options(a: &[Value]) -> Result<Option<RealTime>, Error> {
                 rt = (speed != 0.0).then(|| RealTime { speed, ..RealTime::default() });
             }
             "duration" => duration = Some(v.as_scalar()?),
-            _ => return Err(Error::msg(format!("simulate: unknown option `{}`; use RealTime or Duration", pair[0].as_str()?))),
+            "live" => live = Some(v.as_scalar()? != 0.0),
+            _ => return Err(Error::msg(format!("simulate: unknown option `{}`; use RealTime, Duration or Live", pair[0].as_str()?))),
         }
     }
     if let Some(r) = rt.as_mut() {
         r.duration = duration;
-    } else if duration.is_some() {
-        return Err(Error::msg("simulate: Duration is an option of real-time runs (\"RealTime\", 1)"));
+    } else if duration.is_some() || live.is_some() {
+        return Err(Error::msg("simulate: Duration and Live are options of real-time runs (\"RealTime\", 1)"));
     }
-    Ok(rt)
+    Ok(rt.map(|r| (r, live.unwrap_or(true))))
 }
 
 /// Add `simulate` to the language:
@@ -750,15 +752,17 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "simulate",
-        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.",
+        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.\n  Live data: knobs and live_in/live_out blocks take the program's live connections (\"Live\", false: none),\n  or the connection \"loopback\"; info also has live_points, live_received, live_overwritten, live_timeouts\n  and live_sent.",
         |it, a, nargout| {
             let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?.to_string();
             let rt = realtime_options(&a[1..])?;
             // parameters may name variables of the caller's workspace
             let model = load_model_with(&src, Some(it)).map_err(Error::msg)?;
             let (r, stats) = match &rt {
-                Some(opts) => {
-                    let (r, s) = simulate_realtime(&model, opts, &mut |_, _| realtime::Control::Go).map_err(Error::msg)?;
+                Some((opts, live)) => {
+                    // live connections: the program's (installed with live::set_factory), or loopback
+                    let mut io = live.then(live::new_io);
+                    let (r, s) = realtime::simulate_realtime_live(&model, opts, &mut |_, _| realtime::Control::Go, io.as_mut().map(|b| &mut **b as &mut dyn live::LiveIo)).map_err(Error::msg)?;
                     (r, Some(s))
                 }
                 None => (simulate(&model).map_err(Error::msg)?, None),
@@ -785,6 +789,11 @@ pub fn register(it: &mut Interpreter) {
                     f("load", s.load),
                     f("max_load", s.max_load),
                     f("wall", s.wall),
+                    f("live_points", s.live_points as f64),
+                    f("live_received", s.live_received as f64),
+                    f("live_overwritten", s.live_overwritten as f64),
+                    f("live_timeouts", s.live_timeouts as f64),
+                    f("live_sent", s.live_sent as f64),
                 ]))));
             }
             Ok(out)
