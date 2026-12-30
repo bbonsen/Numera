@@ -230,8 +230,8 @@ pub fn check_format_version(json: &serde_json::Value) -> Result<(), String> {
 }
 
 /// Keys that the editor writes and the simulator does not read (`"grid": "ports"`: the
-/// blocks are placed with their ports on the editor's grid).
-const EDITOR_KEYS: &[&str] = &["notes", "format_version", "grid"];
+/// blocks are placed with their ports on the editor's grid; `dashboard`: its widgets).
+const EDITOR_KEYS: &[&str] = &["notes", "format_version", "grid", "dashboard"];
 /// The keys of a block definition (a model document with a `mask`) besides a model's.
 const BLOCK_DOC_KEYS: &[&str] = &["mask", "format", "init"];
 

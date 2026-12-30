@@ -1850,6 +1850,54 @@ co-simulation of it steps whole steps of <b>dt</b> from t = 0; one instance runs
 exports <code>fmu_plant.nsim</code> and runs it in <code>fmu_host.nsim</code>.</p>`,
     },
     {
+      id: "dashboard",
+      title: "Dashboards",
+      html: `
+<p>Every block diagram has a <b>dashboard</b>: dials, bars, numbers, lights and plots that show signals while the model runs, and
+knobs, sliders, switches and buttons that change it. Switch between <b>Diagram</b> and <b>Dashboard</b> above the diagram. The dashboard
+is saved in the <code>.nsim</code> file (under <code>dashboard</code>), so undo, copy and save take it along; older files simply have none.</p>
+<figure class="help-shot help-dash"><svg viewBox="0 0 520 170" role="img" aria-label="A dashboard with a knob, a dial, a switch, a light and a plot">
+  <g fill="none" stroke="var(--line)"><rect x="4" y="4" width="100" height="160" rx="9"/><rect x="112" y="4" width="140" height="160" rx="9"/><rect x="260" y="4" width="90" height="50" rx="9"/><rect x="260" y="62" width="90" height="102" rx="9"/><rect x="358" y="4" width="158" height="160" rx="9"/></g>
+  <g font-family="var(--sans)" font-size="11" font-weight="600" fill="var(--muted)"><text x="14" y="22">Setpoint</text><text x="122" y="22">Room</text><text x="270" y="34">Heater</text><text x="270" y="80">Heating</text><text x="368" y="22">T</text></g>
+  <path d="M33 118A30 30 0 1 1 75 118" fill="none" stroke="var(--line)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M33 118A30 30 0 0 1 70 70" fill="none" stroke="var(--accent)" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="54" cy="97" r="18" fill="var(--bg)" stroke="var(--line)"/><path d="M54 97l9-12" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/>
+  <text x="54" y="150" text-anchor="middle" font-family="var(--mono)" font-size="13" font-weight="600" fill="var(--text)">21 °C</text>
+  <path d="M146 124A42 42 0 1 1 218 124" fill="none" stroke="var(--line)" stroke-width="7" stroke-linecap="round"/>
+  <path d="M207 63A42 42 0 0 1 218 124" fill="none" stroke="#e03131" stroke-opacity=".4" stroke-width="7"/>
+  <path d="M146 124A42 42 0 0 1 196 56" fill="none" stroke="var(--accent)" stroke-width="7" stroke-linecap="round"/>
+  <path d="M182 94L197 62" stroke="var(--text)" stroke-width="2.5" stroke-linecap="round"/><circle cx="182" cy="94" r="4" fill="var(--text)"/>
+  <text x="182" y="152" text-anchor="middle" font-family="var(--mono)" font-size="13" font-weight="600" fill="var(--text)">22.6 °C</text>
+  <rect x="312" y="18" width="30" height="18" rx="9" fill="var(--accent-soft)" stroke="var(--accent)"/><circle cx="333" cy="27" r="6" fill="var(--accent)"/>
+  <circle cx="305" cy="118" r="17" fill="#2f9e44" style="filter: drop-shadow(0 0 6px #2f9e44)"/>
+  <g fill="none" stroke="var(--line)"><path d="M372 40v108h136"/><path d="M372 70h136M372 100h136M372 130h136" stroke-opacity=".5"/></g>
+  <path d="M372 60h136" stroke="#e03131" stroke-width="1.5"/><path d="M372 138C400 130 430 105 460 85S500 66 508 64" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+</svg><figcaption>A dashboard: a knob sets the setpoint, a dial shows the room's temperature with a red zone, a switch and a light, and the live plot of a scope.</figcaption></figure>
+<p><b>Widgets that show a signal</b>: <b>dial</b>, <b>bar</b> (a level that fills; upright or across, by its shape), <b>number</b>, <b>LED</b>
+and <b>scope</b> (the live plot of a scope block). Any output of any block can be shown, also inside subsystems and also when it goes to
+no scope. Each has a range, a unit, the number of digits and <b>coloured zones</b>, written as <code>70..90 yellow; 90.. red</code>:
+<i>from..to colour</i>, an open end has no limit; colours are green, yellow, orange, red, blue, gray or <code>#rrggbb</code>. An LED is on
+above its threshold (in the colour of its zone, if it has zones).</p>
+<p><b>Widgets that control</b>: <b>knob</b>, <b>slider</b>, <b>switch</b>, <b>push button</b> (on while held) and <b>number entry</b>.
+Link one to a <b>knob</b>, <b>slider</b>, <b>toggle</b> or <b>push button</b> block of the diagram (palette: Live data &amp; controls), or to
+any number parameter of a block, such as the gain of a gain block. While the model runs in <b>Real time</b>, every change goes to the run
+between two steps; otherwise it changes the model, as an edit would (one undo step per drag). The control blocks can also be turned,
+slid, switched and pressed right in the diagram: drag a knob up or down, a slider sideways, click a toggle, hold a push button.</p>
+<p><b>Edit layout</b> places the widgets on a grid of 12 columns: <b>Add</b> one, click it to set what it shows in the properties, drag it
+to move it and its corner to resize it. With the keyboard, Tab to a widget: the arrow keys move it, Shift with the arrow keys resizes it,
+Delete removes it. Press <b>Done</b> to use the widgets again.</p>
+<p><b>Using the controls.</b> Knobs: drag up or right to turn up, or the mouse wheel; with the keyboard the arrows go one step, Page Up and
+Page Down ten steps, Home and End to the ends. Sliders, switches, buttons and number entries work as usual with mouse, touch and keyboard,
+and every widget has a name and value for screen readers.</p>
+<p><b>Full screen</b> shows only the dashboard, for a control panel on a second screen or a tablet; Esc leaves it. In a narrow window the
+widgets are stacked, at least half as wide as the window, in the order of the grid; move them in a wider window.</p>
+<p>The dashboard is drawn at the screen's rate from the run's latest values (about ten times a second), never at every step, so it does
+not slow the simulation. Live blocks (<b>Live in</b>, <b>Live out</b>) read and send values over a connection by its name, MQTT or HTTP
+for example: choose it in the block's properties (<b>Connections…</b>); during a run a dot on the block shows whether it is live
+(green), not live in this run (gray: it runs as in a simulation, for example when reading or writing was not allowed) or failed (red);
+its properties say why.</p>`,
+    },
+    {
       id: "physical",
       title: "Physical modelling",
       html: `

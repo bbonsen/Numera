@@ -321,6 +321,7 @@ const HELP_GUIDES: &[(&str, &str)] = &[
     ("control", "Control Systems"),
     ("signals", "Signal Processing"),
     ("simulation", "Simulation & C Code"),
+    ("dashboard", "Dashboards"),
     ("physical", "Physical Modelling"),
     ("assistant", "AI Assistant"),
     ("export", "Export"),
