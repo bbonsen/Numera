@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 fn zero_vals() -> Vals {
     Vals::One(0.0)
 }
@@ -1733,6 +1737,9 @@ pub enum BlockKind {
         /// How often a polled source (HTTP) is asked, in seconds; by default the connection's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         period: Option<f64>,
+        /// MQTT quality of service, 0 or 1.
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        qos: u8,
         #[serde(default)]
         sim_input: bool,
     },
@@ -1746,6 +1753,17 @@ pub enum BlockKind {
         field: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         period: Option<f64>,
+        /// MQTT quality of service (0 or 1) and retained messages.
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        qos: u8,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retain: bool,
+        /// HTTP: `POST` (the default) or `PUT`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<String>,
+        /// Sent once when the run stops (none: nothing is sent), one value per element.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safe: Option<Vals>,
     },
 
     // physical modelling (see [`crate::physical`])

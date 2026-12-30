@@ -360,3 +360,14 @@ fn simulate_in_real_time_from_the_language_takes_the_loopback_connection() {
     let e = it.eval(&format!(r#"simulate("{path}", "Live", false)"#)).unwrap_err().to_string();
     assert!(e.contains("real-time"), "{e}");
 }
+
+#[test]
+fn the_live_plan_of_a_model_lists_its_links_without_running() {
+    let m = parse_model(&PANEL.replace(r#""connection":"net","topic":"y"}"#, r#""connection":"net","topic":"y","qos":1,"retain":true,"safe":0}"#)).unwrap();
+    let p = numera_sim::live::plan(&m).unwrap();
+    let links: Vec<(&str, Option<&str>, bool)> = p.iter().filter(|p| p.connection().is_some()).map(|p| (p.block.as_str(), p.connection(), p.input)).collect();
+    assert_eq!(links, vec![("tx", Some("net"), false), ("rx", Some("net"), true)]);
+    assert!(matches!(&p[4].kind, model::BlockKind::LiveOut { qos: 1, retain: true, safe: Some(_), .. }));
+    let bad = parse_model(&PANEL.replace(r#""topic":"y"}"#, r#""topic":"y","method":"GET"}"#)).unwrap();
+    assert!(simulate(&bad).unwrap_err().contains("POST or PUT"));
+}
