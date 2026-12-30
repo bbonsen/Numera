@@ -8,6 +8,7 @@
 pub mod analysis;
 pub mod delay;
 pub mod design;
+pub mod iddata;
 pub mod ident;
 pub mod la;
 pub mod lti;
@@ -1460,14 +1461,6 @@ fn register_next(it: &mut Interpreter) {
 
 // ------------------------------------------------------------ identification, reduction, loop analysis
 
-fn data_vec(a: &[Value], i: usize, what: &str) -> Result<Vec<f64>> {
-    let m = arg(a, i)?.to_matrix()?;
-    if !m.is_vector() && !m.is_empty() {
-        return Err(Error::msg(format!("{what} must be a vector (one sample per element)")).hint("single-input single-output data only, for now"));
-    }
-    Ok(m.data)
-}
-
 fn order(a: &[Value], i: usize, what: &str) -> Result<usize> {
     let v = arg(a, i).map_err(|_| Error::msg(format!("missing {what}")))?.as_scalar()?;
     if v < 0.0 || v.fract() != 0.0 || v > 50.0 {
@@ -1593,22 +1586,17 @@ fn register_more(it: &mut Interpreter) {
     register_frd(it);
     it.register(
         "arx",
-        "[G, fit] = arx(y, u, Ts, [na nb nk]) — ARX model y[k] + a1 y[k-1] + … = b1 u[k-nk] + … fitted by least squares\n  to sampled output y and input u; G is a discrete transfer function, fit the simulation fit in percent.",
-        |_, a, _| {
-            let y = data_vec(&a, 0, "y")?;
-            let u = data_vec(&a, 1, "u")?;
-            let ts = arg(&a, 2)?.as_scalar()?;
-            let o = arg(&a, 3)?.to_matrix()?;
-            if o.numel() != 3 || o.data.iter().any(|v| *v < 0.0 || v.fract() != 0.0) {
-                return Err(Error::msg("the orders must be [na nb nk]: whole numbers").hint("e.g. arx(y, u, 0.1, [2 2 1])"));
-            }
-            let (g, fit) = ident::arx(&y, &u, ts, o.data[0] as usize, o.data[1] as usize, o.data[2] as usize)?;
-            Ok(vec![sys_val(g), Value::scalar(fit)])
-        },
+        "[G, fit] = arx(y, u, Ts, [na nb nk]) — ARX model y[k] + a1 y[k-1] + … = b1 u[k-nk] + … fitted by least squares\n  to sampled output y and input u; G is a discrete transfer function, fit the simulation fit in percent.\n  arx(data, orders) takes an iddata object. MIMO data (y N×ny, u N×nu, columns are channels): [na nb nk] gives every\n  output na own past values (A diagonal) and every input nb terms after nk steps; or a ny×(ny+2nu) matrix [na nb nk]\n  with na ny×ny (cross terms allowed), nb and nk ny×nu, or \"na\", na, \"nb\", nb, \"nk\", nk. Each output is fitted by\n  least squares on its own; G = A⁻¹B is a transfer-function matrix and fit has one value per output.",
+        iddata::arx_builtin,
+    );
+    it.register(
+        "iddata",
+        "data = iddata(y, u, Ts) — sampled data for identification: y N×ny outputs, u N×nu inputs (columns are channels; a\n  vector is one channel), sample time Ts (default 1). iddata(y, [], Ts) is a time series. Options \"OutputName\" and\n  \"InputName\" (cell arrays of text). data.OutputData (data.y), InputData (u), Ts, OutputName, InputName, SamplingInstants;\n  data(k) selects samples, data(k, outputs, inputs) also channels. Properties are read-only: build a new object to change\n  them. Use with arx(data, orders) and tfest(data, np, nz).\n  Example: data = iddata((1:5)', ones(5, 1), 0.1); data.Ts gives 0.1.",
+        iddata::iddata_builtin,
     );
     it.register(
         "tfest",
-        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.\n  tfest(H, np[, nz]) fits frequency-response data H (an frd model; continuous or discrete as H is), stable poles.",
+        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.\n  tfest(data, np, nz) takes an iddata object. MIMO data: np and nz are one number or ny×nu matrices (the poles and\n  zeros of each G(i, j)); each output is fitted on its own, with all inputs together, and fit has one value per output.\n  tfest(H, np[, nz]) fits frequency-response data H (an frd model; continuous or discrete as H is), stable poles.",
         |_, a, _| {
             if let Some(Value::Sys(h)) = a.first() {
                 if !lti::is_frd(h) {
@@ -1620,13 +1608,7 @@ fn register_more(it: &mut Interpreter) {
                 let (g, fit) = frd::tfest(h, np, nz)?;
                 return Ok(vec![sys_val(g), Value::scalar(fit)]);
             }
-            let y = data_vec(&a, 0, "y")?;
-            let u = data_vec(&a, 1, "u")?;
-            let ts = arg(&a, 2)?.as_scalar()?;
-            let np = order(&a, 3, "the number of poles")?;
-            let nz = if a.len() > 4 { order(&a, 4, "the number of zeros")? } else { np.saturating_sub(1) };
-            let (g, fit) = ident::tfest(&y, &u, ts, np, nz)?;
-            Ok(vec![sys_val(g), Value::scalar(fit)])
+            iddata::tfest_data(&a)
         },
     );
     it.register(

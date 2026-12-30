@@ -334,6 +334,22 @@ y = lsim(tf(0.2, [1 -0.8], 1), u, (0:299)') + 0.01*randn(300, 1);
 <pre class="out">G(z) = 0.19965 / (z - 0.8007)
   Sample time: 1 s
 fit = 98.4775</pre>
+<pre class="ex" data-fn="iddata">rng(2);
+u = randn(400, 2);
+z = tf("z", 0.1);
+G = [0.4/(z - 0.6), 0.2/(z - 0.6); -0.3/(z - 0.5), 0.5/(z - 0.5)];
+y = lsim(G, u, (0:399)'*0.1) + 0.01*randn(400, 2);
+data = iddata(y, u, 0.1, "OutputName", {"speed", "temp"});
+[M, fit] = arx(data, [1 1 1])</pre>
+<pre class="out">M = 2×2 transfer function matrix (discrete, Ts = 0.1)
+  M(1,1) = 0.40034 / (z - 0.60026)
+  M(1,2) = 0.19988 / (z - 0.60026)
+  M(2,1) = -0.29971 / (z - 0.49901)
+  M(2,2) = 0.50006 / (z - 0.49901)
+fit =
+
+   98.2083
+   98.4199</pre>
 <pre class="ex" data-fn="tfest">t = (0:0.05:10)';
 u = double(sin(t) &gt; 0);
 y = lsim(tf(2, [1 3 2]), u, t);

@@ -456,6 +456,21 @@ x = linspace(-3, 3, 301);
 plot(x, pdf(pd, x), x, pdf(t, x), x, pdf(k, x))
 legend("normal", "truncated to [-1, 2]", "kernel fit of 300 samples")
 title(sprintf("mean of the truncated normal: %.4f", mean(t)))</pre>
+<pre class="ex" data-fn="ksdensity">t = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6];
+stillOn = [0 0 0 1 0 1 0 0 1 0];
+S = ksdensity(t, [2 4 6], "Censoring", stillOn, "Function", "survivor")</pre>
+<pre class="out">S =
+
+   0.8667   0.5142   0.3075</pre>
+<pre class="ex" data-fn="fitdist">x = [0.3 -1.2 0.8 4.9 -0.4 0.1 -6.2 1.1 0.6 -0.9 0.2 2.4];
+pd = fitdist(x, "tLocationScale")</pre>
+<pre class="out">pd =
+  tLocationScaleDistribution
+
+  tLocationScale distribution
+       mu = 0.2778   [-0.3359, 0.8915]
+    sigma = 0.8156   [0.2922, 2.2765]
+       nu = 1.2418   [0.3608, 4.2737]</pre>
 <pre class="ex" data-fig="fn-ksdensity">rng(6);
 x = [randn(150, 1); 3 + 0.5*randn(80, 1)];
 [f, xi, bw] = ksdensity(x);

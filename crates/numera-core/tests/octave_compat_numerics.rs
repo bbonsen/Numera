@@ -219,6 +219,10 @@ const CASES: &[(&str, &str, Want)] = &[
     ("[~, x] = smoothdata(cos(2*pi*(0:99)/10));", "x", N(&[4.0])),
     ("[~, x] = smoothdata(cos(2*pi*(0:99)/10), 'SmoothingFactor', 0);", "x", N(&[1.0])),
     ("[~, x] = smoothdata([1 2 3], 'movmean', [1 0]);", "x", N(&[1.0, 0.0])),
+    // isoutlier and filloutliers with SamplePoints: moving windows in their units, fills at t
+    ("y = [1 2 1.5 9 2 1 2.2 1.8 -6 2 1]; x = isequal(isoutlier(y, 'movmedian', 4), isoutlier(y, 'movmedian', 40, 'SamplePoints', 10:10:110));", "x", N(&[1.0])),
+    ("y = [1 2 1.5 9 2 1 2.2 1.8 -6 2 1]; t = [0 1 2 3 3.5 4 8 9 10 11 12]; x = round(filloutliers(y, 'linear', 'SamplePoints', t) * 1e4) / 1e4;", "x", N(&[1.0, 2.0, 1.5, 1.8333, 2.0, 1.0, 2.2, 1.8, 1.9, 2.0, 1.0])),
+    ("y = [1 2 1.5 9 2 1 2.2 1.8 -6 2 1]; t = [0 1 2 3 3.5 4 8 9 10 11 12]; [x, ~, l] = filloutliers(y, 'nearest', 'movmedian', [2 1], 'SamplePoints', t); x = [x round(l(1) * 1e4) / 1e4];", "x", N(&[1.0, 2.0, 1.5, 2.0, 2.0, 1.0, 2.2, 1.8, 2.0, 2.0, 1.0, -0.7239])),
     // SamplePoints: the window [t - k/2, t + k/2) in their units; equal steps give the plain windows
     ("x = smoothdata([1 5 3 4 2 6 8 7], 'movmean', 2, 'SamplePoints', [0 1 1.5 4 5 5.2 9 10]);", "x", N(&[1.0, 3.0, 4.0, 4.0, 4.0, 4.0, 8.0, 7.5])),
     ("y = [1 5 3 4 2 6 8 7]; x = max(abs(smoothdata(y, 'loess', 4) - smoothdata(y, 'loess', 8, 'SamplePoints', 2:2:16)));", "x", N(&[0.0])),
@@ -330,6 +334,17 @@ const CASES: &[(&str, &str, Want)] = &[
     ("I = [1 2.5; 2 2; -Inf 1.5; 3 Inf; 4.5 6; 0.5 3; 6 Inf]; x = round(mle(I, 'Distribution', 'Exponential') * 1e6) / 1e6;", "x", N(&[4.046684])),
     // ksdensity: sums of normal kernels (the bandwidth by Silverman's rule with MAD/0.6745)
     ("x = ksdensity([1 2 2 3], 2, 'Bandwidth', 1);", "x", N(&[0.320456502460288])),
+    // Logistic, Nakagami, Rician and tLocationScale fits (SciPy; Nakagami's omega is mean(x.^2))
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6 3.3 5.1]; pd = fitdist(x, 'Logistic'); x = round(pd.ParameterValues * 1e8) / 1e8;", "x", N(&[4.15559248, 0.99565507])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6 3.3 5.1]; pd = fitdist(x, 'Nakagami'); x = round([pd.ParameterValues -negloglik(pd)] * 1e5) / 1e5;", "x", N(&[1.7033, 20.955, -22.99021])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6 3.3 5.1]; pd = fitdist(x, 'Rician'); x = round([pd.ParameterValues -negloglik(pd)] * 1e4) / 1e4;", "x", N(&[3.7337, 1.8728, -23.2028])),
+    ("x = [0.3 -1.2 0.8 4.9 -0.4 0.1 -6.2 1.1 0.6 -0.9 0.2 2.4]; pd = fitdist(x, 'tLocationScale'); x = round(pd.ParameterValues * 1e7) / 1e7;", "x", N(&[0.2777742, 0.8155855, 1.2417713])),
+    ("x = [pdf('Logistic', 1, 0, 2) cdf('Nakagami', 1.5, 2, 3) icdf('Rician', 0.9, 2, 1)]; x = round(x * 1e12) / 1e12;", "x", N(&[0.117501856101, 0.442174599629, 3.473382265595])),
+    ("pd = makedist('Rician', 's', 3, 'sigma', 1); x = round([mean(pd) var(pd)] * 1e10) / 1e10;", "x", N(&[3.1725772879, 0.9347533523])),
+    ("pd = fitdist([2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6], 'Logistic', 'Censoring', [0 0 0 1 0 1 0 0 1 0]); x = round(pd.ParameterValues * 1e7) / 1e7;", "x", N(&[4.4239711, 1.4736249])),
+    // censored: Kaplan–Meier weights (SciPy's stats.ecdf with CensoredData)
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6 3.4]; c = [0 1 0 1 0 0 1 0 0 1 0]; w = [1 1 2 1 1 1 1 1 3 1 1]; x = round(ksdensity(x, [3 5 8], 'Censoring', c, 'Weights', w, 'Bandwidth', 0.8, 'Function', 'cdf') * 1e8) / 1e8;", "x", N(&[0.26847741, 0.43460978, 0.88087428])),
+    ("x = [2.1 3.4 1.7 5.6 4.2 6.8 3.9 2.8 7.5 4.6]; c = [0 0 0 1 0 1 0 0 1 0]; x = round(ksdensity(x, [3 5 8], 'Censoring', c, 'Bandwidth', 1, 'Function', 'survivor') * 1e8) / 1e8;", "x", N(&[0.70030936, 0.37631517, 0.30004321])),
     ("x = [4.2 5.1 3.9 6.3 5.5 4.8 5.0 7.1 4.4 5.9]; [f, xi, bw] = ksdensity(x); x = round([numel(f) xi(1) bw] * 1e12) / 1e12;", "x", N(&[100.0, 1.670598384869, 0.74313387171])),
     ("x = [4.2 5.1 3.9 6.3 5.5 4.8 5.0 7.1 4.4 5.9]; x = ksdensity(x, [5 6], 'Function', 'cdf');", "x", N(&[0.4538521136082262, 0.7434572775761861])),
     ("x = [4.2 5.1 3.9 6.3 5.5 4.8 5.0 7.1 4.4 5.9]; x = ksdensity(x, 5, 'Weights', [1 1 1 1 1 1 1 1 1 3]);", "x", N(&[0.31517332210676113])),

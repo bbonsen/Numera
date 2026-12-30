@@ -610,6 +610,32 @@ fn identification_recovers_known_models() {
     assert!(scalar(&it, "fa") > 99.999);
 }
 
+/// MIMO data: arx with diagonal and coupled A, name-value orders, tfest of a 2×2 continuous
+/// system with per-entry orders, and iddata selection.
+#[test]
+fn identification_of_mimo_data() {
+    let it = run(
+        "rng(3); N = 300; Ts = 0.1; u = randn(N, 2); t = (0:N-1)'*Ts; z = tf(\"z\", Ts); \
+         G = [(0.5*z + 0.2)/(z^2 - 0.7*z), 0.3/(z - 0.7); -0.4/(z^2 + 0.2*z + 0.1), (z^2 + 0.1*z)/(z^2 + 0.2*z + 0.1)]; \
+         y = lsim(G, u, t); data = iddata(y, u, Ts); \
+         [M, fit] = arx(data, [1 0 2 1 1 1; 0 2 1 2 2 0]); f = freqresp(M - G, [0.3 1 2]); e = max(abs(f(:))); \
+         [M2, fit2] = arx(data, \"na\", [1 0; 0 2], \"nb\", [2 1; 1 2], \"nk\", [1 1; 2 0]); f = freqresp(M2 - G, [0.3 1 2]); e2 = max(abs(f(:))); \
+         y2 = zeros(200, 2); v = randn(200, 2); \
+         for k = 2:200, y2(k, :) = ([0.5 0.2; -0.3 0.4] * y2(k-1, :)' + [1 0; 0.1 0.7] * v(k-1, :)')'; end; \
+         [C, fc] = arx(iddata(y2, v, 1), [1 1 1 0 1 1; 1 1 1 1 1 1]); dc = dcgain(C) - inv(eye(2) - [0.5 0.2; -0.3 0.4]) * [1 0; 0.1 0.7]; \
+         s = tf(\"s\"); Gc = [2/(s + 2), (s + 3)/(s^2 + 3*s + 2); 1/(s + 1), 0.5/(s + 4)]; yc = lsim(c2d(Gc, Ts), u, t); \
+         [H, fh] = tfest(iddata(yc, u, Ts), [1 2; 1 1], [0 1; 0 0]); f = freqresp(H - Gc, [0.3 1 2]); eh = max(abs(f(:))); \
+         d2 = data(1:100, 2, 1); sz = size(d2.OutputData); ts2 = d2.Ts;",
+    );
+    assert!(num(&it, "fit").iter().chain(&num(&it, "fit2")).chain(&num(&it, "fc")).all(|f| *f > 99.999999));
+    assert!(scalar(&it, "e") < 1e-9 && scalar(&it, "e2") < 1e-9, "{} {}", scalar(&it, "e"), scalar(&it, "e2"));
+    assert!(num(&it, "dc").iter().all(|v| v.abs() < 1e-9));
+    assert!(num(&it, "fh").iter().all(|f| *f > 99.99));
+    assert!(scalar(&it, "eh") < 1e-5, "{}", scalar(&it, "eh"));
+    assert_eq!(num(&it, "sz"), vec![100.0, 1.0]);
+    assert_eq!(scalar(&it, "ts2"), 0.1);
+}
+
 #[test]
 fn balanced_reduction() {
     let it = run(

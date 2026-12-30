@@ -6,8 +6,12 @@
 //! MATLAB does. The closed-form fits (normal, lognormal, exponential, Poisson, binomial,
 //! Rayleigh) agree with MATLAB to rounding; gamma, Weibull and beta solve their likelihood
 //! equations to full precision, where MATLAB's iterations stop a little earlier.
+//! The logistic, Rician and t location-scale fits maximise the likelihood by Newton's
+//! method (on the logarithms of the positive parameters); the Nakagami fit is the gamma
+//! fit of x², so its omega is the mean of x². Their intervals are Wald intervals, on the
+//! log scale for positive parameters.
 
-use super::dist::{binocdf, binopdf, chi2inv, normcdf, norminv, normpdf, poisscdf, poisspdf, tinv};
+use super::dist::{binocdf, binopdf, chi2inv, normcdf, norminv, normpdf, poisscdf, poisspdf, tcdf, tinv};
 use super::special::{betainc_pq, gamma, gammainc_pq, gammaln, psi};
 use crate::containers::{cell_val, CellArray, StructArray};
 use crate::error::{Error, Result};
@@ -34,9 +38,13 @@ enum Fam {
     Poisson,
     Binomial,
     Uniform,
+    Logistic,
+    Nakagami,
+    Rician,
+    TLocationScale,
 }
 
-const FAMILIES: [(Fam, &str, &[&str], &[f64]); 10] = [
+const FAMILIES: [(Fam, &str, &[&str], &[f64]); 14] = [
     (Fam::Normal, "Normal", &["mu", "sigma"], &[0.0, 1.0]),
     (Fam::Lognormal, "Lognormal", &["mu", "sigma"], &[0.0, 1.0]),
     (Fam::Exponential, "Exponential", &["mu"], &[1.0]),
@@ -47,6 +55,10 @@ const FAMILIES: [(Fam, &str, &[&str], &[f64]); 10] = [
     (Fam::Poisson, "Poisson", &["lambda"], &[1.0]),
     (Fam::Binomial, "Binomial", &["N", "p"], &[1.0, 0.5]),
     (Fam::Uniform, "Uniform", &["Lower", "Upper"], &[0.0, 1.0]),
+    (Fam::Logistic, "Logistic", &["mu", "sigma"], &[0.0, 1.0]),
+    (Fam::Nakagami, "Nakagami", &["mu", "omega"], &[1.0, 1.0]),
+    (Fam::Rician, "Rician", &["s", "sigma"], &[1.0, 1.0]),
+    (Fam::TLocationScale, "tLocationScale", &["mu", "sigma", "nu"], &[0.0, 1.0, 5.0]),
 ];
 
 impl Fam {
@@ -68,7 +80,15 @@ impl Fam {
             .iter()
             .find(|f| f.1.to_lowercase() == l)
             .map(|f| f.0)
-            .ok_or_else(|| Error::msg(format!("unknown distribution \"{s}\"")).hint("use Normal, Lognormal, Exponential, Gamma, Weibull, Beta, Rayleigh, Poisson, Binomial or Uniform"))
+            .ok_or_else(|| Error::msg(format!("unknown distribution \"{s}\"")).hint("use Normal, Lognormal, Exponential, Gamma, Weibull, Beta, Rayleigh, Logistic, Nakagami, Rician, tLocationScale, Poisson, Binomial or Uniform"))
+    }
+    /// Whether parameter i may take any real value (a location); the others are positive.
+    fn unbounded(self, i: usize) -> bool {
+        i == 0 && matches!(self, Fam::Normal | Fam::Lognormal | Fam::Logistic | Fam::TLocationScale)
+    }
+    /// Whether the data must be positive.
+    fn positive_data(self) -> bool {
+        !matches!(self, Fam::Normal | Fam::Logistic | Fam::TLocationScale)
     }
     fn info(self) -> &'static (Fam, &'static str, &'static [&'static str], &'static [f64]) {
         FAMILIES.iter().find(|f| f.0 == self).unwrap_or(&FAMILIES[0])
@@ -97,6 +117,10 @@ impl Dist {
             Fam::Gamma | Fam::Weibull | Fam::Beta => p[0] > 0.0 && p[1] > 0.0,
             Fam::Binomial => p[0] >= 0.0 && p[0].fract() == 0.0 && (0.0..=1.0).contains(&p[1]),
             Fam::Uniform => p[0] < p[1],
+            Fam::Logistic => p[1] > 0.0 && p[0].is_finite(),
+            Fam::Nakagami => p[0] > 0.0 && p[1] > 0.0,
+            Fam::Rician => p[0] >= 0.0 && p[1] > 0.0,
+            Fam::TLocationScale => p[0].is_finite() && p[1] > 0.0 && p[2] > 0.0,
         }
     }
 
@@ -106,6 +130,7 @@ impl Dist {
         }
         let p = &self.p;
         match self.fam {
+            Fam::Logistic | Fam::Nakagami | Fam::Rician | Fam::TLocationScale => self.log_pdf(x).exp(),
             Fam::Normal => normpdf(x, p[0], p[1]),
             Fam::Lognormal => if x <= 0.0 { 0.0 } else { normpdf(x.ln(), p[0], p[1]) / x },
             Fam::Exponential => if x < 0.0 { 0.0 } else { (-x / p[0]).exp() / p[0] },
@@ -164,7 +189,26 @@ impl Dist {
             Fam::Poisson => poisscdf(x, p[0]),
             Fam::Binomial => binocdf(x, p[0], p[1]),
             Fam::Uniform => ((x - p[0]) / (p[1] - p[0])).clamp(0.0, 1.0),
+            Fam::Logistic => 1.0 / (1.0 + (-(x - p[0]) / p[1]).exp()),
+            Fam::Nakagami => if x <= 0.0 { 0.0 } else { gammainc_pq(p[0] * x * x / p[1], p[0]).0 },
+            Fam::Rician => {
+                if x <= 0.0 {
+                    0.0
+                } else if x <= p[0] + p[1] {
+                    crate::numeric::quad::integrate(|t| self.pdf(t), 0.0, x, &[])
+                } else {
+                    1.0 - self.rician_sf(x)
+                }
+            }
+            Fam::TLocationScale => tcdf((x - p[0]) / p[1], p[2]),
         }
+    }
+
+    /// The Rician survival function, integrated over the upper tail.
+    fn rician_sf(&self, x: f64) -> f64 {
+        let (s, sg) = (self.p[0], self.p[1]);
+        let end = x.max(s) + 40.0 * sg;
+        crate::numeric::quad::integrate(|t| self.pdf(t), x, end, &[])
     }
 
     fn icdf(&self, q: f64) -> f64 {
@@ -173,6 +217,30 @@ impl Dist {
         }
         let p = &self.p;
         match self.fam {
+            Fam::Logistic => p[0] + p[1] * (q / (1.0 - q)).ln(),
+            Fam::Nakagami => Dist { fam: Fam::Gamma, p: vec![p[0], p[1] / p[0]] }.icdf(q).sqrt(),
+            Fam::TLocationScale => p[0] + p[1] * tinv(q, p[2]),
+            Fam::Rician => {
+                if q == 0.0 {
+                    return 0.0;
+                }
+                if q == 1.0 {
+                    return f64::INFINITY;
+                }
+                let (mut lo, mut hi) = (0.0, p[0] + p[1]);
+                while self.cdf(hi) < q {
+                    lo = hi;
+                    hi += 2.0 * p[1];
+                }
+                for _ in 0..100 {
+                    let mid = 0.5 * (lo + hi);
+                    if mid <= lo || mid >= hi {
+                        break;
+                    }
+                    if self.cdf(mid) < q { lo = mid } else { hi = mid }
+                }
+                0.5 * (lo + hi)
+            }
             Fam::Normal => norminv(q, p[0], p[1]),
             Fam::Lognormal => norminv(q, p[0], p[1]).exp(),
             Fam::Exponential => -p[0] * (-q).ln_1p(),
@@ -237,6 +305,15 @@ impl Dist {
             Fam::Rayleigh => p[0] * (std::f64::consts::PI / 2.0).sqrt(),
             Fam::Binomial => p[0] * p[1],
             Fam::Uniform => (p[0] + p[1]) / 2.0,
+            Fam::Logistic => p[0],
+            Fam::Nakagami => (gammaln(p[0] + 0.5) - gammaln(p[0])).exp() * (p[1] / p[0]).sqrt(),
+            Fam::Rician => {
+                // σ √(π/2) L½(−s²/2σ²), with L½(x) = e^{x/2}((1 − x) I0(−x/2) − x I1(−x/2))
+                let x = -p[0] * p[0] / (2.0 * p[1] * p[1]);
+                let l = (1.0 - x) * bessel_ie(0.0, -x / 2.0) - x * bessel_ie(1.0, -x / 2.0);
+                p[1] * (std::f64::consts::PI / 2.0).sqrt() * l
+            }
+            Fam::TLocationScale => if p[2] > 1.0 { p[0] } else { f64::NAN },
         }
     }
 
@@ -259,6 +336,10 @@ impl Dist {
             Fam::Rayleigh => (4.0 - std::f64::consts::PI) / 2.0 * p[0] * p[0],
             Fam::Binomial => p[0] * p[1] * (1.0 - p[1]),
             Fam::Uniform => (p[1] - p[0]).powi(2) / 12.0,
+            Fam::Logistic => (std::f64::consts::PI * p[1]).powi(2) / 3.0,
+            Fam::Nakagami => p[1] * (1.0 - (2.0 * (gammaln(p[0] + 0.5) - gammaln(p[0]))).exp() / p[0]),
+            Fam::Rician => 2.0 * p[1] * p[1] + p[0] * p[0] - self.mean().powi(2),
+            Fam::TLocationScale => if p[2] > 2.0 { p[1] * p[1] * p[2] / (p[2] - 2.0) } else if p[2] > 1.0 { f64::INFINITY } else { f64::NAN },
         }
     }
 
@@ -283,6 +364,17 @@ impl Dist {
             Fam::Poisson => poisson(it, p[0]),
             Fam::Binomial => binomial(it, p[0], p[1]),
             Fam::Uniform => p[0] + (p[1] - p[0]) * uniform(it),
+            Fam::Logistic => {
+                let v = u(it);
+                p[0] + p[1] * (v / (1.0 - v)).ln()
+            }
+            Fam::Nakagami => (gamma_unit(it, p[0]) * p[1] / p[0]).sqrt(),
+            Fam::Rician => (p[0] + p[1] * std_normal(it)).hypot(p[1] * std_normal(it)),
+            Fam::TLocationScale => {
+                let z = std_normal(it);
+                let chi2 = 2.0 * gamma_unit(it, p[2] / 2.0);
+                p[0] + p[1] * z / (chi2 / p[2]).sqrt()
+            }
         }
     }
 
@@ -292,6 +384,20 @@ impl Dist {
 }
 
 // ---------------------------------------------------------------- fitting
+
+/// ln(1 + e^z) without overflow.
+fn log1p_exp(z: f64) -> f64 {
+    if z > 0.0 { z + (-z).exp().ln_1p() } else { z.exp().ln_1p() }
+}
+
+/// The scaled modified Bessel function e^{−z} I_ν(z) for z ≥ 0 (no overflow for large z).
+fn bessel_ie(nu: f64, z: f64) -> f64 {
+    if z < 700.0 {
+        return super::special::besseli(nu, z) * (-z).exp();
+    }
+    let m = 4.0 * nu * nu;
+    (1.0 - (m - 1.0) / (8.0 * z) + (m - 1.0) * (m - 9.0) / (2.0 * (8.0 * z).powi(2))) / (2.0 * std::f64::consts::PI * z).sqrt()
+}
 
 /// The trigamma function ψ′(x) for x > 0 (recurrence, then the asymptotic series).
 fn trigamma(mut x: f64) -> f64 {
@@ -336,7 +442,8 @@ fn fit(fam: Fam, x: &[f64], ntrials: f64) -> Result<Vec<f64>> {
         }
     };
     let need = match fam {
-        Fam::Normal | Fam::Lognormal => 2,
+        Fam::Normal | Fam::Lognormal | Fam::Logistic | Fam::Rician => 2,
+        Fam::TLocationScale => 3,
         _ => 1,
     };
     if x.len() < need {
@@ -435,7 +542,49 @@ fn fit(fam: Fam, x: &[f64], ntrials: f64) -> Result<Vec<f64>> {
             vec![a, b]
         }
         Fam::Uniform => return Err(Error::msg("fitdist does not fit the uniform distribution").hint("use makedist(\"Uniform\", \"Lower\", min(x), \"Upper\", max(x))")),
+        Fam::Nakagami => {
+            positive("Nakagami")?;
+            // x² is gamma with shape mu and scale omega/mu
+            let sq: Vec<f64> = x.iter().map(|v| v * v).collect();
+            let g = fit(Fam::Gamma, &sq, f64::NAN)?;
+            vec![g[0], g[0] * g[1]]
+        }
+        Fam::Logistic | Fam::Rician | Fam::TLocationScale => {
+            if fam == Fam::Rician {
+                positive("Rician")?;
+            }
+            let mut sorted = x.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            let med = sorted[sorted.len() / 2];
+            let sdv = sd(x, mean);
+            if sdv.is_nan() || sdv <= 0.0 {
+                return Err(Error::msg(format!("fitdist: the {} fit needs data that are not all equal", fam.name())));
+            }
+            let start = match fam {
+                Fam::Logistic => vec![mean, sdv * 3f64.sqrt() / std::f64::consts::PI],
+                Fam::Rician => {
+                    let m2 = x.iter().map(|v| v * v).sum::<f64>() / n;
+                    let s0 = (m2 - 2.0 * sdv * sdv).max(0.01 * m2).sqrt();
+                    vec![s0, ((m2 - s0 * s0) / 2.0).max(1e-4 * m2).sqrt()]
+                }
+                _ => {
+                    let mut dev: Vec<f64> = x.iter().map(|v| (v - med).abs()).collect();
+                    dev.sort_by(f64::total_cmp);
+                    let mad = 1.4826 * dev[dev.len() / 2];
+                    vec![med, if mad > 0.0 { mad } else { sdv }, 5.0]
+                }
+            };
+            fit_numeric(fam, &start, |d| d.nll(x))
+        }
     })
+}
+
+/// A maximum-likelihood fit by Newton's method from `start`, on the logarithms of the
+/// positive parameters.
+fn fit_numeric(fam: Fam, start: &[f64], nll: impl Fn(&Dist) -> f64) -> Vec<f64> {
+    let to = |p: &[f64]| -> Vec<f64> { p.iter().enumerate().map(|(i, v)| if fam.unbounded(i) { *v } else { v.ln() }).collect() };
+    let from = |t: &[f64]| -> Vec<f64> { t.iter().enumerate().map(|(i, v)| if fam.unbounded(i) { *v } else { v.exp() }).collect() };
+    from(&minimise(|t| nll(&Dist { fam, p: from(t) }), to(start)))
 }
 
 /// The covariance of the estimates (inverse Fisher information; the normal family with
@@ -484,7 +633,9 @@ fn covariance(d: &Dist, x: &[f64]) -> Matrix {
 fn hessian_inverse(p: &[f64], f: impl Fn(&[f64]) -> f64) -> Matrix {
     let k = p.len();
     let mut h = Matrix::zeros(k, k);
-    let step: Vec<f64> = p.iter().map(|v| 1e-4 * v.abs().max(1e-8)).collect();
+    // a parameter near 0 takes its step from the size of the others
+    let big = p.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let step: Vec<f64> = p.iter().map(|v| 1e-4 * v.abs().max(1e-2 * big).max(1e-8)).collect();
     for i in 0..k {
         for j in 0..k {
             let at = |si: f64, sj: f64| {
@@ -536,6 +687,9 @@ fn intervals(d: &Dist, x: &[f64], alpha: f64) -> Matrix {
                 .enumerate()
                 .map(|(i, &v)| {
                     let se = c.get(i, i).sqrt();
+                    if d.fam.unbounded(i) {
+                        return [v - z * se, v + z * se];
+                    }
                     let ls = se / v;
                     [v * (-z * ls).exp(), v * (z * ls).exp()]
                 })
@@ -672,6 +826,30 @@ impl Dist {
                 let z = (x.ln() - p[0]) / p[1];
                 -0.5 * z * z - p[1].ln() - 0.5 * (2.0 * std::f64::consts::PI).ln() - x.ln()
             }
+            _ if !self.valid() || x.is_nan() => f64::NAN,
+            Fam::Logistic => {
+                let z = ((x - p[0]) / p[1]).abs();
+                -z - 2.0 * (-z).exp().ln_1p() - p[1].ln()
+            }
+            Fam::Nakagami => {
+                if x <= 0.0 {
+                    return if x == 0.0 && p[0] < 0.5 { f64::INFINITY } else { f64::NEG_INFINITY };
+                }
+                std::f64::consts::LN_2 + p[0] * (p[0] / p[1]).ln() - gammaln(p[0]) + (2.0 * p[0] - 1.0) * x.ln() - p[0] * x * x / p[1]
+            }
+            Fam::Rician => {
+                if x <= 0.0 {
+                    return f64::NEG_INFINITY;
+                }
+                let v = p[1] * p[1];
+                // ln I0(z) = z + ln of the scaled I0
+                let z = x * p[0] / v;
+                x.ln() - v.ln() - (x - p[0]).powi(2) / (2.0 * v) + bessel_ie(0.0, z).ln()
+            }
+            Fam::TLocationScale => {
+                let (z, nu) = ((x - p[0]) / p[1], p[2]);
+                gammaln((nu + 1.0) / 2.0) - gammaln(nu / 2.0) - p[1].ln() - 0.5 * (nu * std::f64::consts::PI).ln() - (nu + 1.0) / 2.0 * (z * z / nu).ln_1p()
+            }
             _ => self.pdf(x).ln(),
         }
     }
@@ -690,6 +868,10 @@ impl Dist {
             Fam::Rayleigh => -x * x / (2.0 * p[0] * p[0]),
             Fam::Gamma => if x <= 0.0 { 0.0 } else { gammainc_pq(x / p[1], p[0]).1.ln() },
             Fam::Beta => if x <= 0.0 { 0.0 } else if x >= 1.0 { f64::NEG_INFINITY } else { betainc_pq(x, p[0], p[1]).1.ln() },
+            Fam::Logistic => -log1p_exp((x - p[0]) / p[1]),
+            Fam::Nakagami => if x <= 0.0 { 0.0 } else { gammainc_pq(p[0] * x * x / p[1], p[0]).1.ln() },
+            Fam::Rician => if x <= 0.0 { 0.0 } else if x <= p[0] + p[1] { (1.0 - self.cdf(x)).ln() } else { self.rician_sf(x).ln() },
+            Fam::TLocationScale => tcdf(-(x - p[0]) / p[1], p[2]).ln(),
             _ => (1.0 - self.cdf(x)).ln(),
         }
     }
@@ -706,6 +888,8 @@ impl Dist {
             Fam::Exponential => (-(-x / p[0]).exp_m1()).ln(),
             Fam::Weibull => (-(-(x / p[0]).powf(p[1])).exp_m1()).ln(),
             Fam::Rayleigh => (-(-x * x / (2.0 * p[0] * p[0])).exp_m1()).ln(),
+            Fam::Logistic => -log1p_exp(-(x - p[0]) / p[1]),
+            Fam::TLocationScale => tcdf((x - p[0]) / p[1], p[2]).ln(),
             _ => self.cdf(x).ln(),
         }
     }
@@ -794,7 +978,7 @@ fn fit_censored(fam: Fam, s: &Sample) -> Result<Vec<f64>> {
     if s.c.iter().all(|&c| c == 1) || s.c.iter().all(|&c| c == -1) {
         return Err(Error::msg("a censored fit needs values that are not all censored on one side"));
     }
-    let positive = !matches!(fam, Fam::Normal);
+    let positive = fam.positive_data();
     // interval and left-censored bounds may be 0 for the positive families
     let bad = |i: usize| {
         let v = s.x[i];
@@ -834,9 +1018,9 @@ fn fit_by_newton(fam: Fam, s: &Sample) -> Vec<f64> {
     let rep: Vec<f64> = (0..s.x.len())
         .flat_map(|i| {
             let v = match s.c[i] {
-                2 if fam == Fam::Normal || s.x[i] <= 0.0 => (s.x[i] + s.u[i]) / 2.0,
+                2 if !fam.positive_data() || s.x[i] <= 0.0 => (s.x[i] + s.u[i]) / 2.0,
                 2 => (s.x[i] * s.u[i]).sqrt(),
-                -1 if fam != Fam::Normal => s.x[i] / 2.0,
+                -1 if fam.positive_data() => s.x[i] / 2.0,
                 _ => s.x[i],
             };
             std::iter::repeat_n(v, s.f[i] as usize)
@@ -844,10 +1028,7 @@ fn fit_by_newton(fam: Fam, s: &Sample) -> Vec<f64> {
         .collect();
     let start = fit(fam, &rep, f64::NAN).unwrap_or_else(|_| fam.info().3.to_vec());
     let start = if fam == Fam::Normal && (start[1].is_nan() || start[1] <= 0.0) { vec![start[0], 1.0] } else { start };
-    let shift = fam == Fam::Normal || fam == Fam::Lognormal;
-    let to = |p: &[f64]| -> Vec<f64> { if shift { vec![p[0], p[1].ln()] } else { p.iter().map(|v| v.ln()).collect() } };
-    let from = |t: &[f64]| -> Vec<f64> { if shift { vec![t[0], t[1].exp()] } else { t.iter().map(|v| v.exp()).collect() } };
-    from(&minimise(|t| Dist { fam, p: from(t) }.nll_censored(s), to(&start)))
+    fit_numeric(fam, &start, |d| d.nll_censored(s))
 }
 
 /// The covariance of censored estimates: the inverse of the observed information.
@@ -879,7 +1060,7 @@ fn intervals_censored(d: &Dist, s: &Sample, alpha: f64) -> Matrix {
         .enumerate()
         .flat_map(|(i, &v)| {
             let se = c.get(i, i).sqrt();
-            if i == 0 && matches!(d.fam, Fam::Normal | Fam::Lognormal) {
+            if d.fam.unbounded(i) {
                 [v - z * se, v + z * se]
             } else {
                 [v * (-z * se / v).exp(), v * (z * se / v).exp()]
@@ -950,6 +1131,10 @@ fn class_name(f: Fam) -> &'static str {
         Fam::Weibull => "prob.WeibullDistribution",
         Fam::Beta => "prob.BetaDistribution",
         Fam::Rayleigh => "prob.RayleighDistribution",
+        Fam::Logistic => "prob.LogisticDistribution",
+        Fam::Nakagami => "prob.NakagamiDistribution",
+        Fam::Rician => "prob.RicianDistribution",
+        Fam::TLocationScale => "prob.tLocationScaleDistribution",
         Fam::Poisson => "prob.PoissonDistribution",
         Fam::Binomial => "prob.BinomialDistribution",
         Fam::Uniform => "prob.UniformDistribution",
@@ -1150,6 +1335,7 @@ fn ksdensity(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
         _ => None,
     };
     let (mut shape, mut bw, mut support, mut weights, mut func, mut npts) = (Shape::Normal, None, (f64::NEG_INFINITY, f64::INFINITY), None, "pdf".to_string(), 100usize);
+    let mut cens: Option<Vec<bool>> = None;
     while i < a.len() {
         let opt = a[i].text().ok_or_else(|| Error::msg(format!("ksdensity: argument {} should be an option name", i + 1)))?.to_lowercase();
         let val = a.get(i + 1).ok_or_else(|| Error::msg(format!("ksdensity: option \"{opt}\" needs a value")))?;
@@ -1193,15 +1379,30 @@ fn ksdensity(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
                 }
             }
             "censoring" => {
-                if !val.to_matrix().is_ok_and(|m| m.is_empty() || m.data.iter().all(|&c| c == 0.0)) {
-                    return Err(Error::msg("ksdensity: censored data are not supported"));
+                let c = val.to_matrix()?;
+                if !c.is_empty() {
+                    if c.numel() != x.numel() || c.data.iter().any(|&v| v != 0.0 && v != 1.0) {
+                        return Err(Error::msg("ksdensity: Censoring must be 0 or 1 for each data value"));
+                    }
+                    cens = Some(c.data.iter().map(|&v| v == 1.0).collect());
                 }
             }
             other => return Err(Error::msg(format!("ksdensity: unknown option \"{other}\"")).hint("options: \"Bandwidth\", \"Kernel\", \"Support\", \"Function\", \"Weights\", \"NumPoints\"")),
         }
         i += 2;
     }
-    let (xs, ws): (Vec<f64>, Vec<f64>) = x.data.iter().enumerate().filter(|(_, v)| !v.is_nan()).map(|(k, &v)| (v, weights.as_ref().map_or(1.0, |w| w[k]))).filter(|(_, w)| *w > 0.0).unzip();
+    let (mut xs, mut ws): (Vec<f64>, Vec<f64>) = x.data.iter().enumerate().filter(|(_, v)| !v.is_nan()).map(|(k, &v)| (v, weights.as_ref().map_or(1.0, |w| w[k]))).filter(|(_, w)| *w > 0.0).unzip();
+    // with censoring: the exact values weighted by the jumps of the Kaplan–Meier estimate,
+    // whose total (below 1 when the largest value is censored) scales the estimate
+    let mut mass = 1.0;
+    if let Some(c) = &cens {
+        let cs: Vec<bool> = x.data.iter().enumerate().filter(|(_, v)| !v.is_nan()).filter(|(k, _)| weights.as_ref().map_or(1.0, |w| w[*k]) > 0.0).map(|(k, _)| c[k]).collect();
+        (xs, ws) = kaplan_meier(&xs, &ws, &cs);
+        if xs.is_empty() {
+            return Err(Error::msg("ksdensity: all the data are censored"));
+        }
+        mass = ws.iter().sum();
+    }
     let k = Kernel::weighted(xs, ws, shape, bw, support, false).map_err(|e| Error::msg(e.to_string().replace("fitdist", "ksdensity")))?;
     let law = Law { base: Base::Kernel(Rc::new(k)), trunc: None };
     let Base::Kernel(k) = &law.base else { unreachable!() };
@@ -1213,11 +1414,12 @@ fn ksdensity(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
     let mut f = xi.clone();
     for v in f.data.iter_mut() {
         *v = match func.as_str() {
-            "pdf" => law.pdf(*v),
-            "cdf" => law.cdf(*v),
-            "icdf" => law.icdf(*v),
-            "survivor" => 1.0 - law.cdf(*v),
-            _ => -(1.0 - law.cdf(*v)).ln(),
+            "pdf" => mass * law.pdf(*v),
+            "cdf" => mass * law.cdf(*v),
+            "icdf" if *v > mass => f64::NAN,
+            "icdf" => law.icdf(*v / mass),
+            "survivor" => 1.0 - mass * law.cdf(*v),
+            _ => -(1.0 - mass * law.cdf(*v)).ln(),
         };
     }
     let h = k.h;
@@ -1227,6 +1429,36 @@ fn ksdensity(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<
         return Ok(vec![]);
     }
     Ok(vec![num(f), num(xi), Value::scalar(h)].into_iter().take(nargout).collect())
+}
+
+/// The Kaplan–Meier estimate of right-censored data x with frequencies f: the distinct exact
+/// values and the jumps of the estimated cdf there. A censored value counts as at risk at a
+/// tied exact value.
+pub(crate) fn kaplan_meier(x: &[f64], f: &[f64], cens: &[bool]) -> (Vec<f64>, Vec<f64>) {
+    let mut idx: Vec<usize> = (0..x.len()).collect();
+    idx.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let mut at_risk: f64 = f.iter().sum();
+    let (mut s, mut xs, mut ws) = (1.0, Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < idx.len() {
+        let t = x[idx[i]];
+        let (mut d, mut all) = (0.0, 0.0);
+        while i < idx.len() && x[idx[i]] == t {
+            all += f[idx[i]];
+            if !cens[idx[i]] {
+                d += f[idx[i]];
+            }
+            i += 1;
+        }
+        if d > 0.0 && at_risk > 0.0 {
+            let next = s * (1.0 - d / at_risk);
+            xs.push(t);
+            ws.push(s - next);
+            s = next;
+        }
+        at_risk -= all;
+    }
+    (xs, ws)
 }
 
 /// truncate(pd, lower, upper): the distribution restricted to [lower, upper].
@@ -1645,7 +1877,7 @@ pub fn register(it: &mut Interpreter) {
     it.register("mle", "[phat, pci] = mle(x) — maximum-likelihood estimates of the normal distribution (sigma with n, not n − 1) and 95% intervals;\n  mle(x, \"Distribution\", name) for the distributions of fitdist (\"Binomial\" with \"NTrials\"), mle(..., \"Alpha\", a),\n  mle(..., \"Censoring\", c, \"Frequency\", f) for censored data (c: 1 right-censored, -1 left-censored, 0 exact) and counts;\n  mle(X) with an n×2 matrix X of intervals [lower upper]: equal ends for an exact value, -Inf or Inf for a one-sided bound.\n  Custom pdfs are not supported.", mle);
     it.register(
         "fitdist",
-        "pd = fitdist(x, name) — fit a probability distribution to the data x (NaN left out) by maximum likelihood:\n  \"Normal\" (mu, sigma), \"Lognormal\" (mu, sigma), \"Exponential\" (mu), \"Gamma\" (a, b), \"Weibull\" (A, B), \"Beta\" (a, b),\n  \"Rayleigh\" (B), \"Poisson\" (lambda), \"Binomial\" (N, p; with \"NTrials\", N). The normal and lognormal sigma use n − 1, as MATLAB.\n  pd.mu etc. give the parameters; pd.ParameterValues, ParameterNames, ParameterCovariance, DistributionName, InputData.\n  Use pdf(pd, x), cdf, icdf, random(pd, m, n), mean, median, std, var, iqr, paramci(pd) and negloglik(pd).\n  Gamma, Weibull and beta fits solve the likelihood equations exactly; MATLAB's iterations agree to about 6 digits.\n  fitdist(x, name, \"Censoring\", c, \"Frequency\", f) for right-censored data (c is 1 for values that are lower bounds) and counts.\n  fitdist(x, \"Kernel\") is a kernel density: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", all with unit variance),\n  \"Bandwidth\" (default: Silverman's rule with MAD/0.6745, as ksdensity), \"Support\" (\"unbounded\", \"positive\" or [L U],\n  through a log transform). truncate(pd, lower, upper) restricts any distribution to an interval.\n  Example: pd = fitdist([4.1 5.2 6.3 5.0], \"Normal\"); pd.mu gives 5.15.",
+        "pd = fitdist(x, name) — fit a probability distribution to the data x (NaN left out) by maximum likelihood:\n  \"Normal\" (mu, sigma), \"Lognormal\" (mu, sigma), \"Exponential\" (mu), \"Gamma\" (a, b), \"Weibull\" (A, B), \"Beta\" (a, b),\n  \"Rayleigh\" (B), \"Logistic\" (mu, sigma), \"Nakagami\" (mu, omega),\n  \"Rician\" (s, sigma), \"tLocationScale\" (mu, sigma, nu), \"Poisson\" (lambda), \"Binomial\" (N, p; with \"NTrials\", N). The normal and lognormal sigma use n − 1, as MATLAB.\n  pd.mu etc. give the parameters; pd.ParameterValues, ParameterNames, ParameterCovariance, DistributionName, InputData.\n  Use pdf(pd, x), cdf, icdf, random(pd, m, n), mean, median, std, var, iqr, paramci(pd) and negloglik(pd).\n  Gamma, Weibull and beta fits solve the likelihood equations exactly; MATLAB's iterations agree to about 6 digits.\n  fitdist(x, name, \"Censoring\", c, \"Frequency\", f) for right-censored data (c is 1 for values that are lower bounds) and counts.\n  fitdist(x, \"Kernel\") is a kernel density: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", all with unit variance),\n  \"Bandwidth\" (default: Silverman's rule with MAD/0.6745, as ksdensity), \"Support\" (\"unbounded\", \"positive\" or [L U],\n  through a log transform). truncate(pd, lower, upper) restricts any distribution to an interval.\n  Example: pd = fitdist([4.1 5.2 6.3 5.0], \"Normal\"); pd.mu gives 5.15.",
         fitdist,
     );
     it.register(
@@ -1694,7 +1926,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "ksdensity",
-        "[f, xi, bw] = ksdensity(x) — a kernel estimate of the density of the data x at 100 points xi from 3 bandwidths below\n  the data to 3 above; bw is the bandwidth (Silverman's rule with MAD/0.6745 by default, as MATLAB). ksdensity(x, pts) at\n  the points pts. Options: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", unit variance), \"Bandwidth\",\n  \"Support\" (\"unbounded\", \"positive\" or [L U], by a log transform), \"Function\" (\"pdf\", \"cdf\", \"icdf\" at probabilities,\n  default 0.01 to 0.99, \"survivor\", \"cumhazard\"), \"Weights\", \"NumPoints\". Without outputs it plots the estimate.\n  Example: f = ksdensity([1 2 2 3], 2, \"Bandwidth\", 1) gives 0.3205.",
+        "[f, xi, bw] = ksdensity(x) — a kernel estimate of the density of the data x at 100 points xi from 3 bandwidths below\n  the data to 3 above; bw is the bandwidth (Silverman's rule with MAD/0.6745 by default, as MATLAB). ksdensity(x, pts) at\n  the points pts. Options: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", unit variance), \"Bandwidth\",\n  \"Support\" (\"unbounded\", \"positive\" or [L U], by a log transform), \"Function\" (\"pdf\", \"cdf\", \"icdf\" at probabilities,\n  default 0.01 to 0.99, \"survivor\", \"cumhazard\"), \"Weights\", \"NumPoints\", \"Censoring\" (1 for right-censored values: the exact values are\n  weighted by the jumps of the Kaplan–Meier estimate, which stops below 1 when the largest value is censored; the rest of\n  the probability is not placed, and icdf beyond it gives NaN). Without outputs it plots the estimate.\n  Example: f = ksdensity([1 2 2 3], 2, \"Bandwidth\", 1) gives 0.3205.",
         ksdensity,
     );
     it.register(
