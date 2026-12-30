@@ -437,6 +437,21 @@ body.figure-window { display: flex; flex-direction: column; height: 100vh; }
 .nm-dialog-error[hidden] { display: none; }
 .nm-dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .export-dialog { width: min(400px, 94vw); }
+/* Connections (connections.js) */
+.connections-dialog { width: min(600px, 94vw); }
+.conn-list { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow: auto; }
+.conn-row { display: grid; grid-template-columns: minmax(80px, 1fr) auto minmax(0, 1.4fr) auto; align-items: center; gap: 4px 10px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+.conn-name { font-weight: 600; overflow-wrap: anywhere; }
+.conn-address { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.conn-warn { color: var(--warning, #b7791f); cursor: help; }
+.conn-buttons { grid-column: 1 / -1; display: flex; gap: 6px; justify-content: flex-end; }
+.conn-status { grid-column: 1 / -1; margin: 0; font-size: 12.5px; }
+.conn-status:empty { display: none; }
+.conn-status.ok { color: var(--ok, #2f855a); }
+.conn-warning { margin: 0; color: var(--warning, #b7791f); }
+.conn-warning[hidden] { display: none; }
+.conn-sub { margin-left: 94px; }
+.conn-plan { margin: 0; padding-left: 20px; }
 .export-dialog legend { padding: 0; margin-bottom: 2px; font-weight: 600; }
 .export-dialog .hint { margin: 0; color: var(--muted); font-size: 12.5px; }
 

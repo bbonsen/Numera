@@ -1906,6 +1906,7 @@ function paletteCommands() {
     ["Variables", "", () => { S.set("showSidebar", true); showTab("vars"); }],
     ["Files", "", () => { S.set("showSidebar", true); showTab("files"); }],
     ["Settings", "Ctrl/⌘ ,", () => openSettings()],
+    ["Connections for live data", "", () => window.NumeraConnections?.open()],
     ["Help and function reference", "F1", () => window.NumeraHelp?.open()],
   ].map(([label, keys, run]) => ({ label, keys, run }));
   for (const d of docs) if (d !== nb) list.push({ label: `Go to ${docName(d)}`, keys: "", run: () => switchTo(d), tab: true });
