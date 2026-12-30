@@ -70,6 +70,8 @@ enum Times {
     At(Vec<f64>, Option<Rc<Zone>>),
     Step(&'static str),
     Every(f64),
+    /// A calendar step from the first time: months, days, seconds.
+    Calendar(i64, i64, f64),
     /// `synchronize` only: from the times of the tables.
     Union,
     Intersection,
@@ -91,6 +93,8 @@ struct Opts {
     right_edge: bool,
     time_var: Option<String>,
     step: Option<f64>,
+    /// A calendar `"TimeStep"` (calmonths(1)): months, days, seconds.
+    cal_step: Option<(i64, i64, f64)>,
 }
 
 impl Opts {
@@ -151,7 +155,7 @@ fn number_for(name: &str, what: &str, unit: Option<&crate::units::Unit>, v: &Val
 
 /// Parse `newTimes, method, options…` from `a[from..]`.
 fn parse(a: &[Value], from: usize, f: &str, sync: bool) -> Result<(Times, Opts)> {
-    let mut opts = Opts { method: Agg::Named("default".into()), constant: Value::Num(crate::Matrix::scalar(0.0)), end_values: None, right_edge: false, time_var: None, step: None };
+    let mut opts = Opts { method: Agg::Named("default".into()), constant: Value::Num(crate::Matrix::scalar(0.0)), end_values: None, right_edge: false, time_var: None, step: None, cal_step: None };
     let mut i = from;
     let times = match a.get(i) {
         None if sync => Times::Union,
@@ -229,8 +233,12 @@ fn parse(a: &[Value], from: usize, f: &str, sync: bool) -> Result<(Times, Opts)>
             }
             "timevariable" => opts.time_var = Some(v.as_str()?.to_string()),
             "timestep" => match v {
+                v if crate::calendar::of(v).is_some() => match crate::calendar::step(v) {
+                    Some((m, d, s)) if m >= 0 && d >= 0 && s >= 0.0 && (m, d, s) != (0, 0, 0.0) => opts.cal_step = Some((m, d, s)),
+                    _ => return Err(Error::msg(format!("{f}: \"TimeStep\" takes one positive calendar duration")).hint("e.g. calmonths(1)")),
+                },
                 Value::Time(tm) if tm.kind == TimeKind::Duration && tm.secs.data.len() == 1 && tm.secs.data[0] > 0.0 => opts.step = Some(tm.secs.data[0]),
-                _ => return Err(Error::msg(format!("{f}: \"TimeStep\" takes a positive duration")).hint("e.g. minutes(15)")),
+                _ => return Err(Error::msg(format!("{f}: \"TimeStep\" takes a positive duration or calendar duration")).hint("e.g. minutes(15) or calmonths(1)")),
             },
             "samplerate" | "samplingrate" => match v.as_scalar() {
                 Ok(fs) if fs > 0.0 && fs.is_finite() => opts.step = Some(1.0 / fs),
@@ -246,6 +254,10 @@ fn parse(a: &[Value], from: usize, f: &str, sync: bool) -> Result<(Times, Opts)>
         i += 2;
     }
     let times = match times {
+        Times::Every(_) if opts.cal_step.is_some() => {
+            let (m, d, s) = opts.cal_step.expect("calendar step");
+            Times::Calendar(m, d, s)
+        }
         Times::Every(_) => Times::Every(opts.step.ok_or_else(|| Error::msg(format!("{f}: \"regular\" needs a \"TimeStep\" or a \"SampleRate\"")).hint("e.g. retime(T, \"regular\", \"mean\", \"TimeStep\", minutes(15))"))?),
         t => t,
     };
@@ -337,6 +349,26 @@ fn generate(times: &Times, kind: TimeKind, zone: Option<&Zone>, data: &[f64], ag
                 k += 1.0;
             }
             *dt
+        }
+        Times::Calendar(m, d, step) => {
+            if kind != TimeKind::Datetime {
+                return Err(Error::msg("a calendar \"TimeStep\" needs datetime row times").hint("use a duration step such as hours(1) for duration row times"));
+            }
+            // each new time from the first, so month ends do not drift (Jan 31, Feb 29, Mar 31)
+            let start = to_local(lo);
+            let mut prev = None;
+            let mut k = 0.0;
+            loop {
+                let s = to_utc(crate::calendar::shift(start, k * *m as f64, k * *d as f64, k * step));
+                if !more(s, prev) {
+                    break;
+                }
+                push(s)?;
+                prev = Some(s);
+                k += 1.0;
+            }
+            let next = to_utc(crate::calendar::shift(start, k * *m as f64, k * *d as f64, k * step));
+            prev.map_or(0.0, |p| next - p)
         }
         _ => unreachable!("explicit or from several tables"),
     };

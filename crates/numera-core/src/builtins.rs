@@ -939,6 +939,14 @@ pub fn register_all(it: &mut Interpreter) {
                 if t.secs.is_scalar() { format!("{}\n", texts[0]) } else { crate::time::grid(t, &texts, "") }
             }
             Value::Func(f) => format!("{}\n", f.describe()),
+            // a calendar duration or categorical array: its display without the name
+            v @ Value::Handle(_) if crate::calendar::of(v).is_some() || crate::data::categorical::of(v).is_some() => {
+                let d = v.display("x");
+                match d.split_once("\n\n") {
+                    Some((_, rest)) => rest.to_string(),
+                    None => d.trim_start_matches("x = ").to_string(),
+                }
+            }
             Value::Sys(s) => s.display(""),
             Value::Table(t) => t.display(""),
             Value::Complex(z) => crate::complex::plain(z),

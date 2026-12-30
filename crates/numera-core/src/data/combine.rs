@@ -68,6 +68,17 @@ pub fn vcat(ts: &[&Table]) -> Result<Table> {
             agree(name, first.unit(name), t.unit(name))?;
             let col = rezone(column_in(t, name, first.unit(name))?, name, t.zones.get(name), first.zones.get(name))?;
             out.cols[i] = append(&out.cols[i], &col, name)?;
+            // categorical columns: the categories of all the tables, the first's first
+            if let (Some(a), Some(b)) = (out.categories.get(name), t.categories.get(name)) {
+                if a.names != b.names {
+                    if a.ordinal || b.ordinal {
+                        return Err(Error::msg(format!("column `{name}` is ordinal categorical with other categories in table {}", k + 1)).hint("give both the same categories, e.g. with reordercats or addcats"));
+                    }
+                    let mut names = a.names.clone();
+                    names.extend(b.names.iter().filter(|n| !a.names.contains(n)).cloned());
+                    out.categories.insert(name.clone(), Rc::new(super::categorical::Cats { names, ordinal: false }));
+                }
+            }
         }
     }
     // row names: all tables have them (and they stay unique), or none keeps any

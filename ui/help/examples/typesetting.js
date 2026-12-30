@@ -885,4 +885,104 @@ featherwrite("levels.feather", timetable(t, level));
 TT = featherread("levels.feather", "OutputType", "timetable");
 TT.Properties.TimeStep</pre>
 <pre class="out">ans = 24:00:00</pre>
+
+<pre class="ex" data-fn="calmonths">datetime(2024, 1, 31) + calmonths(1)    % the end of February
+t0 = datetime(2024, 1, 15);
+t0 + calmonths(0:3)                    % the same day each month</pre>
+<pre class="out">ans = 2024-02-29
+ans = 1×4 datetime array
+
+    2024-01-15    2024-02-15    2024-03-15    2024-04-15</pre>
+
+<pre class="ex" data-fn="caldays">d = datetime(2024, 3, 30, 12, 0, 0, "TimeZone", "Europe/Amsterdam");
+d + caldays(1)     % the same clock time, across the change to summer time
+d + days(1)        % 24 hours later</pre>
+<pre class="out">ans = 2024-03-31 12:00 CEST
+ans = 2024-03-31 13:00 CEST</pre>
+
+<pre class="ex" data-fn="calyears">birthday = datetime(2024, 2, 29);
+birthday + calyears(0:2)'</pre>
+<pre class="out">ans = 3×1 datetime array
+
+    2024-02-29
+    2025-02-28
+    2026-02-28</pre>
+
+<pre class="ex" data-fn="calendarDuration">c = calendarDuration(1, 2, 3)
+c2 = calendarDuration(0, 0, 1, hours(6)) + calweeks(1)
+datetime(2024, 1, 1) + c</pre>
+<pre class="out">c = 1y 2mo 3d
+c2 = 8d 06:00:00
+ans = 2025-03-04</pre>
+
+<pre class="ex" data-fn="categorical">c = categorical(["red" "blue" "red" "green" "red"])
+categories(c)
+countcats(c)
+c == "red"
+s = categorical(["M" "S" "L"], ["S" "M" "L"], "Ordinal", true);
+s &gt; "S"</pre>
+<pre class="out">c = 1×5 categorical array
+
+    red      blue     red      green    red
+ans =
+  3×1 cell array
+    {'blue'}
+    {'green'}
+    {'red'}
+ans =
+
+   1   1   3
+
+ans =
+
+   1   0   1   0   1
+
+ans =
+
+   1   0   1</pre>
+
+<pre class="ex" data-fn="countcats">T = table("size", categorical(["M"; "S"; "L"; "M"; "M"], ["S" "M" "L"]), "price", [12; 8; 15; 11; 13]);
+countcats(T.size)'
+groupsummary(T, "size", "mean", "price")     % groups in category order</pre>
+<pre class="out">ans =
+
+   1   3   1
+
+ans = 3×3 table
+
+    size    GroupCount    mean_price
+    ────    ──────────    ──────────
+    S                1             8
+    M                3            12
+    L                1            15</pre>
+
+<pre class="ex" data-fn="renamecats">c = categorical(["lo" "hi" "lo"]);
+d = renamecats(c, ["lo" "hi"], ["low" "high"])
+mergecats(d, ["low" "high"], "any")</pre>
+<pre class="out">d = 1×3 categorical array
+
+    low     high    low
+ans = 1×3 categorical array
+
+    any    any    any</pre>
+
+<pre class="ex" data-fn="isregular">t = datetime(2024, 1, 31) + calmonths(0:3)';
+y = [4; 7; 5; 6];
+TT = timetable(t, y);
+isregular(TT)                % not equally spaced in time...
+[tf, step] = isregular(TT, "months")</pre>
+<pre class="out">ans = 0
+tf = 1
+step = 1mo</pre>
+
+<pre class="ex" data-fn="innerjoin">people = table("id", [1; 2; 3], "name", ["Ann"; "Bo"; "Cy"]);
+orders = table("person", [2; 3; 3], "item", ["pen"; "cup"; "ink"]);
+innerjoin(people, orders, "LeftKeys", "id", "RightKeys", "person")</pre>
+<pre class="out">ans = 3×3 table
+
+    id    name    item
+    ──    ────    ────
+     2    Bo      pen
+     3    Cy      cup
+     3    Cy      ink</pre>
 `);

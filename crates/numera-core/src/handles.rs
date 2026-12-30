@@ -64,6 +64,10 @@ pub trait Object: std::fmt::Debug {
     fn replaced(&self, _name: &str, _v: &Value) -> Option<Result<Rc<dyn Object>>> {
         None
     }
+    /// `size(x)`: (1, 1) unless the object is an array.
+    fn size(&self) -> (usize, usize) {
+        (1, 1)
+    }
     fn as_any(&self) -> &dyn std::any::Any;
 }
 

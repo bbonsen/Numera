@@ -233,6 +233,7 @@ impl Value {
             // MATLAB: a map is Count×1, so isempty and length count its entries
             Value::Handle(h) => match &*h.borrow() {
                 crate::handles::Handle::Map(m) => (m.entries.len(), 1),
+                crate::handles::Handle::Object(o) => o.0.size(),
                 _ => (1, 1),
             },
             Value::Char(s) if s.is_empty() => (0, 0),

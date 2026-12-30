@@ -13,6 +13,7 @@ pub mod reshape;
 pub mod timetable;
 pub mod rowtimes;
 pub mod apply;
+pub mod categorical;
 
 use crate::error::{Error, Result};
 use std::cmp::Ordering;
@@ -244,6 +245,9 @@ pub struct Table {
     /// the first dimension). It is not one of the variables: `width`, `T(:, 1)` and
     /// `T.Properties.VariableNames` leave it out, and every row selection keeps it.
     pub row_times: bool,
+    /// The categories of categorical columns, by column name. The column holds the text
+    /// of each value (empty for undefined); `T.c` gives the categorical array back.
+    pub categories: BTreeMap<String, std::rc::Rc<categorical::Cats>>,
 }
 
 
@@ -398,6 +402,7 @@ impl Table {
             user_data: self.user_data.clone(),
             zones: self.zones.clone(),
             row_times: self.row_times,
+            categories: self.categories.clone(),
             ..Default::default()
         }
     }
@@ -478,7 +483,8 @@ impl Table {
         // a timetable stays one while its row times stay first
         let row_times = self.row_times && idx.first() == Some(&0);
         let zones = self.zones.iter().filter(|(n, _)| names.contains(n)).map(|(n, z)| (n.clone(), z.clone())).collect();
-        Table { units: self.units_for(&names), descriptions, zones, row_names: self.row_names.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect(), row_times, ..self.meta() }
+        let categories = self.categories.iter().filter(|(n, _)| names.contains(n)).map(|(n, c)| (n.clone(), c.clone())).collect();
+        Table { units: self.units_for(&names), descriptions, zones, categories, row_names: self.row_names.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect(), row_times, ..self.meta() }
     }
     pub fn head(&self, n: usize) -> Table {
         self.take_rows(&(0..n.min(self.nrows())).collect::<Vec<_>>())
@@ -519,6 +525,9 @@ impl Table {
         }
         if let Some(z) = self.zones.remove(&old) {
             self.zones.insert(new.to_string(), z);
+        }
+        if let Some(c) = self.categories.remove(&old) {
+            self.categories.insert(new.to_string(), c);
         }
         self.names[i] = new.to_string();
         Ok(())
@@ -576,7 +585,21 @@ impl Table {
             map.entry(by.iter().map(|&c| self.cols[c].key(r)).collect()).or_default().push(r);
         }
         let mut v: Vec<_> = map.into_iter().collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
+        // categorical keys in category order (undefined last), others by value
+        let ranks: Vec<Option<&std::rc::Rc<categorical::Cats>>> = by.iter().map(|&c| self.categories.get(&self.names[c])).collect();
+        if ranks.iter().any(Option::is_some) {
+            let rank = |k: usize, key: &Key| -> usize {
+                match (ranks[k], key) {
+                    (Some(cats), Key::Str(s)) => cats.names.iter().position(|n| n == s).unwrap_or(usize::MAX),
+                    _ => 0,
+                }
+            };
+            v.sort_by(|a, b| {
+                (0..by.len()).map(|k| rank(k, &a.0[k]).cmp(&rank(k, &b.0[k])).then_with(|| a.0[k].cmp(&b.0[k]))).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        } else {
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+        }
         v
     }
 
@@ -645,6 +668,9 @@ impl Table {
             }
             if let Some(z) = self.zones.get(k) {
                 t.zones.insert(k.clone(), z.clone());
+            }
+            if let Some(c) = self.categories.get(k) {
+                t.categories.insert(k.clone(), c.clone());
             }
         }
         for m in methods.iter().map(|m| m.trim().to_lowercase()).filter(|m| !m.is_empty() && m != "count") {
@@ -728,6 +754,10 @@ impl Table {
                 Some(z) => out.zones.insert(n.clone(), z.clone()),
                 None => out.zones.remove(&n),
             };
+            match other.categories.get(name) {
+                Some(c) => out.categories.insert(n.clone(), c.clone()),
+                None => out.categories.remove(&n),
+            };
             out.names.push(n);
             out.cols.push(col);
         }
@@ -757,7 +787,22 @@ impl Table {
             return s;
         }
         let shown = if r > MAX { 10 } else { r };
-        let mut cells: Vec<Vec<String>> = self.cols.iter().map(|col| (0..shown).map(|i| col.cell(i)).collect()).collect();
+        // a missing string shows as <missing>, an undefined categorical value as <undefined>
+        let mut cells: Vec<Vec<String>> = self
+            .cols
+            .iter()
+            .zip(&self.names)
+            .map(|(col, name)| {
+                let categorical = self.categories.contains_key(name);
+                (0..shown)
+                    .map(|i| match col.cell(i) {
+                        s if crate::strings::is_missing(&s) => "<missing>".to_string(),
+                        s if categorical && s.is_empty() => "<undefined>".to_string(),
+                        s => s,
+                    })
+                    .collect()
+            })
+            .collect();
         let mut heads: Vec<String> = (0..c).map(|i| self.heading(i)).collect();
         // row names: a first column without a heading
         let mut cols: Vec<&Column> = self.cols.iter().collect();

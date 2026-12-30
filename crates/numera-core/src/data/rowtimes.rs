@@ -6,7 +6,7 @@ use super::{Column, Table};
 use crate::error::{Error, Result};
 use crate::interp::Interpreter;
 use crate::matrix::Matrix;
-use crate::time::{TimeArray, TimeKind};
+use crate::time::{TimeArray, TimeKind, DAY};
 use crate::value::Value;
 use std::rc::Rc;
 
@@ -167,6 +167,49 @@ pub(super) fn regular_step(t: &Table) -> Option<f64> {
         Value::Time(d) if d.secs.data[0].is_finite() => Some(d.secs.data[0]),
         _ => None,
     }
+}
+
+/// The step of row times that are regular in calendar months (`months` true) or calendar
+/// days, on the clock: 2024-01-31, 2024-02-29, 2024-03-31 is a step of 1 month.
+pub(super) fn calendar_step(t: &Table, months: bool) -> Option<i64> {
+    let Column::Time(TimeKind::Datetime, v) = &t.cols[0] else { return None };
+    if !t.row_times || v.len() < 2 || v.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    // (table columns hold clock times; the zone is kept beside them)
+    let local = v;
+    let (a, b) = (crate::time::parts(local[0]), crate::time::parts(local[1]));
+    let step = if months { (b.y - a.y) * 12 + b.mo - a.mo } else { ((local[1] / DAY).floor() - (local[0] / DAY).floor()) as i64 };
+    if step <= 0 {
+        return None;
+    }
+    let ok = local.iter().enumerate().all(|(k, &x)| {
+        let n = (k as i64 * step) as f64;
+        let want = if months { crate::calendar::shift(local[0], n, 0.0, 0.0) } else { crate::calendar::shift(local[0], 0.0, n, 0.0) };
+        (x - want).abs() < 1e-6
+    });
+    ok.then_some(step)
+}
+
+/// `[tf, dt] = isregular(TT, unit)`: in "years", "quarters", "months", "weeks" or "days",
+/// on the calendar, with the step as a calendar duration.
+fn isregular_in(t: &Table, unit: &str) -> Result<Vec<Value>> {
+    let (months, per) = match unit {
+        "years" => (true, 12),
+        "quarters" => (true, 3),
+        "months" => (true, 1),
+        "weeks" => (false, 7),
+        "days" => (false, 1),
+        _ => return Err(Error::msg(format!("isregular: unknown unit \"{unit}\"")).hint("the units are time (the default), years, quarters, months, weeks, days")),
+    };
+    let step = calendar_step(t, months).filter(|s| s % per == 0).map(|s| s / per);
+    let (m, d) = match step {
+        Some(n) if months => (n * per, 0),
+        Some(n) => (0, n * per),
+        None => (0, 0),
+    };
+    let cal = crate::calendar::value(if step.is_some() { m as f64 } else { f64::NAN }, if step.is_some() { d as f64 } else { f64::NAN }, if step.is_some() { 0.0 } else { f64::NAN });
+    Ok(vec![Value::Bool(Matrix::scalar(f64::from(u8::from(step.is_some())))), cal])
 }
 
 /// `[tf, dt] = isregular(TT)`: whether the row times are equally spaced, and the step.
@@ -470,7 +513,11 @@ pub(crate) fn register(it: &mut Interpreter) {
             Ok(vec![Value::Bool(Matrix::scalar(f64::from(u8::from(yes))))])
         });
     }
-    it.register("isregular", "[tf, dt] = isregular(TT) — whether the row times are equally spaced, and the step (a duration; NaN if not regular)", |_, a, _| match a.first() {
+    it.register("isregular", "[tf, dt] = isregular(TT) — whether the row times are equally spaced, and the step (a duration; NaN if not regular);\n  isregular(TT, \"months\") — regular on the calendar (also years, quarters, weeks, days), with the step as a calendar duration", |_, a, _| match a.first() {
+        Some(Value::Table(t)) if t.row_times && a.len() > 1 && !a[1].as_str().is_ok_and(|u| u.eq_ignore_ascii_case("time")) => {
+            let unit = a[1].as_str().map_err(|_| Error::msg("isregular: the unit is text, e.g. \"months\""))?.to_lowercase();
+            isregular_in(t, &unit)
+        }
         Some(Value::Table(t)) => isregular(t),
         _ => Err(Error::msg("isregular needs a timetable")),
     });
