@@ -12,6 +12,9 @@ window.NUMERA_HELP_FIGURES = {
  "plots-plot3": [
   "plots-plot3.svg"
  ],
+ "plots-sphere": [
+  "plots-sphere.svg"
+ ],
  "plots-trisurf": [
   "plots-trisurf.svg"
  ],
@@ -376,6 +379,21 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-plot3": [
   "fn-plot3.svg"
+ ],
+ "fn-plot3-2": [
+  "fn-plot3-2.svg"
+ ],
+ "fn-sphere": [
+  "fn-sphere.svg"
+ ],
+ "fn-cylinder": [
+  "fn-cylinder.svg"
+ ],
+ "fn-ellipsoid": [
+  "fn-ellipsoid.svg"
+ ],
+ "fn-surf-2": [
+  "fn-surf-2.svg"
  ],
  "fn-scatter3": [
   "fn-scatter3.svg"
