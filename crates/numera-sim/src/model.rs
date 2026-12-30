@@ -27,6 +27,19 @@ pub enum LedStyle {
 fn two() -> usize {
     2
 }
+fn heat_nodes() -> usize {
+    11
+}
+
+/// What is given at an end of a [`BlockKind::Heat1d`] rod: its temperature, or the heat flux
+/// into the rod (W/m²).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HeatBc {
+    #[default]
+    Temperature,
+    Flux,
+}
 fn pwm_frequency() -> f64 {
     20_000.0
 }
@@ -1246,6 +1259,33 @@ pub enum BlockKind {
         #[serde(default)]
         x0: Vec<f64>,
     },
+    /// 1-D heat conduction ρ·cp·∂T/∂t = ∂/∂x(k·∂T/∂x) + q on 0 ≤ x ≤ `length` ([`crate::heat`]):
+    /// inputs the left and right boundary values (a temperature, or a heat flux into the rod,
+    /// as `left` and `right` say) and, with `source`, q in W/m³; output the temperatures at the
+    /// `nodes` (uniformly spaced) or at the `points`. `t0`: the initial temperature (one, or
+    /// one per node).
+    Heat1d {
+        #[serde(default = "one")]
+        length: f64,
+        #[serde(default = "heat_nodes")]
+        nodes: usize,
+        #[serde(default = "one")]
+        k: f64,
+        #[serde(default = "one")]
+        rho: f64,
+        #[serde(default = "one")]
+        cp: f64,
+        #[serde(default)]
+        left: HeatBc,
+        #[serde(default)]
+        right: HeatBc,
+        #[serde(default)]
+        t0: Vals,
+        #[serde(default, skip_serializing_if = "is_false")]
+        source: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        points: Vec<f64>,
+    },
     /// A pure time delay: y(t) = u(t - delay), `initial` before that.
     TransportDelay {
         delay: f64,
@@ -1665,6 +1705,7 @@ impl BlockKind {
             BlockKind::Integrator { .. } => "integrator",
             BlockKind::TransferFn { .. } => "transfer_fn",
             BlockKind::StateSpace { .. } => "state_space",
+            BlockKind::Heat1d { .. } => "heat1d",
             BlockKind::Pid { .. } => "pid",
             BlockKind::TransportDelay { .. } => "transport_delay",
             BlockKind::UnitDelay { .. } => "unit_delay",
@@ -1745,6 +1786,7 @@ impl BlockKind {
             BlockKind::Relational { .. } | BlockKind::Lookup2d { .. } | BlockKind::VariableDelay { .. } | BlockKind::XyScope => 2,
             BlockKind::Sum { signs } => signs.chars().filter(|c| matches!(c, '+' | '-')).count(),
             BlockKind::Product => 2,
+            BlockKind::Heat1d { source, .. } => 2 + *source as usize,
             BlockKind::Switch { .. } => 3,
             BlockKind::MultiportSwitch { inputs } => inputs + 1,
             BlockKind::Integrator { reset: Some(_), .. } => 3,

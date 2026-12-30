@@ -1588,3 +1588,22 @@ fn a_sample_time_offset_inside_a_fixed_point_subsystem() {
     let e = generate_c(&model).unwrap_err();
     assert!(e.contains("fx__d") && e.contains("fixed-point subsystem"), "{e}");
 }
+
+/// A heat1d block (a temperature end driven by a sine, a flux end, a source) at its nodes and
+/// at points between them, in generated C.
+const HEAT: &str = r#"{"name":"heat","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+ {"id":"a","type":"sine","amplitude":20,"frequency":0.5,"bias":50},
+ {"id":"b","type":"step","time":1,"final":-3},
+ {"id":"q","type":"constant","value":2},
+ {"id":"h","type":"heat1d","length":0.5,"nodes":6,"k":0.2,"rho":2,"cp":0.5,"right":"flux","source":true,"t0":[20,21,22,23,24,25]},
+ {"id":"hp","type":"heat1d","length":0.5,"nodes":6,"k":0.2,"rho":2,"cp":0.5,"points":[0,0.07,0.25,0.5]},
+ {"id":"T","type":"outport"},{"id":"Tp","type":"outport"}],
+ "connections":[["a","h:1"],["b","h:2"],["q","h:3"],["h","T"],["a","hp:1"],["b","hp:2"],["hp","Tp"]]}"#;
+
+#[test]
+fn generated_c_matches_simulation_heat1d() {
+    for solver in ["rk4", "euler"] {
+        let m = parse_model(&HEAT.replace("SOLVER", solver)).unwrap();
+        check_sil(&m, &format!("heat_{solver}"));
+    }
+}

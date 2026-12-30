@@ -1208,11 +1208,14 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 line(format!("if (major && {}) {{ H[{at}] = {out}; }} y[{at}] = H[{at}];", hit(i)));
                 continue;
             }
-            BlockKind::StateSpace { .. } | BlockKind::TransferFn { .. } => {
+            BlockKind::StateSpace { .. } | BlockKind::TransferFn { .. } | BlockKind::Heat1d { .. } => {
                 let ss = &c.ss[&i];
                 for r in 0..ss.p() {
                     let xs = ss.c[r].iter().enumerate().map(|(j, v)| (*v, format!("x[{}]", o + j)));
-                    let us = ss.d[r].iter().enumerate().map(|(q, v)| (*v, u(0, q)));
+                    let us = ss.d[r].iter().enumerate().map(|(q, v)| {
+                        let (p, k) = c.ss_port(i, q);
+                        (*v, u(p, k))
+                    });
                     line(format!("y[{}] = {};", c.out_idx(i, r), lin(xs.chain(us))));
                 }
                 continue;
@@ -1501,11 +1504,11 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     let _ = writeln!(s, "    dx[{}] = {e};  /* {} */", o + r, b.id);
                 }
             }
-            BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
+            BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::Heat1d { .. } => {
                 let ss = &c.ss[&i];
                 for r in 0..ss.n() {
                     let xs = ss.a[r].iter().enumerate().map(|(j, v)| (*v, format!("x[{}]", o + j)));
-                    let us = ss.b[r].iter().enumerate().map(|(q, v)| (*v, u(q)));
+                    let us = ss.b[r].iter().enumerate().map(|(q, v)| (*v, format!("y[{}]", c.ss_in(i, q))));
                     let _ = writeln!(s, "    dx[{}] = {};  /* {} */", o + r, lin(xs.chain(us)), b.id);
                 }
             }

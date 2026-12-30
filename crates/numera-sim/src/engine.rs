@@ -708,6 +708,10 @@ impl Compiled {
                 BlockKind::StateSpace { a, b: bm, c, d, x0 } => {
                     ss.insert(i, Ss::from_params(a, bm, c, d, x0).map_err(|e| format!("{id}: {e}"))?);
                 }
+                BlockKind::Heat1d { length, nodes, k, rho, cp, left, right, t0, source, points } => {
+                    ss.insert(i, crate::heat::heat_ss(*length, *nodes, *k, *rho, *cp, *left, *right, t0, *source, points).map_err(|e| format!("{id}: {e}"))?);
+                    crate::heat::check_step(model.solver, model.dt, *length, *nodes, *k, *rho, *cp).map_err(|e| format!("{id}: {e}"))?;
+                }
                 BlockKind::Lookup1d { breakpoints, table, interp, extrap } => {
                     if table.len() != breakpoints.len() {
                         return Err(format!("{id}: the table needs one value per breakpoint ({})", breakpoints.len()));
@@ -804,7 +808,7 @@ impl Compiled {
             n_states += match &b.kind {
                 BlockKind::Integrator { .. } => w,
                 BlockKind::Pid { .. } => 2 * w,
-                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => ss[&i].n(),
+                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::Heat1d { .. } => ss[&i].n(),
                 BlockKind::PhysicalNetwork(n) => n.n_states(),
                 BlockKind::Fmu { .. } => fmu_of(&b.kind).map_or(0, |(f, me)| if me { f.n_states() } else { 0 }),
                 _ => 0,
@@ -857,7 +861,7 @@ impl Compiled {
         let feedthrough = |i: usize, p: usize| match &model.blocks[i].kind {
             BlockKind::Integrator { .. } | BlockKind::UnitDelay { .. } | BlockKind::DiscreteIntegrator { .. } | BlockKind::TransportDelay { .. } => false,
             BlockKind::VariableDelay { .. } => p == 1,
-            BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } => ss[&i].has_feedthrough(),
+            BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } | BlockKind::Heat1d { .. } => ss[&i].has_feedthrough(),
             BlockKind::PhysicalNetwork(n) => n.feedthrough(p),
             BlockKind::PhysicalTap { net, .. } => net.tap_feedthrough(p),
             // a co-simulation's outputs come from its last step
@@ -1091,6 +1095,21 @@ impl Compiled {
         self.sig_off[s] + if self.sig_w[s] == 1 { 0 } else { k }
     }
 
+    /// The (port, element) of input `q` of the state-space realisation of block i: element q
+    /// of its one input, or for a `heat1d` block its port q.
+    pub fn ss_port(&self, i: usize, q: usize) -> (usize, usize) {
+        match self.model.blocks[i].kind {
+            BlockKind::Heat1d { .. } => crate::heat::input_port(q),
+            _ => (0, q),
+        }
+    }
+
+    /// Position in `y` of input `q` of the state-space realisation of block i ([`Self::ss_port`]).
+    pub fn ss_in(&self, i: usize, q: usize) -> usize {
+        let (p, k) = self.ss_port(i, q);
+        self.in_idx(i, p, k)
+    }
+
     /// Position in `y` of element k of block i's first output.
     pub fn out_idx(&self, i: usize, k: usize) -> usize {
         self.sig_off[self.outs[i][0]] + k
@@ -1106,7 +1125,7 @@ impl Compiled {
                         x[o + k] = limit(x0.get(k), *lower, *upper);
                     }
                 }
-                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
+                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::Heat1d { .. } => {
                     for (k, v) in self.ss[&i].x0.iter().enumerate() {
                         x[o + k] = *v;
                     }
@@ -1830,12 +1849,12 @@ impl Compiled {
                 }
                 return;
             }
-            BlockKind::StateSpace { .. } | BlockKind::TransferFn { .. } => {
+            BlockKind::StateSpace { .. } | BlockKind::TransferFn { .. } | BlockKind::Heat1d { .. } => {
                 let s = &self.ss[&i];
                 for r in 0..s.p() {
                     let mut v: f64 = s.c[r].iter().enumerate().map(|(j, c)| c * x[o + j]).sum();
                     if s.has_feedthrough() {
-                        v += s.d[r].iter().enumerate().map(|(q, d)| d * y[self.in_idx(i, 0, q)]).sum::<f64>();
+                        v += s.d[r].iter().enumerate().map(|(q, d)| d * y[self.ss_in(i, q)]).sum::<f64>();
                     }
                     y[self.out_idx(i, r)] = v;
                 }
@@ -2188,11 +2207,11 @@ impl Compiled {
                         Err(_) => dx[o..o + n].fill(f64::NAN),
                     }
                 }
-                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } => {
+                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::Heat1d { .. } => {
                     let s = &self.ss[&i];
                     for r in 0..s.n() {
                         dx[o + r] = s.a[r].iter().enumerate().map(|(j, a)| a * x[o + j]).sum::<f64>()
-                            + s.b[r].iter().enumerate().map(|(q, b)| b * y[self.in_idx(i, 0, q)]).sum::<f64>();
+                            + s.b[r].iter().enumerate().map(|(q, b)| b * y[self.ss_in(i, q)]).sum::<f64>();
                     }
                 }
                 _ => {}
@@ -2875,6 +2894,14 @@ fn out_widths(b: &crate::model::Block, ss: Option<&Ss>, inw: &[Option<usize>], i
             Some(info.port_widths())
         }
         BlockKind::TransferFn { .. } => scalar_in("a transfer function")?,
+        BlockKind::Heat1d { .. } => {
+            if let Some(k) = &known {
+                if let Some(p) = k.iter().position(|&w| w != 1) {
+                    return Err(format!("{id}: the inputs of a heat1d block are scalar, but input {} has width {}", p + 1, k[p]));
+                }
+            }
+            Some(vec![ss.unwrap().p()])
+        }
         BlockKind::PhysicalNetwork(_) | BlockKind::PhysicalTap { .. } => {
             if let Some(k) = &known {
                 if let Some(p) = k.iter().position(|&w| w != 1) {

@@ -758,16 +758,20 @@ fn block_lin(c: &Compiled, i: usize, op: &OpPoint, rs: &RunState, y: &[f64], not
             names.extend(state_names(&format!("{id}.filter"), w));
             bl.finish(0.0, names)
         }
-        BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } => {
+        BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::DiscreteTf { .. } | BlockKind::Heat1d { .. } => {
             let s = &c.ss[&i];
             let mut bl = Builder::new((0..s.p()).map(out).collect(), s.n());
+            let sin = |q: usize| {
+                let (p, k) = c.ss_port(i, q);
+                inp(p, k)
+            };
             for (r, (ar, br)) in s.a.iter().zip(&s.b).enumerate() {
                 bl.a.extend(ar.iter().enumerate().map(|(q, v)| (r, q, *v)));
-                bl.b.extend(br.iter().enumerate().map(|(q, v)| (r, inp(0, q), *v)));
+                bl.b.extend(br.iter().enumerate().map(|(q, v)| (r, sin(q), *v)));
             }
             for (r, (cr, dr)) in s.c.iter().zip(&s.d).enumerate() {
                 bl.c.extend(cr.iter().enumerate().map(|(q, v)| (r, q, *v)));
-                bl.d.extend(dr.iter().enumerate().map(|(q, v)| (r, inp(0, q), *v)));
+                bl.d.extend(dr.iter().enumerate().map(|(q, v)| (r, sin(q), *v)));
             }
             bl.finish(if matches!(b.kind, BlockKind::DiscreteTf { .. }) { ts } else { 0.0 }, state_names(id, s.n()))
         }
