@@ -106,6 +106,9 @@ pub struct FixedSignal {
     pub width: usize,
     pub range: (f64, f64),
     pub format: Format,
+    /// For a nonvirtual bus: each element's name (`name.a`, `name.v[0]`), range and format, in
+    /// signal order (each has its own format). Empty for other signals.
+    pub elements: Vec<(String, (f64, f64), Format)>,
 }
 
 /// An input or output of the fixed-point code with its simulated values.
@@ -125,14 +128,27 @@ pub struct FixedPort {
     /// For a port with a nonvirtual bus: the C type of its raw struct, and its members (one per
     /// element, in signal order). The stand-alone code's `<prefix>_U`/`<prefix>_Y` use it.
     pub bus: Option<(String, Vec<String>)>,
+    /// Each element's format and tolerance (all `format` and `tolerance`, except for a
+    /// nonvirtual bus, whose `format` is then the block's and `tolerance` the largest).
+    pub formats: Vec<Format>,
+    pub tolerances: Vec<f64>,
 }
 
 /// An input of a block: the slot of its signal, its width and format.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Inp {
     slot: usize,
     width: usize,
     format: Format,
+    /// For a nonvirtual bus: each element's format.
+    formats: Option<Vec<Format>>,
+}
+
+impl Inp {
+    /// The format of element `k`.
+    fn at(&self, k: usize) -> Format {
+        self.formats.as_ref().map_or(self.format, |v| v[if self.width == 1 { 0 } else { k }])
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -142,7 +158,8 @@ struct FxBlock {
     name: String,
     width: usize,
     slot: usize,
-    format: Format,
+    /// Each element's format (one for all, except for a nonvirtual bus).
+    formats: Vec<Format>,
     /// Steps between its samples (discrete blocks), else 0.
     div: u64,
     /// Inport or outport of the subsystem: its number.
@@ -449,6 +466,20 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
     }
     let r = super::super::engine::simulate(&flat)?;
     let steps = r.t.len();
+    // a nonvirtual bus of a bus type: its type, and the C path and data type of each value
+    type BusOf = (String, Vec<String>, Vec<crate::model::DataType>);
+    let bus_of = |i: usize| -> Result<Option<BusOf>, String> {
+        let Some(bus) = c.outs[i].first().and_then(|&sg| c.bus[sg].as_ref()).filter(|b| b.nonvirtual) else { return Ok(None) };
+        let Some(ty) = bus.type_name.clone() else { return Ok(None) };
+        let mut paths = Vec::new();
+        crate::codegen::struct_leaves(bus, "", &mut paths)?;
+        let mut types = Vec::new();
+        bus.dtypes(&mut types);
+        Ok((paths.len() == c.width(i)).then_some((ty, paths, types)))
+    };
+    // each element of a nonvirtual bus has a format of its own: its type's for an integer type
+    // (whole numbers), else from its own range; by block
+    let mut elem_of: HashMap<usize, Vec<Format>> = HashMap::new();
     let mut signals = Vec::new();
     let mut format_of: HashMap<usize, Format> = HashMap::new(); // by block
     let mut series: HashMap<usize, Vec<f64>> = HashMap::new(); // step after step, all elements
@@ -491,11 +522,31 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             }
             _ => format_for(range, word, options.margin),
         };
-        signals.push(FixedSignal { name, width: w, range, format });
+        let mut elements = Vec::new();
+        if let Some((_, paths, types)) = bus_of(i)? {
+            for (k, (path, dt)) in paths.iter().zip(&types).enumerate() {
+                let leaf = format!("{name}{path}");
+                let col = columns[k];
+                let r = col.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+                let own = options.signals.get(&leaf).copied().unwrap_or_default();
+                let wk = own.word.unwrap_or(word);
+                let f = match (own.frac.or(given.frac), dt.int_range()) {
+                    (Some(frac), _) => Format { word: wk, frac },
+                    // whole numbers: the type's own range in a word of its own (one bit more
+                    // for an unsigned type, at most 32)
+                    (None, Some((lo, hi))) => Format { word: own.word.unwrap_or_else(|| (((hi - lo + 1.0).log2().round() as u32) + u32::from(lo == 0.0)).min(32)), frac: 0 },
+                    (None, None) if *dt == crate::model::DataType::Boolean => Format { word: own.word.unwrap_or(8), frac: 0 },
+                    (None, None) => format_for(r, wk, options.margin),
+                };
+                elements.push((leaf, r, f));
+            }
+            elem_of.insert(i, elements.iter().map(|e| e.2).collect());
+        }
+        signals.push(FixedSignal { name, width: w, range, format, elements });
         format_of.insert(i, format);
         series.insert(i, v);
     }
-    if let Some(name) = options.signals.keys().find(|n| !signals.iter().any(|s| &s.name == *n)) {
+    if let Some(name) = options.signals.keys().find(|n| !signals.iter().any(|s| &s.name == *n || s.elements.iter().any(|e| &e.0 == *n))) {
         return Err(format!("there is no signal `{name}` in `{subsystem}` for its fixed-point format"));
     }
     let min_word = signals.iter().map(|s| s.format.word).min().unwrap_or(word);
@@ -523,7 +574,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         let s = c.inputs[i][p];
         let m = maker[&s];
         match format_of.get(&m) {
-            Some(f) => Ok(Inp { slot: slot_of[&m], width: c.sig_w[s], format: *f }),
+            Some(f) => Ok(Inp { slot: slot_of[&m], width: c.sig_w[s], format: *f, formats: elem_of.get(&m).cloned() }),
             None => Err(format!("{}: its input comes from outside the subsystem", shown(&c.model.blocks[i].id))),
         }
     };
@@ -559,18 +610,22 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         format!("{kv}[{}]", params.len() - 1)
     };
     let (i32_lo, i32_hi) = (i32::MIN as i64, i32::MAX as i64);
-    // a nonvirtual bus of a bus type: its type, and the C path and data type of each value
-    type BusOf = (String, Vec<String>, Vec<crate::model::DataType>);
-    let bus_of = |i: usize| -> Result<Option<BusOf>, String> {
-        let Some(bus) = c.outs[i].first().and_then(|&sg| c.bus[sg].as_ref()).filter(|b| b.nonvirtual) else { return Ok(None) };
-        let Some(ty) = bus.type_name.clone() else { return Ok(None) };
-        let mut paths = Vec::new();
-        crate::codegen::struct_leaves(bus, "", &mut paths)?;
-        let mut types = Vec::new();
-        bus.dtypes(&mut types);
-        Ok((paths.len() == c.width(i)).then_some((ty, paths, types)))
+    // the raw struct of a bus type: a member per value, named by its path, as wide as the widest
+    // format of that element in any block
+    let mut widest: HashMap<String, Vec<u32>> = HashMap::new();
+    for (i, fs) in &elem_of {
+        if let Some((ty, _, _)) = bus_of(*i)? {
+            let v = widest.entry(ty).or_insert_with(|| vec![0; fs.len()]);
+            for (w, f) in v.iter_mut().zip(fs) {
+                *w = (*w).max(f.word);
+            }
+        }
+    }
+    let c_int = |word: u32| match word {
+        0..=8 => "int8_t",
+        9..=16 => "int16_t",
+        _ => "int32_t",
     };
-    // the raw struct of a bus type: one 32-bit member per value, named by its path
     let member = |path: &str| path.trim_start_matches('.').replace(['.', '['], "_").replace(']', "");
     let mut raw_types: BTreeSet<String> = BTreeSet::new();
     let mut types = String::new();
@@ -578,8 +633,8 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         let name = format!("{prefix}_{}_q", c_ident(ty));
         if raw_types.insert(name.clone()) {
             let _ = writeln!(data, "typedef struct {{  /* bus {ty} in raw values */");
-            for p in paths {
-                let _ = writeln!(data, "    int32_t {};", member(p));
+            for (k, p) in paths.iter().enumerate() {
+                let _ = writeln!(data, "    {} {};", c_int(widest.get(ty).map_or(32, |v| v[k])), member(p));
             }
             let _ = writeln!(data, "}} {name};");
         }
@@ -600,6 +655,36 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         let mut init = Vec::new();
         let mut struct_init = Vec::new();
         let bus = bus_of(i)?;
+        // the format of element k of its output: its own for a bus
+        let fos: Vec<Format> = elem_of.get(&i).cloned().unwrap_or_else(|| vec![fo; w]);
+        let fok = |k: usize| fos[k];
+        // a bus goes through ports, delays, holds and switches, element by element; arithmetic
+        // would need one format for all its elements
+        // (and element-wise arithmetic reads each element in its format)
+        let routes = matches!(
+            b.kind,
+            BlockKind::Mux { .. }
+                | BlockKind::UnitDelay { .. }
+                | BlockKind::Zoh { .. }
+                | BlockKind::Switch { .. }
+                | BlockKind::Gain { .. }
+                | BlockKind::Sum { .. }
+                | BlockKind::Product
+                | BlockKind::Abs
+                | BlockKind::Sign
+                | BlockKind::Saturation { .. }
+                | BlockKind::Relational { .. }
+                | BlockKind::MinMax { .. }
+        );
+        // only the routing blocks put a bus out (each element in its own format)
+        let routing = matches!(b.kind, BlockKind::Mux { .. } | BlockKind::UnitDelay { .. } | BlockKind::Zoh { .. } | BlockKind::Switch { .. });
+        let bus_in = ins.iter().enumerate().any(|(p, a)| a.formats.is_some() && !(matches!(b.kind, BlockKind::Switch { .. }) && p == 1));
+        if !routes && bus_in || !routing && elem_of.contains_key(&i) || matches!(b.kind, BlockKind::Switch { .. }) && ins.get(1).is_some_and(|a| a.formats.is_some()) {
+            return Err(format!(
+                "{name}: in fixed-point code a nonvirtual bus goes through ports, unit delays, holds, switches (as data) and element-wise arithmetic, each element in its own format; a `{}` block cannot take one",
+                b.kind.type_name()
+            ));
+        }
         let s = |k: usize| format!("{sv}[{}]", o + k);
         let mut line = |text: String| {
             out.push_str(&text);
@@ -612,7 +697,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 let mut k = 0;
                 for a in &ins {
                     for j in 0..a.width {
-                        line(format!("{} = {};", s(k), sat(&conv(el(a, j), a.format, fo), fo)));
+                        line(format!("{} = {};", s(k), sat(&conv(el(a, j), a.at(j), fok(k)), fok(k))));
                         k += 1;
                     }
                 }
@@ -630,23 +715,23 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 for k in 0..w {
                     let (kq, fk) = if options.tuning { (0, coefficient_room(g.get(k))) } else { coefficient(g.get(k)) };
                     let kq = if options.tuning { param(&b.id, "k", many.then_some(k), g.get(k), (fk as f64).exp2(), false, i32_lo, i32_hi) } else { kq.to_string() };
-                    line(format!("{} = {};  /* k = {kq} / 2^{fk} */", s(k), sat(&format!("nm_fx_mul({}, {kq}, {})", el(a, k), fo.frac - a.format.frac - fk), fo)));
+                    line(format!("{} = {};  /* k = {kq} / 2^{fk} */", s(k), sat(&format!("nm_fx_mul({}, {kq}, {})", el(a, k), fo.frac - a.at(k).frac - fk), fo)));
                 }
             }
             BlockKind::Sum { signs } => {
                 let signs: Vec<char> = signs.chars().filter(|ch| matches!(ch, '+' | '-')).collect();
                 // 8 guard bits, as long as no input can overflow 64 bits
-                let fa = (fo.frac + 8).min(ins.iter().map(|a| a.format.frac).min().unwrap_or(fo.frac) + 30);
+                let fa = (fo.frac + 8).min(ins.iter().flat_map(|a| (0..a.width).map(|j| a.at(j).frac)).min().unwrap_or(fo.frac) + 30);
                 let acc = Format { word: 64, frac: fa };
                 if nin == 1 && ins[0].width > 1 && w == 1 {
                     let a = &ins[0];
-                    let terms: Vec<String> = (0..a.width).map(|j| conv(el(a, j), a.format, acc)).collect();
+                    let terms: Vec<String> = (0..a.width).map(|j| conv(el(a, j), a.at(j), acc)).collect();
                     let neg = if signs.contains(&'-') { "-" } else { "" };
                     line(format!("{} = {};", s(0), sat(&format!("nm_fx_shift({neg}({}), {})", terms.join(" + "), fo.frac - fa), fo)));
                 } else {
                     for k in 0..w {
                         let terms: Vec<String> =
-                            ins.iter().enumerate().map(|(p, a)| format!("{} {}", if signs.get(p) == Some(&'-') { "-" } else { "+" }, conv(el(a, k), a.format, acc))).collect();
+                            ins.iter().enumerate().map(|(p, a)| format!("{} {}", if signs.get(p) == Some(&'-') { "-" } else { "+" }, conv(el(a, k), a.at(k), acc))).collect();
                         line(format!("{} = {};", s(k), sat(&format!("nm_fx_shift({}, {})", terms.join(" "), fo.frac - fa), fo)));
                     }
                 }
@@ -654,13 +739,13 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             BlockKind::Product => {
                 let (a, bb) = (&ins[0], &ins[1]);
                 for k in 0..w {
-                    line(format!("{} = {};", s(k), sat(&format!("nm_fx_mul({}, {}, {})", el(a, k), el(bb, k), fo.frac - a.format.frac - bb.format.frac), fo)));
+                    line(format!("{} = {};", s(k), sat(&format!("nm_fx_mul({}, {}, {})", el(a, k), el(bb, k), fo.frac - a.at(k).frac - bb.at(k).frac), fo)));
                 }
             }
             BlockKind::Abs => {
                 let a = &ins[0];
                 for k in 0..w {
-                    line(format!("{{ const int64_t fv = {}; {} = {}; }}", conv(el(a, k), a.format, fo), s(k), sat("fv < 0 ? -fv : fv", fo)));
+                    line(format!("{{ const int64_t fv = {}; {} = {}; }}", conv(el(a, k), a.at(k), fo), s(k), sat("fv < 0 ? -fv : fv", fo)));
                 }
             }
             BlockKind::Sign => {
@@ -675,7 +760,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 let lo = param(&b.id, "lower", None, *lower, scale, false, fo.raw_min(), fo.raw_max());
                 let hi = param(&b.id, "upper", None, *upper, scale, false, fo.raw_min(), fo.raw_max());
                 for k in 0..w {
-                    line(format!("{{ const int64_t fv = {}; {} = {}; }}", conv(el(a, k), a.format, fo), s(k), sat(&format!("fv < {lo} ? {lo} : (fv > {hi} ? {hi} : fv)"), fo)));
+                    line(format!("{{ const int64_t fv = {}; {} = {}; }}", conv(el(a, k), a.at(k), fo), s(k), sat(&format!("fv < {lo} ? {lo} : (fv > {hi} ? {hi} : fv)"), fo)));
                 }
             }
             BlockKind::Switch { threshold } => {
@@ -687,25 +772,26 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                         "{} = {} >= {th} ? {} : {};",
                         s(k),
                         el(ctl, k),
-                        sat(&conv(el(a, k), a.format, fo), fo),
-                        sat(&conv(el(bb, k), bb.format, fo), fo)
+                        sat(&conv(el(a, k), a.at(k), fok(k)), fok(k)),
+                        sat(&conv(el(bb, k), bb.at(k), fok(k)), fok(k))
                     ));
                 }
             }
             BlockKind::Relational { op } => {
                 let (a, bb) = (&ins[0], &ins[1]);
-                let common = Format { word: 64, frac: a.format.frac.max(bb.format.frac).min(a.format.frac.min(bb.format.frac) + 31) };
                 for k in 0..w {
-                    line(format!("{} = {} {} {} ? 1 : 0;", s(k), conv(el(a, k), a.format, common), op.c_op(), conv(el(bb, k), bb.format, common)));
+                    let (fa, fb) = (a.at(k), bb.at(k));
+                    let common = Format { word: 64, frac: fa.frac.max(fb.frac).min(fa.frac.min(fb.frac) + 31) };
+                    line(format!("{} = {} {} {} ? 1 : 0;", s(k), conv(el(a, k), fa, common), op.c_op(), conv(el(bb, k), fb, common)));
                 }
             }
             BlockKind::MinMax { function, .. } => {
                 let f = if *function == MinMaxFn::Min { "nm_fx_min" } else { "nm_fx_max" };
                 // one vector input: over its elements; else element by element
                 let terms: Vec<Vec<String>> = if nin == 1 && ins[0].width > 1 && w == 1 {
-                    vec![(0..ins[0].width).map(|j| conv(el(&ins[0], j), ins[0].format, fo)).collect()]
+                    vec![(0..ins[0].width).map(|j| conv(el(&ins[0], j), ins[0].at(j), fo)).collect()]
                 } else {
-                    (0..w).map(|k| ins.iter().map(|a| conv(el(a, k), a.format, fo)).collect()).collect()
+                    (0..w).map(|k| ins.iter().map(|a| conv(el(a, k), a.at(k), fo)).collect()).collect()
                 };
                 for (k, t) in terms.iter().enumerate() {
                     let e = t[1..].iter().fold(t[0].clone(), |e, x| format!("{f}({e}, {x})"));
@@ -813,8 +899,8 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 let reads: Vec<String> = paths.iter().enumerate().map(|(k, p)| format!("{} = {d}.{};", s(k), member(p))).collect();
                 line(format!("if (@HIT@) {{ {} }}", reads.join(" ")));
                 for (k, p) in paths.iter().enumerate() {
-                    let _ = write!(update, "{d}.{} = (int32_t){}; ", member(p), sat(&conv(el(a, k), a.format, fo), fo));
-                    struct_init.push((format!("{d}.{}", member(p)), fo.raw(x0.get(k))));
+                    let _ = write!(update, "{d}.{} = ({}){}; ", member(p), c_int(widest.get(ty).map_or(32, |v| v[k])), sat(&conv(el(a, k), a.at(k), fok(k)), fok(k)));
+                    struct_init.push((format!("{d}.{}", member(p)), fok(k).raw(x0.get(k))));
                 }
                 update.push('\n');
             }
@@ -822,15 +908,15 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 let a = &ins[0];
                 for k in 0..w {
                     line(format!("if (@HIT@) {} = (int32_t){xv}[{}];", s(k), states + k));
-                    let _ = writeln!(update, "{xv}[{}] = {};", states + k, sat(&conv(el(a, k), a.format, fo), fo));
-                    init.push((states + k, fo.raw(x0.get(k))));
+                    let _ = writeln!(update, "{xv}[{}] = {};", states + k, sat(&conv(el(a, k), a.at(k), fok(k)), fok(k)));
+                    init.push((states + k, fok(k).raw(x0.get(k))));
                 }
                 states += w;
             }
             BlockKind::Zoh { .. } => {
                 let a = &ins[0];
                 for k in 0..w {
-                    line(format!("if (@HIT@) {} = {};", s(k), sat(&conv(el(a, k), a.format, fo), fo)));
+                    line(format!("if (@HIT@) {} = {};", s(k), sat(&conv(el(a, k), a.at(k), fok(k)), fok(k))));
                 }
             }
             BlockKind::DiscreteIntegrator { k: g, x0, .. } => {
@@ -930,7 +1016,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             name,
             width: w,
             slot: o,
-            format: fo,
+            formats: fos.clone(),
             div: div[i],
             port_in,
             port_out,
@@ -953,19 +1039,21 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         };
         let Some((ty, paths, types)) = bus_of(index[b.id.as_str()])? else { continue };
         let function = format!("{prefix}_{}{port}", if input { "in" } else { "out" });
-        let f = b.format;
+        // its formats, one per element
+        let qs: Vec<String> = b.formats.iter().map(Format::q).collect();
+        let qs = if qs.iter().all(|x| *x == qs[0]) { qs[0].clone() } else { qs.join(", ") };
         if input {
             let _ = writeln!(bus_c, "/* {}: input {port} of `{subsystem}`, the bus {ty} in raw values ({}) */
 static void {function}(const {ty} *b)
-{{", b.name, f.q());
-            for (k, p) in paths.iter().enumerate() {
+{{", b.name, qs);
+            for (k, (p, f)) in paths.iter().zip(&b.formats).enumerate() {
                 let _ = writeln!(bus_c, "    {sv}[{}] = nm_fx_from((double)b->{} * {:e}, {}, {});", b.slot + k, p.trim_start_matches('.'), (f.frac as f64).exp2(), f.raw_min(), f.raw_max());
             }
         } else {
             let _ = writeln!(bus_c, "/* {}: output {port} of `{subsystem}`, the bus {ty} from raw values ({}) */
 static void {function}({ty} *b)
-{{", b.name, f.q());
-            for (k, (p, dt)) in paths.iter().zip(&types).enumerate() {
+{{", b.name, qs);
+            for (k, ((p, dt), f)) in paths.iter().zip(&types).zip(&b.formats).enumerate() {
                 let _ = writeln!(bus_c, "    b->{} = ({})((double){sv}[{}] * {:e});", p.trim_start_matches('.'), dt.c_type(), b.slot + k, f.lsb());
             }
         }
@@ -999,12 +1087,21 @@ static void {function}({ty} *b)
                         | BlockKind::Lookup1d { interp: crate::model::Interp::Nearest | crate::model::Interp::Previous, .. }
                         | BlockKind::Lookup2d { interp: crate::model::Interp::Nearest | crate::model::Interp::Previous, .. }
                 );
+                let tol = |f: Format, range: (f64, f64)| if output { f.lsb() * (1.0 + rounding) + (range.1 - range.0).abs() * (2.0f64).powi(-(min_word as i32) + 4) } else { 0.0 };
+                let w = c.width(*i);
+                // each element of a bus with its own format and range
+                let (formats, tolerances): (Vec<Format>, Vec<f64>) = match signals[k].elements.as_slice() {
+                    [] => (vec![f; w], vec![tol(f, range); w]),
+                    elements => elements.iter().map(|(_, r, f)| (*f, tol(*f, *r))).unzip(),
+                };
                 FixedPort {
                     name: c_ident(id),
-                    width: c.width(*i),
+                    width: w,
                     format: f,
                     values: series[i].clone(),
-                    tolerance: if output { f.lsb() * (1.0 + rounding) + (range.1 - range.0).abs() * (2.0f64).powi(-(min_word as i32) + 4) } else { 0.0 },
+                    tolerance: tolerances.iter().copied().fold(0.0, f64::max),
+                    formats,
+                    tolerances,
                     flips: (output && decides).then(|| (steps / 200).max(1)),
                     bus: port_bus.get(i).cloned(),
                 }
@@ -1076,7 +1173,13 @@ impl FixedPlan {
         }
         h.push_str(":\n");
         for s in &self.signals {
-            let _ = writeln!(h, " *   {:<24} {:<8} logged {} .. {}", s.name, s.format.q(), s.range.0, s.range.1);
+            if s.elements.is_empty() {
+                let _ = writeln!(h, " *   {:<24} {:<8} logged {} .. {}", s.name, s.format.q(), s.range.0, s.range.1);
+            }
+            // a bus: each element in its own format
+            for (n, r, f) in &s.elements {
+                let _ = writeln!(h, " *   {:<24} {:<8} logged {} .. {}", n, f.q(), r.0, r.1);
+            }
         }
         h.push_str(" */\n");
         h
@@ -1105,14 +1208,26 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
     for (what, list) in [("in", &plan.inputs), ("out", &plan.outputs)] {
         let _ = writeln!(h, "typedef struct {{");
         for p in list.iter() {
-            let _ = writeln!(h, "    {}  /* {} */", field(p), p.format.q());
+            let qs: Vec<String> = p.formats.iter().map(Format::q).collect();
+            let q = if qs.iter().all(|x| *x == qs[0]) { qs[0].clone() } else { qs.join(", ") };
+            let _ = writeln!(h, "    {}  /* {q} */", field(p));
         }
         if list.is_empty() {
             let _ = writeln!(h, "    int32_t unused;");
         }
         let _ = writeln!(h, "}} {prefix}_{what}_t;\n");
         for p in list.iter() {
-            let _ = writeln!(h, "#define {up}_{}_{}_FRAC {}", what.to_uppercase(), p.name.to_uppercase(), p.format.frac);
+            match &p.bus {
+                // a bus: the fraction bits of each member
+                Some((_, members)) => {
+                    for (m, f) in members.iter().zip(&p.formats) {
+                        let _ = writeln!(h, "#define {up}_{}_{}_{}_FRAC {}", what.to_uppercase(), p.name.to_uppercase(), m.to_uppercase(), f.frac);
+                    }
+                }
+                None => {
+                    let _ = writeln!(h, "#define {up}_{}_{}_FRAC {}", what.to_uppercase(), p.name.to_uppercase(), p.format.frac);
+                }
+            }
         }
     }
     let _ = writeln!(h, "\nextern {prefix}_in_t {prefix}_U;\nextern {prefix}_out_t {prefix}_Y;\n\nvoid {prefix}_init(void);\nvoid {prefix}_step(void);\n\n#endif");
@@ -1174,7 +1289,7 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
         model.name, plan.steps
     );
     for p in &plan.inputs {
-        let raws: Vec<String> = p.values.iter().map(|x| p.format.raw(*x).to_string()).collect();
+        let raws: Vec<String> = p.values.iter().enumerate().map(|(n, x)| p.formats[n % p.width].raw(*x).to_string()).collect();
         let _ = writeln!(t, "static const int32_t in_{}[STEPS * {}] = {{ {} }};", p.name, p.width, raws.join(", "));
     }
     for p in &plan.outputs {
@@ -1198,10 +1313,10 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
                 t,
                 "        {{ const double e = fabs(ldexp((double){prefix}_Y.{}, -({})) - out_{n}[k * {} + {j}]); if (e > {tol:e}) ++flips_{n}; else if (e > err_{n}) err_{n} = e; }}",
                 pelem(p, j),
-                p.format.frac,
+                p.formats[j].frac,
                 p.width,
                 n = p.name,
-                tol = p.tolerance
+                tol = p.tolerances[j]
             );
         }
     }
@@ -1353,24 +1468,15 @@ impl FixedCodegen {
         // a port with a nonvirtual bus goes through its function instead
         let by_function = self.bus_ports_on && plan.bus_ports.iter().any(|(x, _)| *x == b.id);
         if b.port_in.is_some() && !by_function {
-            let scale = (b.format.frac as f64).exp2();
-            for k in 0..b.width {
-                let _ = writeln!(
-                    once,
-                    "{}_S[{}] = nm_fx_from((double){} * {scale:e}, {}, {});",
-                    plan.prefix,
-                    b.slot + k,
-                    u_in(k),
-                    b.format.raw_min(),
-                    b.format.raw_max()
-                );
+            for (k, f) in b.formats.iter().enumerate() {
+                let _ = writeln!(once, "{}_S[{}] = nm_fx_from((double){} * {:e}, {}, {});", plan.prefix, b.slot + k, u_in(k), (f.frac as f64).exp2(), f.raw_min(), f.raw_max());
             }
         }
         let mut always = String::new();
         // (live tuning watches every signal, so they are still written then)
         if (b.port_out.is_some() && !by_function) || plan.mirror || (b.bus && !by_function) {
-            for k in 0..b.width {
-                let _ = writeln!(always, "{} = (real_t)((double){}_S[{}] * {:e});", y_out(k), plan.prefix, b.slot + k, b.format.lsb());
+            for (k, f) in b.formats.iter().enumerate() {
+                let _ = writeln!(always, "{} = (real_t)((double){}_S[{}] * {:e});", y_out(k), plan.prefix, b.slot + k, f.lsb());
             }
         }
         Some((once, always))
@@ -1449,8 +1555,10 @@ mod tests {
         assert!(fx.bus_port(&format!("fx{PATH_SEP}d")).is_none());
         let data = fx.data_c();
         assert!(data.contains("} fx_fx_Pair_q;") && data.contains("static fx_fx_Pair_q fx_fx_D"), "{data}");
-        // x0 [0.5, 2] in the delay's format, Q5.10 (the ramp reaches 20)
-        assert!(fx.init_c().contains(".a = 512;") && fx.init_c().contains(".n = 2048;"), "{}", fx.init_c());
+        // x0 [0.5, 2], each element in its own format: `a` in Q2.13 (the sine reaches 3), the
+        // int8 `n` in whole numbers, in a member of its own width
+        assert!(fx.init_c().contains(".a = 4096;") && fx.init_c().contains(".n = 2;"), "{}", fx.init_c());
+        assert!(data.contains("int16_t a;") && data.contains("int8_t n;"), "{data}");
         // once the model's C uses the functions, the ports' numbers stay out of y
         let (u_in, y_out) = (|k: usize| format!("u{k}"), |k: usize| format!("y[{k}]"));
         let (once, _) = fx.output(&format!("fx{PATH_SEP}u"), "1", &u_in, &y_out).unwrap();
