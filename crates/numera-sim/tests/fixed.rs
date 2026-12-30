@@ -189,6 +189,48 @@ fn vectors_lookups_filters_and_rates_follow_the_simulation() {
     println!("{text}");
 }
 
+/// Sample-time offsets in the stand-alone code: blocks of one rate at different offsets sample at
+/// their own steps, and put out their initial value until the first.
+#[test]
+fn sample_time_offsets_follow_the_simulation() {
+    let json = r#"{"name":"off","dt":0.01,"t_end":1,"solver":"rk4","blocks":[
+ {"id":"r","type":"ramp","slope":2},
+ {"id":"fx","type":"subsystem","blocks":[
+   {"id":"u","type":"inport"},
+   {"id":"z0","type":"zoh","ts":0.1},{"id":"z","type":"zoh","ts":0.1,"ts_offset":0.03},
+   {"id":"d","type":"unit_delay","ts":0.1,"ts_offset":0.04,"x0":0.75},
+   {"id":"i","type":"discrete_integrator","ts":0.2,"ts_offset":0.07,"x0":0.5},
+   {"id":"a","type":"outport"},{"id":"b","type":"outport"},{"id":"c","type":"outport"},{"id":"e","type":"outport"}],
+  "connections":[["u","z0"],["u","z"],["u","d"],["u","i"],["z0","a"],["z","b"],["d","c"],["i","e"]]},
+ {"id":"oa","type":"outport"},{"id":"ob","type":"outport"},{"id":"oc","type":"outport"},{"id":"oe","type":"outport"}],
+ "connections":[["r","fx"],["fx:1","oa"],["fx:2","ob"],["fx:3","oc"],["fx:4","oe"]]}"#;
+    let code = generate_fixed(&parse_model(json).unwrap(), "fx", &FixedOptions::default()).unwrap();
+    let c = &code.files[1].1;
+    for line in ["fx_fx_R10 = 0u;", "fx_fx_R10_3 = 7u;", "fx_fx_R10_4 = 6u;", "fx_fx_R20_7 = 13u;"] {
+        assert!(c.contains(line), "{line}: {c}");
+    }
+    let Some(cc) = host_cc() else { return };
+    let d = std::env::temp_dir().join(format!("numera_fixed_off_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, body) in &code.files {
+        std::fs::write(d.join(f), body).unwrap();
+    }
+    let out = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wconversion", "-O2"])
+        .arg(d.join("fx_fx.c"))
+        .arg(d.join("fx_fx_test.c"))
+        .arg("-o")
+        .arg(d.join("replay"))
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(d.join("replay")).output().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+}
+
 /// The rows of the generated C's test program (`main.c`): names and values.
 fn run_model_c(model: &numera_sim::model::Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
     run_model_c_with(model, tag, None)

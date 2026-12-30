@@ -162,6 +162,8 @@ struct FxBlock {
     formats: Vec<Format>,
     /// Steps between its samples (discrete blocks), else 0.
     div: u64,
+    /// The step of its first sample (its sample-time offset), less than `div`.
+    off: u64,
     /// Inport or outport of the subsystem: its number.
     port_in: Option<usize>,
     port_out: Option<usize>,
@@ -421,6 +423,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
     }
     let c = Compiled::new(&flat)?;
     let div = c.step_divisors()?;
+    let doff = c.step_offsets()?;
     let index: HashMap<&str, usize> = c.model.blocks.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
     // check the blocks before simulating
     for id in &members {
@@ -943,6 +946,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                         fo.raw_max() * 65536,
                         st = states + k
                     );
+                    out_init.push((o + k, fok(k).raw(x0.get(k))));
                     init.push((states + k, ((x0.get(k) * (fs as f64).exp2()).round() as i64).clamp(fo.raw_min() * 65536, fo.raw_max() * 65536)));
                 }
                 states += w;
@@ -1024,6 +1028,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             slot: o,
             formats: fos.clone(),
             div: div[i],
+            off: doff[i],
             port_in,
             port_out,
             out,
@@ -1244,8 +1249,10 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
     let _ = writeln!(h, "\nextern {prefix}_in_t {prefix}_U;\nextern {prefix}_out_t {prefix}_Y;\n\nvoid {prefix}_init(void);\nvoid {prefix}_step(void);\n\n#endif");
 
     // the step: counters for the sample hits of the slower blocks
-    let rates: BTreeSet<u64> = plan.blocks.iter().map(|b| b.div).filter(|d| *d > 1).collect();
-    let hit = |d: u64| if d > 1 { format!("{prefix}_R{d} == 0u") } else { "1".to_string() };
+    // (one for each rate and offset, which starts so that it reaches 0 at the first hit)
+    let rates: BTreeSet<(u64, u64)> = plan.blocks.iter().map(|b| (b.div, b.off)).filter(|r| r.0 > 1).collect();
+    let counter = |d: u64, off: u64| if off > 0 { format!("{prefix}_R{d}_{off}") } else { format!("{prefix}_R{d}") };
+    let hit = |b: &FxBlock| if b.div > 1 { format!("{} == 0u", counter(b.div, b.off)) } else { "1".to_string() };
     let elem = |name: &str, w: usize, k: usize| if w == 1 { name.to_string() } else { format!("{name}[{k}]") };
     // an element of a port: by its member for a bus
     let pelem = |p: &FixedPort, k: usize| match &p.bus {
@@ -1255,7 +1262,7 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
     let mut step = String::new();
     let mut update = String::new();
     for b in &plan.blocks {
-        let mut out = plan.block_out(b, &hit(b.div));
+        let mut out = plan.block_out(b, &hit(b));
         if let Some(p) = b.port_in {
             let port = &plan.inputs[p];
             for k in 0..b.width {
@@ -1272,18 +1279,25 @@ pub fn generate_fixed(model: &Model, subsystem: &str, options: &FixedOptions) ->
             let _ = writeln!(step, "    {l}");
         }
         if !b.update.is_empty() {
-            let _ = writeln!(update, "    if ({}) {{  /* {} */", hit(b.div), b.name);
+            let _ = writeln!(update, "    if ({}) {{  /* {} */", hit(b), b.name);
             for l in b.update.lines() {
                 let _ = writeln!(update, "        {l}");
             }
             let _ = writeln!(update, "    }}");
         }
     }
-    for d in &rates {
-        let _ = writeln!(update, "    if (++{prefix}_R{d} == {d}u) {prefix}_R{d} = 0u;");
+    for (d, off) in &rates {
+        let r = counter(*d, *off);
+        let _ = writeln!(update, "    if (++{r} == {d}u) {r} = 0u;");
     }
-    let counters: String = rates.iter().map(|d| format!("static uint32_t {prefix}_R{d};  /* steps since the last sample of the blocks every {d} steps */\n")).collect();
-    let counters_init: String = rates.iter().map(|d| format!("    {prefix}_R{d} = 0u;\n")).collect();
+    let counters: String = rates
+        .iter()
+        .map(|(d, off)| {
+            let from = if *off > 0 { format!(", from step {off}") } else { String::new() };
+            format!("static uint32_t {};  /* steps since the last sample of the blocks every {d} steps{from} */\n", counter(*d, *off))
+        })
+        .collect();
+    let counters_init: String = rates.iter().map(|(d, off)| format!("    {} = {}u;\n", counter(*d, *off), (d - off) % d)).collect();
     let body = format!(
         "{prefix}_in_t {prefix}_U;\n{prefix}_out_t {prefix}_Y;\n{}{counters}\n@HELPERS@void {prefix}_init(void)\n{{\n{}{counters_init}}}\n\nvoid {prefix}_step(void)\n{{\n{step}    /* the states for the next step */\n{update}}}\n",
         plan.state_c(),

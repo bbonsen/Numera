@@ -1911,9 +1911,8 @@ blocks take a **sample-time offset** (`ts_offset`: hits at `offset + k·ts`, `ti
 `is_hit`/`c_hit`/`hit_time` with the offset, the adaptive solvers' rates keyed by sample time
 and offset, the initial state of unit delays, discrete integrators and rate limiters held as
 their output until the first hit; SIL tests `generated_c_matches_simulation_vector_scripts`,
-`…_sample_time_offsets`); in the model's C also inside fixed-point subsystems (firmware's ce43e38
-holds a fixed-point delay's x0 until its first hit). Not yet: offsets in the stand-alone
-fixed-point C (`numera codegen --fixed` counts its own hits; firmware's, needs `step_offsets()`); for charts:
+`…_sample_time_offsets`; inside fixed-point subsystems too, in the
+model's C and in the stand-alone C, where each rate and offset has its own counter). Not yet, for charts:
 a graphical function's vector result used as a whole anywhere other than an assignment, a vector
 expression or a reduction (`sum`, `min`, `max`, `numel` of a vector expression, such as
 `sum(f(u))` or `max(u .* w)`, are unrolled over its elements in C since round 12).
