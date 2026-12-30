@@ -1587,7 +1587,7 @@ fn a_sample_time_offset_inside_a_fixed_point_subsystem() {
     assert!((sim.signals["o"][k(0.14)] - 0.08).abs() < 1e-12);
     let Some((names, rows)) = run_generated_c(&model, "fxoff") else { return };
     let worst = rows.iter().enumerate().map(|(s, row)| (row[1] - sim.signals[&names[0]][s]).abs()).fold(0.0, f64::max);
-    assert!(worst < 1e-3, "{worst:e}: {:?} against {:?}", &rows[..20].iter().map(|r| r[1]).collect::<Vec<_>>(), &sim.signals[&names[0]][..20]);
+    assert!(worst < 1e-3, "{worst:e}: {:?} against {:?}", rows[..20].iter().map(|r| r[1]).collect::<Vec<_>>(), &sim.signals[&names[0]][..20]);
 }
 
 /// A heat1d block (a temperature end driven by a sine, a flux end, a source) at its nodes and
