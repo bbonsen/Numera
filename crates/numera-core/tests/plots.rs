@@ -193,12 +193,14 @@ fn subplot_grid_and_hold() {
 #[test]
 fn plotting_from_tables() {
     let (fig, svg) = one_svg("T = table(\"x\", [1 2 3], \"y\", [2 4 8]); plot(T, \"x\", \"y\")");
-    assert_eq!((fig.xlabel.as_deref(), fig.ylabel.as_deref()), (Some("x"), Some("y")));
+    // column names are shown as typed (not read as TeX)
+    let shown = |l: &Option<String>| l.as_deref().map(numera_core::tex::plain_text);
+    assert_eq!((shown(&fig.xlabel), shown(&fig.ylabel)), (Some("x".to_string()), Some("y".to_string())));
     assert!(svg.contains(">x<"));
     let (fig, _) = one_svg("T = table(\"city\", \"Oslo, Rome, Paris\", \"pop\", [0.7 2.8 2.1]); bar(T, \"city\", \"pop\")");
-    assert_eq!(fig.xticklabels.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["Oslo", "Rome", "Paris"]);
+    assert_eq!(fig.xticklabels.iter().map(|t| numera_core::tex::plain_text(&t.1)).collect::<Vec<_>>(), ["Oslo", "Rome", "Paris"]);
     let (fig, _) = one_svg("T = table(\"g\", \"a, b, a, b\", \"v\", [1 2 3 4]); boxplot(T, \"v\", \"g\")");
-    assert_eq!(fig.xticklabels.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(fig.xticklabels.iter().map(|t| numera_core::tex::plain_text(&t.1)).collect::<Vec<_>>(), ["a", "b"]);
     match &fig.layers[0] {
         Layer::Boxes(b) => assert_eq!(b.groups, vec![vec![1.0, 3.0], vec![2.0, 4.0]]),
         l => panic!("{l:?}"),

@@ -212,6 +212,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                     }
                     Some('\\') if q == '"' && !(math.iter().any(|&(a, b)| a <= i && i < b) && chars.get(i + 1) != Some(&'"')) => {
                         let e = chars.get(i + 1).copied().unwrap_or('\\');
+                        // TeX in plot text: `"\alpha"`, `"\theta"` and `"\nu"` stay as written, as in MATLAB
+                        let word: String = chars[i + 1..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
+                        if e.is_ascii_alphabetic() && (!matches!(e, 'n' | 't') || crate::tex::is_command(&word)) {
+                            s.push('\\');
+                            i += 1;
+                            continue;
+                        }
                         s.push(match e {
                             'n' => '\n',
                             't' => '\t',

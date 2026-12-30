@@ -1387,7 +1387,7 @@ impl Kernel {
                 // typeset formulas stay in the text; plots may open in their own window
                 let info: Vec<Json> = figs
                     .iter()
-                    .map(|f| json!({ "plot": f.math.is_none(), "number": f.number, "title": f.title.as_deref().unwrap_or(""), "name": f.name.as_deref().unwrap_or("") }))
+                    .map(|f| json!({ "plot": f.math.is_none(), "number": f.number, "title": f.title.as_deref().map(numera_core::tex::plain_text).unwrap_or_default(), "name": f.name.as_deref().unwrap_or("") }))
                     .collect();
                 let mut ids = Vec::new();
                 for f in figs {
@@ -1449,7 +1449,7 @@ impl Kernel {
                 let (_, _, cur) = self.figures.iter().find(|f| f.0 == id).ok_or("this figure is no longer interactive; run the cell again")?;
                 let p = cur.pick(path, num("x")?, num("y")?, num("xspan")?, num("yspan")?, 0.08);
                 Ok(match p {
-                    Some(p) => json!({ "x": p.x, "y": p.y, "label": p.label, "series": p.series, "color": p.color }),
+                    Some(p) => json!({ "x": p.x, "y": p.y, "label": p.label, "series": p.series, "color": p.color, "at_y": p.at_y }),
                     None => Json::Null,
                 })
             }

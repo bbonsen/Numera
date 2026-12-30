@@ -179,6 +179,20 @@ legend("sin", "cos", "crossing")</pre>
 plot(t, 1 - exp(-2*t))
 title("Step response of 1/(s/2 + 1)")</pre>
 
+<pre class="ex" data-fig="fn-title-2">% text in plots is read as TeX: scripts, Greek letters, symbols, bold and colour
+t = linspace(0, 6, 300);
+plot(t, exp(-t/2) .* cos(3*t))
+title('\\bf Damped wave: \\omega_0 = 3 rad/s, \\zeta \\approx 0.16')
+subtitle('\\color{red}envelope \\color{blue}e^{-t/2} \\pm 1')
+xlabel('t_{1} in s')
+ylabel('v^2 (m^2/s^2)')</pre>
+
+<pre class="ex" data-fig="fn-title-3">% "Interpreter": "none" shows the text as typed (file and variable names),
+% "latex" typesets only \$…\$
+plot(1:5, [3 1 4 1 5], "o-")
+title("data_2024_run_1.csv", "Interpreter", "none")
+xlabel('sample index n_i, \$\\frac{n}{N}\$ of the run', "Interpreter", "latex")</pre>
+
 <pre class="ex" data-fig="fn-xlabel">t = 0:0.5:10;
 plot(t, 20 + 5*exp(-t/3), "o-")
 xlabel("time (s)")
@@ -494,6 +508,55 @@ xlabel("time (s)"); ylabel("distance (m)")</pre>
 subplot(1, 2, 1); plot(x, sin(x)); title("sin")
 subplot(1, 2, 2); plot(x, cos(x)); title("cos")
 sgtitle("Two waves, a quarter period apart")</pre>
+<pre class="ex" data-fig="fn-yyaxis">% two y axes: each side has its own limits, label, ticks and colour
+t = linspace(0, 10, 200);
+yyaxis left
+plot(t, sin(t), "DisplayName", "U_{in}")
+hold on
+plot(t, 0.5*cos(t), "DisplayName", "U_{out}")
+ylabel("voltage (V)")
+yyaxis right
+plot(t, 80*exp(-t/4) + 20, "DisplayName", "T")
+ylabel('temperature (^\\circC)')
+ylim([0 120])
+hold off
+xlabel("t (s)")
+legend("Location", "southwest")
+title("yyaxis left / yyaxis right")</pre>
+
+<pre class="ex" data-fig="fn-yyaxis-2">% with datetimes on x and units on the y axes
+d = datetime(2024, 6, 1) + hours(0:3:72);
+P = (2 + sin((0:24) / 4)) * unit("kW");
+yyaxis left
+bar(d, P)
+yyaxis right
+plot(d, (18 + 4*cos((0:24) / 4)) * unit("degC"), "LineWidth", 2)
+title("Power and temperature over three days")</pre>
+
+<pre class="ex" data-fig="fn-plotyy">% older code: plotyy(x1, y1, x2, y2), here with a log scale on the right
+x = linspace(1, 10, 50);
+plotyy(x, sqrt(x), x, exp(x), "plot", "semilogy")
+title("plotyy with plot on the left, semilogy on the right")</pre>
+
+<pre class="ex" data-fig="fn-xticks">x = linspace(0, 2*pi, 200);
+plot(x, sin(x))
+xticks([0 pi/2 pi 3*pi/2 2*pi])
+xticklabels(["0", "\\pi/2", "\\pi", "3\\pi/2", "2\\pi"])
+yticks([-1 0 1])
+title("Ticks at multiples of \\pi")</pre>
+
+<pre class="ex" data-fig="fn-yticks">bar([12 30 18])
+yticks(0:10:30)
+xticklabels(["north", "east_side", "south"], "Interpreter", "none")</pre>
+
+<pre class="ex" data-fn="xticklabels">plot(1:3, [2 5 3], "o-")
+xticklabels(["low", "mid", "high"])
+L = xticklabels</pre>
+
+<pre class="ex" data-fn="yticklabels">plot(1:3, [1 2 3])
+yticks([1 2 3])
+yticklabels(["\\alpha", "\\beta", "\\gamma"])</pre>
+
 <pre class="ex" data-fig="fn-annotation">x = linspace(0, 10, 200);
 plot(x, sin(x) ./ (1 + x/3), "LineWidth", 2)
 title("Annotations sit on the figure, not in the axes")

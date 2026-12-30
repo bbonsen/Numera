@@ -40,7 +40,7 @@
     ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot pdeplot3D initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap medfilt1 sgolay sgolayfilt rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text xline yline xregion yregion annotation grid axis xlim ylim zlim view set get gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text xline yline xregion yregion annotation grid axis xlim ylim zlim xticks yticks xticklabels yticklabels yyaxis plotyy view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -610,7 +610,7 @@ back to it, and <code>saveas(h, "plot.png")</code> saves it. <code>sgtitle</code
 <h3>Reference lines, bands and text</h3>
 <p><code>xline(x)</code> and <code>yline(y)</code> draw a line across the plot at that x or y, with a line spec and a label:
 <code>yline(100, "r--", "limit")</code>. <code>xregion(x1, x2)</code> and <code>yregion(y1, y2)</code> shade a band.
-<code>text(x, y, "peak")</code> writes at a point (<code>$…$</code> is typeset as math; <code>text(x, y, z, …)</code> in a 3-D plot).
+<code>text(x, y, "peak")</code> writes at a point (TeX and <code>$…$</code> math as in labels; <code>text(x, y, z, …)</code> in a 3-D plot).
 They all add to the current plot without <code>hold on</code>; positions may be datetimes or quantities in the axis's unit.
 <code>annotation</code> draws on the figure itself, over every subplot, in figure units (0–1 from the bottom left):
 <code>annotation("arrow", [x1 x2], [y1 y2])</code> (also <code>"line"</code>, <code>"doublearrow"</code>, and <code>"textarrow"</code>
@@ -680,7 +680,38 @@ the window, <code>"Position", [x y w h]</code> sets its size. <code>clf</code> c
 In a script a figure is shown once: drawing into it from a later section updates it where it first appeared.
 The command line saves each as <code>figure&lt;n&gt;.svg</code>.</p>
 <h3>Math in labels</h3>
-<p>Text between <code>$…$</code> is typeset as LaTeX: <code>title("$y = e^{-t/\\tau}$")</code>.</p>
+<p>Text in plots is read as TeX, as MATLAB reads it: titles, axis labels, legends, <code>text</code>, annotations,
+colorbar labels and tick labels. <code>x^2</code> and <code>x^{10}</code> are superscripts, <code>t_1</code> and
+<code>v_{max}</code> subscripts; <code>\\alpha</code>, <code>\\Omega</code> and the other Greek letters,
+<code>\\circ</code> (<code>30^\\circ</code>), <code>\\pm</code>, <code>\\infty</code>, <code>\\leq</code>,
+<code>\\approx</code>, <code>\\rightarrow</code> and the like are symbols; <code>\\bf</code>, <code>\\it</code> and
+<code>\\rm</code> switch to bold, italic and back, <code>\\fontsize{14}</code> sets the size and <code>\\color{red}</code>
+(or <code>\\color[rgb]{0 0.5 0}</code>) the colour; braces group, and <code>\\_</code>, <code>\\^</code>,
+<code>\\{</code> show the character itself.
+Text between <code>$…$</code> is typeset as LaTeX math: <code>title("$y = e^{-t/\\tau}$")</code>.
+<code>"Interpreter", "none"</code> shows text as typed, for file and variable names with underscores:
+<code>title("run_2.csv", "Interpreter", "none")</code>; <code>"latex"</code> typesets only the <code>$…$</code>.
+<code>legend("Interpreter", "none")</code> changes the labels already there.</p>
+<pre class="ex" data-fig="plots-tex">t = linspace(0, 2, 100);
+plot(t, t.^2, t, 2*t)
+xlabel('t_{1} in s')
+ylabel('v^2 (m^2/s^2)')
+legend('v_{max} t^2', '2\\alpha t', "Location", "northwest")
+title('\\bf Scripts, \\omega and \\pm in labels')</pre>
+<h3>Two y axes</h3>
+<p><code>yyaxis left</code> and <code>yyaxis right</code> give a plot two y axes. Later plots, <code>ylabel</code>,
+<code>ylim</code>, <code>yticks</code> and <code>axis</code> go to the active side; each side has its own limits, label,
+ticks and colour, and its lines take the side's colour (several lines on one side take turns of line style). The first
+<code>yyaxis</code> puts the plots already there on the left. A plot without <code>hold on</code> replaces that side's plots
+only; the legend lists both sides. It works in subplots, with datetimes on x and units on either side, and in the app
+zooming and panning moves both sides together. <code>plotyy(x1, y1, x2, y2)</code> does the same in one call for older code.</p>
+<pre class="ex" data-fig="plots-yyaxis">t = 0:0.1:10;
+yyaxis left
+plot(t, sin(t))
+ylabel("signal")
+yyaxis right
+plot(t, t.^2)
+ylabel("t^2")</pre>
 <h3>Colours and legends</h3>
 <pre class="ex" data-fig="plots-colours">x = 0:0.1:6;
 hold on

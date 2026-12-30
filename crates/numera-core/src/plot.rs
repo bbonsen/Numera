@@ -23,6 +23,7 @@ mod polar;
 pub mod raster;
 mod style;
 mod surface;
+pub mod yy;
 pub mod tets;
 
 pub use colormap::{viridis, viridis_rgb, Colormap, Rgb};
@@ -176,6 +177,8 @@ pub struct Figure {
     pub notes: Vec<annot::Note>,
     /// Arrows, lines, text boxes and shapes in figure units (`annotation`), over everything.
     pub annotations: Vec<annot::Annotation>,
+    /// Two y axes (`yyaxis`): the side that is not active, with its plots.
+    pub yy: Option<yy::YSide>,
 }
 
 /// Colours of the axes, grid, text and background.
@@ -390,17 +393,17 @@ pub(crate) enum Glyph {
 impl Figure {
     /// True when there is nothing to draw (an unused `subplot` cell).
     pub fn is_blank(&self) -> bool {
-        self.series.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none() && self.refs.is_empty() && self.regions.is_empty() && self.notes.is_empty() && self.annotations.is_empty()
+        self.series.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none() && self.refs.is_empty() && self.regions.is_empty() && self.notes.is_empty() && self.annotations.is_empty() && self.yy.is_none()
     }
 
     /// The style of series `i` (defaults if none was set).
     pub fn style(&self, i: usize) -> Style {
-        self.styles.get(i).cloned().unwrap_or_default()
+        self.side_style(i, self.styles.get(i).cloned().unwrap_or_default())
     }
 
     pub fn series_color(&self, i: usize) -> String {
         let k = if self.layers_first { self.layers.len() + i } else { i };
-        self.styles.get(i).and_then(|s| s.color.clone()).unwrap_or_else(|| PALETTE[k % PALETTE.len()].to_string())
+        self.styles.get(i).and_then(|s| s.color.clone()).unwrap_or_else(|| self.side_default_color().unwrap_or(PALETTE[k % PALETTE.len()]).to_string())
     }
 
     /// The lines and points of the 3-D layers (`plot3`, `scatter3`), in drawing order.
@@ -438,7 +441,7 @@ impl Figure {
     /// Colour of layer `i`: continues the palette after the series (or before them).
     pub fn layer_color(&self, i: usize) -> String {
         let k = if self.layers_first { i } else { self.series.len() + i };
-        self.layer_styles.get(i).and_then(|s| s.color.clone()).unwrap_or_else(|| PALETTE[k % PALETTE.len()].to_string())
+        self.layer_styles.get(i).and_then(|s| s.color.clone()).unwrap_or_else(|| self.side_default_color().unwrap_or(PALETTE[k % PALETTE.len()]).to_string())
     }
 
     /// True when `other` can be drawn on top of this figure: both plain axes, or both
@@ -681,6 +684,9 @@ impl Figure {
         if self.polar {
             return polar::draw(self, s, top, w, h);
         }
+        if let Some((left, right)) = self.side_views() {
+            return left.draw_axes_with(s, top, w, h, index, path, Some(&right));
+        }
         self.draw_axes(s, top, w, h, index, path);
     }
 
@@ -719,9 +725,10 @@ impl Figure {
         let has = |k: PlotKind| self.series.iter().any(|s| s.kind == k);
         let tight = self.layers.iter().any(Layer::tight);
         if has(PlotKind::Bar) {
+            let gap = bar_gap(&self.series);
             y0 = y0.min(0.0);
-            x0 -= 0.5;
-            x1 += 0.5;
+            x0 -= 0.5 * gap;
+            x1 += 0.5 * gap;
         }
         if !self.ylog && (has(PlotKind::Area) || has(PlotKind::Stem) || self.layers.iter().any(Layer::baseline)) {
             y0 = y0.min(0.0);
@@ -825,11 +832,14 @@ impl Figure {
 
     /// Draw the legend inside (or beside) the plot area [left, left + pw] × [top, top + ph].
     pub(crate) fn draw_legend(&self, s: &mut String, left: f64, top: f64, pw: f64, ph: f64) {
-        let entries = self.legend_entries();
+        self.draw_legend_of(s, &self.legend_entries(), left, top, pw, ph);
+    }
+
+    fn draw_legend_of(&self, s: &mut String, entries: &[LegendEntry], left: f64, top: f64, pw: f64, ph: f64) {
         if entries.is_empty() || self.legend_loc == LegendLoc::Hidden {
             return;
         }
-        let lw = legend_width(&entries);
+        let lw = legend_width(entries);
         let lh = entries.len() as f64 * 16.0 + 6.0;
         let (x, y) = match self.legend_loc {
             LegendLoc::NorthWest => (left + 8.0, top + 6.0),
@@ -876,6 +886,12 @@ impl Figure {
 
     /// Draw this figure's axes, series and labels into the box [0, w] × [top, top + h].
     fn draw_axes(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize, path: &str) {
+        self.draw_axes_with(s, top, w, h, index, path, None);
+    }
+
+    /// Draw the axes, with a second y axis on the right for the plots of `right` (`yyaxis`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_axes_with(&self, s: &mut String, top: f64, w: f64, h: f64, index: usize, path: &str, right: Option<&Figure>) {
         if self.geo.is_some_and(|g| !g.projected) {
             return self.projected().draw_axes(s, top, w, h, index, path);
         }
@@ -885,17 +901,35 @@ impl Figure {
             }
             c
         });
-        let entries = self.legend_entries();
+        let mut entries = self.legend_entries();
+        if let Some(r) = right {
+            entries.extend(r.legend_entries());
+        }
         let outside = self.legend_loc == LegendLoc::Outside && !entries.is_empty();
         // left margin: room for the widest y tick label and the y-axis label
         let probe = self.make_axes(64.0, top, 100.0, 100.0);
-        let ylab_chars = self.axis_ticks(false, probe.y0, probe.y1).2.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let ylab_chars = self.axis_ticks(false, probe.y0, probe.y1).2.iter().map(|l| crate::tex::visible_len(l)).max().unwrap_or(0);
         let ml = if self.axes_off { 12.0 } else { 64f64.max(36.0 + 6.8 * ylab_chars as f64) };
-        let mr = if self.axes_off { 12.0 } else { 20.0 } + if cbar.is_some() { 70.0 } else { 0.0 } + if cbar.is_some() && self.clabel.is_some() { 18.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
+        // the right y axis: its tick labels, and its label beside them
+        let rprobe = right.map(|r| r.make_axes(64.0, top, 100.0, 100.0));
+        let rr = match (right, &rprobe) {
+            (Some(r), Some(p)) if !self.axes_off => {
+                let chars = r.axis_ticks(false, p.y0, p.y1).2.iter().map(|l| crate::tex::visible_len(l)).max().unwrap_or(0);
+                12.0 + 6.8 * chars as f64 + if r.axis_label(false).is_some() { 22.0 } else { 0.0 }
+            }
+            _ => 0.0,
+        };
+        let mr = rr + if self.axes_off { 12.0 } else { 20.0 } + if cbar.is_some() { 70.0 } else { 0.0 } + if cbar.is_some() && self.clabel.is_some() { 18.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
         let (mt, mb) = (top + if self.has_heading() { 40.0 + self.subtitle_room() } else if self.axes_off { 12.0 } else { 20.0 }, if self.axes_off { 12.0 } else { 52.0 });
         let pw = (w - ml - mr).max(10.0);
         let ph = (h - (mt - top) - mb).max(10.0);
-        let ax = self.make_axes(ml, mt, pw, ph);
+        let mut ax = self.make_axes(ml, mt, pw, ph);
+        let mut rax = right.map(|r| r.make_axes(ml, mt, pw, ph));
+        if let Some(ra) = &mut rax {
+            yy::share_x(&mut ax, ra, self.xlim.is_some(), (self.has_data(), right.is_some_and(Figure::has_data)));
+        }
+        let ax = ax;
+        let (lcol, rcol) = if right.is_some() { (yy::side_color(false), yy::side_color(true)) } else { ("nm:sub", "nm:sub") };
         let id = fnv(
             self.series
                 .iter()
@@ -929,14 +963,14 @@ impl Figure {
             if self.grid && !self.axes_off {
                 let _ = write!(s, r##"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="nm:grid"/>"##, mt + ph);
             }
-            let _ = write!(s, r##"<text x="{x:.1}" y="{:.1}" text-anchor="middle" fill="nm:sub">{}</text>"##, mt + ph + 16.0, esc(l));
+            tick_label(s, x, mt + ph + 16.0, Anchor::Middle, l, "nm:sub");
         }
         for (t, l) in yt.iter().zip(&ylabels) {
             let y = ax.fy(*t);
             if self.grid {
                 let _ = write!(s, r##"<line x1="{ml}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="nm:grid"/>"##, ml + pw);
             }
-            let _ = write!(s, r##"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="nm:sub">{}</text>"##, ml - 6.0, y + 4.0, esc(l));
+            tick_label(s, ml - 6.0, y + 4.0, Anchor::End, l, lcol);
         }
         let _ = write!(s, r#"<clipPath id="c{id:x}"><rect x="{ml}" y="{mt}" width="{pw}" height="{ph}"/></clipPath><g clip-path="url(#c{id:x})">"#);
         // filled fields, images and polygons sit under everything else
@@ -982,30 +1016,70 @@ impl Figure {
                 let _ = write!(s, r##"<text x="{px:.1}" y="{:.1}" text-anchor="middle" fill="nm:ink" font-size="11">{}</text>"##, py + 4.0, esc(t));
             }
         }
+        if let (Some(r), Some(ra)) = (right, &rax) {
+            for (i, l) in r.layers.iter().enumerate() {
+                let g = r.layer_styles.get(i).is_some_and(|st| st.open_group(s));
+                marks::draw(l, ra, s, &r.layer_color(i), &r.colormap, r.layer_styles.get(i).and_then(|st| st.marker_size), r.clim);
+                if g {
+                    s.push_str("</g>");
+                }
+            }
+            for (i, ser) in r.series.iter().enumerate() {
+                let g = r.style(i).open_group(s);
+                r.draw_series(s, ra, i, ser);
+                if g {
+                    s.push_str("</g>");
+                }
+            }
+        }
         annot::draw_lines(self, &ax, s);
         s.push_str("</g>");
         annot::draw_notes(self, &ax, s);
         if !self.axes_off {
             let _ = write!(s, r##"<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="nm:frame"/>"##);
         }
+        if let (Some(r), Some(ra)) = (right, &rax) {
+            if !self.axes_off {
+                let (rt, _, rl) = r.axis_ticks(false, ra.y0, ra.y1);
+                for (t, l) in rt.iter().zip(&rl) {
+                    let y = ra.fy(*t);
+                    let _ = write!(s, r#"<line x1="{:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="{rcol}"/>"#, ml + pw, ml + pw + 4.0);
+                    tick_label(s, ml + pw + 7.0, y + 4.0, Anchor::Start, l, rcol);
+                }
+                let _ = write!(s, r#"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="{rcol}"/>"#, mt + ph, x = ml + pw);
+                let _ = write!(s, r#"<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{:.1}" stroke="{lcol}"/>"#, mt + ph);
+                if let Some(t) = r.axis_label(false) {
+                    s.push_str(&svg_label(&t, &format!("translate({:.1} {:.1}) rotate(-90)", ml + pw + rr + 4.0, mt + ph / 2.0), 12.0, Anchor::Middle, rcol, ""));
+                }
+            }
+        }
         if let Some(cb) = &cbar {
-            field::colorbar(s, cb, ml + pw + 16.0, mt, ph, id, &self.colormap);
+            field::colorbar(s, cb, ml + pw + rr + 16.0, mt, ph, id, &self.colormap);
             if let Some(l) = &self.clabel {
-                field::colorbar_label(s, l, ml + pw + 16.0, mt, ph);
+                field::colorbar_label(s, l, ml + pw + rr + 16.0, mt, ph);
             }
         }
         // an outside legend goes to the right of the colorbar
-        let lpw = if outside && cbar.is_some() { pw + 70.0 + if self.clabel.is_some() { 18.0 } else { 0.0 } } else { pw };
-        self.draw_legend(s, ml, mt, lpw, ph);
+        let lpw = rr + if outside && cbar.is_some() { pw + 70.0 + if self.clabel.is_some() { 18.0 } else { 0.0 } } else { pw };
+        self.draw_legend_of(s, &entries, ml, mt, if outside { lpw } else { pw }, ph);
         self.draw_heading(s, ml + pw / 2.0, top + 24.0);
         if let Some(t) = self.axis_label(true).filter(|_| !self.axes_off) {
             s.push_str(&svg_label(&t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + h - 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
         if let Some(t) = self.axis_label(false).filter(|_| !self.axes_off) {
-            s.push_str(&svg_label(&t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, "nm:ink", ""));
+            let col = if right.is_some() { lcol } else { "nm:ink" };
+            s.push_str(&svg_label(&t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, col, ""));
         }
         let kinds = self.geo.as_ref().map(geo::axis_kinds);
         interact::axes_marker(s, &ax, path, self.xtime, self.ytime, kinds);
+    }
+
+    /// The ticks of the x (or y) axis as drawn now: (value, label).
+    pub fn tick_values(&self, is_x: bool) -> Vec<(f64, String)> {
+        let ax = self.make_axes(0.0, 0.0, 100.0, 100.0);
+        let (lo, hi, log) = if is_x { (ax.x0, ax.x1, self.xlog) } else { (ax.y0, ax.y1, self.ylog) };
+        let (t, _, l) = self.axis_ticks(is_x, lo, hi);
+        t.into_iter().map(|v| if log { 10f64.powf(v) } else { v }).zip(l).collect()
     }
 
     /// Tick positions (axis units), minor ticks and labels for the x (`is_x`) or y axis.
@@ -1149,7 +1223,8 @@ impl Figure {
                 }
             }
             PlotKind::Bar => {
-                let bw = (ax.pw / (ax.x1 - ax.x0)) * 0.7;
+                // as wide as the spacing of the bars allows (one unit for bar(y); hours on a date axis)
+                let bw = (ax.pw / (ax.x1 - ax.x0)) * 0.7 * bar_gap(std::slice::from_ref(ser));
                 let base = ax.base();
                 for (x, y) in pts {
                     let (top, hgt) = if y < base { (y, base - y) } else { (base, y - base) };
@@ -1160,8 +1235,33 @@ impl Figure {
     }
 }
 
+/// The smallest step between neighbouring bars (x values) of the bar series in `series`; 1 when
+/// there is none.
+fn bar_gap(series: &[Series]) -> f64 {
+    let mut xs: Vec<f64> = series.iter().filter(|s| s.kind == PlotKind::Bar).flat_map(|s| s.x.iter().copied()).filter(|v| v.is_finite()).collect();
+    xs.sort_by(f64::total_cmp);
+    let gap = xs.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0.0).fold(f64::INFINITY, f64::min);
+    if gap.is_finite() { gap } else { 1.0 }
+}
+
+/// A tick label with its baseline at (x, y): plain text as one element, TeX and math typeset.
+pub(crate) fn tick_label(s: &mut String, x: f64, y: f64, anchor: Anchor, l: &str, fill: &str) {
+    let (mode, typed) = crate::tex::interpreter_of(l);
+    let l = if mode == crate::tex::Interp::None { typed } else { l };
+    if mode == crate::tex::Interp::None || crate::tex::is_plain(l) {
+        let a = match anchor {
+            Anchor::Start => "start",
+            Anchor::Middle => "middle",
+            Anchor::End => "end",
+        };
+        let _ = write!(s, r##"<text x="{x:.1}" y="{y:.1}" text-anchor="{a}" fill="{fill}">{}</text>"##, esc(l));
+    } else {
+        s.push_str(&svg_label(l, &format!("translate({x:.1} {y:.1})"), 12.0, anchor, fill, ""));
+    }
+}
+
 fn legend_width(entries: &[LegendEntry]) -> f64 {
-    let chars = entries.iter().map(|e| e.label.chars().filter(|c| *c != '$' && *c != '\\').count()).max().unwrap_or(0);
+    let chars = entries.iter().map(|e| crate::tex::visible_len(&e.label)).max().unwrap_or(0);
     34.0 + 6.8 * chars as f64
 }
 
