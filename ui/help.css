@@ -71,6 +71,7 @@ table.keys td { padding: 4px 18px 4px 0; vertical-align: top; }
 [data-theme="dark"] .help-fig img, [data-theme="dark"] .help-zoom.plot img { filter: invert(0.92) hue-rotate(180deg); }
 .help-shot { margin: 10px 0 16px; }
 .help-shot img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; cursor: zoom-in; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+.help-dash svg { display: block; width: 100%; max-width: 620px; height: auto; }
 .help-shot figcaption { margin-top: 4px; font-size: 13px; color: var(--muted); }
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 4px 18px; }
 .gallery .gal { min-width: 0; }

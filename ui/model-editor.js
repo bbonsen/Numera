@@ -161,6 +161,16 @@
       spi_read: { cs: "", mode: 0, frequency: 1000000, command: [], signals: [{ name: "x", start: 7, length: 16, order: "big" }], status: false, timeout: 1, sim_input: false },
       spi_write: { cs: "", mode: 0, frequency: 1000000, command: [0x30, 0], signals: [{ name: "x", start: 3, length: 12, order: "big" }] },
     }],
+    // controls are set from the diagram or the dashboard while a model runs in real time;
+    // live blocks read and write a stored connection (MQTT, HTTP, …) by its name
+    ["Live data & controls", {
+      knob: { value: 0, min: 0, max: 1, step: 0 },
+      slider: { value: 0, min: 0, max: 1, step: 0 },
+      toggle: { value: false, on: 1, off: 0 },
+      push_button: { on: 1, off: 0 },
+      live_in: { connection: "", topic: "", value: 0, status: false, sim_input: false },
+      live_out: { connection: "", topic: "" },
+    }],
   ];
   const DEFAULTS = Object.assign({}, ...CATALOG.map(([, g]) => g));
   const LABEL = {
@@ -185,6 +195,7 @@
     function_call_subsystem: "Function-call subsystem", if: "If", if_action_subsystem: "If action subsystem",
     switch_case: "Switch case", switch_case_action_subsystem: "Switch case action", merge: "Merge",
     bus_creator: "Bus creator", bus_selector: "Bus selector",
+    knob: "Knob", slider: "Slider", toggle: "Toggle", push_button: "Push button", live_in: "Live in", live_out: "Live out",
   };
   // One line per block, for the palette's tooltips and search.
   const ABOUT = {
@@ -272,6 +283,12 @@
     merge: "passes on the output of the conditional subsystem that ran last",
     bus_creator: "bundles signals into one bus with named elements, struct",
     bus_selector: "picks named elements out of a bus",
+    knob: "a value you turn while the model runs, rotary control, dial, setpoint",
+    slider: "a value you slide while the model runs, fader, setpoint",
+    toggle: "on or off while the model runs, switch",
+    push_button: "on while you hold it, momentary button",
+    live_in: "a live value from a connection: MQTT, HTTP, sensor, IoT",
+    live_out: "sends a value to a connection: MQTT, HTTP, actuator, IoT",
   };
 
   // Block icons on a 24 × 24 grid; class "ax" is for axes and other faint lines.
@@ -365,6 +382,12 @@
     merge: path("M2 5h6l5 7M2 19h6l5-7M2 12h19M17.5 9 21 12l-3.5 3"),
     bus_creator: path("M2 5h6l5 6M2 12h10M2 19h6l5-6") + '<path class="bus" d="M13 12h8"/>' + path("M18 9l3 3-3 3"),
     bus_selector: '<path class="bus" d="M2 12h8"/>' + path("M10 12l5-6h7M10 12h12M10 12l5 6h7"),
+    knob: '<circle cx="12" cy="13" r="7"/>' + path("M12 13l-3.5-4M5 19.5l-1.5 1.5M19 19.5l1.5 1.5M12 3v1.5"),
+    slider: path("M3 12h18") + '<rect x="9" y="7" width="5" height="10" rx="1.5"/>',
+    toggle: '<rect x="2.5" y="7" width="19" height="10" rx="5"/><circle class="solid" cx="16.5" cy="12" r="3"/>',
+    push_button: '<circle cx="12" cy="12" r="8.5"/><circle class="solid" cx="12" cy="12" r="4.5"/>',
+    live_in: path("M4 9a11 11 0 0 1 0 6M7.5 7a14 14 0 0 1 0 10M11 5a17 17 0 0 1 0 14M14 12h7M18 9l3 3-3 3"),
+    live_out: path("M3 12h7M7 9l3 3-3 3M14 5a17 17 0 0 1 0 14M17.5 7a14 14 0 0 1 0 10M21 9a11 11 0 0 1 0 6")
   };
   // the palette's icon for each kind of conditional subsystem
   const condKey = (b) => {
@@ -373,7 +396,24 @@
     return b.control === "action" ? "if_action_subsystem" : `${b.control}_subsystem`;
   };
   /** The icon drawn inside a rectangular block, if it has one (the LED and the display show their value). */
-  const blockIcon = (b) => (b.type === "led" || b.type === "display" ? "" : ICONS[condKey(b) || b.type] || "");
+  const blockIcon = (b) => (b.type === "led" || b.type === "display" ? "" : CONTROLS.has(b.type) ? controlIcon(b) : ICONS[condKey(b) || b.type] || "");
+  // the controls show their setting in the diagram, where they can be turned, slid and pressed
+  const CONTROLS = new Set(["knob", "slider", "toggle", "push_button"]);
+  function controlIcon(b) {
+    const lo = Number(b.min ?? 0), hi = Number(b.max ?? 1), v = Number(b.value ?? 0);
+    const f = hi > lo && Number.isFinite(v) ? Math.min(1, Math.max(0, (v - lo) / (hi - lo))) : 0;
+    if (b.type === "knob") {
+      const a = ((-135 + 270 * f) * Math.PI) / 180;
+      const arc = (t) => [12 + 8.5 * Math.sin(t), 13 - 8.5 * Math.cos(t)].map((n) => n.toFixed(2)).join(" ");
+      const t0 = (-135 * Math.PI) / 180;
+      const fill = f > 0.001 ? `<path class="ctl-fill" d="M${arc(t0)}A8.5 8.5 0 ${270 * f > 180 ? 1 : 0} 1 ${arc(a)}"/>` : "";
+      return `<path class="ax" d="M${arc(t0)}A8.5 8.5 0 1 1 ${arc(-t0)}"/>${fill}<circle cx="12" cy="13" r="5.5"/><path d="M12 13L${(12 + 5.5 * Math.sin(a)).toFixed(2)} ${(13 - 5.5 * Math.cos(a)).toFixed(2)}"/>`;
+    }
+    if (b.type === "slider") return `<path class="ax" d="M3 12h18"/><path class="ctl-fill" d="M3 12h${(18 * f).toFixed(2)}"/><rect x="${(1 + 18 * f).toFixed(2)}" y="7" width="4" height="10" rx="1.5"/>`;
+    if (b.type === "toggle") return `<rect x="2.5" y="7" width="19" height="10" rx="5"/><circle class="solid" cx="${b.value ? 16.5 : 7.5}" cy="12" r="3"/>`;
+    const held = st.held?.has([...st.stack, b.id].join("__"));
+    return `<circle cx="12" cy="12" r="8.5"/><circle class="solid" cx="12" cy="12" r="${held ? 6 : 4.5}"/>`;
+  }
   const iconSvg = (type) => `<svg class="me-icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[type] || ICONS.subsystem}</svg>`;
   // blocks without a value worth reading show their icon in the diagram instead
   const ICON_ONLY = new Set(["scope", "xy_scope", "terminator", "derivative", "inport", "outport", "connection_port", "product", "abs", "sign", "mux", "demux", "zoh", "state_space", "merge"]);
@@ -591,6 +631,8 @@
     if (isComp(b)) return comp(b)?.inputs.length ?? 0;
     switch (b.type) {
       case "constant": case "step": case "sine": case "ramp": case "pulse": case "inport": case "probe": case "connection_port": return 0;
+      case "knob": case "slider": case "toggle": case "push_button": return 0;
+      case "live_in": return b.sim_input ? 1 : 0;
       case "sum": return (String(b.signs || "").match(/[+-]/g) || []).length;
       case "product": case "relational": case "lookup2d": return 2;
       case "min_max": return b.inputs ?? 1;
@@ -622,7 +664,8 @@
   const outEvents = (b) => (b.events || []).filter((e) => e.scope === "output");
   const nOutputs = (b) => {
     if (isComp(b)) return comp(b)?.outputs.length ?? 0;
-    if (["scope", "xy_scope", "terminator", "to_workspace", "to_file", "display", "led", "outport", "connection_port", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write"].includes(b.type)) return 0;
+    if (["scope", "xy_scope", "terminator", "to_workspace", "to_file", "display", "led", "outport", "connection_port", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write", "live_out"].includes(b.type)) return 0;
+    if (b.type === "live_in") return b.status ? 3 : 1;
     if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
     if (b.type === "encoder") return 2;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
@@ -662,6 +705,7 @@
     if (b.type === "library_block") return libPorts(b, "outport");
     if (b.type === "encoder") return ["angle", "speed"];
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
+    if (b.type === "live_in" && b.status) return ["value", "new", "late"];
     if (b.type === "script" || b.type === "truth_table") return b.outputs || [];
     if (b.type === "fmu") return fmuOf(b)?.outputs || [];
     if (b.type === "chart" || b.type === "state_table") return [...(b.outputs || []), ...outEvents(b).map((e) => "⚡" + e.name), ...(b.state_output ? ["state"] : [])];
@@ -765,6 +809,10 @@
       case "can_receive": case "can_transmit": return "0x" + Number(b.message).toString(16).toUpperCase();
       case "i2c_read": case "i2c_write": return "0x" + Number(b.address).toString(16).toUpperCase().padStart(2, "0") + (b.register != null ? ` reg ${b.register}` : "");
       case "spi_read": case "spi_write": return b.cs ? `CS ${b.cs}` : "no CS";
+      case "knob": case "slider": return fmt(b.value ?? 0);
+      case "toggle": return b.value ? "on" : "off";
+      case "push_button": return "";
+      case "live_in": case "live_out": return b.connection ? `${b.connection}${b.topic ? " " + b.topic : ""}` : "no connection";
       default: return "";
     }
   }
@@ -913,12 +961,24 @@
     },
     control(w) {
       const b = w.block && DB().findBlock(st.model, w.block)?.block;
+      if (b && CONTROLS.has(b.type)) {
+        // a control block: what it puts out
+        if (b.type === "toggle") return b.value ? b.on ?? 1 : b.off ?? 0;
+        if (b.type === "push_button") return st.held?.has(w.block) ? b.on ?? 1 : b.off ?? 0;
+        return Number(b.value ?? 0);
+      }
       if (!b || !w.param) return null;
       const v = b[w.param] ?? DEFAULTS[b.type]?.[w.param];
       return typeof v === "number" ? v : Number.isFinite(Number(v)) && v !== "" ? Number(v) : null;
     },
     setControl(w, v, phase) {
       const f = w.block && DB().findBlock(st.model, w.block);
+      if (f && CONTROLS.has(f.block.type) && Number.isFinite(v)) {
+        const b = f.block;
+        // a switch or button widget gives its own on/off values: the block's state is on or off
+        const on = w.type === "switch" || w.type === "button" ? v === (Number.isFinite(w.on) ? w.on : 1) : v;
+        return setControl(w.block, b, b.type === "toggle" || b.type === "push_button" ? (on === true || (on !== false && on !== 0)) ? 1 : 0 : v, phase);
+      }
       if (!f || !w.param || !Number.isFinite(v)) return;
       // a drag is one undo step: the model before it is kept when it starts
       if (phase === "start") snapshot();
@@ -933,7 +993,7 @@
     select(id) { dashSel = id; if (st.mode === "dash") renderProps(); },
     name(w) {
       if (w.type === "scope") return w.scope ? (w.scope === "outports" ? "Outports" : w.scope.replaceAll("__", " › ")) : "";
-      const ref = w.signal || (w.block && `${w.block}.${w.param || "?"}`);
+      const ref = w.signal || (w.block && (w.param ? `${w.block}.${w.param}` : w.block));
       return ref ? ref.replaceAll("__", " › ") : "";
     },
   };
@@ -1039,17 +1099,24 @@
       field(box, "Scope", w.scope, setText("scope"), { options: [["", "(choose a scope block)"], ...scopes], hint: "Shows the live plot of that scope while the model runs." });
     }
     if (t.kind === "control") {
-      const blocks = allBlocks((b) => !isComp(b) && b.type !== "subsystem" && numberParams(b).length > 0);
+      const blocks = allBlocks((b) => !isComp(b) && b.type !== "subsystem" && (CONTROLS.has(b.type) || numberParams(b).length > 0));
       const opts = [["", "(choose a block)"], ...blocks.map(([v, l]) => [v, l])];
       if (w.block && !blocks.some(([v]) => v === w.block)) opts.push([w.block, `${w.block} (not in the diagram)`]);
       field(box, "Block", w.block, (v) => set((x) => {
         if (v) x.block = v; else delete x.block;
         const b = v && DB().findBlock(st.model, v)?.block;
+        if (b && CONTROLS.has(b.type)) {
+          // a control block is set itself, in its own range
+          delete x.param;
+          for (const k of ["min", "max", "step"]) { if (Number.isFinite(Number(b[k])) && b[k] !== undefined && !(k === "step" && !b[k])) x[k] = Number(b[k]); }
+          return;
+        }
         const ps = b ? numberParams(b) : [];
         if (!ps.includes(x.param)) { if (ps.length) x.param = ps[0]; else delete x.param; }
       }), { options: opts, hint: "The control sets a number parameter of this block, also while the model runs in real time." });
       const b = w.block && DB().findBlock(st.model, w.block)?.block;
-      if (b) field(box, "Parameter", w.param, setText("param"), { options: numberParams(b).map((k) => [k, k]) });
+      if (b && !CONTROLS.has(b.type)) field(box, "Parameter", w.param, setText("param"), { options: numberParams(b).map((k) => [k, k]) });
+      else if (b) el("div", { class: "hint" }, box, `Sets the ${LABEL[b.type].toLowerCase()} block itself; while the model runs in real time it takes the new value at once.`);
     }
     if (w.type !== "scope" && w.type !== "switch" && w.type !== "button") {
       field(box, "Minimum", w.min, setNum("min"), { placeholder: String(DB().rangeOf(w)[0]) });
@@ -1747,6 +1814,14 @@
           if (b.type === "library_block") drawLibBlock(g, b, w, h);
         }
       }
+      if (LIVE_BLOCKS.has(b.type)) {
+        // the state of its connection in the run: connected, no data yet, error, not live
+        const ls = liveState(b);
+        if (ls) {
+          const dot = svgEl("circle", { class: `me-live-dot ${ls.state}`, cx: w - 7, cy: 7, r: 4 }, g);
+          svgEl("title", {}, dot).textContent = `${LIVE_STATE[ls.state] || ls.state}${ls.message ? `: ${ls.message}` : ""}`;
+        }
+      }
       if (b.type === "led") {
         const r = Math.max(6, Math.min(w, h - 14) / 2 - 7), c = ledColor(b);
         const lamp = svgEl("circle", { class: "led-lamp", cx: w / 2, cy: (h + 14) / 2, r }, g);
@@ -1778,6 +1853,12 @@
           const ic = svgEl("svg", { class: "me-icon", viewBox: "0 0 24 24", x: (w - icon) / 2, y: top + 4 + (room - icon) / 2, width: icon, height: icon }, g);
           ic.style.width = ic.style.height = `${icon}px`;
           ic.innerHTML = blockIcon(b);
+          if (CONTROLS.has(b.type)) {
+            ic.classList.add("me-ctl");
+            ic.setAttribute("data-ctl", b.type);
+            const tip = { knob: "Drag up or down to turn it (also while it runs)", slider: "Drag left or right to slide it", toggle: "Click to switch it", push_button: "Hold to press it" }[b.type];
+            svgEl("title", {}, ic).textContent = tip;
+          }
           if (text) {
             const sm = svgEl("text", { class: "summary small", x: w / 2, y: h - 5 - bottom, "text-anchor": "middle" }, g);
             sm.textContent = clip(text, Math.round((w - 8) / 5.9));
@@ -2622,6 +2703,130 @@
       mutate(() => setOrDelete(b, "initial_outputs", v));
     }, { placeholder: "0", hint: "one value per outport, or one for all: the outputs before the first run (and while not running, if reset)" });
   }
+  // ------------------------------------------------------------ controls (knob, slider, toggle, push button)
+  // Set in the diagram or from the dashboard. While a real-time run is under way the value goes
+  // to it at once (simulate_model_set; before that existed: as a parameter change).
+  let noSetCall = false;
+  const flatId = (b) => [...st.stack, b.id].join("__");
+  /** Turn, slide or press control `b` (found by its flattened id `flat`) to `v`; `phase` is
+   *  "start" | "move" | "end", one undo step from start to end. */
+  function setControl(flat, b, v, phase) {
+    let model = null;
+    if (b.type === "knob" || b.type === "slider") {
+      const lo = Number(b.min ?? 0), hi = Number(b.max ?? 1), step = Number(b.step ?? 0);
+      v = Math.min(hi, Math.max(lo, v));
+      if (step > 0) v = Math.min(hi, lo + Math.round((v - lo) / step) * step);
+      v = +v.toPrecision(12);
+      model = v;
+    } else if (b.type === "toggle") model = !!v;
+    if (phase === "start" && model !== null) snapshot();
+    if (model !== null && b.value !== model) {
+      b.value = model;
+      st.fixed = null;
+    }
+    if (b.type === "push_button") { st.held ??= new Set(); if (v) st.held.add(flat); else st.held.delete(flat); }
+    const out = b.type === "toggle" ? (model ? b.on ?? 1 : b.off ?? 0) : b.type === "push_button" ? (v ? b.on ?? 1 : b.off ?? 0) : v;
+    if (st.job && st.jobRealtime) {
+      if (!noSetCall) {
+        call("simulate_model_set", { job: st.job, block: flat, value: out }).catch((err) => {
+          if (/unknown command|not a command|no command/i.test(String(err))) { noSetCall = true; rtSync(); }
+        });
+      } else rtSync();
+    }
+    if (st.mode !== "dash") renderDiagram();
+    dash?.refresh();
+    if (phase === "end") { if (model !== null) setDirty(true); renderProps(); }
+  }
+  /** Does the model read or write a connection (live blocks, or CAN and serial blocks given one)? */
+  function usesConnections(d) {
+    return (d.blocks || []).some((b) => LIVE_BLOCKS.has(b.type) || (b.connection && /^(can|serial)_/.test(b.type)) || (b.type === "subsystem" && usesConnections(b)));
+  }
+  /** A drag, click or hold on a control's picture in the diagram. */
+  function ctlPointer(e, b) {
+    e.preventDefault();
+    e.stopPropagation();
+    const flat = flatId(b);
+    if (b.type === "toggle") { setControl(flat, b, !b.value, "start"); setControl(flat, b, b.value, "end"); return; }
+    if (b.type === "push_button") {
+      setControl(flat, b, 1, "start");
+      const up = () => { window.removeEventListener("pointerup", up, true); window.removeEventListener("pointercancel", up, true); setControl(flat, b, 0, "end"); };
+      window.addEventListener("pointerup", up, true);
+      window.addEventListener("pointercancel", up, true);
+      return;
+    }
+    const lo = Number(b.min ?? 0), hi = Number(b.max ?? 1);
+    const v0 = Number(b.value ?? lo), x0 = e.clientX, y0 = e.clientY;
+    setControl(flat, b, v0, "start");
+    const move = (ev) => {
+      // the whole range in 150 px: up or right turns it up
+      const d = b.type === "slider" ? ev.clientX - x0 : y0 - ev.clientY + (ev.clientX - x0) * 0.25;
+      setControl(flat, b, v0 + (d / 150) * (hi - lo), "move");
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+      setControl(flat, b, Number(b.value), "end");
+    };
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
+  }
+
+  // ------------------------------------------------------------ live blocks
+  // live_in and live_out name a connection stored on this computer (connections.js, the
+  // kernel's connections.rs); the model holds the name only, never an address or password.
+  const LIVE_BLOCKS = new Set(["live_in", "live_out"]);
+  const LIVE_KEYS = ["connection", "topic", "field", "timeout", "period", "qos", "retain", "method", "safe"];
+  const LIVE_STATE = { connected: "connected", waiting: "connected, no data yet", error: "error", off: "not live in this run (simulated)" };
+  /** The state of a live block in the run under way or the last one, or null. */
+  const liveState = (b) => (st.live?.live || st.result?.live)?.[[...st.stack, b.id].join("__")] || null;
+  function liveProps(box, b) {
+    const isIn = b.type === "live_in";
+    const conn = field(box, "Connection", b.connection || "", (v) => mutate(() => (b.connection = v)), {
+      options: [[b.connection || "", b.connection || "(choose a connection)"]],
+      hint: "A connection stored on this computer, by its name: the model keeps only the name, so it can be shared without addresses or passwords.",
+    });
+    // the stored connections, once the kernel answers
+    call("connections", {}).then((r) => {
+      const names = (r?.connections || []).map((c) => [c.name, `${c.name} (${c.kind}${c.address ? `, ${c.address}` : ""})`]);
+      if (b.connection === "loopback" || !names.length) names.unshift(["loopback", "loopback (no network: what is sent is read back)"]);
+      if (b.connection && !names.some(([n]) => n === b.connection)) names.push([b.connection, `${b.connection} (not on this computer)`]);
+      conn.innerHTML = "";
+      if (!b.connection) el("option", { value: "" }, conn, "(choose a connection)");
+      for (const [v, t] of names) el("option", { value: v, ...(v === b.connection ? { selected: "" } : {}) }, conn, t);
+    }).catch(() => {});
+    const row = el("div", { class: "row" }, box);
+    el("button", { type: "button", onclick: async () => {
+      const name = await window.NumeraConnections?.open({ pick: true });
+      if (name) mutate(() => (b.connection = name));
+    }, title: "Add, change, test or choose connections" }, row, "Connections…");
+    const state = liveState(b);
+    if (state) el("div", { class: `hint me-live-state ${state.state}` }, box, `In this run: ${LIVE_STATE[state.state] || state.state}${state.message ? ` — ${state.message}` : ""}`);
+    field(box, "Topic or path", b.topic || "", (v) => mutate(() => setOrDelete(b, "topic", v.trim() || undefined)), {
+      placeholder: isIn ? "home/room/temp" : "home/heater/set", hint: "The MQTT topic, or the path after an HTTP connection's address.",
+    });
+    field(box, "Field", b.field || "", (v) => mutate(() => setOrDelete(b, "field", v.trim() || undefined)), {
+      placeholder: "the whole message", hint: isIn ? "In a JSON message: the value to take, such as temp or sensors.0.value." : "Sends {\"field\": value} instead of a plain number.",
+    });
+    const optNum = (key, label, hint, placeholder) => field(box, label, b[key] ?? "", (v) => {
+      const n = v.trim() === "" ? undefined : parseNum(v);
+      if (n !== undefined && !(n > 0)) throw new Error("must be > 0");
+      mutate(() => setOrDelete(b, key, n));
+    }, { placeholder, hint });
+    if (isIn) {
+      optNum("timeout", "Timeout (s)", "With status outputs: late is 1 when no value came for this long.", "never");
+      optNum("period", "Poll every (s)", "For HTTP: how often to ask.", "the connection's");
+    } else {
+      optNum("period", "Send every (s)", "Empty: send when the value changes.", "on change");
+      field(box, "Safe value", b.safe == null ? "" : vecText(b.safe), (v) => { const x = v.trim() === "" ? undefined : parseVec(v); mutate(() => setOrDelete(b, "safe", x && x.length === 1 ? x[0] : x)); },
+        { placeholder: "none", hint: "Sent once when the run stops, ends or fails: a heater off, a motor stopped." });
+      field(box, "Retain (MQTT)", b.retain ? "yes" : "no", (v) => mutate(() => setOrDelete(b, "retain", v === "yes" || undefined)), { options: [["no", "no"], ["yes", "yes"]] });
+      field(box, "Method (HTTP)", b.method || "POST", (v) => mutate(() => setOrDelete(b, "method", v === "POST" ? undefined : v)), { options: [["POST", "POST"], ["PUT", "PUT"]] });
+    }
+    field(box, "QoS (MQTT)", String(b.qos ?? 0), (v) => mutate(() => setOrDelete(b, "qos", v === "1" ? 1 : undefined)), { options: [["0", "0: at most once"], ["1", "1: at least once"]] });
+  }
+
   /** Fixed point: the subsystem runs in integers in the generated C, with a format per signal from a simulation. */
   function fixedProps(box, b) {
     const fx = b.fixed_point;
@@ -2785,10 +2990,12 @@
       if (b.type === "subsystem" && !b.control && !st.stack.length) fixedProps(box, b);
       if (["if", "switch_case", "bus_creator", "bus_selector"].includes(b.type)) routeProps(box, b, d);
       if (["bus_creator", "inport", "outport"].includes(b.type)) busTypeProps(box, b, d);
+      if (LIVE_BLOCKS.has(b.type)) liveProps(box, b);
       // edited above
       const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", "fixed_point", ...COND_KEYS,
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
-        ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : [])]);
+        ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : []),
+        ...(LIVE_BLOCKS.has(b.type) ? LIVE_KEYS : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
       if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "ts_offset", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
@@ -4498,6 +4705,8 @@
     const port = e.target.closest("[data-port]");
     const g = e.target.closest("[data-block]");
     const wire = e.target.closest("[data-wire]");
+    const ctl = e.target.closest("[data-ctl]");
+    if (e.button === 0 && ctl && g && !e.shiftKey && !e.metaKey && !e.ctrlKey && !st.locked) return ctlPointer(e, blockById(g.dataset.block));
     const [x, y] = toDiagram(e.clientX, e.clientY);
     const corner = e.target.closest("[data-size]");
     if (e.button === 0 && corner && g) {
@@ -4911,8 +5120,18 @@
     const elsewhere = () => (st.model === model ? null : tabs.find((t) => t.s?.model === model)?.s);
     // the signals the dashboard shows are read by hidden display blocks, or by name
     const probe = dashProbe(model);
+    // a real-time run with live blocks connects only as allowed now (desktop's connections.js)
+    let grant;
+    if (rt && usesConnections(model)) {
+      let plan = null;
+      try { plan = await call("live_plan", { model, path: st.path || undefined }); } catch (e) { if (!/unknown command|not a command|no command/i.test(String(e))) { st.error = String(e); showResults("plots"); return; } }
+      if (plan?.links?.length && window.NumeraConnections?.confirmLive) {
+        grant = await window.NumeraConnections.confirmLive(plan);
+        if (!grant) return;
+      }
+    }
     try {
-      job = (await call("simulate_model_start", { model: probe.model, path: st.path || undefined, realtime: rt || undefined })).job;
+      job = (await call("simulate_model_start", { model: probe.model, path: st.path || undefined, realtime: rt || undefined, live: grant })).job;
     } catch (e) {
       const other = elsewhere();
       if (other) { Object.assign(other, { result: null, live: null, error: String(e), resultsShown: true }); return; }
@@ -4998,8 +5217,10 @@
         st.poll = call("simulate_model_poll", names.length ? { job, signals: names } : { job });
         const p = await st.poll;
         if (gone()) return;
-        if (p.values && Object.keys(p.values).length) {
-          st.values = p.values;
+        const liveNow = JSON.stringify(p.live || null);
+        if ((p.values && Object.keys(p.values).length) || liveNow !== st.liveSeen) {
+          if (p.values && Object.keys(p.values).length) st.values = p.values;
+          if (liveNow !== st.liveSeen) { st.liveSeen = liveNow; if (st.live && p.live) st.live.live = p.live; }
           if (st.mode !== "dash") renderDiagram();
         }
         dashTake(p);
