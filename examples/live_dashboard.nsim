@@ -43,5 +43,13 @@
     ["window", "window_loss"], ["window_loss", "window_flow:1"], ["to_outside", "window_flow:2"], ["window_flow", "net:3"],
     ["net", "capacity"], ["capacity", "room"],
     ["room", "sensor"], ["room", "reading"], ["room", "temperature"], ["room", "both:1"], ["setpoint", "both:2"], ["both", "T"]
-  ]
+  ],
+  "dashboard": { "widgets": [
+    { "id": "w1", "type": "knob", "x": 0, "y": 0, "w": 2, "h": 3, "block": "setpoint", "min": 15, "max": 25, "step": 0.5, "unit": "°C", "label": "Setpoint" },
+    { "id": "w2", "type": "dial", "x": 2, "y": 0, "w": 3, "h": 3, "signal": "room", "min": 10, "max": 30, "unit": "°C", "digits": 1, "zones": [{ "from": 24, "color": "red" }, { "to": 16, "color": "blue" }], "label": "Room" },
+    { "id": "w3", "type": "switch", "x": 5, "y": 0, "w": 2, "h": 1, "block": "enable", "label": "Heater" },
+    { "id": "w4", "type": "button", "x": 5, "y": 1, "w": 2, "h": 1, "block": "window", "label": "Open window" },
+    { "id": "w5", "type": "led", "x": 5, "y": 2, "w": 2, "h": 1, "signal": "gate", "threshold": 1, "label": "Heating" },
+    { "id": "w6", "type": "scope", "x": 7, "y": 0, "w": 5, "h": 4, "scope": "T" }
+  ] }
 }
