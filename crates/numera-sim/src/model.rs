@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+fn zero_vals() -> Vals {
+    Vals::One(0.0)
+}
+
 fn one() -> f64 {
     1.0
 }
@@ -358,6 +362,10 @@ pub struct Model {
     /// carries them after lowering (made before simulation, never in a file).
     #[serde(skip)]
     pub signal_alias: BTreeMap<String, String>,
+    /// The dashboard of the model (its controls, dials and their places), as the editor
+    /// writes it; the simulator keeps it but does not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dashboard: Option<serde_json::Value>,
 }
 
 /// Reads connections written as `[source, target]` or `[source, target, {editor data}]`.
@@ -1662,6 +1670,84 @@ pub enum BlockKind {
     /// External output. In firmware it is `model_Y.<id>`.
     Outport,
 
+    // live data and dashboard controls (see [`crate::live`]): in a simulation and in
+    // generated code a control is a tunable constant, live_in its initial value or its
+    // simulated input; in a real-time run with live connections their values come from a
+    // [`crate::live::LiveIo`] between two steps
+    /// A knob on the dashboard: `value` between `min` and `max`, in steps of `step` (0: any).
+    Knob {
+        #[serde(default)]
+        value: f64,
+        #[serde(default)]
+        min: f64,
+        #[serde(default = "one")]
+        max: f64,
+        #[serde(default)]
+        step: f64,
+    },
+    /// A slider on the dashboard; as [`BlockKind::Knob`].
+    Slider {
+        #[serde(default)]
+        value: f64,
+        #[serde(default)]
+        min: f64,
+        #[serde(default = "one")]
+        max: f64,
+        #[serde(default)]
+        step: f64,
+    },
+    /// A switch on the dashboard that stays where it is put: `on` or `off` (`value`: on).
+    Toggle {
+        #[serde(default)]
+        value: bool,
+        #[serde(default = "one")]
+        on: f64,
+        #[serde(default)]
+        off: f64,
+    },
+    /// A button on the dashboard: `on` while it is held down, `off` otherwise.
+    PushButton {
+        #[serde(default = "one")]
+        on: f64,
+        #[serde(default)]
+        off: f64,
+    },
+    /// A value from a live connection of the computer (MQTT, HTTP, …), named by `connection`;
+    /// its address and passwords are stored on the computer, never in the model. `topic` is
+    /// the MQTT topic or the HTTP path, `field` a (dotted) field of a JSON message. `value` is
+    /// the value until the first message, and its length the output's width. With `status`
+    /// two more outputs as on `can_receive`: `new` (1 in the step that took a message) and
+    /// `timed_out` (1 without a message for `timeout` seconds; none: never).
+    LiveIn {
+        connection: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        #[serde(default = "zero_vals")]
+        value: Vals,
+        #[serde(default)]
+        status: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout: Option<f64>,
+        /// How often a polled source (HTTP) is asked, in seconds; by default the connection's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period: Option<f64>,
+        #[serde(default)]
+        sim_input: bool,
+    },
+    /// Sends its input to a live connection: every `period` seconds, or (by default) whenever
+    /// it changes. `connection`, `topic` and `field` as on [`BlockKind::LiveIn`].
+    LiveOut {
+        connection: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        topic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period: Option<f64>,
+    },
+
     // physical modelling (see [`crate::physical`])
     /// A physical component; written in a file with the component as its type
     /// (`"type": "Resistor", "R": 100`), which the model loader rewrites to this form.
@@ -1768,6 +1854,12 @@ impl BlockKind {
             BlockKind::Display { .. } => "display",
             BlockKind::Led { .. } => "led",
             BlockKind::Outport => "outport",
+            BlockKind::Knob { .. } => "knob",
+            BlockKind::Slider { .. } => "slider",
+            BlockKind::Toggle { .. } => "toggle",
+            BlockKind::PushButton { .. } => "push_button",
+            BlockKind::LiveIn { .. } => "live_in",
+            BlockKind::LiveOut { .. } => "live_out",
         }
     }
 
@@ -1783,7 +1875,12 @@ impl BlockKind {
             | BlockKind::FromFile { .. }
             | BlockKind::RandomNumber { .. }
             | BlockKind::SignalBuilder { .. }
+            | BlockKind::Knob { .. }
+            | BlockKind::Slider { .. }
+            | BlockKind::Toggle { .. }
+            | BlockKind::PushButton { .. }
             | BlockKind::Inport { .. } => 0,
+            BlockKind::LiveIn { sim_input, .. } => *sim_input as usize,
             BlockKind::DigitalIn { sim_input, .. } | BlockKind::AnalogIn { sim_input, .. } | BlockKind::Encoder { sim_input, .. } => *sim_input as usize,
             BlockKind::CanReceive { sim_input, signals, .. } => if *sim_input { signals.len() } else { 0 },
             BlockKind::CanTransmit { signals, .. } => signals.len(),
@@ -1828,6 +1925,8 @@ impl BlockKind {
             BlockKind::SerialReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::I2cRead { signals, status, .. } | BlockKind::SpiRead { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::Encoder { .. } => 2,
+            BlockKind::LiveIn { status, .. } => 1 + 2 * *status as usize,
+            BlockKind::LiveOut { .. } => 0,
             BlockKind::Demux { outputs } => *outputs,
             BlockKind::Script { outputs, .. } => outputs.len(),
             BlockKind::Fmu { file, .. } => crate::fmu::get(std::path::Path::new(file)).map_or(0, |f| f.outputs.len()),

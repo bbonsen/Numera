@@ -16,6 +16,7 @@ pub mod firmware;
 pub mod fmu;
 mod lang_ode;
 pub mod library;
+pub mod live;
 pub mod model;
 pub mod physical;
 pub mod ode;
@@ -381,10 +382,10 @@ pub fn prepare_model_setting(v: &serde_json::Value, it: &mut Interpreter, base: 
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
     "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs", "style", "colors",
-    "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side", "actions", "decisions", "bus_type", "interface", "left", "right",
+    "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side", "actions", "decisions", "bus_type", "interface", "left", "right", "connection", "topic", "field",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
-const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "junctions", "functions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version", "bus_types", "grid"];
+const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "junctions", "functions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version", "bus_types", "grid", "dashboard"];
 
 /// Turn a model as written (JSON) into a [`Model`]:
 ///
