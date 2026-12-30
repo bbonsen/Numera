@@ -253,6 +253,22 @@ impl CTranslator<'_> {
             _ => None,
         }
     }
+    /// Number of elements of a vector expression: that of the first vector it uses as a whole
+    /// (a vector variable, or the vector a graphical function returns); the lanes check the rest.
+    fn expr_width(&self, e: &Expr) -> Option<usize> {
+        match e.strip() {
+            Expr::Ident(n) => self.vectors.get(n).copied(),
+            Expr::Binary(_, a, b) => self.expr_width(a).or_else(|| self.expr_width(b)),
+            Expr::Unary(_, a) | Expr::Transpose(a) | Expr::DotTranspose(a) => self.expr_width(a),
+            Expr::Call(f, args) => match f.strip() {
+                Expr::Ident(f) if self.funcs.contains_key(f) => self.funcs[f].out_w.first().copied().filter(|&w| w > 1),
+                Expr::Ident(f) if self.vectors.contains_key(f) => None,
+                Expr::Ident(f) if matches!(f.as_str(), "sum" | "numel" | "length") || (matches!(f.as_str(), "min" | "max") && args.len() == 1) => None,
+                _ => args.iter().find_map(|x| self.expr_width(x)),
+            },
+            _ => None,
+        }
+    }
     /// Does `e` use a vector as a whole (not indexed)?
     fn has_vec(&self, e: &Expr) -> bool {
         match e.strip() {
@@ -623,7 +639,18 @@ impl CTranslator<'_> {
                             _ => self.expr(x, vars)?,
                         });
                     }
-                    return self.err(format!("`{f}` of a vector expression (give it a vector variable)"));
+                    // a vector expression (`sum(u .* w)`, `max(f(u))`): over its elements
+                    let Some(w) = self.expr_width(x) else {
+                        return self.err(format!("`{f}` of a vector expression (give it a vector variable)"));
+                    };
+                    if matches!(f.as_str(), "numel" | "length") {
+                        return Ok(format!("{w}.0"));
+                    }
+                    let ls: Vec<String> = (0..w).map(|k| self.lane(x, vars, k, w)).collect::<Result<_, _>>()?;
+                    return Ok(match f.as_str() {
+                        "sum" => format!("({})", ls.join(" + ")),
+                        m => ls.into_iter().reduce(|a, b| format!("nm_{m}({a}, {b})")).unwrap_or_default(),
+                    });
                 }
                 let a: Vec<String> = args.iter().map(&sub).collect::<Result<_, _>>()?;
                 let one = |c: &str| -> Result<String, String> {

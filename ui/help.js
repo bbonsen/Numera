@@ -598,7 +598,8 @@ of the current plot at once. With sizes per point, <code>scatter(x, y, s, …, "
 them as given); the legend shows markers at the size they are drawn.</p>
 <p>In the plot's toolbar, the pencil opens <b>Edit plot</b>: title, labels, grid, and for each line its colour, width,
 style, marker and marker size (or one size for all lines), and the x and y limits (z too on a 3-D plot) with
-<b>Auto</b> to follow the data again. With several subplots, pick the panel to change.</p>
+<b>Auto</b> to follow the data again, and the tick values (empty: automatic; <code>none</code>: no ticks). On a plot with
+two y axes (<code>yyaxis</code>) it has the label, limits and ticks of both sides. With several subplots, pick the panel to change.</p>
 <p>In the app, hover over a plot to read values and drag a box over it to zoom to that box (a tiny drag does nothing).
 Double-click steps back one zoom at a time; the reset button goes straight back to the limits the plot was drawn with.
 Shift+drag pans, or turn the box-zoom button off to make a plain drag pan (then Shift+drag draws the box).
@@ -1671,7 +1672,8 @@ event, <b>count</b> waits for its n-th time while the state is active (<code>aft
 a transition leaving a state, and in a state's own actions, <code>duration(C)</code> is how long the condition C has held in that
 state, in seconds (0 while it does not): <code>duration(temp > 80) > 2</code> waits until the temperature has been above 80 for two
 seconds. The clock starts when C first holds at an execution of the chart, or when the state is entered if C holds then; with
-exact triggers, at the instant C starts to hold. After a simulation the chart shows the active states; the bar at its top plays the run.
+exact triggers, at the instant C starts to hold. On a segment leaving a junction it measures in the state the paths through
+the junction leave (or the closest state that contains them all). After a simulation the chart shows the active states; the bar at its top plays the run.
 See <code>examples/traffic_light.nsim</code>.</p>
 <p>A <b>junction</b> (palette) branches a transition: the segments leaving it are tried in order, each with its own guard and action,
 and the path is taken only when it reaches a state. Choose a junction as a state's <b>initial substate</b> (or the chart's initial
@@ -1680,7 +1682,8 @@ needs no guard. A <b>function</b> (palette) is a flow of junctions with inputs a
 actions and guards call by name, such as <code>y = sat(u, -1, 1)</code>; double-click it to draw it. Its code can read (not change) the
 chart's inputs, outputs and variables and the time <code>t</code>, its inputs and outputs written as <code>x[3]</code> are vectors, and
 renaming it renames its calls. A state's <b>flow</b> (<b>Add flow</b> in its properties) is a flow of junctions drawn inside
-the state: each time its during action runs, the flow runs after it, at each junction taking the first segment whose guard holds;
+the state: each time its during action runs, the flow runs after it (or after the entry or exit action: <b>Runs after</b> in the
+flow's properties), at each junction taking the first segment whose guard holds;
 unlike a function, its actions change the chart's outputs and variables and send events. Write a chart's inputs and outputs as
 <code>u, pos[3]</code> to make <code>pos</code> a vector of 3, and give a variable a vector value such as <code>[0 0 0]</code>; the code
 indexes them as <code>pos(k)</code>.</p>

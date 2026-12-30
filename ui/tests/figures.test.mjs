@@ -47,3 +47,24 @@ test("the colour limits get a row when the plot has a colour scale", () => {
   assert.deepEqual(F.limitAxes({ limits: false, colour: true }), ["c"]);
   assert.throws(() => F.limitsFrom("colour", "1", ""), /both the colour minimum and maximum/);
 });
+
+test("two-axis plots: a row of limits for each side, named by side", () => {
+  // the right side is active: its fields are the panel's, the left side's are in yy
+  const q = { limits: true, yy: { right: true } };
+  assert.deepEqual(F.limitAxes(q), ["x", "y2", "y"]);
+  assert.deepEqual(F.limitAxes({ limits: true, yy: { right: false } }), ["x", "y", "y2"]);
+  assert.equal(F.axisName("y", q), "y right");
+  assert.equal(F.axisName("y2", q), "y left");
+  assert.equal(F.axisName("y2", { yy: { right: false } }), "y right");
+  assert.equal(F.axisName("y", { limits: true }), "y");
+});
+
+test("ticks typed in the dialog", () => {
+  assert.equal(F.ticksFrom("x", ""), null);
+  assert.deepEqual(F.ticksFrom("x", "none"), []);
+  assert.deepEqual(F.ticksFrom("x", "0, 5; 10 1e2"), [0, 5, 10, 100]);
+  assert.throws(() => F.ticksFrom("y left", "1, a"), /y left ticks must be numbers/);
+  assert.equal(F.ticksText(null), "");
+  assert.equal(F.ticksText([]), "none");
+  assert.equal(F.ticksText([0, 0.1 + 0.2, 10]), "0, 0.3, 10");
+});

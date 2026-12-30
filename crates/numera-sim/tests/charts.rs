@@ -399,12 +399,38 @@ fn duration_measures_how_long_a_condition_has_held_in_the_state() {
     assert!(e.contains("no closing parenthesis"), "{e}");
     let e = bad("duration(w > 0.5)", "duration(duration(w > 0.5) > 1)");
     assert!(e.contains("inside a `duration`"), "{e}");
-    // on a segment leaving a junction
-    let e2 = Compiled::new(&parse_model(&DURATION.replace("SOLVER", "rk4").replace(
-        r#"{"from":"Wait","to":"Hot","guard":"duration(w > 0.5) > 1.45"}"#,
-        r#"{"from":"Wait","to":"j1"},{"from":"j1","to":"Hot","guard":"duration(w > 0.5) > 1.45"},{"from":"j1","to":"Wait"}"#,
-    ).replace(r#""states":"#, r#""junctions":[{"name":"j1"}],"states":"#)).unwrap()).err().unwrap();
-    assert!(e2.contains("on the segment leaving a state"), "{e2}");
+    // on a segment leaving a junction: it measures in the state the path leaves (Wait), so
+    // the same as on Wait's own segment
+    let via = |segs: &str| DURATION.replace("SOLVER", "rk4").replace(r#"{"from":"Wait","to":"Hot","guard":"duration(w > 0.5) > 1.45"}"#, segs).replace(r#""states":"#, r#""junctions":[{"name":"j1"}],"states":"#);
+    let direct = sim(&DURATION.replace("SOLVER", "rk4"));
+    let r = sim(&via(r#"{"from":"Wait","to":"j1"},{"from":"j1","to":"Hot","guard":"duration(w > 0.5) > 1.45"}"#));
+    assert_eq!(r.signals["y"], direct.signals["y"]);
+    // paths from two top-level states: no state to measure in
+    let e = Compiled::new(&parse_model(&via(r#"{"from":"Wait","to":"j1"},{"from":"Hot","to":"j1","guard":"w < 0.5"},{"from":"j1","to":"Hot","guard":"duration(w > 0.5) > 1.45"}"#)).unwrap()).err().unwrap();
+    assert!(e.contains("paths through `j1` leave `Wait` and `Hot`, which no state contains"), "{e}");
+}
+
+/// A `duration` on a segment leaving a junction that paths from two substates reach measures
+/// in their parent; on a default path it is refused.
+#[test]
+fn duration_on_junction_segments_measures_in_the_common_parent() {
+    // Run holds A and B, switching every 0.5 s; both go through j1, which leaves Run for Done
+    // once w (high from 1) has held more than 0.7 s in Run, though A and B kept switching: at
+    // 1.7 exactly, at the sample 1.75 in a sampled chart
+    let src = JUNCTION_DURATION;
+    for (solver, exact, want) in [("rk4", "false", 1.75), ("dopri45", "true", 1.7)] {
+        let r = sim(&src.replace("SOLVER", solver).replace("EXACT", exact));
+        assert!((r.signals["t_done"].last().unwrap() - want).abs() < 1e-9, "{solver}: {}", r.signals["t_done"].last().unwrap());
+        assert_eq!(at(&r, "y", 1.6), 2.0, "{solver}: B at 1.6");
+    }
+    // on a default path: refused
+    let def = src.replace("SOLVER", "rk4").replace("EXACT", "false").replace(r#"{"name":"Run"}"#, r#"{"name":"Run","initial":"j1"}"#);
+    let def = def.replace(r#"{"from":"A","to":"j1","guard":"w > 0.5"},{"from":"B","to":"j1","guard":"w > 0.5"},"#, "").replace(
+        r#"{"from":"j1","to":"Done","guard":"duration(w > 0.5) > 0.7"}"#,
+        r#"{"from":"j1","to":"B","guard":"duration(w > 0.5) > 0.7"},{"from":"j1","to":"A"}"#,
+    );
+    let e = Compiled::new(&parse_model(&def).unwrap()).err().unwrap();
+    assert!(e.contains("`duration` on a default path"), "{e}");
 }
 
 #[test]
@@ -424,6 +450,27 @@ fn duration_in_exact_charts_and_in_state_actions() {
     // errors in an action name the action
     let e = Compiled::new(&parse_model(&DURATION_EXACT.replace("SOLVER", "rk4").replace("EXACT", "false").replace("duration(u > 0.55)", "duration(u > 0.55")).unwrap()).err().unwrap();
     assert!(e.contains("the during action of state `Hot`") && e.contains("no closing parenthesis"), "{e}");
+}
+
+/// A flow can run after the entry or the exit action instead of `during`: the same results
+/// as that logic written in the actions.
+#[test]
+fn flows_on_entry_and_exit() {
+    for solver in ["rk4", "dopri45"] {
+        let r = sim(&flow_when(solver, false));
+        let want = sim(&flow_when(solver, true));
+        for key in ["y", "n", "z", "w"] {
+            assert_eq!(r.signals[key], want.signals[key], "{solver}: {key}");
+        }
+        let last = |k: &str| *r.signals[k].last().unwrap();
+        // A entered at 0, 0.5, 1.0 and 1.5 (the last with u > 0.5); three exits of B, the flow
+        // after the exit action (w is z before it)
+        assert_eq!([last("y"), last("n"), last("z"), last("w")], [10.0, 4.0, 3.0, 2.0], "{solver}");
+    }
+    // a flow on entry that loops forever is reported, naming its state
+    let looping = flow_when("rk4", false).replace(r#"{"from":"j0","to":"j1","action":"y = 1;"}"#, r#"{"from":"j0","to":"j1","action":"y = 1;"},{"from":"j1","to":"j0"}"#);
+    let e = simulate(&parse_model(&looping).unwrap()).err().unwrap();
+    assert!(e.contains("the flow of state `A`"), "{e}");
 }
 
 #[test]

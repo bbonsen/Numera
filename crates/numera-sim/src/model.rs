@@ -809,9 +809,26 @@ pub struct ChartState {
     /// Size in the chart editor (states with substates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<[f64; 2]>,
-    /// A flow chart run each time the `during` action runs, after it.
+    /// A flow chart run after the state's `during` action each time it runs (or after its
+    /// `entry` or `exit` action: [`ChartFlow::when`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<ChartFlow>,
+}
+
+/// When a state's flow runs: after its `entry`, `during` (the default) or `exit` action.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowWhen {
+    Entry,
+    #[default]
+    During,
+    Exit,
+}
+
+impl FlowWhen {
+    fn is_during(&self) -> bool {
+        *self == FlowWhen::During
+    }
 }
 
 /// A flow chart inside a state: junctions and the segments between them. It starts at the
@@ -827,6 +844,9 @@ pub struct ChartFlow {
     pub transitions: Vec<Transition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    /// After which action of the state it runs (default: `during`).
+    #[serde(default, skip_serializing_if = "FlowWhen::is_during")]
+    pub when: FlowWhen,
 }
 
 /// A transition of a chart. It is taken when its source state is active, its `event` (if

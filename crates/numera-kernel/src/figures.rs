@@ -134,10 +134,60 @@ pub fn props(f: &Figure) -> Json {
                 "colour": p.has_colour_scale(),
                 "is3d": p.layers.iter().any(|l| matches!(l, Layer::Surface(_))),
                 "limits": !p.polar && p.geo.is_none(),
+                // fixed tick values (null: automatic, []: none); not for date and time axes
+                "xticks": ticks_json(&p.xticklabels),
+                "yticks": ticks_json(&p.yticklabels),
+                "ticks": !p.polar && p.geo.is_none() && !p.layers.iter().any(|l| matches!(l, Layer::Surface(_))),
+                "xtime": p.xtime.is_some(),
+                "ytime": p.ytime.is_some(),
+                // with yyaxis, the y axis of the side that is not active (the fields above
+                // are the active side's)
+                "yy": p.yy.as_ref().and_then(|y| y.other.as_deref().map(|o| json!({
+                    "right": y.right,
+                    "ylabel": o.ylabel.as_deref().map(shown).unwrap_or_default(),
+                    "ylim": lim_json(o.ylim),
+                    "yticks": ticks_json(&o.yticklabels),
+                    "ytime": o.ytime.is_some(),
+                }))),
             })
         })
         .collect();
     json!({ "title": f.title.as_deref().map(shown).unwrap_or_default(), "stacked": !f.panels.is_empty(), "panels": panels })
+}
+
+/// Tick values as the dialog shows them: null when automatic, [] for none.
+fn ticks_json(t: &[(f64, String)]) -> Json {
+    if t.is_empty() {
+        Json::Null
+    } else {
+        json!(t.iter().map(|p| p.0).filter(|v| v.is_finite()).collect::<Vec<f64>>())
+    }
+}
+
+/// A tick label as the plot writes numbers (numera_core's `fmt_tick`).
+fn tick_text(v: f64) -> String {
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+/// Ticks from the dialog: `null` automatic, `[]` none, `[t1, t2, …]` at those values. Named
+/// labels stay with their ticks in order, as `yticks` keeps them. None when not given.
+fn ticks_arg(pa: &Json, key: &str, old: &[(f64, String)]) -> Result<Option<Vec<(f64, String)>>, String> {
+    match pa.get(key) {
+        None => Ok(None),
+        Some(Json::Null) => Ok(Some(Vec::new())),
+        Some(v) => {
+            let mut t: Vec<f64> = v.as_array().ok_or_else(|| format!("the {} ticks must be a list of numbers", &key[..1]))?.iter().map(|x| x.as_f64().filter(|x| x.is_finite())).collect::<Option<_>>().ok_or_else(|| format!("the {} ticks must be numbers", &key[..1]))?;
+            if t.is_empty() {
+                return Ok(Some(vec![(f64::NAN, String::new())]));
+            }
+            t.sort_by(f64::total_cmp);
+            t.dedup();
+            let named = old.iter().any(|(p, l)| p.is_finite() && *l != tick_text(*p));
+            Ok(Some(t.into_iter().enumerate().map(|(i, p)| (p, if named { old.get(i).map_or_else(|| tick_text(p), |o| o.1.clone()) } else { tick_text(p) })).collect()))
+        }
+    }
 }
 
 fn lim_json(l: Option<(f64, f64)>) -> Json {
@@ -164,7 +214,9 @@ fn text(v: &Json) -> Option<Option<String>> {
 }
 
 /// Apply the edit dialog: `{ title?, panels: [{ path, title?, xlabel?, ylabel?, grid?,
-/// xlim?, ylim?, zlim? (null for automatic), series: [{ color?, dash?, marker?, width?, msize? }] }] }`.
+/// xlim?, ylim?, zlim? (null for automatic), xticks?, yticks? (null automatic, [] none),
+/// yy?: { ylabel?, ylim?, yticks? } (the side of a two-axis plot that is not active),
+/// series: [{ color?, dash?, marker?, width?, msize? }] }] }`.
 /// Returns true when limits were given.
 pub fn edit(f: &mut Figure, args: &Json) -> Result<bool, String> {
     let mut limits = false;
@@ -193,6 +245,26 @@ pub fn edit(f: &mut Figure, args: &Json) -> Result<bool, String> {
             if let Some(l) = lim_arg(pa, key)? {
                 *slot = l;
                 limits = true;
+            }
+        }
+        if let Some(t) = ticks_arg(pa, "xticks", &p.xticklabels)? {
+            p.xticklabels = t;
+        }
+        if let Some(t) = ticks_arg(pa, "yticks", &p.yticklabels)? {
+            p.yticklabels = t;
+        }
+        // the other side of a two-axis plot
+        if let Some(y2) = pa.get("yy").filter(|v| v.is_object()) {
+            let o = p.yy.as_mut().and_then(|y| y.other.as_deref_mut()).ok_or("this plot has one y axis")?;
+            if let Some(t) = y2.get("ylabel").and_then(text) {
+                retype(&mut o.ylabel, t);
+            }
+            if let Some(l) = lim_arg(y2, "ylim")? {
+                o.ylim = l;
+                limits = true;
+            }
+            if let Some(t) = ticks_arg(y2, "yticks", &o.yticklabels)? {
+                o.yticklabels = t;
             }
         }
         let n = p.series.len();
@@ -428,6 +500,44 @@ mod tests {
         // a plain line plot has no colour scale
         it.eval("plot(1:3)").unwrap();
         assert_eq!(props(it.figures.last().unwrap())["panels"][0]["colour"], json!(false));
+    }
+
+    /// A two-axis plot: the dialog gets and sets the label, limits and ticks of both sides,
+    /// whichever is active.
+    #[test]
+    fn both_sides_of_a_two_axis_plot() {
+        let mut it = numera_core::Interpreter::new();
+        it.eval("x = 0:10; yyaxis left; plot(x, x); ylabel(\"left\"); yyaxis right; plot(x, x.^2); ylabel(\"right\")").unwrap();
+        let mut f = it.figures.last().unwrap().clone();
+        let p = props(&f);
+        let q = &p["panels"][0];
+        // the right side is active: its fields are the panel's, the left one's in yy
+        assert_eq!((q["ylabel"].as_str(), q["yy"]["right"].as_bool(), q["yy"]["ylabel"].as_str()), (Some("right"), Some(true), Some("left")));
+        assert_eq!(q["yy"]["ylim"], Json::Null);
+        edit(&mut f, &json!({"panels": [{"path": "", "ylabel": "squares", "ylim": [0.0, 200.0], "yticks": [0.0, 100.0, 200.0],
+            "yy": {"ylabel": "line", "ylim": [-5.0, 15.0], "yticks": [0.0, 10.0]}, "xticks": [0.0, 5.0, 10.0]}]})).unwrap();
+        assert_eq!((f.ylabel.as_deref(), f.ylim), (Some("squares"), Some((0.0, 200.0))));
+        assert_eq!(f.yticklabels.iter().map(|t| t.0).collect::<Vec<_>>(), [0.0, 100.0, 200.0]);
+        assert_eq!(f.xticklabels.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["0", "5", "10"]);
+        let o = f.yy.as_ref().unwrap().other.as_deref().unwrap();
+        assert_eq!((o.ylabel.as_deref(), o.ylim), (Some("line"), Some((-5.0, 15.0))));
+        assert_eq!(o.yticklabels.iter().map(|t| t.0).collect::<Vec<_>>(), [0.0, 10.0]);
+        // both show in the drawing, and props reads them back
+        let svg = f.to_svg();
+        assert!(svg.contains(">line<") && svg.contains(">squares<"), "both labels drawn");
+        let q = props(&f)["panels"][0].clone();
+        assert_eq!((q["yy"]["ylim"].clone(), q["yy"]["yticks"].clone()), (json!([-5.0, 15.0]), json!([0.0, 10.0])));
+        // automatic ticks and limits again; none at all with []
+        edit(&mut f, &json!({"panels": [{"path": "", "yticks": null, "yy": {"ylim": null, "yticks": []}}]})).unwrap();
+        assert!(f.yticklabels.is_empty());
+        let o = f.yy.as_ref().unwrap().other.as_deref().unwrap();
+        assert_eq!((o.ylim, props(&f)["panels"][0]["yy"]["yticks"].clone()), (None, json!([])));
+        // a one-axis plot has no other side
+        it.eval("figure; plot(1:3)").unwrap();
+        let mut g = it.figures.last().unwrap().clone();
+        assert_eq!(props(&g)["panels"][0]["yy"], Json::Null);
+        assert!(edit(&mut g, &json!({"panels": [{"path": "", "yy": {"ylabel": "x"}}]})).unwrap_err().contains("one y axis"));
+        assert!(edit(&mut g, &json!({"panels": [{"path": "", "yticks": [1, "a"]}]})).unwrap_err().contains("numbers"));
     }
 
     #[test]

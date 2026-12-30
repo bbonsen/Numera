@@ -1683,30 +1683,22 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         let _ = writeln!(ev, "        if (reset) outputs(t, X, y, 1);\n    }}");
         let _ = writeln!(s, "/* The resets and mode changes due at time t (y: the outputs at t, updated). */\nstatic void events(double t, real_t *y)\n{{\n    (void)t;\n{ev}}}\n");
     }
-    let _ = writeln!(s, "/* Applies the resets and mode changes due now, as the next step would at its start. */\nvoid {name}_events_now(void)\n{{");
-    if has_events {
-        let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    const double t = (double)K * {up}_DT;\n    if ({name}_fault) return;\n    outputs(t, X, y, 1);\n    events(t, y);");
-    }
-    let _ = writeln!(s, "}}\n");
-    let _ = writeln!(s, "/* Computes outputs at the current time, then advances the states by one step. */");
-    let _ = writeln!(s, "void {name}_step(void)\n{{");
-    let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const double t = (double)K * {up}_DT;  /* time in double also on single-precision boards */");
-    let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
-    let _ = writeln!(s, "    if ({name}_fault) return;  /* stopped: see {name}_fault */");
-    let _ = writeln!(s, "    outputs(t, X, y, 1);");
-    if has_events {
-        let _ = writeln!(s, "    events(t, y);");
-    }
+    // the exact charts whose triggers fired at time t execute now (y: the outputs at t,
+    // updated): in the step, and for an FMU at a communication point, so a trigger there shows
+    // in the outputs at once. The step that follows finds the same triggers fired (their
+    // previous values are those after the last step) and executes the charts again from the
+    // same committed state, with the same result.
     let exact: Vec<usize> = charts_sorted(&c).filter(|(_, info)| info.exact).map(|(&i, _)| i).collect();
     if !exact.is_empty() {
-        let _ = writeln!(s, "    {{  /* exact charts: execute those whose triggers fired */
+        let mut tr = String::new();
+        let _ = writeln!(tr, "    {{  /* exact charts: execute those whose triggers fired */
         int any = 0;");
         for &i in &exact {
             let info = &c.charts[&i];
             let (ins, evs) = chart_ins(&c, i);
-            let _ = writeln!(s, "        {{
+            let _ = writeln!(tr, "        {{
             real_t z[{}];", info.triggers.len().max(1));
-            let _ = write!(s, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, "z", &format!("nm_cf{i}_"), 3)?);
+            let _ = write!(tr, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, "z", &format!("nm_cf{i}_"), 3)?);
             for (n, trig) in info.triggers.iter().enumerate() {
                 let prev = format!("CZ{i}[{n}]");
                 let z = format!("z[{n}]");
@@ -1718,15 +1710,39 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     crate::chart::Trigger::Event { port, .. } => format!(" CF{i}[{port}] = 1;"),
                     _ => String::new(),
                 };
-                let _ = writeln!(s, "            if ({cond}) {{ CHF{i} = 1; any = 1;{ev} }}");
+                let _ = writeln!(tr, "            if ({cond}) {{ CHF{i} = 1; any = 1;{ev} }}");
             }
-            let _ = writeln!(s, "        }}");
+            let _ = writeln!(tr, "        }}");
         }
-        let _ = writeln!(s, "        if (any) outputs(t, X, y, 1);");
+        let _ = writeln!(tr, "        if (any) outputs(t, X, y, 1);");
         for &i in &exact {
-            let _ = writeln!(s, "        CHF{i} = 0; memset(CF{i}, 0, sizeof CF{i});");
+            let _ = writeln!(tr, "        CHF{i} = 0; memset(CF{i}, 0, sizeof CF{i});");
         }
-        let _ = writeln!(s, "    }}");
+        let _ = writeln!(tr, "    }}");
+        let _ = writeln!(s, "/* Executes the exact charts whose triggers fired at time t (y: the outputs at t, updated). */\nstatic void chart_triggers(double t, real_t *y)\n{{\n    (void)t;\n{tr}}}\n");
+    }
+    let _ = writeln!(s, "/* Applies the resets and mode changes due now, as the next step would at its start. */\nvoid {name}_events_now(void)\n{{");
+    if has_events || !exact.is_empty() {
+        let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    const double t = (double)K * {up}_DT;\n    if ({name}_fault) return;\n    outputs(t, X, y, 1);");
+    }
+    if has_events {
+        let _ = writeln!(s, "    events(t, y);");
+    }
+    if !exact.is_empty() {
+        let _ = writeln!(s, "    chart_triggers(t, y);");
+    }
+    let _ = writeln!(s, "}}\n");
+    let _ = writeln!(s, "/* Computes outputs at the current time, then advances the states by one step. */");
+    let _ = writeln!(s, "void {name}_step(void)\n{{");
+    let _ = writeln!(s, "    const real_t dt = {up}_DT;\n    const double t = (double)K * {up}_DT;  /* time in double also on single-precision boards */");
+    let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    real_t k1[NX_ALLOC];\n    int i;\n    (void)i; (void)k1; (void)dt;");
+    let _ = writeln!(s, "    if ({name}_fault) return;  /* stopped: see {name}_fault */");
+    let _ = writeln!(s, "    outputs(t, X, y, 1);");
+    if has_events {
+        let _ = writeln!(s, "    events(t, y);");
+    }
+    if !exact.is_empty() {
+        let _ = writeln!(s, "    chart_triggers(t, y);");
     }
     for (i, b) in model.blocks.iter().enumerate() {
         if let BlockKind::TransportDelay { delay, .. } | BlockKind::VariableDelay { max_delay: delay, .. } = b.kind {
@@ -1897,6 +1913,10 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     // the outputs now, for a co-simulation master (an FMU) that reads them between steps
     let _ = writeln!(s, "\n/* The outputs at time t for the current states, without a step (major: as at a step). */\nvoid {name}_output_at(double t, int major)\n{{");
     let _ = writeln!(s, "    real_t y[NY_ALLOC] = {{0}};\n    if ({name}_fault) return;\n    outputs(t, X, y, major);");
+    if !exact.is_empty() {
+        // a chart executed at its sample time is executed with its triggers, as at the step
+        let _ = writeln!(s, "    if (major) chart_triggers(t, y);");
+    }
     for (i, id, w) in &outports {
         for k in 0..*w {
             let _ = writeln!(s, "    {name}_Y.{} = y[{}];", pelem(*i, id, *w, k), c.in_idx(*i, 0, k));

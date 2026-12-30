@@ -57,7 +57,7 @@
 //! the new chart state is committed after the step, so every evaluation at the same hit
 //! gives the same result.
 
-use crate::model::{BlockKind, ChartEvent, ChartFunction, ChartJunction, ChartState, ChartTrigger, EventScope, History, Reset, Transition, Vals};
+use crate::model::{BlockKind, ChartEvent, ChartFunction, ChartJunction, ChartState, ChartTrigger, EventScope, FlowWhen, History, Reset, Transition, Vals};
 use crate::script::{self, CFunc, CTranslator, Host};
 use numera_core::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -192,8 +192,11 @@ pub struct ChartInfo {
     /// The `duration(C)` of the chart, in the order of their hidden variables: the state it
     /// measures in and C.
     pub durations: Vec<(usize, String)>,
-    /// The flow chart of each state as Numera code (empty: none), run after its `during`.
+    /// The flow chart of each state as Numera code (empty: none), run after its `during`
+    /// action, or its entry or exit action ([`ChartInfo::flow_when`]).
     pub flows: Vec<String>,
+    /// After which action each state's flow runs.
+    pub flow_when: Vec<crate::model::FlowWhen>,
     pub state_output: bool,
     pub exact: bool,
     /// Triggers of an exact chart (its zero-crossing functions).
@@ -655,6 +658,7 @@ impl ChartInfo {
         let mut durs: Vec<(usize, String)> = Vec::new();
         let mut states = states.to_vec();
         let mut flows = vec![String::new(); states.len()];
+        let mut flow_when = vec![crate::model::FlowWhen::During; states.len()];
         for (k, s) in states.iter_mut().enumerate() {
             let name = s.name.clone();
             for (a, w) in [(&mut s.entry, "entry"), (&mut s.during, "during"), (&mut s.exit, "exit")] {
@@ -711,6 +715,7 @@ impl ChartInfo {
                     segs[from].push((guard, a, to));
                 }
                 flows[k] = flow_code(start, &segs);
+                flow_when[k] = fl.when;
             }
         }
         // the graphical functions
@@ -806,6 +811,8 @@ impl ChartInfo {
         }
         let mut segs = Vec::new();
         let mut n_every = 0;
+        // the `duration` on segments leaving junctions: (its index, the junction, where)
+        let mut junction_durs: Vec<(usize, usize, String)> = Vec::new();
         for (j, t) in transitions.iter().enumerate() {
             let what = format!("transition {} ({} → {})", j + 1, t.from, t.to);
             let (from, to) = (node_ix(&t.from)?, node_ix(&t.to)?);
@@ -845,10 +852,12 @@ impl ChartInfo {
                     let gw = format!("the guard of {what}");
                     let mut conds = Vec::new();
                     let g = take_durations(g, durs.len(), &mut conds, &gw).map_err(e)?;
-                    if !conds.is_empty() && from > n {
-                        return Err(e(format!("{gw}: `duration` goes on the segment leaving a state, which it measures in (not on a segment leaving a junction)")));
-                    }
                     for c in conds {
+                        // on a segment leaving a junction: the state it measures in is found
+                        // from the paths below
+                        if from > n {
+                            junction_durs.push((durs.len(), from, gw.clone()));
+                        }
                         durs.push((from, check_guard_code(&c, format!("the condition of `duration` in {gw}"))?));
                     }
                     Some(check_guard_code(&g, gw)?)
@@ -960,6 +969,40 @@ impl ChartInfo {
             let action = p.iter().map(|&k| segs[k].action.as_str()).filter(|a| !a.trim().is_empty()).collect::<Vec<_>>().join("\n");
             trans.push(Tr { from, to, event: first.event, after: transitions[p[0]].after, before: transitions[p[0]].before, every: transitions[p[0]].every, count: transitions[p[0]].count, slot: first.slot, guards, action, label, exit, path, internal, whole });
         }
+        // a `duration` on a segment leaving a junction measures in the state the paths through
+        // it leave, or the closest state that contains all of them
+        for (k, jnode, gw) in junction_durs {
+            // the junctions that lead to this one, and the states whose segments do
+            let mut into = vec![jnode];
+            let mut from_states = Vec::new();
+            let mut i = 0;
+            while i < into.len() {
+                let here = into[i];
+                for sg in segs.iter().filter(|sg| sg.to == here) {
+                    if sg.from < n {
+                        if !from_states.contains(&sg.from) {
+                            from_states.push(sg.from);
+                        }
+                    } else if !into.contains(&sg.from) {
+                        into.push(sg.from);
+                    }
+                }
+                i += 1;
+            }
+            if def_junctions.iter().any(|(_, dj)| into.contains(dj)) {
+                return Err(e(format!("{gw}: `duration` on a default path (taken when its state is entered, when no time has passed)")));
+            }
+            let Some(&first) = from_states.first() else {
+                return Err(e(format!("{gw}: no transition from a state leads to the junction `{}`", node_name(jnode))));
+            };
+            // the deepest state that is (or contains) every state the paths leave
+            let common = ancestors(first).into_iter().find(|&a| from_states.iter().all(|&f| ancestors(f).contains(&a))).unwrap_or(root);
+            if common == root {
+                let names: Vec<String> = from_states.iter().map(|&f| format!("`{}`", states[f].name)).collect();
+                return Err(e(format!("{gw}: `duration` measures the time in a state, but the paths through `{}` leave {}, which no state contains (put it on the segments leaving those states)", node_name(jnode), names.join(" and "))));
+            }
+            durs[k].0 = common;
+        }
         // durations: the clock starts when the state is entered (if C holds at its next
         // execution) or at the first execution at which C holds; Inf while C does not hold.
         // An exact chart also executes when C changes, so there the clock starts at entry only
@@ -1022,6 +1065,7 @@ impl ChartInfo {
             pre,
             durations: durs,
             flows,
+            flow_when,
             state_output: d.state_output,
             exact: d.exact,
             triggers,
@@ -1320,10 +1364,11 @@ impl ChartFns {
         };
         let mut f = ChartFns::default();
         for (k, s) in info.states.iter().enumerate() {
-            f.entry.push(act(&s.entry)?);
-            let flow = &info.flows[k];
-            f.during.push(if flow.is_empty() { act(&s.during)? } else { act(&format!("{}\n{flow}{}", s.during, flow_check(&s.name)))? });
-            f.exit.push(act(&s.exit)?);
+            // the flow after the action it goes with
+            let with_flow = |code: &str, w: FlowWhen| if info.flows[k].is_empty() || info.flow_when[k] != w { code.to_string() } else { format!("{code}\n{}{}", info.flows[k], flow_check(&s.name)) };
+            f.entry.push(act(&with_flow(&s.entry, FlowWhen::Entry))?);
+            f.during.push(act(&with_flow(&s.during, FlowWhen::During))?);
+            f.exit.push(act(&with_flow(&s.exit, FlowWhen::Exit))?);
         }
         for p in &info.pre {
             f.pre.push(act(p)?);
@@ -1945,7 +1990,7 @@ impl Emit<'_> {
         }
         let _ = writeln!(s, "{pad}if (!{done}) {{");
         self.action(&info.states[st].during, &format!("during of {}", self.name(st)), ind + 1, s)?;
-        self.action(&info.flows[st], &format!("flow of {}", self.name(st)), ind + 1, s)?;
+        self.flow(st, FlowWhen::During, ind + 1, s)?;
         self.exec_container(st, ind + 1, s)?;
         let _ = writeln!(s, "{pad}}}");
         Ok(())
@@ -1962,6 +2007,7 @@ impl Emit<'_> {
             self.exit_state(k, ind + 1, s)?;
         }
         self.action(&info.states[st].exit, &format!("exit of {}", self.name(st)), ind + 1, s)?;
+        self.flow(st, FlowWhen::Exit, ind + 1, s)?;
         let _ = writeln!(s, "{pad}    {} = 0.0; XD[{}] = {st}.0;", self.active(st), self.p + info.off_hist(info.parent[st]));
         let _ = writeln!(s, "{pad}}}");
         Ok(())
@@ -1975,7 +2021,15 @@ impl Emit<'_> {
                 let _ = writeln!(s, "{pad}XD[{}] = 0.0;", self.p + info.off_counter(slot));
             }
         }
-        self.action(&info.states[st].entry, &format!("entry of {}", self.name(st)), ind, s)
+        self.action(&info.states[st].entry, &format!("entry of {}", self.name(st)), ind, s)?;
+        self.flow(st, FlowWhen::Entry, ind, s)
+    }
+    /// The flow of state `st`, if it runs after the action `w`.
+    fn flow(&self, st: usize, w: FlowWhen, ind: usize, s: &mut String) -> Result<(), String> {
+        if self.info.flow_when[st] != w {
+            return Ok(());
+        }
+        self.action(&self.info.flows[st], &format!("flow of {}", self.name(st)), ind, s)
     }
     fn enter_path(&self, path: &[usize], i: usize, ind: usize, s: &mut String) -> Result<(), String> {
         let info = self.info;

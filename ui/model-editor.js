@@ -3684,7 +3684,7 @@
     const f = x.flow;
     if (!f || !(f.junctions || []).length) return "";
     const n = (f.transitions || []).length;
-    return `flow: ${f.junctions.length} junction${f.junctions.length === 1 ? "" : "s"}, ${n} segment${n === 1 ? "" : "s"}`;
+    return `${f.when && f.when !== "during" ? `${f.when} ` : ""}flow: ${f.junctions.length} junction${f.junctions.length === 1 ? "" : "s"}, ${n} segment${n === 1 ? "" : "s"}`;
   };
   function chartLayout(c) {
     c.states = c.states || [];
@@ -4056,8 +4056,11 @@
       el("span", { class: "type" }, h, "Flow");
       const js = f.junctions.map((j) => [j.name, j.name]);
       if (js.length) field(box, "Start junction", f.start || js[0][0], (v) => mutate(() => { if (v === js[0][0]) delete f.start; else f.start = v; }), { options: js });
+      field(box, "Runs after", f.when || "during", (v) => mutate(() => { if (v === "during") delete f.when; else f.when = v; }), {
+        options: [["entry", "the entry action: once, when the state is entered"], ["during", "the during action: each time the state runs"], ["exit", "the exit action: once, when the state is left"]],
+      });
       const help = el("div", { class: "help" }, box);
-      help.innerHTML = `A flow of junctions inside the state <b>${escHtml(c.flowOf)}</b>: each time its during action runs, the flow runs after it (and before the substates). It starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it ends at a junction where none does. Loops are allowed. Unlike a graphical function, its actions change the chart's outputs and variables and send events, as the state's own actions do; <code>duration(C)</code> measures in the state.`;
+      help.innerHTML = `A flow of junctions inside the state <b>${escHtml(c.flowOf)}</b>: it runs after the state's ${escHtml(f.when || "during")} action (a during flow before the substates run). It starts at the start junction and at each junction takes the first segment whose guard holds, running its action; it ends at a junction where none does. Loops are allowed. Unlike a graphical function, its actions change the chart's outputs and variables and send events, as the state's own actions do; <code>duration(C)</code> measures in the state.`;
       const row = el("div", { class: "row" }, box);
       el("button", { onclick: () => enterFn(null) }, row, "Back to the chart");
       el("button", { onclick: () => { const x = stateOf(c.chart, c.flowOf); st.chartFlow = null; mutate(() => { delete x.flow; st.sel = null; }); } }, row, "Delete flow");
@@ -4127,7 +4130,7 @@
       const row = el("div", { class: "row" }, box);
       const up = x.parent ? stateOf(c, x.parent) : c;
       if (up && !up.parallel && initialOf(c, x.parent) !== x) el("button", { onclick: () => mutate(() => (up.initial = x.name)) }, row, "Make initial");
-      el("button", { title: "A flow of junctions that runs after the during action, and can change outputs and variables", onclick: () => {
+      el("button", { title: "A flow of junctions that runs after the during action (or the entry or exit action), and can change outputs and variables", onclick: () => {
         if (flowText(x)) return enterFlow(x.name);
         mutate(() => { x.flow = { junctions: [{ name: "a", pos: [80, 80] }, { name: "b", pos: [320, 80] }], transitions: [{ from: "a", to: "b" }] }; });
         enterFlow(x.name);
@@ -4191,7 +4194,7 @@
     chartSettings(box, c, diagram());
     const help = el("div", { class: "help" }, box);
     help.innerHTML = `<b>How to</b><br>Add states with the palette; drop one onto a state, or drag it there, to make it a substate. Drag the dot on a state's right edge onto another state (or onto itself) to add a transition. Click a state or a transition to edit its actions, guard and timing.<br>
-      A <b>junction</b> branches a transition: the segments leaving it are tried in order (an if / elseif / else), and the path is taken only when it reaches a state. A <b>function</b> is a flow of junctions that actions and guards call by name; double-click it to edit it. A state's <b>flow</b> (Add flow, in its properties) runs after its during action and can change outputs and variables. Inputs and outputs written as <code>u[3]</code>, and variables with a vector value, are vectors: index them as <code>u(k)</code>.<br>
+      A <b>junction</b> branches a transition: the segments leaving it are tried in order (an if / elseif / else), and the path is taken only when it reaches a state. A <b>function</b> is a flow of junctions that actions and guards call by name; double-click it to edit it. A state's <b>flow</b> (Add flow, in its properties) runs after its during action (or its entry or exit action) and can change outputs and variables. Inputs and outputs written as <code>u[3]</code>, and variables with a vector value, are vectors: index them as <code>u(k)</code>.<br>
       Actions are Numera code over the inputs, outputs, variables and <code>t</code>; <code>send(name)</code> sends a local or output event. The chart runs every Ts: in each active state, the first enabled transition leaving it is taken (exits, action, entries); otherwise its during action runs and then its substates.<br>
       After a simulation the active states are highlighted; the bar at the top plays the run.<br><kbd>Esc</kbd> goes back to the diagram.`;
     el("div", { class: "row" }, box).appendChild(el("button", { onclick: () => exitChart() }, null, "Back to the diagram"));

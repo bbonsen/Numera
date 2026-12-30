@@ -201,7 +201,7 @@ const Figures = (() => {
     if (plot) button("reset", "Reset the view to the limits the plot was drawn with (double-click steps back one zoom)", () => doReset(), "nm-reset");
     if (plot) gap();
     if (axes2d) button("grid", "Grid on or off", () => toggleGrid());
-    if (plot) button("edit", "Edit title, labels, lines, marker sizes, limits and grid", () => editDialog());
+    if (plot) button("edit", "Edit title, labels, lines, marker sizes, limits, ticks and grid", () => editDialog());
     if (plot) gap();
     button("copy", "Copy the plot as an image", () => copyImage());
     button("save", "Save the plot as PNG, SVG or PDF", () => saveImage());
@@ -335,13 +335,22 @@ const Figures = (() => {
     function readLimits(q, f) {
       const out = {};
       for (const a of limitAxes(q)) {
-        const l = limitsFrom(axisName(a), f.querySelector(`[name="${a}min"]`).value, f.querySelector(`[name="${a}max"]`).value);
+        const l = limitsFrom(axisName(a, q), f.querySelector(`[name="${a}min"]`).value, f.querySelector(`[name="${a}max"]`).value);
         // only limits that were changed: an untouched zoom stays a zoom the reset undoes
-        const shown = q[a + "lim"] ? limitsFrom(a, limitText(q[a + "lim"], 0), limitText(q[a + "lim"], 1)) : null;
+        const lim = axisField(q, a, "lim");
+        const shown = lim ? limitsFrom(a, limitText(lim, 0), limitText(lim, 1)) : null;
         if (JSON.stringify(l) !== JSON.stringify(shown)) out[a + "lim"] = l;
+      }
+      // ticks, only those changed
+      for (const a of tickAxes(q)) {
+        const input = f.querySelector(`[name="${a}ticks"]`);
+        const t = ticksFrom(axisName(a, q), input.value);
+        if (JSON.stringify(t) !== JSON.stringify(ticksFrom(a, ticksText(axisField(q, a, "ticks"))))) out[a + "ticks"] = t;
       }
       return out;
     }
+    // the axes whose ticks the dialog edits (not date and time axes)
+    const tickAxes = (q) => (q.ticks ? ["x", ...(q.yy ? ySides(q) : ["y"])].filter((a) => !axisField(q, a, "time")) : []);
 
     async function editDialog() {
       let p;
@@ -356,20 +365,23 @@ const Figures = (() => {
       const DASHES = [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"], ["dashdot", "Dash-dot"], ["none", "No line"]];
       const MARKERS = [["", "None"], ["o", "Circle"], ["s", "Square"], ["d", "Diamond"], ["^", "Triangle"], ["v", "Triangle down"], ["+", "Plus"], ["x", "Cross"], ["*", "Star"], [".", "Point"]];
       const opt = (list, cur) => list.map(([v, l]) => `<option value="${v}"${v === cur ? " selected" : ""}>${l}</option>`).join("");
+      // the y labels: one, or the left side's and the right side's of a two-axis plot
+      const yLabels = (q) => (q.yy ? (q.yy.right ? [["y2", "y left"], ["y", "y right"]] : [["y", "y left"], ["y2", "y right"]]) : [["y", "y"]]);
       const panelHtml = (q, i) => `
         <fieldset data-panel="${i}"${i ? " hidden" : ""}>
           <label>Title <input name="title" value="${escAttr(q.title)}"></label>
           <label>x label <input name="xlabel" value="${escAttr(q.xlabel)}"></label>
-          <label>y label <input name="ylabel" value="${escAttr(q.ylabel)}"></label>
+          ${yLabels(q).map(([a, name]) => `<label>${name} label <input name="${a}label" value="${escAttr(axisField(q, a, "label"))}"></label>`).join("")}
           <label class="check"><input type="checkbox" name="grid"${q.grid ? " checked" : ""}> Grid</label>
           ${limitAxes(q).length ? `<div class="nm-limits" role="group" aria-label="Axis limits">
             <span>Limits</span><span>min</span><span>max</span><span></span>
             ${limitAxes(q).map((a, k) => `
-              <span${a === "c" ? ' title="The range the colormap spans (clim)"' : ""}>${axisName(a)}</span>
-              <input type="number" step="any" name="${a}min" placeholder="auto" aria-label="${axisName(a)} minimum" value="${limitText(q[a + "lim"], 0)}">
-              <input type="number" step="any" name="${a}max" placeholder="auto" aria-label="${axisName(a)} maximum" value="${limitText(q[a + "lim"], 1)}">
+              <span${a === "c" ? ' title="The range the colormap spans (clim)"' : ""}>${axisName(a, q)}</span>
+              <input type="number" step="any" name="${a}min" placeholder="auto" aria-label="${axisName(a, q)} minimum" value="${limitText(axisField(q, a, "lim"), 0)}">
+              <input type="number" step="any" name="${a}max" placeholder="auto" aria-label="${axisName(a, q)} maximum" value="${limitText(axisField(q, a, "lim"), 1)}">
               ${k === 0 ? `<button type="button" data-act="auto" title="Clear the limits: the axes follow the data">Auto</button>` : "<span></span>"}`).join("")}
           </div>` : ""}
+          ${tickAxes(q).map((a) => `<label title="Tick values, such as 0, 5, 10; empty: automatic; none: no ticks">${axisName(a, q)} ticks <input name="${a}ticks" placeholder="auto" value="${escAttr(ticksText(axisField(q, a, "ticks")))}"></label>`).join("")}
           ${q.series.length ? `<label>Marker size <input type="number" name="msize-all" min="0.5" max="100" step="any" placeholder="all lines" title="Sets the marker size of every line of this plot"></label>
           <table class="nm-lines"><thead><tr><th>Line</th><th>Colour</th><th>Width</th><th>Style</th><th>Marker</th><th>Size</th></tr></thead><tbody>
             ${q.series.map((s) => `<tr>
@@ -426,9 +438,12 @@ const Figures = (() => {
           const panels = p.panels.map((q, i) => {
             const f = d.querySelector(`fieldset[data-panel="${i}"]`);
             const v = (n) => f.querySelector(`[name="${n}"]`).value;
+            const { y2lim, y2ticks, ...own } = readLimits(q, f);
+            const yy = q.yy ? { ylabel: v("y2label"), ...(y2lim !== undefined && { ylim: y2lim }), ...(y2ticks !== undefined && { yticks: y2ticks }) } : undefined;
             return {
               path: q.path,
-              ...readLimits(q, f),
+              ...own,
+              ...(yy && { yy }),
               title: v("title"),
               xlabel: v("xlabel"),
               ylabel: v("ylabel"),
@@ -447,7 +462,7 @@ const Figures = (() => {
             if (p.stacked) args.title = form.elements.figtitle.value;
             redraw((await call("figure_edit", args)).svg);
             // limits set here are the new starting point: earlier zoom steps no longer apply
-            if (panels.some((q) => "xlim" in q || "ylim" in q || "zlim" in q)) history.clear();
+            if (panels.some((q) => "xlim" in q || "ylim" in q || "zlim" in q || (q.yy && "ylim" in q.yy))) history.clear();
           } catch (e) {
             say(String(e), true);
           }
@@ -697,8 +712,24 @@ const Figures = (() => {
   // the limits typed in the edit dialog: both empty is automatic (null), else [lo, hi]
   // the rows of limits a panel of the edit dialog has: x and y (z in 3-D) on plain axes,
   // and c, the colour limits, when it shows a colour scale
-  const limitAxes = (q) => [...(q.limits ? (q.is3d ? ["x", "y", "z"] : ["x", "y"]) : []), ...(q.colour ? ["c"] : [])];
-  const axisName = (a) => (a === "c" ? "colour" : a);
+  // y2: the y axis of the other side of a two-axis (yyaxis) plot
+  const limitAxes = (q) => [...(q.limits ? (q.is3d ? ["x", "y", "z"] : q.yy ? ["x", ...ySides(q)] : ["x", "y"]) : []), ...(q.colour ? ["c"] : [])];
+  // the two y axes, the left one first (y is the active side's)
+  const ySides = (q) => (q.yy?.right ? ["y2", "y"] : ["y", "y2"]);
+  const axisName = (a, q) => (a === "c" ? "colour" : q?.yy && (a === "y" || a === "y2") ? `y ${(a === "y2") === q.yy.right ? "left" : "right"}` : a);
+  // the limits, label and ticks of an axis of a panel (y2: the other side's)
+  const axisField = (q, a, k) => (a === "y2" ? q.yy?.[`y${k}`] : q[`${a}${k}`]);
+
+  // ticks as the dialog shows them: empty is automatic, "none" no ticks, else the values
+  const ticksText = (t) => (t == null ? "" : t.length ? t.map((v) => String(Number(v.toPrecision(6)))).join(", ") : "none");
+  function ticksFrom(axis, text) {
+    const s = String(text ?? "").trim();
+    if (!s) return null;
+    if (/^none$/i.test(s)) return [];
+    const t = s.split(/[\s,;]+/).map(Number);
+    if (t.some((v) => !Number.isFinite(v))) throw new Error(`the ${axis} ticks must be numbers, such as 0, 5, 10 (empty: automatic, none: no ticks)`);
+    return t;
+  }
 
   function limitsFrom(axis, lo, hi) {
     const a = String(lo ?? "").trim();
@@ -718,9 +749,9 @@ const Figures = (() => {
     return e;
   }
 
-  return { attach, limitsFrom, zoomHistory, limitText, limitAxes };
+  return { attach, limitsFrom, zoomHistory, limitText, limitAxes, axisName, ticksText, ticksFrom };
 })();
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { limitsFrom: Figures.limitsFrom, zoomHistory: Figures.zoomHistory, limitText: Figures.limitText, limitAxes: Figures.limitAxes };
+  module.exports = { limitsFrom: Figures.limitsFrom, zoomHistory: Figures.zoomHistory, limitText: Figures.limitText, limitAxes: Figures.limitAxes, axisName: Figures.axisName, ticksText: Figures.ticksText, ticksFrom: Figures.ticksFrom };
 }
