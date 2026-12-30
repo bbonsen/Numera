@@ -49,7 +49,7 @@ use std::collections::BTreeMap;
 
 mod algebraic;
 mod gosper;
-pub use gosper::{gosper, hyper_product, zeilberger};
+pub use gosper::{gosper, hyper, hyper_product, term_ratio, zeilberger, Recurrence};
 
 /// The result of [`risch`].
 #[derive(Debug, Clone)]
@@ -3583,6 +3583,18 @@ mod tests {
         // a logarithm, and an integral that is not elementary left over (Chebyshev)
         none(Expr::one() / (x() * r(q.clone(), 3)) + Expr::one() / r(q.clone(), 3));
         none(r(q, 3));
+        // n divides deg G: n places over infinity, with residues there too, and residues
+        // of both signs (one logarithm per place)
+        let c3 = x().powi(3) + Expr::one();
+        found(r(c3.clone(), 3) / x());
+        found(x() * r(c3.clone(), 3));
+        found(x() / r(c3.clone(), 3).powi(2));
+        found(x() * r(c3.clone(), 3) - Expr::int(2) * r(c3.clone(), 3) / x());
+        found(x().powi(2) * r(x().powi(4) + Expr::one(), 4) + r(x().powi(4) + Expr::one(), 4) / x());
+        found(x().powi(4) * r(x().powi(6) + Expr::one(), 6));
+        found(Expr::one() / (x() * r(Expr::int(7) * x() + Expr::one(), 3)) - Expr::one() / ((x() - Expr::one()) * r(Expr::int(7) * x() + Expr::one(), 3)));
+        none(r(c3.clone(), 3) / x() + r(c3.clone(), 3));
+        none(x() * r(c3, 3).powi(2));
     }
 
     #[test]

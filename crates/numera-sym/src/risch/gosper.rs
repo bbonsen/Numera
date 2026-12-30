@@ -45,6 +45,21 @@ fn factorial_ratio(u: &Expr, k: &Expr) -> Option<Expr> {
     })
 }
 
+/// A fresh start for one public call: the failure flag, the work count and the clock of
+/// an earlier call in this thread (an integral, say) must not leak into this one; each
+/// call gets the clock of one integral.
+fn fresh() {
+    BROKEN.with(|b| b.set(false));
+    WORK.with(|w| w.set(0));
+    let scale = TIME_SCALE.with(|t| t.get());
+    DEADLINE.with(|d| d.set((scale > 0).then(|| std::time::Instant::now() + MAX_TIME * scale)));
+}
+
+/// `t(k + 1)/t(k)` for a hypergeometric term `t` (see `ratio`).
+pub fn term_ratio(t: &Expr, k: &Expr) -> Option<Expr> {
+    ratio(t, k)
+}
+
 /// `t(k + 1)/t(k)` as an expression rational in `k`, from the factors of `t`.
 fn ratio(t: &Expr, k: &Expr) -> Option<Expr> {
     if t.free_of(k) {
@@ -265,6 +280,7 @@ pub struct Gosper {
 
 /// `z(k)` with `z(k + 1) − z(k) = t(k)` and `z/t` rational, if there is one.
 pub fn gosper(t: &Expr, k: &Expr) -> Option<Gosper> {
+    fresh();
     if !matches!(k.node(), Node::Sym(_)) || t.free_of(k) {
         return None;
     }
@@ -308,36 +324,168 @@ fn vanishes(num: &Rp, den: &Rp, dy: i64) -> bool {
     s.as_num().is_some_and(|s| dy as f64 + s.to_f64() < 0.0)
 }
 
-/// Zeilberger's algorithm of order 1 for `S(n) = Σ_k F(n, k)`: `ρ(n)` with
-/// `S(n + 1) = ρ(n)·S(n)` from a telescoper `λ₀·F(n, k) + λ₁·F(n + 1, k) = G(k + 1) − G(k)`
-/// (`ρ = −λ₀/λ₁`). The recurrence holds when `G` vanishes at the ends of the sum (the
-/// natural bounds of binomial sums); the caller checks the closed form numerically.
-pub fn zeilberger(f: &Expr, n: &Expr, k: &Expr) -> Option<Expr> {
-    if !matches!(k.node(), Node::Sym(_)) || !matches!(n.node(), Node::Sym(_)) || f.free_of(k) || f.free_of(n) {
+/// A recurrence from Zeilberger's algorithm: `Σⱼ λⱼ(n)·F(n + j, k) = G(n, k + 1) − G(n, k)`.
+pub struct Recurrence {
+    /// `λ₀, …, λ_J`, rational in `n` (and the other symbols).
+    pub coeffs: Vec<Expr>,
+    /// The certificate `G(n, k) = num/den·F(n, k)`: `num` and `den`, polynomials in `k`.
+    pub num: Expr,
+    pub den: Expr,
+}
+
+/// Zeilberger's algorithm of order `order` for `S(n) = Σ_k F(n, k)`: a telescoper
+/// `Σⱼ λⱼ·F(n + j, k) = G(n, k + 1) − G(n, k)` with `G/F` rational. With
+/// `F(n + j, k) = uⱼ/vⱼ·F(n, k)` and `V = lcm vⱼ`, the term is `(Σ λⱼ·uⱼ·V/vⱼ)·F/V`, a
+/// [`telescoper`] problem in `k`. The caller adds the boundary terms of its sum.
+pub fn zeilberger(f: &Expr, n: &Expr, k: &Expr, order: usize) -> Option<Recurrence> {
+    fresh();
+    if !matches!(k.node(), Node::Sym(_)) || !matches!(n.node(), Node::Sym(_)) || f.free_of(k) || f.free_of(n) || order == 0 {
         return None;
     }
     let rk = ratio(f, k)?;
     let rn = ratio(f, n)?;
     let (mut ctx, _) = Ctx::build(k, &Expr::zero(), &[], &[], &[]).ok()?;
     let rkr = ctx.conv(&rk)?;
-    let rnr = ctx.conv(&rn)?;
-    if rkr.is_zero() || rnr.is_zero() || BROKEN.with(|b| b.get()) {
+    if rkr.is_zero() || BROKEN.with(|b| b.get()) {
         return None;
     }
-    // F(n + 1, k) = u/v·F(n, k); the term is (λ₀·v + λ₁·u)·F/v
-    let (u, v) = frac(&rnr, XV);
-    let fbar = rkr.mul(&from_poly(&v, XV)).div(&from_poly(&shift(&v, 1), XV));
+    // F(n + j, k)/F(n, k) = Π_{i<j} R(n + i, k)
+    let mut fracs = vec![(one_p(), one_p())];
+    let mut acc = Expr::one();
+    for j in 1..=order {
+        acc = acc * crate::algebra::subs(&rn, n, &(n.clone() + Expr::int(j as i128 - 1)));
+        let r = ctx.conv(&acc)?;
+        if r.is_zero() {
+            return None;
+        }
+        fracs.push(frac(&r, XV));
+    }
+    let mut big_v = one_p();
+    for (_, v) in &fracs {
+        let g = pgcd(&big_v, v);
+        big_v = exact_div(&big_v.mul(v), &g)?;
+    }
+    let ps: Vec<Rp> = fracs.iter().map(|(u, v)| exact_div(&big_v, v).map(|q| u.mul(&q))).collect::<Option<_>>()?;
+    let fbar = rkr.mul(&from_poly(&big_v, XV)).div(&from_poly(&shift(&big_v, 1), XV));
     let (num, den) = frac(&fbar, XV);
-    let tel = telescoper(&ctx, num, den, &[v, u], k)?;
-    let (l0, l1) = (&tel.lambda[0], &tel.lambda[1]);
-    if l1.is_zero() || l0.is_zero() {
+    let tel = telescoper(&ctx, num, den, &ps, k)?;
+    if tel.lambda[order].is_zero() || BROKEN.with(|b| b.get()) {
         return None;
     }
-    let rho = l0.div(l1).neg();
-    if BROKEN.with(|b| b.get()) {
+    // G = b(k − 1)·x/c·F/V
+    let gr = from_poly(&tel.b1.mul(&tel.x), XV).div(&from_poly(&tel.c.mul(&big_v), XV));
+    let (gn, gd) = frac(&gr, XV);
+    Some(Recurrence {
+        coeffs: tel.lambda.iter().map(|l| crate::algebra::cancel(&ctx.expr(l))).collect(),
+        num: ctx.expr(&from_poly(&gn, XV)),
+        den: ctx.expr(&from_poly(&gd, XV)),
+    })
+}
+
+/// Hypergeometric solutions of `Σⱼ pⱼ(n)·y(n + j) = 0` (Petkovšek's Hyper): the ratios
+/// `y(n + 1)/y(n) = Z·A(n)/B(n)·C(n + 1)/C(n)` with `A` a monic divisor of `p₀(n)`, `B` of
+/// `p_J(n − J + 1)`, `Z` a root (free of `n`, found as a linear factor) of the leading
+/// coefficients, and `C` a polynomial. Returned as `(Z·A/B, C)`. The `pⱼ` must split into
+/// linear factors in `n`; otherwise nothing is returned.
+pub fn hyper(coeffs: &[Expr], n: &Expr) -> Vec<(Expr, Expr)> {
+    fresh();
+    hyper_inner(coeffs, n).unwrap_or_default()
+}
+
+fn hyper_inner(coeffs: &[Expr], n: &Expr) -> Option<Vec<(Expr, Expr)>> {
+    let order = coeffs.len().checked_sub(1).filter(|&j| j >= 1)?;
+    let (mut ctx, _) = Ctx::build(n, &Expr::zero(), &[], &[], &[]).ok()?;
+    let rs: Vec<R> = coeffs.iter().map(|c| ctx.conv(c)).collect::<Option<_>>()?;
+    // polynomial coefficients: clear the denominators
+    let mut den = one_p();
+    for r in &rs {
+        let (_, d) = frac(r, XV);
+        let g = pgcd(&den, &d);
+        den = exact_div(&den.mul(&d), &g)?;
+    }
+    let ps: Vec<Rp> = rs
+        .iter()
+        .map(|r| {
+            let (nu, d) = frac(r, XV);
+            exact_div(&den, &d).map(|q| nu.mul(&q))
+        })
+        .collect::<Option<_>>()?;
+    if ps[0].is_zero() || ps[order].is_zero() {
         return None;
     }
-    Some(ctx.expr(&rho))
+    let (_, ra) = linear_roots(&mut ctx, &ps[0], n)?;
+    let (_, rb) = linear_roots(&mut ctx, &shift(&ps[order], 1 - order as i64), n)?;
+    if ra.len() > 6 || rb.len() > 6 {
+        return None;
+    }
+    let lin = |r: &R| Pl::new(vec![r.neg(), R::one()]);
+    let subsets = |roots: &[R]| -> Vec<Rp> {
+        let mut out: Vec<Rp> = Vec::new();
+        for mask in 0u32..1 << roots.len() {
+            let p = roots.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).fold(one_p(), |acc, (_, r)| acc.mul(&lin(r)));
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    let mut found: Vec<(Expr, Expr)> = Vec::new();
+    for a in subsets(&ra) {
+        for b in subsets(&rb) {
+            // Pⱼ = pⱼ·Π_{i<j} A(n + i)·Π_{j≤i<J} B(n + i)
+            let big_p: Vec<Rp> = (0..=order)
+                .map(|j| {
+                    let mut p = ps[j].clone();
+                    for i in 0..j {
+                        p = p.mul(&shift(&a, i as i64));
+                    }
+                    for i in j..order {
+                        p = p.mul(&shift(&b, i as i64));
+                    }
+                    p
+                })
+                .collect();
+            let d = big_p.iter().map(|p| p.deg()).max()?;
+            let zpoly = Pl::new((0..=order).map(|j| if big_p[j].deg() == d { big_p[j].lc().clone() } else { R::zero() }).collect::<Vec<_>>());
+            if zpoly.deg() < 1 {
+                continue;
+            }
+            let Some((_, zs)) = linear_roots(&mut ctx, &zpoly, n) else { continue };
+            for z in zs.iter().filter(|z| !z.is_zero()) {
+                if z.as_num().is_none() && !ctx.expr(z).free_of(n) {
+                    continue;
+                }
+                // a polynomial C with Σ Zʲ·Pⱼ(n)·C(n + j) = 0, of degree up to 8
+                let mut c_found = None;
+                for dc in 0..=8i64 {
+                    let cols: Vec<Rp> = (0..=dc)
+                        .map(|e| {
+                            (0..=order).fold(Pl::zero(), |acc: Rp, j| {
+                                let zj = (0..j).fold(R::one(), |p, _| p.mul(z));
+                                let mono = shift(&Pl::new((0..=e).map(|i| if i == e { R::one() } else { R::zero() }).collect::<Vec<_>>()), j as i64);
+                                acc.add(&big_p[j].mul(&mono).mul(&Pl::new(vec![zj])))
+                            })
+                        })
+                        .collect();
+                    if let Some(v) = null_space(&cols).into_iter().next() {
+                        c_found = Some(Pl::new(v));
+                        break;
+                    }
+                }
+                let Some(c) = c_found else { continue };
+                let ratio = z.mul(&from_poly(&a, XV)).div(&from_poly(&b, XV));
+                let pair = (crate::algebra::cancel(&ctx.expr(&ratio)), crate::algebra::cancel(&ctx.expr(&from_poly(&c, XV))));
+                let full = crate::algebra::cancel(&(pair.0.clone() * crate::algebra::subs(&pair.1, n, &(n.clone() + Expr::one())) / pair.1.clone()));
+                if !found.iter().any(|(r, c)| crate::algebra::cancel(&(r.clone() * crate::algebra::subs(c, n, &(n.clone() + Expr::one())) / c.clone())) == full) {
+                    found.push(pair);
+                }
+            }
+            if BROKEN.with(|b| b.get()) {
+                return None;
+            }
+        }
+    }
+    Some(found)
 }
 
 /// `p` with the symbols other than `n` set to numbers (`shift[i]` added to the `i`-th).
@@ -425,7 +573,8 @@ fn gamma_ratio(beta: &Expr, n: &Expr, n0: i128) -> Option<Expr> {
 
 /// `Π_{m=n₀}^{n−1} ρ(m)` for `ρ` rational in `n` with linear factors, and `n₀`: one more
 /// than the largest integer zero or pole of `ρ` (at least 0).
-pub fn hyper_product(rho: &Expr, n: &Expr) -> Option<(Expr, i128)> {
+pub fn hyper_product(rho: &Expr, n: &Expr, min_n0: i128) -> Option<(Expr, i128)> {
+    fresh();
     let (mut ctx, _) = Ctx::build(n, &Expr::zero(), &[], &[], &[]).ok()?;
     let r = ctx.conv(rho)?;
     if r.is_zero() || BROKEN.with(|b| b.get()) {
@@ -434,7 +583,7 @@ pub fn hyper_product(rho: &Expr, n: &Expr) -> Option<(Expr, i128)> {
     let (num, den) = frac(&r, XV);
     let (lc_n, rn) = linear_roots(&mut ctx, &num, n)?;
     let (lc_d, rd) = linear_roots(&mut ctx, &den, n)?;
-    let mut n0 = 0i128;
+    let mut n0 = min_n0.max(0);
     for root in rn.iter().chain(&rd) {
         if let Some(v) = root.as_num().filter(|v| v.is_integer()).and_then(|v| v.as_integer()) {
             n0 = n0.max(v + 1);

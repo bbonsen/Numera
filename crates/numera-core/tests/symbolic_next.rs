@@ -172,6 +172,24 @@ fn conditions_from_the_domain_of_inverse_functions() {
 }
 
 #[test]
+fn conditions_from_fractional_powers() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x a");
+    let cond = |it: &mut Interpreter, eq: &str| shown(it, &format!("[s, p, c] = solve({eq}, x, 'ReturnConditions', true); c")).trim_start_matches("c = ").trim_end().to_string();
+    let sol = |it: &mut Interpreter, eq: &str| shown(it, &format!("[s, p, c] = solve({eq}, x, 'ReturnConditions', true); s")).trim_start_matches("s = ").trim_end().to_string();
+    assert_eq!(cond(&mut it, "x^(1/3) == a"), "-pi/3 < angle(a) & angle(a) <= pi/3");
+    assert_eq!(sol(&mut it, "x^(1/3) == a"), "a^3");
+    assert_eq!(cond(&mut it, "x^(2/3) == a"), "-2*pi/3 < angle(a) & angle(a) <= 2*pi/3");
+    assert_eq!(cond(&mut it, "x^(1/3) == 2"), "symtrue");
+    assert_eq!(cond(&mut it, "x^(3/2) == a"), "symtrue");
+    // a cube root is never a negative number (the principal branch)
+    assert_eq!(ans(&mut it, "solve(x^(1/3) == -2, x)"), "[](0×0 sym)");
+    shown(&mut it, "syms b real");
+    assert_eq!(cond(&mut it, "x^(1/4) == b"), "0 <= b");
+    assert_eq!(cond(&mut it, "x^(-1/3) == b"), "0 < b");
+}
+
+#[test]
 fn separable_partial_differential_equations() {
     let mut it = Interpreter::new();
     shown(&mut it, "syms u(x, t) k c L");

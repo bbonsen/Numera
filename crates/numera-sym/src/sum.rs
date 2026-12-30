@@ -198,6 +198,7 @@ pub fn closed_form(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
     // the shorter of the two forms
     let simple = crate::algebra::simplify(&g);
     let g = if simple.to_string().len() <= g.to_string().len() { simple } else { g };
+    let g = if has_factorial(&g) { binomials(&tidy_factorials(&g)) } else { g };
     checks(f, n, lo, hi, &g).then_some(g).or_else(|| if inf { gosper_inf(f, n, lo) } else { None })
 }
 
@@ -270,21 +271,254 @@ fn gosper_inf(f: &Expr, n: &Expr, lo: &Expr) -> Option<Expr> {
     checks(f, n, lo, &top, &finite).then(|| crate::algebra::simplify(&at(lo.clone()).neg()))
 }
 
-/// A definite sum `S(m) = Σ_{k=lo}^{m+j} F(m, k)` by Zeilberger: `S(m + 1) = ρ(m)·S(m)`,
-/// so `S(m) = S(m₀)·Π_{i=m₀}^{m−1} ρ(i)` ([`crate::risch::zeilberger`]).
+/// A definite sum `S(m) = Σ_{k=lo}^{m+c} F(m, k)` by Zeilberger. First order 1 with
+/// natural boundaries: `S(m + 1) = ρ(m)·S(m)`, so `S(m) = S(m₀)·Π_{i=m₀}^{m−1} ρ(i)`.
+/// Otherwise [`recurrence_sum`] with recurrences of order 1 to 3.
 fn zeilberger_sum(f: &Expr, k: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
     lo.as_num().filter(|v| v.is_integer())?;
     let syms = hi.symbols();
     let [m] = syms.as_slice() else { return None };
-    crate::algebra::simplify(&(hi.clone() - m.clone())).as_num().filter(|v| v.is_integer())?;
-    let rho = crate::risch::zeilberger(f, m, k)?;
-    let (prod, m0) = crate::risch::hyper_product(&rho, m)?;
-    let at0 = |e: &Expr| crate::algebra::subs(e, m, &Expr::int(m0));
-    let s0 = numeric_factorials(&symsum(&at0(f), k, lo, &crate::algebra::simplify(&at0(hi))).ok()?);
-    if parts(&s0).is_some() {
+    let c = crate::algebra::simplify(&(hi.clone() - m.clone())).as_num().filter(|v| v.is_integer())?.as_integer()?;
+    let order1 = || -> Option<Expr> {
+        let rec = crate::risch::zeilberger(f, m, k, 1)?;
+        if rec.coeffs[0].is_zero() {
+            return None;
+        }
+        let rho = crate::algebra::cancel(&(rec.coeffs[0].clone() / rec.coeffs[1].clone()).neg());
+        let (prod, m0) = crate::risch::hyper_product(&rho, m, 0)?;
+        let s0 = value_at(f, k, lo, hi, m, m0)?;
+        let g = binomials(&tidy_factorials(&numeric_factorials(&(crate::algebra::simplify(&s0) * prod))));
+        checks(f, k, lo, hi, &g).then_some(g)
+    };
+    order1().or_else(|| (1..=3).find_map(|order| recurrence_sum(f, k, lo, hi, m, c, order)))
+}
+
+/// Whether `e` is rational in `m`.
+fn is_rational_in(e: &Expr, m: &Expr) -> bool {
+    e.free_of(m)
+        || match e.node() {
+            Node::Sym(_) => true,
+            Node::Add(v) | Node::Mul(v) => v.iter().all(|t| is_rational_in(t, m)),
+            Node::Pow(b, p) => p.is_integer() && is_rational_in(b, m),
+            _ => false,
+        }
+}
+
+/// Binomials at the boundary of a definite sum, for `m ≥ 0`: `nchoosek(a, a − j)` and
+/// `nchoosek(a, j)` for a whole `0 ≤ j ≤ 4` as polynomials; `nchoosek(a, b)` as 0 when
+/// `b − a` or `−b` is `α·m + j` (whole `α ≥ 0`, `j > 0`), or `a` is a whole `c < b − m`.
+fn boundary_tidy(e: &Expr, m: &Expr) -> Expr {
+    let a = e.args();
+    if a.is_empty() {
+        return e.clone();
+    }
+    let e = e.with_args(a.iter().map(|x| boundary_tidy(x, m)).collect());
+    let Node::Pfun(f, a, _) = e.node() else { return e };
+    if &**f != "nchoosek" || a.len() != 2 {
+        return e;
+    }
+    let whole = |x: &Expr| x.as_num().filter(|v| v.is_integer()).and_then(|v| v.as_integer());
+    let poly = |top: &Expr, j: i128| -> Expr {
+        let mut p = Expr::one();
+        for i in 0..j {
+            p = p * (top.clone() - Expr::int(i)) / Expr::int(i + 1);
+        }
+        crate::algebra::expand(&p)
+    };
+    // zero when `b − a` or `−b` is `α·m + j` with whole `α ≥ 0`, `j > 0`
+    let positive = |d: &Expr| {
+        crate::poly::UPoly::from_expr(&crate::algebra::expand(d), m).is_some_and(|p| {
+            p.deg() <= 1
+                && p.0.iter().all(|c| c.is_integer())
+                && p.0.first().is_some_and(|c| c.is_positive())
+                && p.0.get(1).is_none_or(|c| !c.is_negative())
+        })
+    };
+    if positive(&(a[1].clone() - a[0].clone())) || positive(&a[1].neg()) {
+        return Expr::zero();
+    }
+    let d = whole(&crate::algebra::simplify(&(a[1].clone() - a[0].clone())));
+    match d {
+        Some(d) if d > 0 => return Expr::zero(),
+        Some(d) if -d <= 4 => return poly(&a[0], -d),
+        _ => {}
+    }
+    if let Some(j) = whole(&a[1]).filter(|j| (0..=4).contains(j)) {
+        return poly(&a[0], j);
+    }
+    if let (Some(c), Some(j)) = (whole(&a[0]), whole(&crate::algebra::simplify(&(a[1].clone() - m.clone())))) {
+        if c >= 0 && j > c {
+            return Expr::zero();
+        }
+    }
+    e
+}
+
+/// Hypergeometric terms in `m` in one shape, so that like terms meet: binomials as
+/// factorials, `factorial(u + j)` as `factorial(u)·(u + 1)···(u + j)`, and `c^(u + j)` as
+/// `c^j·c^u`.
+fn canonical_terms(e: &Expr, m: &Expr) -> Expr {
+    let a = e.args();
+    if a.is_empty() {
+        return e.clone();
+    }
+    let e = e.with_args(a.iter().map(|x| canonical_terms(x, m)).collect());
+    let fact = |x: Expr| Expr::pfun("factorial", vec![crate::algebra::simplify(&x)], vec![0]);
+    match e.node() {
+        Node::Pfun(f, a, _) if &**f == "nchoosek" && a.len() == 2 && !e.free_of(m) => {
+            let (top, bot) = (a[0].clone(), a[1].clone());
+            canonical_terms(&(fact(top.clone()) / (fact(bot.clone()) * fact(top - bot))), m)
+        }
+        Node::Pfun(f, a, _) if &**f == "factorial" && a.len() == 1 && !e.free_of(m) => {
+            let (u, j) = offset(&a[0]);
+            if j == 0 || j.abs() > 12 || u.free_of(m) {
+                return e;
+            }
+            let between = |lo: i128, hi: i128| Expr::mul((lo + 1..=hi).map(|l| u.clone() + Expr::int(l)).collect());
+            if j > 0 { fact(u.clone()) * between(0, j) } else { fact(u.clone()) / between(j, 0) }
+        }
+        Node::Pow(b, p) if b.free_of(m) && !p.free_of(m) => {
+            let (u, j) = offset(p);
+            if j == 0 { e.clone() } else { Expr::pow(b.clone(), Expr::int(j)) * Expr::pow(b.clone(), u) }
+        }
+        _ => e,
+    }
+}
+
+/// `S(m)` at a whole `m`, added up.
+fn value_at(f: &Expr, k: &Expr, lo: &Expr, hi: &Expr, m: &Expr, at: i128) -> Option<Expr> {
+    let sub = |e: &Expr| crate::algebra::subs(e, m, &Expr::int(at));
+    let top = crate::algebra::simplify(&sub(hi));
+    if top.as_num().is_some_and(|t| lo.as_num().is_some_and(|l| t.to_f64() < l.to_f64())) {
+        return Some(Expr::zero());
+    }
+    let s = numeric_factorials(&symsum(&sub(f), k, lo, &top).ok()?);
+    if parts(&s).is_some() || s.to_string().contains("symsum") {
         return None;
     }
-    Some(binomials(&tidy_factorials(&numeric_factorials(&(crate::algebra::simplify(&s0) * prod)))))
+    Some(crate::algebra::cancel(&tidy_factorials(&s)))
+}
+
+/// `S(m)` from Zeilberger's recurrence of order `order`,
+/// `Σⱼ λⱼ·S(m + j) = G(m, m + c + 1) − G(m, lo) + Σⱼ λⱼ·Σ_{i=1}^{j} F(m + j, m + c + i)`.
+/// Each hypergeometric term `t` (ratio `q`) on the right is removed by the operator
+/// `E − q`; the homogeneous recurrence then goes to Hyper ([`crate::risch::hyper`]), and
+/// `S` is fitted as a combination of its solutions from the first values, then checked
+/// at three more. If `S` is no such combination, there is no answer.
+fn recurrence_sum(f: &Expr, k: &Expr, lo: &Expr, hi: &Expr, m: &Expr, c: i128, order: usize) -> Option<Expr> {
+    let rec = crate::risch::zeilberger(f, m, k, order)?;
+    let tidy = |e: &Expr| tidy_factorials(&numeric_factorials(&crate::algebra::simplify(e)));
+    let mj = |j: i128| m.clone() + Expr::int(j);
+    let top = |j: i128| mj(c + j);
+    // Σⱼ λⱼ·F(m + j, kk)
+    let step = |kk: &Expr| -> Expr {
+        Expr::add(rec.coeffs.iter().enumerate().map(|(j, l)| l.clone() * crate::algebra::subs(&crate::algebra::subs(f, m, &mj(j as i128)), k, kk)).collect())
+    };
+    // G(m, kk), moved by `dir` (with G(k + 1) = G(k) + step(k)) off a pole of its factor
+    let g_at = |kk: Expr, dir: i128| -> Option<Expr> {
+        let mut extra = Expr::zero();
+        let mut at = kk;
+        for _ in 0..6 {
+            if !crate::algebra::cancel(&crate::algebra::subs(&rec.den, k, &at)).is_zero() {
+                let g = crate::algebra::subs(&(rec.num.clone() / rec.den.clone() * f.clone()), k, &at);
+                return Some(g + extra);
+            }
+            let next = crate::algebra::simplify(&(at.clone() + Expr::int(dir)));
+            // up: G(at) = G(at − 1) + step(at − 1); down: G(at) = G(at + 1) − step(at)
+            extra = if dir < 0 { extra + step(&next) } else { extra - step(&at) };
+            at = next;
+        }
+        None
+    };
+    let mut rhs = g_at(top(1), -1)? - g_at(lo.clone(), 1)?;
+    for (j, l) in rec.coeffs.iter().enumerate().skip(1) {
+        let fj = crate::algebra::subs(f, m, &mj(j as i128));
+        for i in 1..=j as i128 {
+            let kk = crate::algebra::simplify(&top(i));
+            rhs = rhs + l.clone() * crate::algebra::subs(&fj, k, &kk);
+        }
+    }
+    let rhs = canonical_terms(&boundary_tidy(&numeric_factorials(&rhs), m), m);
+    // a rational right side (the common case: the binomials at the boundary are
+    // polynomials) is one piece; cancel it rather than expand it
+    let rhs = if is_rational_in(&rhs, m) { crate::algebra::cancel(&rhs) } else { crate::algebra::expand(&boundary_tidy(&tidy(&rhs), m)) };
+    if rhs.to_string().len() > 4000 {
+        return None;
+    }
+    // the hypergeometric pieces of the right side, merged when their quotient is rational
+    let mut pieces: Vec<(Expr, Expr)> = Vec::new();
+    let terms = if is_rational_in(&rhs, m) { vec![rhs.clone()] } else { rhs.terms() };
+    for t in terms {
+        let t = boundary_tidy(&tidy(&t), m);
+        if t.is_zero() {
+            continue;
+        }
+        let same = |t2: &Expr| is_rational_in(&crate::algebra::cancel(&crate::algebra::simplify(&tidy_factorials(&(t.clone() / t2.clone())))), m);
+        match pieces.iter_mut().find(|(t2, _)| same(t2)) {
+            Some(p) => p.0 = p.0.clone() + t,
+            None => pieces.push((t, Expr::zero())),
+        }
+    }
+    pieces.retain(|(t, _)| !crate::algebra::cancel(t).is_zero());
+    for p in pieces.iter_mut() {
+        // the piece is t₀·r with t₀ its first term and r rational
+        let t0 = p.0.terms().into_iter().next()?;
+        let r = crate::algebra::cancel(&crate::algebra::simplify(&tidy_factorials(&(p.0.clone() / t0.clone()))));
+        let up_r = crate::algebra::subs(&r, m, &mj(1));
+        p.1 = crate::algebra::cancel(&(crate::risch::term_ratio(&t0, m)? * up_r / r));
+    }
+    let mut merged: Vec<(Expr, Expr)> = Vec::new();
+    for (t, q) in pieces {
+        match merged.iter_mut().find(|(_, q2)| crate::algebra::cancel(&(q2.clone() - q.clone())).is_zero()) {
+            Some(p) => p.0 = p.0.clone() + t,
+            None => merged.push((t, q)),
+        }
+    }
+    let mut pieces = merged;
+    if pieces.len() > 3 {
+        return None;
+    }
+    let mut coeffs = rec.coeffs.clone();
+    while let Some((_, q)) = pieces.pop() {
+        let up = |e: &Expr| crate::algebra::subs(e, m, &mj(1));
+        let n = coeffs.len();
+        coeffs = (0..=n)
+            .map(|j| {
+                let a = if j >= 1 { up(&coeffs[j - 1]) } else { Expr::zero() };
+                let b = if j < n { q.clone() * coeffs[j].clone() } else { Expr::zero() };
+                crate::algebra::cancel(&(a - b))
+            })
+            .collect();
+        for (t, q2) in pieces.iter_mut() {
+            let d = crate::algebra::cancel(&(q2.clone() - q.clone()));
+            *t = t.clone() * d.clone();
+            *q2 = crate::algebra::cancel(&(q2.clone() * up(&d) / d));
+        }
+    }
+    let sols = crate::risch::hyper(&coeffs, m);
+    if sols.is_empty() || sols.len() > 6 {
+        return None;
+    }
+    let start = (lo.as_num()?.as_integer()? - c).max(0);
+    let mut terms = Vec::new();
+    let mut m0 = start;
+    for (ratio, cpoly) in &sols {
+        let (p, n0) = crate::risch::hyper_product(ratio, m, start)?;
+        m0 = m0.max(n0);
+        terms.push(cpoly.clone() * p);
+    }
+    let s = terms.len();
+    let at = |e: &Expr, v: i128| crate::algebra::cancel(&tidy(&crate::algebra::subs(e, m, &Expr::int(v))));
+    let values: Vec<Expr> = (0..s as i128 + 3).map(|i| value_at(f, k, lo, hi, m, m0 + i)).collect::<Option<_>>()?;
+    let mut rows: Vec<Vec<Expr>> = (0..s).map(|i| terms.iter().map(|t| at(t, m0 + i as i128)).chain([values[i].clone()]).collect()).collect();
+    let cs = crate::matrix::gauss_jordan(&mut rows, s).ok()?;
+    let g = Expr::add(cs.iter().zip(&terms).map(|(c, t)| binomials(&tidy(&(crate::algebra::cancel(c) * t.clone())))).collect());
+    for (i, value) in values.iter().enumerate().skip(s) {
+        if !crate::algebra::cancel(&(at(&g, m0 + i as i128) - value.clone())).is_zero() {
+            return None;
+        }
+    }
+    checks(f, k, lo, hi, &g).then_some(g)
 }
 
 /// In each product, `factorial(a)/(factorial(b)·factorial(a − b))` as `nchoosek(a, b)`.
@@ -717,6 +951,19 @@ mod closed_tests {
         let s = closed(nn(n.clone(), k()) * nn(Expr::sym("m"), j.clone() - k()), Expr::zero(), j.clone());
         assert_eq!(s, nn(Expr::sym("m") + n.clone(), j));
         closed(k() * nn(n.clone(), k()), Expr::zero(), n.clone());
+        // Zeilberger with boundary terms: a sum of several hypergeometric terms
+        let s = closed(nn(n.clone(), k()) / (k() + Expr::one()), Expr::zero(), n.clone());
+        assert!(s.to_string().contains("2^n") && s.to_string().contains("n + 1"), "{s}");
+        closed(nn(n.clone(), k()) / (k() + Expr::int(2)), Expr::zero(), n.clone());
+        closed(nn(n.clone(), k()) * Expr::pow(Expr::sym("x"), k()) / (k() + Expr::one()), Expr::zero(), n.clone());
+        let s = closed(nn(Expr::int(2) * n.clone(), k()), Expr::zero(), n.clone());
+        assert!(s.to_string().contains("nchoosek(2*n, n)") && s.to_string().contains("4^n"), "{s}");
+        closed(nn(n.clone() + Expr::one(), k()), Expr::zero(), n.clone());
+        closed(nn(n.clone(), k()) / (k() + Expr::one()), Expr::one(), n.clone());
+        // no hypergeometric closed form (Franel numbers; a sum that depends on the parity of n)
+        for f in [nn(n.clone(), k()).powi(3), Expr::pow(Expr::int(-1), k()) * nn(n.clone(), k()).powi(2)] {
+            assert!(parts(&symsum(&f, &k(), &Expr::zero(), &n).unwrap()).is_some(), "{f}");
+        }
         // not summed: a divergent series, a sum of sines, partial sums of k!
         for f in [k(), Expr::fun(crate::expr::Func::Sin, k()), fact(k()), nn(n.clone(), k()).powi(3)] {
             assert!(parts(&symsum(&f, &k(), &Expr::one(), &n).unwrap()).is_some() || f == k());

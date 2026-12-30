@@ -1199,90 +1199,205 @@ fn cos_sin(j: i64, n: i64) -> (Expr, Expr) {
     }
 }
 
-/// For `n` in 3, 4, 6 and the component `a·Yᵏ` with every residue at a place `(α, β)`
-/// with rational coordinates (and none at infinity, `gcd(deg G, n) = 1`), all of one
-/// sign: residues `c·q_P`, `q_P > 0`. A function `v = Σ pᵢ·Yⁱ` with zeros of order `m·q_P`
-/// at those places (a torsion divisor, searched in a Riemann–Roch space) gives the
-/// logarithmic part `L = c/m·Σⱼ ω^(−j·k)·log σʲ(v)` (`σ: Y ↦ ω·Y`): only its `Yᵏ`
-/// component survives in `L'`, and its residue at `P` is `c·q_P`. Conjugate terms pair
-/// into `log|σʲ v|` and `atan`. Returns the rest of `a` (after `L'`) and `L`.
+/// A place of `Yⁿ = G` with rational coordinates: `(α, β)` over `x = α`, or `None` for the
+/// place over infinity where `Y/x^(deg G/n) → γ` (when `n` divides `deg G`).
+type Place = Option<(Num, Num)>;
+
+/// For `n` in 3, 4, 6 and the component `a·Yᵏ` with every residue at a place with
+/// rational coordinates: residues `c·q_P` with whole `q_P` of either sign. A function
+/// `v₊ = Σ pᵢ·Yⁱ` with zeros of order `m·q_P` at the places with `q_P > 0` and poles of
+/// equal order at the places over infinity (a torsion divisor, searched in a Riemann–Roch
+/// space; see [`torsion_function`]) gives `L₊ = c/m·Σⱼ ω^(−j·k)·log σʲ(v₊)` (`σ: Y ↦ ω·Y`):
+/// only its `Yᵏ` component survives in `L'`, its residue at `P` is `c·q_P`, and the poles
+/// at infinity add nothing (they are the same at all conjugates). The places with
+/// `q_P < 0` give `−L₋` the same way. Conjugate terms pair into `log|σʲ v|` and `atan`.
+/// Returns the rest of `a` (after `L'`) and `L`.
 fn higher_logs(field: &Field, ctx: &mut Ctx, a: &R, k: usize, res: &[Res]) -> Option<(R, Expr)> {
     let n = field.n;
     let (gp, _) = frac(&field.g, XV);
     let gu = to_upoly(&gp)?;
     let delta = gu.deg();
-    if gcd_usize(delta, n) != 1 {
-        return None;
-    }
-    let mut places: Vec<(Num, Num, Num)> = Vec::new(); // (α, β, residue)
+    let g = gcd_usize(delta, n);
+    // the places over infinity are rational (and unramified) only when n | deg G
+    let gamma = if g == n { rat_root(&gu.lc(), n) } else { None };
+    let mut places: Vec<(Place, Num)> = Vec::new(); // (place, residue there)
     for r in res {
-        let pf = r.p.as_ref()?;
-        if pf.deg() != 1 {
-            return None;
+        match &r.p {
+            Some(pf) if pf.deg() == 1 => {
+                let alpha = pf.0[0].div(&pf.0[1]).neg();
+                let beta = rat_root(&gu.eval(alpha.clone()), n)?;
+                let rho = r.v[0].mul(beta.powi(k as i64));
+                places.push((Some((alpha, beta)), rho));
+            }
+            None => {
+                let gm = gamma.clone()?;
+                places.push((None, r.v[0].mul(gm.powi(k as i64))));
+            }
+            _ => return None,
         }
-        let alpha = pf.0[0].div(&pf.0[1]).neg();
-        let beta = rat_root(&gu.eval(alpha.clone()), n)?;
-        places.push((alpha, beta.clone(), r.v[0].mul(beta.powi(k as i64))));
     }
     if places.is_empty() {
         return None;
     }
-    let num_g = places.iter().fold(Num::ZERO, |acc, p| acc.gcd(p.2.numer()));
-    let den_l = places.iter().fold(Num::ONE, |acc, p| acc.lcm(p.2.denom()));
-    let mut c = num_g.div(&den_l);
-    if places[0].2.is_negative() {
-        c = c.neg();
-    }
-    let qs: Vec<i64> = places.iter().map(|p| p.2.div(&c).as_integer().map(|v| v as i64)).collect::<Option<_>>()?;
-    if qs.iter().any(|q| *q <= 0) {
-        return None;
-    }
-    for m in 1..=12i64 {
-        let big_m: i64 = qs.iter().map(|q| m * q).sum();
-        if big_m > 48 {
+    let num_g = places.iter().fold(Num::ZERO, |acc, p| acc.gcd(p.1.numer()));
+    let den_l = places.iter().fold(Num::ONE, |acc, p| acc.lcm(p.1.denom()));
+    let c = num_g.div(&den_l).abs();
+    let qs: Vec<i64> = places.iter().map(|p| p.1.div(&c).as_integer().map(|v| v as i64)).collect::<Option<_>>()?;
+    // one function per place (smaller logarithms), else one per sign
+    let single: Vec<Vec<(Place, i64)>> = places.iter().zip(&qs).map(|(p, q)| vec![(p.0.clone(), *q)]).collect();
+    let by_sign: Vec<Vec<(Place, i64)>> = [1i64, -1]
+        .iter()
+        .map(|sign| places.iter().zip(&qs).filter(|(_, q)| **q * sign > 0).map(|(p, q)| (p.0.clone(), *q)).collect::<Vec<_>>())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let groups = [single, by_sign];
+    let mut found = None;
+    'groups: for (gi, sets) in groups.iter().enumerate() {
+        if gi == 1 && groups[1].len() == groups[0].len() {
             break;
         }
-        // pole order of pᵢ·Yⁱ at the one place over infinity: n·deg pᵢ + i·δ ≤ M
-        let sizes: Vec<usize> = (0..n).map(|i| if big_m >= (i * delta) as i64 { ((big_m as usize - i * delta) / n) + 1 } else { 0 }).collect();
+        let mut out = Vec::new();
+        for set in sets {
+            let sign = set[0].1.signum();
+            // a single place: zeros of order m, coefficient c·q/m
+            let (zs, scale): (Vec<(Place, i64)>, i64) = if set.len() == 1 { (vec![(set[0].0.clone(), 1)], set[0].1.abs()) } else { (set.iter().map(|(p, q)| (p.clone(), q.abs())).collect(), 1) };
+            let Some((v, m)) = torsion_function(field, &gp, &gu, &zs, gamma.as_ref()) else { continue 'groups };
+            out.push((v, c.mul(Num::int((sign * scale) as i128)).div(Num::int(m as i128))));
+        }
+        found = Some(out);
+        break;
+    }
+    let mut rem = a.clone();
+    let mut logs = Vec::new();
+    for (v, cm) in found? {
+        let w = field.mul(&field.d(ctx, &v), &field.inv(&v)?);
+        rem = rem.sub(&w[k].scale(&cm.mul(Num::int(n as i128))));
+        if BROKEN.with(|b| b.get()) {
+            return None;
+        }
+        logs.push(Expr::num(cm) * conjugate_logs(field, ctx, &v, k));
+    }
+    trace("algebraic: logarithms for a higher root");
+    Some((rem, Expr::add(logs)))
+}
+
+/// `Σⱼ ω^(−j·k)·log σʲ(v)` written real: `j` and `n − j` pair up into
+/// `cos·log(re² + im²) + 2·sin·atan(im/re)`; for `j = n/2`, `σʲ v` is real.
+fn conjugate_logs(field: &Field, ctx: &Ctx, v: &Elt, k: usize) -> Expr {
+    let ni = field.n as i64;
+    let part = |j: i64| -> (Expr, Expr) {
+        let mut re = Vec::new();
+        let mut im = Vec::new();
+        for (i, p) in v.iter().enumerate() {
+            if p.is_zero() {
+                continue;
+            }
+            let term = ctx.expr(p) * if i == 0 { Expr::one() } else { field.y_expr(ctx, i as i64) };
+            let (co, si) = cos_sin(j * i as i64, ni);
+            re.push(co * term.clone());
+            im.push(si * term);
+        }
+        (Expr::add(re), Expr::add(im))
+    };
+    let mut logs = vec![part(0).0.log()];
+    for j in 1..ni {
+        let (co, si) = cos_sin(j * k as i64, ni);
+        let (re, im) = part(j);
+        if 2 * j == ni {
+            logs.push(co * re.powi(2).log() / Expr::int(2));
+        } else if 2 * j < ni {
+            let two = Expr::int(2);
+            logs.push(co * (re.clone().powi(2) + im.clone().powi(2)).log() + two * si * Expr::fun(Func::Atan, im / re));
+        }
+    }
+    Expr::add(logs)
+}
+
+/// The smallest `m ≤ 12` and a `v = Σ pᵢ·Yⁱ` (not in ℚ(x)) with zeros of order `m·q_P` at
+/// the given places and poles of order at most `M = m·Σ q_P/g` at each of the `g` places
+/// over infinity, `g = gcd(deg G, n)`: there, `pᵢ·Yⁱ` has a pole of order
+/// `(n/g)·deg pᵢ + i·deg G/g`. At the place over infinity `(None)`, the zero is counted
+/// from that pole: the expansion of `v` in `t = 1/x` starts at `t^(m·q − M)`.
+fn torsion_function(field: &Field, gp: &Rp, gu: &UPoly, places: &[(Place, i64)], gamma: Option<&Num>) -> Option<(Elt, i64)> {
+    let n = field.n;
+    let delta = gu.deg();
+    let g = gcd_usize(delta, n);
+    let (ram, step) = ((n / g) as i64, (delta / g) as i64);
+    let total_q: i64 = places.iter().map(|p| p.1).sum();
+    let lift = |c: &R| c.clone();
+    for m in 1..=12i64 {
+        if (m * total_q) % g as i64 != 0 {
+            continue;
+        }
+        let big_m = m * total_q / g as i64;
+        if m * total_q > 48 {
+            break;
+        }
+        let sizes: Vec<usize> = (0..n as i64).map(|i| if big_m >= i * step { ((big_m - i * step) / ram + 1) as usize } else { 0 }).collect();
         let total: usize = sizes.iter().sum();
         if total == 0 {
             continue;
         }
         let mut rows: Vec<Vec<Num>> = Vec::new();
-        for ((alpha, beta, _), q) in places.iter().zip(&qs) {
+        for (place, q) in places {
             let order = (m * q) as usize;
-            let lift = |c: &R| c.clone();
-            let gs = shifted(&gp, &R::num(alpha.clone()), &lift);
-            // Yⁱ(α + t) = βⁱ·(G(α + t)/G(α))^(i/n)
-            let ys: Vec<Vec<Num>> = (0..n)
-                .map(|i| {
-                    ser_pow(&gs.0, &Num::rat(i as i128, n as i128), order, &R::zero(), &lift)
-                        .iter()
-                        .map(|c| c.as_num().map(|v| v.mul(beta.powi(i as i64))))
-                        .collect::<Option<Vec<Num>>>()
-                })
-                .collect::<Option<_>>()?;
-            // (α + t)^e
-            let maxe = sizes.iter().copied().max().unwrap_or(0);
-            let mut powers: Vec<Vec<Num>> = Vec::new();
-            let mut cur = vec![Num::ONE];
-            for _ in 0..maxe {
-                powers.push(cur.clone());
-                let mut next = vec![Num::ZERO; cur.len() + 1];
-                for (i, c) in cur.iter().enumerate() {
-                    next[i] = next[i].add(c.mul(alpha));
-                    next[i + 1] = next[i + 1].add(c);
-                }
-                cur = next;
-            }
-            for t in 0..order {
-                let mut row = Vec::with_capacity(total);
-                for (i, &sz) in sizes.iter().enumerate() {
-                    for pe in powers.iter().take(sz) {
-                        row.push((0..=t).fold(Num::ZERO, |acc, j| acc.add(pe.get(j).cloned().unwrap_or(Num::ZERO).mul(&ys[i][t - j]))));
+            match place {
+                Some((alpha, beta)) => {
+                    let gs = shifted(gp, &R::num(alpha.clone()), &lift);
+                    // Yⁱ(α + t) = βⁱ·(G(α + t)/G(α))^(i/n)
+                    let ys: Vec<Vec<Num>> = (0..n)
+                        .map(|i| {
+                            ser_pow(&gs.0, &Num::rat(i as i128, n as i128), order, &R::zero(), &lift)
+                                .iter()
+                                .map(|c| c.as_num().map(|v| v.mul(beta.powi(i as i64))))
+                                .collect::<Option<Vec<Num>>>()
+                        })
+                        .collect::<Option<_>>()?;
+                    // (α + t)^e
+                    let maxe = sizes.iter().copied().max().unwrap_or(0);
+                    let mut powers: Vec<Vec<Num>> = Vec::new();
+                    let mut cur = vec![Num::ONE];
+                    for _ in 0..maxe {
+                        powers.push(cur.clone());
+                        let mut next = vec![Num::ZERO; cur.len() + 1];
+                        for (i, c) in cur.iter().enumerate() {
+                            next[i] = next[i].add(c.mul(alpha));
+                            next[i + 1] = next[i + 1].add(c);
+                        }
+                        cur = next;
+                    }
+                    for t in 0..order {
+                        let mut row = Vec::with_capacity(total);
+                        for (i, &sz) in sizes.iter().enumerate() {
+                            for pe in powers.iter().take(sz) {
+                                row.push((0..=t).fold(Num::ZERO, |acc, j| acc.add(pe.get(j).cloned().unwrap_or(Num::ZERO).mul(&ys[i][t - j]))));
+                            }
+                        }
+                        rows.push(row);
                     }
                 }
-                rows.push(row);
+                None => {
+                    // x = 1/t: xᵈ·Yⁱ = γⁱ·t^(−d − i·e)·(Ĝ(t)/lc)^(i/n), e = deg G/n
+                    let gm = gamma?;
+                    let e = (delta / n) as i64;
+                    let rev = Pl::new(gp.0.iter().rev().cloned().collect::<Vec<_>>());
+                    let ys: Vec<Vec<Num>> = (0..n)
+                        .map(|i| ser_pow(&rev.0, &Num::rat(i as i128, n as i128), order, &R::zero(), &lift).iter().map(|c| c.as_num()).collect::<Option<Vec<Num>>>())
+                        .collect::<Option<_>>()?;
+                    // the coefficient of t^(s − M)
+                    for s in 0..order as i64 {
+                        let mut row = Vec::with_capacity(total);
+                        for (i, &sz) in sizes.iter().enumerate() {
+                            for d in 0..sz as i64 {
+                                let shift = big_m - d - i as i64 * e;
+                                let idx = s - shift;
+                                let c = if shift >= 0 && idx >= 0 { ys[i].get(idx as usize).cloned().unwrap_or(Num::ZERO).mul(gm.powi(i as i64)) } else { Num::ZERO };
+                                row.push(c);
+                            }
+                        }
+                        rows.push(row);
+                    }
+                }
             }
         }
         let Some(sol) = nullvector(rows, total) else { continue };
@@ -1296,43 +1411,7 @@ fn higher_logs(field: &Field, ctx: &mut Ctx, a: &R, k: usize, res: &[Res]) -> Op
         if v.iter().skip(1).all(|p| p.is_zero()) {
             continue;
         }
-        // L' = c/m·n·(v'/v)ₖ·Yᵏ
-        let w = field.mul(&field.d(ctx, &v), &field.inv(&v)?);
-        let cm = c.div(Num::int(m as i128));
-        let rem = a.sub(&w[k].scale(&cm.mul(Num::int(n as i128))));
-        if BROKEN.with(|b| b.get()) {
-            return None;
-        }
-        // the logarithms, real: j and n − j pair up
-        let ni = n as i64;
-        let part = |j: i64| -> (Expr, Expr) {
-            let mut re = Vec::new();
-            let mut im = Vec::new();
-            for (i, p) in v.iter().enumerate() {
-                if p.is_zero() {
-                    continue;
-                }
-                let term = ctx.expr(p) * if i == 0 { Expr::one() } else { field.y_expr(ctx, i as i64) };
-                let (co, si) = cos_sin(j * i as i64, ni);
-                re.push(co * term.clone());
-                im.push(si * term);
-            }
-            (Expr::add(re), Expr::add(im))
-        };
-        let mut logs = vec![part(0).0.log()];
-        for j in 1..ni {
-            let (co, si) = cos_sin(j * k as i64, ni);
-            let (re, im) = part(j);
-            if 2 * j == ni {
-                // σʲ v is real here: log|σʲ v| keeps the answer real
-                logs.push(co * re.powi(2).log() / Expr::int(2));
-            } else if 2 * j < ni {
-                let two = Expr::int(2);
-                logs.push(co * (re.clone().powi(2) + im.clone().powi(2)).log() + two * si * Expr::fun(Func::Atan, im / re));
-            }
-        }
-        trace("algebraic: logarithms for a higher root");
-        return Some((rem, Expr::num(cm) * Expr::add(logs)));
+        return Some((v, m));
     }
     None
 }
