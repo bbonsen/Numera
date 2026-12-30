@@ -308,6 +308,171 @@ fn a_nonvirtual_bus_goes_through_a_fixed_point_subsystem() {
         assert!(worst <= tol, "{name}: {worst:e} > {tol:e}");
     }
     assert_eq!(names.len(), 4);
+    // the same on a board, whose project generates the flattened model: the host harness of
+    // its project, and the bus ports converted by their functions there too
+    let mut board = model.clone();
+    board.target = Some(serde_json::from_value(serde_json::json!({ "board": "nucleo_f446re" })).unwrap());
+    let Some((names_b, rows_b)) = run_board_c(&board, "bus_board") else { return };
+    assert_eq!(names_b, names);
+    assert_eq!(rows_b, rows, "the board's model computes what the desktop's does");
+}
+
+/// On its own (`numera codegen --fixed`), a port with a nonvirtual bus is a struct of raw values
+/// with a member per element; the replay test passes through them.
+#[test]
+fn on_its_own_a_bus_port_is_a_struct_of_raw_values() {
+    let model = parse_model(BUS_FX).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let code = generate_fixed(&model, "fx", &FixedOptions::of(&fx, false)).unwrap();
+    let h = &code.files[0].1;
+    assert!(h.contains("} fx_fx_Pair_q;") && h.contains("fx_fx_Pair_q u;") && h.contains("fx_fx_Pair_q y;"), "{h}");
+    assert_eq!(code.inputs[0].bus, Some(("fx_fx_Pair_q".to_string(), vec!["a".to_string(), "n".to_string()])));
+    assert!(code.outputs[1].bus.is_none(), "z is a plain vector");
+    assert!(code.files[2].1.contains("fx_fx_U.u.n = in_u[k * 2 + 1];"), "{}", code.files[2].1);
+    // the typedef only once: in the header
+    assert!(!code.files[1].1.contains("typedef"), "{}", code.files[1].1);
+    let Some(cc) = host_cc() else { return };
+    let d = std::env::temp_dir().join(format!("numera_fixed_alone_bus_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, body) in &code.files {
+        std::fs::write(d.join(f), body).unwrap();
+    }
+    let out = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wshadow", "-O2", "-o"])
+        .arg(d.join("replay"))
+        .arg(d.join("fx_fx.c"))
+        .arg(d.join("fx_fx_test.c"))
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(d.join("replay")).output().unwrap();
+    let text = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+    assert!(run.status.success(), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("y: largest error")), "{text}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A bus whose elements have very different ranges, and an integer element.
+const BUS_RANGES: &str = r#"{"name":"busr","dt":0.01,"t_end":2,"solver":"rk4",
+ "bus_types":{"Mixed":[{"name":"small"},{"name":"big"},{"name":"n","type":"int8"}]},
+ "blocks":[
+ {"id":"s","type":"sine","frequency":0.5,"amplitude":0.01},
+ {"id":"r","type":"ramp","slope":500},
+ {"id":"c","type":"constant","value":-7},
+ {"id":"bc","type":"bus_creator","inputs":3,"bus_type":"Mixed","nonvirtual":true},
+ {"id":"fx","type":"subsystem","fixed_point":{"word":16,"signals":@SIGNALS@},"blocks":[
+   {"id":"u","type":"inport"},{"id":"d","type":"unit_delay","ts":0.02},{"id":"y","type":"outport"}],
+  "connections":[["u","d"],["d","y"]]},
+ {"id":"sel","type":"bus_selector","select":["small","big","n"]},
+ {"id":"os","type":"outport"},{"id":"ob","type":"outport"},{"id":"on","type":"outport"}],
+ "connections":[["s","bc:1"],["r","bc:2"],["c","bc:3"],["bc","fx"],["fx","sel"],["sel:1","os"],["sel:2","ob"],["sel:3","on"]]}"#;
+
+/// Each element of a bus has a format of its own: from its own range, whole numbers for an
+/// integer type, or given by its dotted name.
+#[test]
+fn each_element_of_a_bus_has_its_own_format() {
+    let model = parse_model(&BUS_RANGES.replace("@SIGNALS@", "{}")).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let plan = numera_sim::firmware::fixed::plan_fixed(&model, "fx", &FixedOptions::of(&fx, false)).unwrap();
+    let d = plan.signals.iter().find(|s| s.name == "d").unwrap();
+    let f: Vec<(String, i32, u32)> = d.elements.iter().map(|(n, _, f)| (n.clone(), f.frac, f.word)).collect();
+    assert_eq!(f[0].0, "d.small");
+    assert!(f[0].1 >= 20, "0.01 at most: {f:?}");
+    assert!(f[1].1 <= 5, "1000 at most: {f:?}");
+    assert_eq!((f[2].0.as_str(), f[2].1, f[2].2), ("d.n", 0, 8), "an int8 in whole numbers");
+    // the outputs: each element within its own step of the simulation
+    let y = &plan.outputs[0];
+    assert!(y.tolerances[0] < 1e-4 && y.tolerances[1] > 1e-2, "{:?}", y.tolerances);
+    let Some((names, rows)) = run_model_c(&model, "bus_ranges") else { return };
+    let sim = numera_sim::simulate(&model).unwrap();
+    for (col, name) in names.iter().enumerate() {
+        let tol = y.tolerances[col];
+        let worst = rows.iter().enumerate().map(|(s, row)| (row[col + 1] - sim.signals[name][s]).abs()).fold(0.0, f64::max);
+        assert!(worst <= tol, "{name}: {worst:e} > {tol:e}");
+    }
+    // on its own: the members' own fraction bits, and the replay passes
+    let code = generate_fixed(&model, "fx", &FixedOptions::of(&fx, false)).unwrap();
+    assert!(code.files[0].1.contains("#define FX_FX_IN_U_N_FRAC 0"), "{}", code.files[0].1);
+    let Some(cc) = host_cc() else { return };
+    let dir = std::env::temp_dir().join(format!("numera_fixed_ranges_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, body) in &code.files {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    let out = Command::new(cc).args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-o"]).arg(dir.join("replay")).arg(dir.join("fx_fx.c")).arg(dir.join("fx_fx_test.c")).arg("-lm").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(dir.join("replay")).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // one element's format given by its dotted name; an unknown one is refused
+    let given = parse_model(&BUS_RANGES.replace("@SIGNALS@", r#"{"d.big":{"frac":2}}"#)).unwrap();
+    let fx = match &given.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let plan = numera_sim::firmware::fixed::plan_fixed(&given, "fx", &FixedOptions::of(&fx, false)).unwrap();
+    assert_eq!(plan.signals.iter().find(|s| s.name == "d").unwrap().elements[1].2.frac, 2);
+    let wrong = parse_model(&BUS_RANGES.replace("@SIGNALS@", r#"{"d.huge":{"frac":2}}"#)).unwrap();
+    let fx = match &wrong.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    assert!(numera_sim::firmware::fixed::plan_fixed(&wrong, "fx", &FixedOptions::of(&fx, false)).err().unwrap().contains("d.huge"));
+}
+
+/// A bus cannot go into a block that is not element-wise: a lookup table.
+#[test]
+fn a_bus_into_a_lookup_table_is_refused_in_fixed_point() {
+    let json = BUS_RANGES
+        .replace("@SIGNALS@", "{}")
+        .replace(r#"{"id":"y","type":"outport"}],"#, r#"{"id":"y","type":"outport"},{"id":"lk","type":"lookup1d","breakpoints":[0,1000],"table":[0,1]},{"id":"z","type":"outport"}],"#)
+        .replace(r#"["d","y"]]"#, r#"["d","y"],["u","lk"],["lk","z"]]"#)
+        .replace(r#"{"id":"on","type":"outport"}]"#, r#"{"id":"on","type":"outport"},{"id":"oz","type":"outport"}]"#)
+        .replace(r#"["bc","fx"],["fx","sel"]"#, r#"["bc","fx"],["fx:1","sel"],["fx:2","oz"]"#);
+    let model = parse_model(&json).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        numera_sim::model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let e = numera_sim::firmware::fixed::plan_fixed(&model, "fx", &FixedOptions::of(&fx, false)).err().unwrap();
+    assert!(e.contains("lk:") && e.contains("lookup"), "{e}");
+}
+
+/// The rows of a board project's host harness (`host_test/main.c`): names and values.
+fn run_board_c(model: &numera_sim::model::Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
+    let cc = host_cc()?;
+    let code = numera_sim::generate(model).unwrap();
+    let d = std::env::temp_dir().join(format!("numera_fixed_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    code.write_to(&d).unwrap();
+    let src = d.join("src").join(format!("{}.c", model.name));
+    let model_c = std::fs::read_to_string(&src).unwrap();
+    assert!(model_c.contains("static void fx_fx_in1(const Pair *b)") && model_c.contains("fx_fx_out1(&"), "{model_c}");
+    let out = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-I"])
+        .arg(d.join("src"))
+        .arg("-o")
+        .arg(d.join("model_test"))
+        .arg(d.join("host_test/main.c"))
+        .arg(&src)
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let csv = String::from_utf8(Command::new(d.join("model_test")).output().unwrap().stdout).unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+    let header: Vec<String> = csv.lines().next().unwrap().split(',').skip(1).map(String::from).collect();
+    Some((header, csv.lines().skip(1).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect()))
 }
 
 /// A filter in a fixed-point subsystem with live tuning: its coefficients are integers made from

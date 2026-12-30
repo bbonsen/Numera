@@ -1725,6 +1725,11 @@ the model in a real-time loop, and a shared library with a step function. The mo
 blocks use a serial port of the computer, and CAN uses SocketCAN on Linux or UDP. The program counts the steps that end late (overruns);
 it can log every step to a CSV file, run faster than real time or as fast as it can. With live tuning on it answers on UDP: press
 <b>Live tuning</b> and connect to <code>udp://127.0.0.1:17725</code>. Its README.md lists the options.</p>
+<p><b>Fixed point.</b> For a chip without a floating-point unit, set a subsystem's <b>Arithmetic in C</b> to fixed point: each signal
+gets a Q format from its range in a simulation of the model, and the board computes in integers, rounded and saturated.
+<b>Show the formats</b> lists them; give a signal its own word or fraction bits there. A nonvirtual bus keeps a format per element
+(a row each, named <code>d.a</code>), with integer types in whole numbers. <code>numera codegen model.nsim --fixed control</code> writes
+the subsystem on its own with a test that replays the simulation.</p>
 <p><b>Test bench (hardware in the loop).</b> Put the controller in a subsystem and keep a model of the machine outside it.
 <code>numera hil model.nsim --dut control -o bench</code> then makes two projects: <code>bench/board</code> runs the subsystem on the
 model's board, and <code>bench/bench</code> runs the rest of the model in real time on this computer. The two exchange the subsystem's

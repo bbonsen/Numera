@@ -330,7 +330,8 @@ and the editor show it), and the watchdog stays fed. The desktop program prints 
 exits with code 3; its library has `<model>_lib_fault()`. The simulator ends with an error in the
 same cases. `src/user.c` holds your
 own code and is never overwritten. The projects are built and tested against simulated registers;
-they have not been run on real boards yet.
+they have not been run on real boards yet. `docs/HARDWARE-CHECKLIST.md` goes through every board in one
+sitting: what to connect, what to run and what you should see.
 
 On the **Raspberry Pi 4** the project is a Linux program (pins are named `GPIO17`): a real-time loop
 that uses the kernel's GPIO, PWM and SocketCAN interfaces, with a `systemd` service that starts it
@@ -414,7 +415,8 @@ Numera simulates the model, logs the range of every signal in the subsystem and 
 of `--word` bits (8 to 32, default 16) with as many fraction bits as its range (plus 25 %) leaves; it
 prints them as `Q2.13` and so on. The C (`ctrl_fx.c`, `ctrl_fx.h`) has `ctrl_fx_init()`,
 `ctrl_fx_step()` and the raw values in `ctrl_fx_U` and `ctrl_fx_Y` (value = raw / 2^frac, the fraction
-bits are in the header). It computes in integers only, rounds to the nearest and saturates instead of
+bits are in the header; a port that carries a nonvirtual bus is a struct of raw values there, with a member
+per element: `ctrl_fx_U.u.a`). It computes in integers only, rounds to the nearest and saturates instead of
 wrapping. `ctrl_fx_test.c` replays the simulated inputs and fails when an output differs from the
 simulation by more than its tolerance: one step of its format for every rounding before it, plus a small
 part of its range; a comparison, a sign or a staircase lookup may land on the other side of a threshold
@@ -436,10 +438,15 @@ are converted to raw values once per step, its outputs back to `real_t`, and the
 in floating point. `examples/pico_fixed.nsim` is a PI heater controller for the Pico done this way.
 A `fixed_point` subsystem inside another subsystem is refused.
 
-A nonvirtual bus (a C struct) can go into and out of a fixed-point subsystem. Inside it, its elements are
-raw numbers in one format, like the elements of a vector. A unit delay of the bus keeps its state as a
-struct of raw values (`<sub>_fx_Pair_q`, one member per element). Bus creators and selectors have no
-fixed-point code yet.
+A nonvirtual bus (a C struct) can go into and out of a fixed-point subsystem. Inside it, each element
+has a format of its own: from its own range, or whole numbers in a word of their own for an integer type
+(an `int8` in 8 bits, a `uint8` in 9), so an element up to 0.01 next to one up to 1000 both keep their
+precision. Give one element its own word or fraction bits by its dotted name (`"signals": {"d.big":
+{"frac": 2}}`, also in the editor's table, where a bus has a row per element). A unit delay of the bus
+keeps its state as a struct of raw values (`<sub>_fx_Pair_q`, a member per element as wide as its
+format). The bus goes through ports, delays, holds, switches and element-wise arithmetic (gain, sum,
+product, abs, sign, saturation, comparisons, min/max); a lookup table, integrator or transfer function
+on a bus is refused. Bus creators and selectors have no fixed-point code yet.
 
 The formats come from the simulation, so a signal that goes further on the board than in the simulation
 (an integrator that winds up, a gain you will tune higher) saturates there. Give such a signal its own

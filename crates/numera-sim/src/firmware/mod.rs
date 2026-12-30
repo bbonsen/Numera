@@ -588,7 +588,10 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
     }
     let plan = plan(&m, &ios)?;
     // subsystems that run in integers, planned on the model as it is
-    let (code, version) = crate::codegen::generate_versioned_with(&m, &fixed::FixedCodegen::new(model)?)?;
+    let mut fx = fixed::FixedCodegen::new(model)?;
+    // the ports of fixed-point subsystems with a bus convert the structs directly, as on the desktop
+    fx.use_bus_ports();
+    let (code, version) = crate::codegen::generate_versioned_with(&m, &fx)?;
     let compiled = crate::Compiled::new(&m)?;
     for io in &ios {
         for p in io.ports.iter().flatten() {
