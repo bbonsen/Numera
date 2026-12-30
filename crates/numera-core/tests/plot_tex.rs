@@ -119,6 +119,23 @@ fn yyaxis_keeps_a_side_each() {
 }
 
 #[test]
+fn legend_names_the_left_side_then_the_right() {
+    let plots = "t = 0:10; yyaxis left; plot(t, t); hold on; plot(t, 2 * t); yyaxis right; plot(t, 100 * t);";
+    for active in ["", "yyaxis left;"] {
+        let it = it_after(&format!("{plots} {active} legend('one', 'two', 'three');"));
+        let f = &it.figures[0];
+        assert_eq!(f.right_active(), active.is_empty());
+        let labels = |f: &numera_core::plot::Figure| f.series.iter().map(|s| s.label.clone().unwrap_or_default()).collect::<Vec<_>>();
+        let (here, there) = (labels(f), labels(f.yy.as_ref().unwrap().other.as_ref().unwrap()));
+        let (left, right) = if f.right_active() { (there, here) } else { (here, there) };
+        assert_eq!(left, ["one", "two"], "{active}");
+        assert_eq!(right, ["three"], "{active}");
+        let svg = f.to_svg();
+        assert!(["one", "two", "three"].iter().all(|n| svg.contains(&format!(">{n}</text>"))), "{svg}");
+    }
+}
+
+#[test]
 fn a_plot_without_hold_replaces_its_side_only() {
     let it = it_after(&format!("{TWO} plot(0:10, 5 * (0:10), 'DisplayName', 'c');"));
     let f = &it.figures[0];

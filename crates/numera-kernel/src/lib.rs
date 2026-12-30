@@ -2130,6 +2130,29 @@ mod tests {
     }
 
     #[test]
+    fn figure_tools_show_labels_as_typed_and_export_both_y_axes() {
+        let mut k = Kernel::new();
+        // names from a table are drawn as typed: the mark that says so stays inside
+        let r = k.handle("eval", &json!({ "code": "T = table(\"t_s\", [0; 1], \"run_2\", [3; 4]); plot(T, \"t_s\", \"run_2\")" })).unwrap();
+        let id = r["figure_ids"][0].as_u64().unwrap();
+        let p = k.handle("figure_props", &json!({ "id": id })).unwrap();
+        assert!(!p.to_string().contains('\u{e000}'), "{p}");
+        assert_eq!((&p["panels"][0]["xlabel"], &p["panels"][0]["ylabel"]), (&json!("t_s"), &json!("run_2")));
+        assert!(!k.handle("figure_data", &json!({ "id": id })).unwrap()["csv"].as_str().unwrap().contains('\u{e000}'));
+        // the dialog sends every label back: left alone, they still have no subscripts
+        let e = k.handle("figure_edit", &json!({ "id": id, "panels": [{ "path": "", "xlabel": "t_s", "ylabel": "run_2" }] })).unwrap();
+        let svg = e["svg"].as_str().unwrap();
+        assert!(svg.contains(">t_s<") && svg.contains(">run_2<"), "{svg}");
+        // yyaxis: the data has the left side's lines, then the right side's, whichever is active
+        for active in ["", "yyaxis left;"] {
+            let code = format!("x = 0:1; yyaxis left; plot(x, x); yyaxis right; plot(x, 10 * x); {active} legend('v_C', 'i_L')");
+            let r = k.handle("eval", &json!({ "code": code })).unwrap();
+            let id = r["figure_ids"][0].as_u64().unwrap();
+            assert_eq!(k.handle("figure_data", &json!({ "id": id })).unwrap()["csv"], "x,v_C,i_L\n0,0,0\n1,1,10\n");
+        }
+    }
+
+    #[test]
     fn plots_follow_the_display_theme_and_files_stay_light() {
         let mut k = Kernel::new();
         // (the display theme is global: this test asks for themes explicitly, so tests

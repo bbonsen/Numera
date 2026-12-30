@@ -160,10 +160,13 @@ impl Figure {
     }
 }
 
+/// Limits of an axis; None: from the data.
+type Lim = Option<(f64, f64)>;
+
 impl Figure {
     /// The y limits of the left and the right side (None: from the data); `ylim` and None
     /// without `yyaxis`.
-    pub(crate) fn side_ylims(&self) -> (Option<(f64, f64)>, Option<(f64, f64)>) {
+    pub(crate) fn side_ylims(&self) -> (Lim, Lim) {
         match &self.yy {
             Some(YSide { right, other: Some(o) }) => {
                 if *right {
@@ -176,7 +179,7 @@ impl Figure {
         }
     }
 
-    pub(crate) fn set_side_ylims(&mut self, left: Option<(f64, f64)>, right: Option<(f64, f64)>) {
+    pub(crate) fn set_side_ylims(&mut self, left: Lim, right: Lim) {
         match &mut self.yy {
             Some(YSide { right: r, other: Some(o) }) => {
                 if *r {

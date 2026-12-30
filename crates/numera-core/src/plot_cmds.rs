@@ -642,8 +642,30 @@ pub(crate) fn apply_option(fig: &mut Figure, key: &str, val: &Value) -> Result<b
     Ok(true)
 }
 
-/// Label the series and labelled layers in legend order.
+/// Label the series and labelled layers in legend order; with `yyaxis` those of the left side
+/// first, then the right side's, whichever side is active.
 fn set_legend(fig: &mut Figure, names: &[String]) {
+    let right_active = fig.right_active();
+    let mut other = fig.yy.as_mut().and_then(|y| y.other.take());
+    let mut slots = legend_slots(fig);
+    if let Some(o) = other.as_deref_mut() {
+        let o = legend_slots(o);
+        if right_active {
+            slots.splice(0..0, o);
+        } else {
+            slots.extend(o);
+        }
+    }
+    for (slot, n) in slots.into_iter().zip(names) {
+        *slot = Some(n.clone());
+    }
+    if let Some(y) = fig.yy.as_mut() {
+        y.other = other;
+    }
+}
+
+/// The labels of a figure's series and labelled layers (one side of `yyaxis`), in legend order.
+fn legend_slots(fig: &mut Figure) -> Vec<&mut Option<String>> {
     let mut slots: Vec<&mut Option<String>> = fig.series.iter_mut().map(|s| &mut s.label).collect();
     let layer_slots = fig.layers.iter_mut().flat_map(|l| match l {
         Layer::Hist(h) => vec![&mut h.label],
@@ -661,9 +683,7 @@ fn set_legend(fig: &mut Figure, names: &[String]) {
     } else {
         slots.extend(layer_slots);
     }
-    for (slot, n) in slots.into_iter().zip(names) {
-        *slot = Some(n.clone());
-    }
+    slots
 }
 
 fn apply_axis(fig: &mut Figure, val: &Value) -> Result<()> {

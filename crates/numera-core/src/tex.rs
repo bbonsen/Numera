@@ -1266,6 +1266,12 @@ pub fn interpreter_of(text: &str) -> (Interp, &str) {
     }
 }
 
+/// Stored plot text as it was typed, without the mark of its interpreter: for whatever shows
+/// or saves the text itself (dialogs, data files).
+pub fn typed(text: &str) -> &str {
+    interpreter_of(text).1
+}
+
 /// Plot text as one line of plain characters, for readouts and widths: TeX symbols become
 /// their characters, scripts and braces go, `$…$` math stays as written.
 pub fn plain_text(text: &str) -> String {

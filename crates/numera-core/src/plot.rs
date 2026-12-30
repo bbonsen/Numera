@@ -449,6 +449,11 @@ impl Figure {
     /// The x (or y) axis label as drawn: the label with the axis's unit after it,
     /// "Speed (km/h)", or the unit alone. A label that already names the unit is left as it is.
     pub fn axis_label(&self, x: bool) -> Option<String> {
+        self.axis_text(x).map(|l| crate::tex::typed(&l).to_string())
+    }
+
+    /// [`Figure::axis_label`] as stored, with the mark of its interpreter, for drawing.
+    fn axis_text(&self, x: bool) -> Option<String> {
         let (label, unit) = if x { (&self.xlabel, &self.xunit) } else { (&self.ylabel, &self.yunit) };
         let unit = unit.as_ref().map(|u| u.text());
         match (label, unit) {
@@ -915,7 +920,7 @@ impl Figure {
         let rr = match (right, &rprobe) {
             (Some(r), Some(p)) if !self.axes_off => {
                 let chars = r.axis_ticks(false, p.y0, p.y1).2.iter().map(|l| crate::tex::visible_len(l)).max().unwrap_or(0);
-                12.0 + 6.8 * chars as f64 + if r.axis_label(false).is_some() { 22.0 } else { 0.0 }
+                12.0 + 6.8 * chars as f64 + if r.axis_text(false).is_some() { 22.0 } else { 0.0 }
             }
             _ => 0.0,
         };
@@ -1048,7 +1053,7 @@ impl Figure {
                 }
                 let _ = write!(s, r#"<line x1="{x:.1}" y1="{mt}" x2="{x:.1}" y2="{:.1}" stroke="{rcol}"/>"#, mt + ph, x = ml + pw);
                 let _ = write!(s, r#"<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{:.1}" stroke="{lcol}"/>"#, mt + ph);
-                if let Some(t) = r.axis_label(false) {
+                if let Some(t) = r.axis_text(false) {
                     s.push_str(&svg_label(&t, &format!("translate({:.1} {:.1}) rotate(-90)", ml + pw + rr + 4.0, mt + ph / 2.0), 12.0, Anchor::Middle, rcol, ""));
                 }
             }
@@ -1063,10 +1068,10 @@ impl Figure {
         let lpw = rr + if outside && cbar.is_some() { pw + 70.0 + if self.clabel.is_some() { 18.0 } else { 0.0 } } else { pw };
         self.draw_legend_of(s, &entries, ml, mt, if outside { lpw } else { pw }, ph);
         self.draw_heading(s, ml + pw / 2.0, top + 24.0);
-        if let Some(t) = self.axis_label(true).filter(|_| !self.axes_off) {
+        if let Some(t) = self.axis_text(true).filter(|_| !self.axes_off) {
             s.push_str(&svg_label(&t, &format!("translate({:.1} {:.1})", ml + pw / 2.0, top + h - 12.0), 12.0, Anchor::Middle, "nm:ink", ""));
         }
-        if let Some(t) = self.axis_label(false).filter(|_| !self.axes_off) {
+        if let Some(t) = self.axis_text(false).filter(|_| !self.axes_off) {
             let col = if right.is_some() { lcol } else { "nm:ink" };
             s.push_str(&svg_label(&t, &format!("translate(16 {:.1}) rotate(-90)", mt + ph / 2.0), 12.0, Anchor::Middle, col, ""));
         }

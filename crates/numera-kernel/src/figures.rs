@@ -3,6 +3,7 @@
 
 use numera_core::plot::export::{export, ImageFormat};
 use numera_core::plot::{display_theme, parse_color, Dash, Figure, Layer, Marker, Style, Theme, MARKER_SIZE};
+use numera_core::tex;
 use serde_json::{json, Value as Json};
 
 /// The panel a path names ("" is the figure itself, "1.0" the first panel of the second).
@@ -65,6 +66,20 @@ fn marker_name(m: Marker) -> &'static str {
     }
 }
 
+/// Plot text as the user typed it.
+fn shown(t: &str) -> String {
+    tex::typed(t).to_string()
+}
+
+/// New text from the dialog; it keeps the interpreter (TeX, LaTeX or none) of the text before.
+fn retype(slot: &mut Option<String>, new: Option<String>) {
+    let mode = slot.as_deref().map(|old| tex::interpreter_of(old).0);
+    *slot = match (new, mode) {
+        (Some(n), Some(m)) => Some(tex::with_interpreter(&n, m)),
+        (n, _) => n,
+    };
+}
+
 /// What the edit dialog shows: the figure title, and per panel its labels, grid and series.
 pub fn props(f: &Figure) -> Json {
     let mut list = Vec::new();
@@ -79,7 +94,7 @@ pub fn props(f: &Figure) -> Json {
                 .map(|(i, s)| {
                     let st = p.style(i);
                     json!({
-                        "label": s.label.clone().unwrap_or_else(|| format!("Line {}", i + 1)),
+                        "label": s.label.as_deref().map(shown).unwrap_or_else(|| format!("Line {}", i + 1)),
                         "color": p.series_color(i),
                         "dash": st.dash.map(dash_name).unwrap_or("solid"),
                         "marker": st.marker.map(marker_name).unwrap_or(""),
@@ -94,7 +109,7 @@ pub fn props(f: &Figure) -> Json {
                 .chain(p.curves().iter().enumerate().map(|(k, c)| {
                     let st = &c.style;
                     json!({
-                        "label": c.label.clone().unwrap_or_else(|| format!("{} {}", if c.line { "Line" } else { "Points" }, p.series.len() + k + 1)),
+                        "label": c.label.as_deref().map(shown).unwrap_or_else(|| format!("{} {}", if c.line { "Line" } else { "Points" }, p.series.len() + k + 1)),
                         "color": p.curve_color(k),
                         "dash": st.dash.map(dash_name).unwrap_or(if c.line { "solid" } else { "none" }),
                         "marker": st.marker.map(marker_name).unwrap_or(if c.line { "" } else { "o" }),
@@ -105,9 +120,9 @@ pub fn props(f: &Figure) -> Json {
                 .collect();
             json!({
                 "path": path,
-                "title": p.title.clone().unwrap_or_default(),
-                "xlabel": p.xlabel.clone().unwrap_or_default(),
-                "ylabel": p.ylabel.clone().unwrap_or_default(),
+                "title": p.title.as_deref().map(shown).unwrap_or_default(),
+                "xlabel": p.xlabel.as_deref().map(shown).unwrap_or_default(),
+                "ylabel": p.ylabel.as_deref().map(shown).unwrap_or_default(),
                 "grid": p.grid,
                 "series": series,
                 // fixed limits (null: automatic); z only on 3-D plots
@@ -122,7 +137,7 @@ pub fn props(f: &Figure) -> Json {
             })
         })
         .collect();
-    json!({ "title": f.title.clone().unwrap_or_default(), "stacked": !f.panels.is_empty(), "panels": panels })
+    json!({ "title": f.title.as_deref().map(shown).unwrap_or_default(), "stacked": !f.panels.is_empty(), "panels": panels })
 }
 
 fn lim_json(l: Option<(f64, f64)>) -> Json {
@@ -154,19 +169,19 @@ fn text(v: &Json) -> Option<Option<String>> {
 pub fn edit(f: &mut Figure, args: &Json) -> Result<bool, String> {
     let mut limits = false;
     if let Some(t) = args.get("title").and_then(text) {
-        f.title = t;
+        retype(&mut f.title, t);
     }
     for pa in args.get("panels").and_then(Json::as_array).into_iter().flatten() {
         let path = pa.get("path").and_then(Json::as_str).unwrap_or("");
         let p = panel_mut(f, path).ok_or_else(|| format!("the figure has no panel \"{path}\""))?;
         if let Some(t) = pa.get("title").and_then(text) {
-            p.title = t;
+            retype(&mut p.title, t);
         }
         if let Some(t) = pa.get("xlabel").and_then(text) {
-            p.xlabel = t;
+            retype(&mut p.xlabel, t);
         }
         if let Some(t) = pa.get("ylabel").and_then(text) {
-            p.ylabel = t;
+            retype(&mut p.ylabel, t);
         }
         if let Some(g) = pa.get("grid").and_then(Json::as_bool) {
             p.grid = g;
@@ -264,10 +279,13 @@ pub fn data_csv(f: &Figure) -> Result<String, String> {
     let mut lines: Vec<(String, &[f64], &[f64])> = Vec::new();
     let several = list.len() > 1;
     for (path, p) in &list {
-        for (i, s) in p.series.iter().enumerate() {
-            let mut name = s.label.clone().unwrap_or_else(|| format!("y{}", i + 1));
+        // with yyaxis the left side's lines, then the right side's
+        let other = p.yy.as_ref().and_then(|y| y.other.as_deref()).map_or(&[][..], |o| &o.series[..]);
+        let (first, second) = if p.right_active() { (other, &p.series[..]) } else { (&p.series[..], other) };
+        for (i, s) in first.iter().chain(second).enumerate() {
+            let mut name = s.label.as_deref().map(shown).unwrap_or_else(|| format!("y{}", i + 1));
             if several {
-                let head = p.title.clone().unwrap_or_else(|| format!("panel {path}"));
+                let head = p.title.as_deref().map(shown).unwrap_or_else(|| format!("panel {path}"));
                 name = format!("{head}: {name}");
             }
             lines.push((name, &s.x, &s.y));

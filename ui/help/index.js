@@ -22,6 +22,12 @@ window.NUMERA_HELP_FIGURES = {
   "plots-figures.svg",
   "plots-figures-2.svg"
  ],
+ "plots-tex": [
+  "plots-tex.svg"
+ ],
+ "plots-yyaxis": [
+  "plots-yyaxis.svg"
+ ],
  "plots-colours": [
   "plots-colours.svg"
  ],
@@ -450,6 +456,12 @@ window.NUMERA_HELP_FIGURES = {
  "fn-title": [
   "fn-title.svg"
  ],
+ "fn-title-2": [
+  "fn-title-2.svg"
+ ],
+ "fn-title-3": [
+  "fn-title-3.svg"
+ ],
  "fn-xlabel": [
   "fn-xlabel.svg"
  ],
@@ -542,6 +554,21 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-sgtitle": [
   "fn-sgtitle.svg"
+ ],
+ "fn-yyaxis": [
+  "fn-yyaxis.svg"
+ ],
+ "fn-yyaxis-2": [
+  "fn-yyaxis-2.svg"
+ ],
+ "fn-plotyy": [
+  "fn-plotyy.svg"
+ ],
+ "fn-xticks": [
+  "fn-xticks.svg"
+ ],
+ "fn-yticks": [
+  "fn-yticks.svg"
  ],
  "fn-annotation": [
   "fn-annotation.svg"
