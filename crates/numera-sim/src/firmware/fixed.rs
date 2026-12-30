@@ -207,9 +207,7 @@ pub struct FixedPlan {
     mirror: bool,
     /// Its ports with a nonvirtual bus (by the flattened id of the port's block), and the C of
     /// their conversions.
-    #[allow(dead_code)] // read by `bus_port`, which codegen.rs's hook calls (the simulator session's part)
     bus_ports: Vec<(String, FxBusPort)>,
-    #[allow(dead_code)]
     bus_c: String,
 }
 
@@ -1347,16 +1345,8 @@ impl FixedCodegen {
 
     /// The port of a fixed-point subsystem that block `id` (flattened) is, when it carries a
     /// nonvirtual bus: the function that converts it.
-    #[allow(dead_code)] // until codegen.rs calls it
     pub fn bus_port(&self, id: &str) -> Option<&FxBusPort> {
         self.plans.iter().flat_map(|p| &p.bus_ports).find(|(b, _)| b == id).map(|(_, f)| f)
-    }
-
-    /// The ports of fixed-point subsystem `sub` with a nonvirtual bus: whether it is an input,
-    /// its number (from 1, as the model's) and its C function.
-    #[allow(dead_code)] // until codegen.rs calls it
-    pub fn bus_port_fns(&self, sub: &str) -> Vec<(bool, usize, String)> {
-        self.plans.iter().filter(|p| p.subsystem == sub).flat_map(|p| &p.bus_ports).map(|(_, f)| (f.input, f.port, f.function.clone())).collect()
     }
 
     /// From now on the model's C converts the ports with a nonvirtual bus by their functions
@@ -1364,14 +1354,12 @@ impl FixedCodegen {
     /// numbers or writes an output's numbers into y for them (with live tuning it still writes
     /// them, as it watches every signal). An input's function only sets raw values, so it can
     /// be called in the model's init too, after [`FixedCodegen::init_c`] (which clears them).
-    #[allow(dead_code)] // until codegen.rs calls it
     pub fn use_bus_ports(&mut self) {
         self.bus_ports_on = true;
     }
 
     /// The C functions of [`FixedCodegen::bus_port`], after [`FixedCodegen::data_c`] and the
     /// model's bus types; only for a model that calls them all (they are static).
-    #[allow(dead_code)] // until codegen.rs calls it
     pub fn bus_port_c(&self) -> String {
         self.plans.iter().map(|p| p.bus_c.as_str()).collect()
     }
@@ -1430,8 +1418,6 @@ mod tests {
         assert!(data.contains("} fx_fx_Pair_q;") && data.contains("static fx_fx_Pair_q fx_fx_D"), "{data}");
         // x0 [0.5, 2] in the delay's format, Q5.10 (the ramp reaches 20)
         assert!(fx.init_c().contains(".a = 512;") && fx.init_c().contains(".n = 2048;"), "{}", fx.init_c());
-        assert_eq!(fx.bus_port_fns("fx"), [(true, 1, "fx_fx_in1".to_string()), (false, 1, "fx_fx_out1".to_string())]);
-        assert!(fx.bus_port_fns("other").is_empty());
         // once the model's C uses the functions, the ports' numbers stay out of y
         let (u_in, y_out) = (|k: usize| format!("u{k}"), |k: usize| format!("y[{k}]"));
         let (once, _) = fx.output(&format!("fx{PATH_SEP}u"), "1", &u_in, &y_out).unwrap();

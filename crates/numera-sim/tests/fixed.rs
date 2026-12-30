@@ -308,6 +308,40 @@ fn a_nonvirtual_bus_goes_through_a_fixed_point_subsystem() {
         assert!(worst <= tol, "{name}: {worst:e} > {tol:e}");
     }
     assert_eq!(names.len(), 4);
+    // the same on a board, whose project generates the flattened model: the host harness of
+    // its project, and the bus ports converted by their functions there too
+    let mut board = model.clone();
+    board.target = Some(serde_json::from_value(serde_json::json!({ "board": "nucleo_f446re" })).unwrap());
+    let Some((names_b, rows_b)) = run_board_c(&board, "bus_board") else { return };
+    assert_eq!(names_b, names);
+    assert_eq!(rows_b, rows, "the board's model computes what the desktop's does");
+}
+
+/// The rows of a board project's host harness (`host_test/main.c`): names and values.
+fn run_board_c(model: &numera_sim::model::Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
+    let cc = host_cc()?;
+    let code = numera_sim::generate(model).unwrap();
+    let d = std::env::temp_dir().join(format!("numera_fixed_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    code.write_to(&d).unwrap();
+    let src = d.join("src").join(format!("{}.c", model.name));
+    let model_c = std::fs::read_to_string(&src).unwrap();
+    assert!(model_c.contains("static void fx_fx_in1(const Pair *b)") && model_c.contains("fx_fx_out1(&"), "{model_c}");
+    let out = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2", "-I"])
+        .arg(d.join("src"))
+        .arg("-o")
+        .arg(d.join("model_test"))
+        .arg(d.join("host_test/main.c"))
+        .arg(&src)
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let csv = String::from_utf8(Command::new(d.join("model_test")).output().unwrap().stdout).unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+    let header: Vec<String> = csv.lines().next().unwrap().split(',').skip(1).map(String::from).collect();
+    Some((header, csv.lines().skip(1).map(|l| l.split(',').map(|x| x.parse().unwrap()).collect()).collect()))
 }
 
 /// A filter in a fixed-point subsystem with live tuning: its coefficients are integers made from
