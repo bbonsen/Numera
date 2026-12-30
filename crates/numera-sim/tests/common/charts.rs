@@ -279,6 +279,42 @@ pub const FLOW: &str = r#"{"name":"flow","dt":0.01,"t_end":1.2,"solver":"SOLVER"
  {"id":"y","type":"outport"},{"id":"k","type":"outport"},{"id":"n","type":"outport"},{"id":"m","type":"outport"}],
  "connections":[["u","c"],["c:1","y"],["c:2","k"],["c:3","n"],["c:4","m"]]}"#;
 
+/// A `duration` on a segment leaving a junction that both substates of Run reach: it measures
+/// in Run (A and B switch every 0.5 s; Done once w, high from 1, has held 0.7 s).
+pub const JUNCTION_DURATION: &str = r#"{"name":"jdur","dt":0.01,"t_end":3,"solver":"SOLVER","blocks":[
+     {"id":"w","type":"step","time":1,"before":0,"after":1},
+     {"id":"c","type":"chart","inputs":["w"],"outputs":["y","t_done"],"ts":0.05,"exact":EXACT,
+      "junctions":[{"name":"j1"}],
+      "states":[{"name":"Run"},{"name":"A","parent":"Run","entry":"y = 1;"},{"name":"B","parent":"Run","entry":"y = 2;"},{"name":"Done","entry":"y = 0; t_done = t;"}],
+      "transitions":[{"from":"A","to":"j1","guard":"w > 0.5"},{"from":"B","to":"j1","guard":"w > 0.5"},
+       {"from":"j1","to":"Done","guard":"duration(w > 0.5) > 0.7"},
+       {"from":"A","to":"B","after":0.5},{"from":"B","to":"A","after":0.5}]},
+     {"id":"y","type":"outport"},{"id":"t_done","type":"outport"}],
+     "connections":[["w","c"],["c:1","y"],["c:2","t_done"]]}"#;
+
+/// Flows on entry and exit: A's flow runs after its entry action (y by u, counting the entries
+/// in n), B's after its exit action (counting the exits in z). `plain` gives the same chart with
+/// that logic in the actions themselves.
+pub fn flow_when(solver: &str, plain: bool) -> String {
+    let (a, b) = if plain {
+        (r#"{"name":"A","entry":"n = n + 1;\nif u > 0.5\n  y = 10;\nelse\n  y = 1;\nend"}"#, r#"{"name":"B","exit":"w = z;\nz = z + 1;"}"#)
+    } else {
+        (
+            r#"{"name":"A","entry":"n = n + 1;","flow":{"when":"entry","junctions":[{"name":"j0"},{"name":"j1"}],"transitions":[{"from":"j0","to":"j1","guard":"u > 0.5","action":"y = 10;"},{"from":"j0","to":"j1","action":"y = 1;"}]}}"#,
+            r#"{"name":"B","exit":"w = z;","flow":{"when":"exit","junctions":[{"name":"j0"},{"name":"j1"}],"transitions":[{"from":"j0","to":"j1","action":"z = z + 1;"}]}}"#,
+        )
+    };
+    format!(
+        r#"{{"name":"flowwhen","dt":0.01,"t_end":1.5,"solver":"{solver}","blocks":[
+ {{"id":"u","type":"ramp","slope":1}},
+ {{"id":"c","type":"chart","inputs":["u"],"outputs":["y","n","z","w"],"ts":0.1,
+  "states":[{a},{b}],
+  "transitions":[{{"from":"A","to":"B","after":0.3}},{{"from":"B","to":"A","after":0.2}}]}},
+ {{"id":"y","type":"outport"}},{{"id":"n","type":"outport"}},{{"id":"z","type":"outport"}},{{"id":"w","type":"outport"}}],
+ "connections":[["u","c"],["c:1","y"],["c:2","n"],["c:3","z"],["c:4","w"]]}}"#
+    )
+}
+
 pub const DURATION: &str = r#"{"name":"duration","dt":0.01,"t_end":8,"solver":"SOLVER","blocks":[
  {"id":"w","type":"pulse","period":4,"duty":0.5},
  {"id":"c","type":"chart","inputs":["w"],"outputs":["y"],"ts":0.1,

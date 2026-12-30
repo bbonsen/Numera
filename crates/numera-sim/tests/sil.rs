@@ -390,10 +390,18 @@ fn generated_c_matches_simulation_junctions_functions_vectors() {
         for (tag, json) in [
             ("junctions", JUNCTIONS.replace("SOLVER", solver).replace("EXACT", "false")),
             ("junctions_exact", JUNCTIONS.replace("SOLVER", solver).replace("EXACT", "true")),
+            ("flow_when", flow_when(solver, false)),
+            ("junction_duration", JUNCTION_DURATION.replace("SOLVER", solver).replace("EXACT", "false")),
+            ("junction_duration_exact", JUNCTION_DURATION.replace("SOLVER", solver).replace("EXACT", "true")),
             ("functions", FUNCTIONS.replace("SOLVER", solver)),
             ("vectors", VECTORS.replace("SOLVER", solver)),
             ("reads", reads(solver)),
             ("fnvec", fnvec(solver)),
+            // reductions of vector expressions: of the vector a function returns, of products
+            (
+                "fnreduce",
+                fnvec(solver).replace("q = 0.5 * mix(q, -1) + 1;", "q = 0.5 * mix(q, -1) + 1;\\nr = sum(mix(q, -1)) + max(q .* 2) - min(-q) + numel(q + 1);"),
+            ),
         ] {
             check_sil(&parse_model(&json).unwrap(), &format!("chart_{tag}_{solver}"));
         }
