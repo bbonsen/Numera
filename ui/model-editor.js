@@ -2809,11 +2809,18 @@
   // kernel's connections.rs); the model holds the name only, never an address or password.
   const LIVE_BLOCKS = new Set(["live_in", "live_out"]);
   const LIVE_KEYS = ["connection", "topic", "field", "timeout", "period", "qos", "retain", "method", "safe"];
+  /** Fill a block's "In this run" line from the newest live state; hidden when there is none. */
+  function liveLine(line, b) {
+    const state = liveState(b);
+    line.className = `hint me-live-state ${state?.state || ""}`;
+    line.classList.toggle("hidden", !state);
+    line.textContent = state ? `In this run: ${LIVE_STATE[state.state] || state.state}${state.message ? ` — ${state.message}` : ""}` : "";
+  }
   const LIVE_STATE = { on: "live", error: "error", off: "not live in this run (simulated)" };
   /** The state of a live block in the run under way or the last one, or null: the poll's
    *  `realtime.live` is a list of `{ block, connection, input, state: on | off | error, message }`. */
   const liveState = (b) => {
-    const list = st.live?.realtime?.live || st.result?.realtime?.live;
+    const list = (st.job && st.liveList) || st.result?.realtime?.live;
     const id = [...st.stack, b.id].join("__");
     return Array.isArray(list) ? list.find((x) => x.block === id) || null : null;
   };
@@ -2837,8 +2844,8 @@
       const name = await window.NumeraConnections?.open({ pick: true });
       if (name) mutate(() => (b.connection = name));
     }, title: "Add, change, test or choose connections" }, row, "Connections…");
-    const state = liveState(b);
-    if (state) el("div", { class: `hint me-live-state ${state.state}` }, box, `In this run: ${LIVE_STATE[state.state] || state.state}${state.message ? ` — ${state.message}` : ""}`);
+    // kept up to date during the run by liveLine(), without redrawing the panel
+    liveLine(el("div", { class: "hint me-live-state", "data-live": b.id }, box), b);
     field(box, "Topic or path", b.topic || "", (v) => mutate(() => setOrDelete(b, "topic", v.trim() || undefined)), {
       placeholder: isIn ? "home/room/temp" : "home/heater/set", hint: "The MQTT topic, or the path after an HTTP connection's address.",
     });
@@ -5270,6 +5277,7 @@
   // Show the progress and the result of a running simulation.
   async function follow(job) {
     st.job = job;
+    if (st.liveJob !== job) { st.liveJob = job; st.liveSeen = null; st.liveList = null; } // a new run: no old states
     // a loop of its own: switching tabs ends it, and coming back starts a new one
     const gen = (followGen += 1);
     const gone = () => st.job !== job || followGen !== gen;
@@ -5285,8 +5293,12 @@
         const liveNow = JSON.stringify(p.realtime?.live || null);
         if ((p.values && Object.keys(p.values).length) || liveNow !== st.liveSeen) {
           if (p.values && Object.keys(p.values).length) st.values = p.values;
-          if (liveNow !== st.liveSeen) { st.liveSeen = liveNow; if (st.live && p.realtime) st.live.realtime = { ...(st.live.realtime || {}), ...p.realtime }; }
+          if (liveNow !== st.liveSeen) { st.liveSeen = liveNow; st.liveList = p.realtime?.live || null; }
           if (st.mode !== "dash") renderDiagram();
+          for (const line of st.root?.querySelectorAll(".me-props .me-live-state[data-live]") || []) {
+            const b = diagram().blocks.find((x) => x.id === line.dataset.live);
+            if (b) liveLine(line, b);
+          }
         }
         dashTake(p);
         if (p.done) {
