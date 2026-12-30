@@ -513,6 +513,31 @@ two signed 32-bit signals in each, from message 0x600 to the board and from 0x68
 bench uses SocketCAN on Linux (`--can can0`) or CAN frames in UDP datagrams. Live tuning keeps the
 serial port.
 
+Live I/O in the app's own real-time run (`numera-kernel/src/live.rs`, round 13; the engine's
+`LiveIo` and the editor's connections are still to be joined to it). Each connection has a thread
+of its own, so a step only takes what arrived and hands over what to send:
+
+- serial ports (`serial.rs`, now also `COM3` on Windows through kernel32, no extra crate:
+  type-checked for Windows but not yet tried on one), and lines of numbers in UDP datagrams;
+- CAN as 16- or 72-byte datagrams (the desktop target's format), slcan/LAWICEL USB adapters on a
+  serial port (`C`, `S0`–`S8`, `O`, then `t`/`T` frames; classic CAN only), and SocketCAN on Linux.
+
+`LiveBlocks` runs `can_receive`, `can_transmit`, `serial_receive` and `serial_transmit` on them
+with `firmware::codec`: the generated C's DBC packing, number lines, `new`/`timed_out` counting
+and periods, compared bit for bit with that C in its tests. A block without a connection is
+simulated, and nothing is sent anywhere unless the run's connections name it. On stop each
+sending block sends the safe values it is given once; a port waits (at most 1 s) until those
+bytes are out, then closes. The connections, as the run gets them:
+`{ "serial": { "port", "baud" } | { "udp", "to" }, "can": { "udp", "to" } | { "slcan", "bitrate" } | { "socketcan" } }`.
+
+Adapters that need their maker's driver are not there yet. PEAK (PCAN-USB) needs PCANBasic
+(`PCANBasic.dll` on Windows, `libPCBUSB` on macOS) loaded at run time: `CAN_Initialize(channel,
+bitrate)`, `CAN_Read`/`CAN_Write` of `TPCANMsg`, `CAN_Uninitialize`; on Linux its adapters are
+SocketCAN interfaces already. Kvaser needs CANlib (`canlib32.dll`, `libcanlib.so`): `canOpenChannel`,
+`canSetBusParams`, `canBusOn`, `canRead`/`canWrite`, `canBusOff`, `canClose`. Both would be a
+`Device` like the others, loading the library with `LoadLibrary`/`dlopen` so Numera needs no
+build-time dependency, and both need the user to install the maker's driver and library.
+
 `--lockstep` makes the board's timer the only clock: the bench (run with `--lockstep`) takes a step
 whenever the board's outputs of a step have arrived, and answers at once, so the board's next step
 has its numbers. Then the delay is exactly one step, on the subsystem's inputs, and `expected.nsim`

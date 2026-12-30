@@ -1736,7 +1736,8 @@ and that part of the diagram stays out of the firmware. See <code>examples/motor
 while its chip select pin is low and reads the answer; the write blocks send their inputs. Signals are written as in a DBC file, with the
 bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up. See <code>examples/converters.nsim</code>.</p>
 <p><b>Live tuning.</b> Set <b>Live tuning</b> to yes in the model's board settings, generate and flash the program, and press
-<b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
+<b>Live tuning</b> above the diagram. Choose the serial port (<code>/dev/cu.usb…</code> on macOS, <code>/dev/ttyACM0</code> on Linux,
+<code>COM3</code> and the like on Windows, where it has not been tried on a real computer yet) and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
 appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
 On the command line: <code>numera tune model.nsim</code>. Gains, limits, constants, PID settings and the coefficients of transfer
