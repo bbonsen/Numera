@@ -49,7 +49,7 @@ use std::collections::BTreeMap;
 
 mod algebraic;
 mod gosper;
-pub use gosper::{gosper, hyper_product, zeilberger};
+pub use gosper::{gosper, hyper, hyper_product, term_ratio, zeilberger, Recurrence};
 
 /// The result of [`risch`].
 #[derive(Debug, Clone)]
