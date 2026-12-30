@@ -1607,3 +1607,56 @@ fn generated_c_matches_simulation_heat1d() {
         check_sil(&m, &format!("heat_{solver}"));
     }
 }
+
+/// Each element of a nonvirtual (struct) bus in its own fixed-point format, through the model's
+/// struct ports of a fixed-point subsystem (the port conversions in `codegen.rs`) and a delay
+/// inside: a tiny and a large double, an int8, an int16 and a nested bus. The C follows the
+/// simulation within each element's own step.
+const BUS_ELEMENTS: &str = r#"{"name":"buselems","dt":0.01,"t_end":2,"solver":"rk4",
+ "bus_types":{"Inner":[{"name":"c"}],
+   "Mix":[{"name":"small"},{"name":"big"},{"name":"n","type":"int8"},{"name":"m","type":"int16"},{"name":"in","bus":"Inner"}]},
+ "blocks":[
+ {"id":"s","type":"sine","frequency":0.5,"amplitude":0.004,"bias":0.005},
+ {"id":"r","type":"ramp","slope":450},
+ {"id":"rn","type":"ramp","slope":40},
+ {"id":"rm","type":"ramp","slope":-9000},
+ {"id":"w","type":"sine","frequency":1,"amplitude":3},
+ {"id":"bi","type":"bus_creator","inputs":1,"bus_type":"Inner","nonvirtual":true},
+ {"id":"bc","type":"bus_creator","inputs":5,"bus_type":"Mix","nonvirtual":true},
+ {"id":"fx","type":"subsystem","fixed_point":{"word":32},"blocks":[
+   {"id":"u","type":"inport"},{"id":"d","type":"unit_delay","ts":0.05},{"id":"y","type":"outport"}],
+  "connections":[["u","d"],["d","y"]]},
+ {"id":"ob","type":"outport"}],
+ "connections":[["w","bi"],["s","bc:1"],["r","bc:2"],["rn","bc:3"],["rm","bc:4"],["bi","bc:5"],["bc","fx"],["fx","ob"]]}"#;
+
+#[test]
+fn each_element_of_a_struct_bus_keeps_its_own_fixed_point_format_through_the_ports() {
+    let model = parse_model(BUS_ELEMENTS).unwrap();
+    let fx = match &model.blocks.iter().find(|b| b.id == "fx").unwrap().kind {
+        model::BlockKind::Subsystem { fixed_point: Some(fx), .. } => fx.clone(),
+        _ => unreachable!(),
+    };
+    let plan = numera_sim::firmware::fixed::plan_fixed(&model, "fx", &numera_sim::firmware::fixed::FixedOptions::of(&fx, false)).unwrap();
+    let y = &plan.outputs[0];
+    assert_eq!(y.tolerances.len(), 5, "{:?}", y.tolerances);
+    // the tiny element is resolved far finer than the large one; the integers are exact
+    assert!(y.tolerances[0] < 1e-6 && y.tolerances[1] > 1e-5, "{:?}", y.tolerances);
+    let fmt: Vec<(i32, u32)> = y.formats.iter().map(|f| (f.frac, f.word)).collect();
+    assert_eq!(fmt[2], (0, 8), "int8 in whole numbers: {fmt:?}");
+    assert_eq!(fmt[3].0, 0, "int16 in whole numbers: {fmt:?}");
+    let code = generate_c(&model).unwrap();
+    let src = &code.files.iter().find(|(n, _)| n == "buselems.c").unwrap().1;
+    // the struct goes in and out through the port functions
+    assert!(src.lines().any(|l| l.trim_start().starts_with("fx_fx_in1(&B")) && src.lines().any(|l| l.contains("fx_fx_out1(&B")), "{src}");
+    let Some((names, rows)) = run_generated_c(&model, "buselems") else { return };
+    let sim = simulate(&model).unwrap();
+    assert_eq!(names.len(), 5, "{names:?}");
+    for (col, name) in names.iter().enumerate() {
+        let tol = y.tolerances[col];
+        let worst = rows.iter().enumerate().map(|(s, row)| (row[col + 1] - sim.signals[name][s]).abs()).fold(0.0, f64::max);
+        assert!(worst <= tol, "{name}: {worst:e} > {tol:e}");
+        if col == 2 || col == 3 {
+            assert_eq!(worst, 0.0, "{name} is an integer element");
+        }
+    }
+}
