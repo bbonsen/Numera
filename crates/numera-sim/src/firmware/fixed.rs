@@ -175,6 +175,9 @@ struct FxBlock {
     bus: bool,
     /// Initial values of members of struct-typed states (`<prefix>_D<slot>.<member>`).
     struct_init: Vec<(String, i64)>,
+    /// Raw start values of its held outputs (slot, value): a unit delay puts out x0 until its
+    /// first sample hit, which with a sample-time offset comes after t = 0.
+    out_init: Vec<(usize, i64)>,
 }
 
 /// An inport or outport of a fixed-point subsystem that carries a nonvirtual bus: a C function
@@ -654,6 +657,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
         let mut update = String::new();
         let mut init = Vec::new();
         let mut struct_init = Vec::new();
+        let mut out_init = Vec::new();
         let bus = bus_of(i)?;
         // the format of element k of its output: its own for a bus
         let fos: Vec<Format> = elem_of.get(&i).cloned().unwrap_or_else(|| vec![fo; w]);
@@ -901,6 +905,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 for (k, p) in paths.iter().enumerate() {
                     let _ = write!(update, "{d}.{} = ({}){}; ", member(p), c_int(widest.get(ty).map_or(32, |v| v[k])), sat(&conv(el(a, k), a.at(k), fok(k)), fok(k)));
                     struct_init.push((format!("{d}.{}", member(p)), fok(k).raw(x0.get(k))));
+                    out_init.push((o + k, fok(k).raw(x0.get(k))));
                 }
                 update.push('\n');
             }
@@ -910,6 +915,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                     line(format!("if (@HIT@) {} = (int32_t){xv}[{}];", s(k), states + k));
                     let _ = writeln!(update, "{xv}[{}] = {};", states + k, sat(&conv(el(a, k), a.at(k), fok(k)), fok(k)));
                     init.push((states + k, fok(k).raw(x0.get(k))));
+                    out_init.push((o + k, fok(k).raw(x0.get(k))));
                 }
                 states += w;
             }
@@ -1025,6 +1031,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             init,
             bus: c.outs[i].first().is_some_and(|&sg| c.bus[sg].as_ref().is_some_and(|b| b.nonvirtual)),
             struct_init,
+            out_init,
         });
     }
 
@@ -1157,6 +1164,10 @@ impl FixedPlan {
         for b in &self.blocks {
             for (k, v) in &b.init {
                 let _ = writeln!(s, "{indent}{p}_X[{k}] = {v};");
+            }
+            // held outputs before the first sample hit
+            for (k, v) in &b.out_init {
+                let _ = writeln!(s, "{indent}{p}_S[{k}] = {v};");
             }
             for (m, v) in &b.struct_init {
                 let _ = writeln!(s, "{indent}{m} = {v};");
@@ -1559,6 +1570,8 @@ mod tests {
         // int8 `n` in whole numbers, in a member of its own width
         assert!(fx.init_c().contains(".a = 4096;") && fx.init_c().contains(".n = 2;"), "{}", fx.init_c());
         assert!(data.contains("int16_t a;") && data.contains("int8_t n;"), "{data}");
+        // the delay's held output is x0 until its first hit too (slots 2 and 3)
+        assert!(fx.init_c().contains("fx_fx_S[2] = 4096;") && fx.init_c().contains("fx_fx_S[3] = 2;"), "{}", fx.init_c());
         // once the model's C uses the functions, the ports' numbers stay out of y
         let (u_in, y_out) = (|k: usize| format!("u{k}"), |k: usize| format!("y[{k}]"));
         let (once, _) = fx.output(&format!("fx{PATH_SEP}u"), "1", &u_in, &y_out).unwrap();
