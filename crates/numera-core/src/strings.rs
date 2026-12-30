@@ -152,7 +152,8 @@ pub(crate) fn concat(rows: &[Vec<Expr>], vals: &[Vec<Value>]) -> Option<Result<V
         for row in vals {
             let mut parts: Vec<(usize, usize, Vec<String>)> = Vec::new();
             for v in row {
-                let p = to_strings(v)?;
+                // ["a" NaN] and ["a" missing]: NaN is a missing string, as string(NaN) gives
+                let p = strings_of(v)?;
                 if p.0 * p.1 > 0 {
                     parts.push(p);
                 }

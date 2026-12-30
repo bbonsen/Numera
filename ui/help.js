@@ -10,7 +10,7 @@
   const GROUPS = [
     ["Workspace & output", "help disp printf fprintf sprintf num2str str2num mat2str class exist who whos clear clc tic toc error rethrow lasterr feval run cd pwd mkdir rmdir isfolder isfile filesep pathsep dir ls copyfile movefile delete type tempname what fileattrib addpath rmpath path which"],
     ["Constants", "pi e eps Inf inf NaN nan true false"],
-    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double char ischar cellstr compose textscan extractBefore extractAfter extractBetween insertBefore insertAfter splitlines newline isStringScalar convertStringsToChars convertCharsToStrings count reverse validatestring missing"],
+    ["Strings", "strcmp strcat upper lower matches string strings isstring contains startsWith endsWith replace split join strjoin strlength strrep strsplit strtrim str2double char ischar cellstr compose textscan extractBefore extractAfter extractBetween eraseBetween replaceBetween insertBefore insertAfter splitlines newline isStringScalar convertStringsToChars convertCharsToStrings count reverse validatestring missing"],
     ["Sets", "unique ismember union intersect setdiff setxor"],
     ["Regular expressions & padding", "regexp regexpi regexprep pad strip"],
     ["Creating & shaping arrays", "zeros ones eye rand randn rng linspace meshgrid ndgrid repmat diag reshape horzcat transpose size length numel isempty find sort"],

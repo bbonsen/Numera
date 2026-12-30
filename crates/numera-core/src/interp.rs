@@ -1301,7 +1301,18 @@ impl Interpreter {
                             None if WANTS_INPUT_NAMES.contains(&name.as_str()) || !self.has_builtin(name) => Operand::from(self.eval_expr(e)?),
                             None => {
                                 let a = self.eval_args(args)?;
-                                let mut out = self.call_named(name, a, 1)?;
+                                // a method that shares a builtin's name may ask inputname
+                                let saved = if a.iter().any(crate::classes::is_object) {
+                                    let names = arg_names(args, a.len());
+                                    Some(self.pending_arg_names.replace((name.clone(), names)))
+                                } else {
+                                    None
+                                };
+                                let out = self.call_named(name, a, 1);
+                                if let Some(saved) = saved {
+                                    self.pending_arg_names = saved;
+                                }
+                                let mut out = out?;
                                 let v = (!out.is_empty()).then(|| out.swap_remove(0));
                                 self.spare.keep_args(out);
                                 Operand::from(v.ok_or_else(no_value)?)
@@ -1503,13 +1514,10 @@ impl Interpreter {
                         self.input_names.clear();
                         return out;
                     }
-                    // a user function (not a builtin) may ask inputname for these names
-                    if !self.has_builtin(name) {
-                        let names = if a.len() == args.len() {
-                            args.iter().map(|e| if let Expr::Ident(n) = e.strip() { Some(n.clone()) } else { None }).collect()
-                        } else {
-                            vec![None; a.len()]
-                        };
+                    // a user function or a method (it may share a builtin's name) may ask
+                    // inputname for these names
+                    if !self.has_builtin(name) || a.iter().any(crate::classes::is_object) {
+                        let names = arg_names(args, a.len());
                         let saved = self.pending_arg_names.replace((name.clone(), names));
                         let out = self.call_named(name, a, nargout);
                         self.pending_arg_names = saved;
@@ -1542,7 +1550,12 @@ impl Interpreter {
                     }
                     if matches!(&b, Value::Struct(st) if st.class.is_some() && st.field_index(name).is_none()) {
                         let a = self.eval_args(args)?;
-                        return self.object_member(&b, name, a, nargout);
+                        // obj.f(x) is f(obj, x): inputname may ask for both names
+                        let names = method_arg_names(base, args, a.len() + 1);
+                        let saved = self.pending_arg_names.replace((name.clone(), names));
+                        let out = self.object_member(&b, name, a, nargout);
+                        self.pending_arg_names = saved;
+                        return out;
                     }
                     if let Value::Handle(h) = &b {
                         // h.prop(args) indexes a property; h.method(args) calls method(h, args)
@@ -1551,7 +1564,11 @@ impl Interpreter {
                         }
                         let mut a = vec![b.clone()];
                         a.extend(self.eval_args(args)?);
-                        return self.call_named(name, a, nargout);
+                        let names = method_arg_names(base, args, a.len());
+                        let saved = self.pending_arg_names.replace((name.clone(), names));
+                        let out = self.call_named(name, a, nargout);
+                        self.pending_arg_names = saved;
+                        return out;
                     }
                     let v = self.field_value(&b, name)?;
                     if let Value::Func(f) = &v {
@@ -3433,4 +3450,19 @@ enum Subs {
 /// `a, b, c` for an error message, or "none".
 fn list_fields(f: &[String]) -> String {
     if f.is_empty() { "none".into() } else { f.join(", ") }
+}
+
+/// The names of the variables given as arguments, for `inputname` (`None` where an
+/// argument is not a plain variable). All `None` when a cs-list changed the count.
+fn arg_names(args: &[Expr], given: usize) -> Vec<Option<String>> {
+    if given != args.len() {
+        return vec![None; given];
+    }
+    args.iter().map(|e| if let Expr::Ident(n) = e.strip() { Some(n.clone()) } else { None }).collect()
+}
+
+/// [`arg_names`] for `obj.f(args)`, which is `f(obj, args)`: the object's name first.
+fn method_arg_names(base: &Expr, args: &[Expr], given: usize) -> Vec<Option<String>> {
+    let first = if let Expr::Ident(n) = base.strip() { Some(n.clone()) } else { None };
+    std::iter::once(first).chain(arg_names(args, given.saturating_sub(1))).collect()
 }

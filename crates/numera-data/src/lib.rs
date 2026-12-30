@@ -376,8 +376,10 @@ fn to_batch(t: &Table) -> Result<RecordBatch> {
                 arrays.push(Arc::new(Float64Array::from(v.clone())));
             }
             Column::Str(v) => {
-                fields.push(Field::new(name, DataType::Utf8, false));
-                arrays.push(Arc::new(StringArray::from(v.clone())));
+                // a missing string is written as null
+                let any_missing = v.iter().any(|s| numera_core::strings::is_missing(s));
+                fields.push(Field::new(name, DataType::Utf8, any_missing));
+                arrays.push(Arc::new(StringArray::from(v.iter().map(|s| (!numera_core::strings::is_missing(s)).then_some(s.as_str())).collect::<Vec<_>>())));
             }
             // Arrow has no complex type: complex cells are written as text, 3+4i
             Column::Complex(re, im) => {

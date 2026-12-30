@@ -445,6 +445,11 @@ impl Enc {
 }
 
 fn string(s: &str, out: &mut String) {
+    // a missing string is null, as in MATLAB
+    if numera_core::strings::is_missing(s) {
+        out.push_str("null");
+        return;
+    }
     out.push('"');
     for c in s.chars() {
         match c {

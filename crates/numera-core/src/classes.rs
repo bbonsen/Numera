@@ -714,12 +714,135 @@ impl Interpreter {
                 }
             }
         }
-        let Some((f, info)) = found else { return Ok(Err(args)) };
+        let Some((f, info)) = found else {
+            // set and get of matlab.mixin.SetGet, unless the class defines its own
+            if matches!(name, "set" | "get") && args.first().is_some_and(|a| self.is_setget(a)) {
+                return self.set_get(name, args, nargout).map(Ok);
+            }
+            return Ok(Err(args));
+        };
         if let Some(c) = args.iter().find_map(deleted_in) {
             return Err(deleted_error(c));
         }
         self.check_method_access(&info, name)?;
         self.run_method(&f, &info, args, nargout, None).map(Ok)
+    }
+
+    /// Whether `v` is an object (or array of objects) of a class derived from
+    /// `matlab.mixin.SetGet`.
+    fn is_setget(&self, v: &Value) -> bool {
+        class_of(v).and_then(|c| self.classes.get(&c).cloned()).is_some_and(|i| i.derives_from("matlab.mixin.SetGet"))
+    }
+
+    /// `get(h, …)` and `set(h, …)` for a `matlab.mixin.SetGet` object or array of them.
+    /// Property names may be partial and in any case, as long as they name one property.
+    fn set_get(&mut self, name: &str, mut args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
+        let objs = args.remove(0);
+        if let Some(c) = deleted_in(&objs) {
+            return Err(deleted_error(c));
+        }
+        let class = class_of(&objs).unwrap_or_default();
+        let elems = object_elems(&objs);
+        let names = readable_names(self, &elems[0]);
+        let resolve = |n: &str| -> Result<String> {
+            if let Some(p) = names.iter().find(|p| p.eq_ignore_ascii_case(n)) {
+                return Ok(p.clone());
+            }
+            let lower = n.to_lowercase();
+            let hits: Vec<&String> = names.iter().filter(|p| p.to_lowercase().starts_with(&lower)).collect();
+            match hits.as_slice() {
+                [p] if !n.is_empty() => Ok((*p).clone()),
+                [] | [_] => Err(unknown_property(&class, n)),
+                many => Err(Error::msg(format!("`{n}` names more than one property of class `{class}`: {}", many.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ")))),
+            }
+        };
+        let read = |it: &mut Interpreter, e: &Value, n: &str| -> Result<Value> {
+            match it.object_get(e, n)? {
+                Some(v) => Ok(v.into_iter().next().unwrap_or_else(crate::containers::empty)),
+                None => stored(e, n).ok_or_else(|| unknown_property(&class, n)),
+            }
+        };
+        if name == "get" {
+            match args.first() {
+                // get(h): every property, as a struct (printed with no output asked for)
+                None => {
+                    let mut rows = Vec::new();
+                    for e in &elems {
+                        let mut row = Vec::new();
+                        for n in &names {
+                            row.push((n.clone(), read(self, e, n)?));
+                        }
+                        rows.push(row);
+                    }
+                    let fields: Vec<String> = names.clone();
+                    let n = rows.len();
+                    let st = StructArray { nd: Vec::new(), class: None, rows: n, cols: 1, fields, elems: rows.into_iter().map(|r| r.into_iter().map(|(_, v)| v).collect()).collect() };
+                    let v = struct_val(st);
+                    if nargout == 0 {
+                        let s = v.display("");
+                        self.print(&s);
+                        return Ok(vec![]);
+                    }
+                    Ok(vec![v])
+                }
+                Some(Value::Cell(c)) => {
+                    let wanted: Vec<String> = c.data.iter().map(|x| x.text().ok_or_else(|| Error::msg("get: property names must be text")).and_then(&resolve)).collect::<Result<_>>()?;
+                    let (r, m) = (elems.len(), wanted.len());
+                    let mut data = vec![crate::containers::empty(); r * m];
+                    for (i, e) in elems.iter().enumerate() {
+                        for (j, n) in wanted.iter().enumerate() {
+                            data[j * r + i] = read(self, e, n)?;
+                        }
+                    }
+                    Ok(vec![crate::containers::cell_val(crate::containers::CellArray::new(r, m, data))])
+                }
+                Some(v) => {
+                    let n = resolve(v.text().ok_or_else(|| Error::msg("get: the property name must be text"))?)?;
+                    if elems.len() == 1 {
+                        return Ok(vec![read(self, &elems[0], &n)?]);
+                    }
+                    let vals = elems.iter().map(|e| read(self, e, &n)).collect::<Result<Vec<_>>>()?;
+                    Ok(vec![crate::containers::cell_val(crate::containers::CellArray::column(vals))])
+                }
+            }
+        } else {
+            // set(h): the properties that can be set, each with {} (no fixed list of values)
+            let pairs: Vec<(String, Value)> = match args.as_slice() {
+                [] => {
+                    let info = self.classes.get(&class).cloned();
+                    let settable: Vec<String> = names.iter().filter(|n| info.as_ref().and_then(|i| i.prop(n)).is_none_or(|(d, k)| self.may_access(d.def.props[k].set_access, &d) && !d.def.props[k].dependent || d.def.methods.iter().any(|f| f.name == format!("set.{n}")))).cloned().collect();
+                    if nargout == 0 {
+                        let s: String = settable.iter().map(|n| format!("    {n}\n")).collect();
+                        self.print(&s);
+                        return Ok(vec![]);
+                    }
+                    let st = StructArray::scalar(settable.into_iter().map(|n| (n, crate::containers::cell_val(crate::containers::CellArray::new(0, 0, vec![])))).collect());
+                    return Ok(vec![struct_val(st)]);
+                }
+                [Value::Struct(st)] if st.class.is_none() && st.numel() == 1 => st.fields.iter().cloned().zip(st.elems[0].iter().cloned()).collect(),
+                list if list.len() % 2 == 0 => {
+                    let mut out = Vec::new();
+                    for pair in list.chunks(2) {
+                        let n = pair[0].text().ok_or_else(|| Error::msg("set: give property names and values in pairs"))?;
+                        out.push((n.to_string(), pair[1].clone()));
+                    }
+                    out
+                }
+                _ => return Err(Error::msg("set: give property names and values in pairs").hint("set(h, \"Name\", value, …) or set(h, s) with a struct")),
+            };
+            for (n, v) in pairs {
+                let n = resolve(&n)?;
+                for e in &elems {
+                    if let Err((Value::Handle(hh), v)) = self.object_set(e.clone(), &n, &[], v.clone())? {
+                        crate::handles::set_property(&hh, &n, &v)?;
+                    }
+                }
+            }
+            if nargout > 0 {
+                return Err(Error::msg("set gives no output"));
+            }
+            Ok(vec![])
+        }
     }
 
     /// `delete(h)` for one handle object: its class's `delete` methods (the class's own
