@@ -1765,6 +1765,32 @@ a step whenever the board's outputs arrive, so its log follows <code>expected.ns
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
 In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>
+<p><b>Connections.</b> Live data comes from and goes to <b>connections</b>: an MQTT broker, an HTTP server, a serial port,
+UDP or a CAN bus. Open <b>Connections for live data</b> from the command palette (or from a live block's properties) to add,
+change, test and remove them. A connection is a name, a kind and its settings, stored on this computer only (in
+<code>connections.json</code> in Numera's settings folder, readable by you only). A model holds only the name, so it can be
+shared without its addresses, passwords or tokens; on another computer, add a connection of the same name there.
+Passwords and tokens are never shown again, and never go into a model, notebook, export, log or error message.</p>
+<ul>
+  <li><b>MQTT</b> (3.1.1): an address <code>mqtt://host:1883</code>, an optional user name and password, client id,
+  keep-alive and clean session. Numera subscribes and publishes with QoS 0 or 1, takes retained messages, keeps the connection
+  alive and connects again by itself when the broker goes away (it subscribes again and resends unacknowledged QoS 1
+  messages).</li>
+  <li><b>HTTP</b>: an address <code>http://host:8080/api</code>, with a user name and password (Basic) or a token
+  (<code>Authorization: Bearer</code>). A live block reads with a GET at an interval, or sends with POST or PUT, to a path after the
+  connection's address. A slow server never holds a run up: a value not sent yet is replaced by a newer one.</li>
+  <li><b>Payloads.</b> A message or answer is read as a number (<code>21.5</code>), a text with a number in it
+  (<code>21.5 °C</code>), <code>true</code>/<code>false</code>/<code>on</code>/<code>off</code>, or JSON with a <b>field</b> to pick:
+  <code>temp</code>, <code>sensors.0.value</code> or <code>sensors[0].value</code>. Sent values are a plain number, or
+  <code>{"field": value}</code> with a field.</li>
+  <li><b>Encryption.</b> <code>mqtts://</code> and <code>https://</code> are not available yet. A password or token sent to another
+  computer over plain MQTT or HTTP can be read by anyone on the network between: the dialog warns before you save one, and
+  before a run. Use them on your own network, or a broker on this computer.</li>
+  <li><b>Safety.</b> Opening a model never connects to anything. Before a run that uses connections, Numera shows what it will read and
+  where it will write, and you allow <b>reading</b> and <b>writing</b> separately (writing is off until you tick it). A model from
+  elsewhere (see Files from elsewhere) connects to nothing until you trust it. In <code>numera web</code> all of this goes through the
+  session's token, like every other call.</li>
+</ul>
 <p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
 (under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
 As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,
