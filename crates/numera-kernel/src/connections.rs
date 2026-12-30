@@ -119,8 +119,17 @@ pub fn parse_address(url: &str, kind: &str) -> Result<Address, String> {
 
 // ---------------------------------------------------------------- the store
 
+/// For the tests of runs: the store to use instead of the configuration folder's (the
+/// folder is process-wide and other tests change it).
+#[cfg(test)]
+pub(crate) static TEST_STORE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 /// The file, in the user's configuration folder.
 pub fn store_path() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(p) = TEST_STORE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(p);
+    }
     crate::ai::config_dir().map(|d| d.join("connections.json")).ok_or_else(|| "cannot find the user's configuration folder".to_string())
 }
 

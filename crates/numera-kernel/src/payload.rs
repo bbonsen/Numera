@@ -31,6 +31,49 @@ pub fn read_number(payload: &[u8], field: Option<&str>) -> Result<f64, String> {
     }
 }
 
+/// `w` numbers from `payload`: one as [`read_number`]; several from a JSON array (at
+/// `field`, if given) of exactly `w` numbers, or a text of `w` numbers apart by commas or spaces.
+pub fn read_numbers(payload: &[u8], field: Option<&str>, w: usize) -> Result<Vec<f64>, String> {
+    if w <= 1 {
+        return read_number(payload, field).map(|x| vec![x]);
+    }
+    let text = std::str::from_utf8(payload).map_err(|_| "the payload is not text".to_string())?.trim();
+    let f = field.map(str::trim).filter(|f| !f.is_empty());
+    let v: Option<Json> = serde_json::from_str(text).ok();
+    let arr = match (&v, f) {
+        (Some(v), Some(f)) => pick(v, f).ok_or_else(|| format!("the payload has no field `{f}`: {}", sample(text)))?.as_array().cloned(),
+        (Some(v), None) => v.as_array().cloned(),
+        (None, Some(f)) => return Err(format!("the payload is not JSON, so it has no field `{f}`: {}", sample(text))),
+        (None, None) => {
+            let xs: Result<Vec<f64>, _> = text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|t| !t.is_empty()).map(str::parse::<f64>).collect();
+            Some(xs.map_err(|_| format!("expected {w} numbers: {}", sample(text)))?.into_iter().map(Json::from).collect())
+        }
+    };
+    let arr = arr.ok_or_else(|| format!("expected a list of {w} numbers: {}", sample(text)))?;
+    if arr.len() != w {
+        return Err(format!("expected {w} numbers, the payload has {}: {}", arr.len(), sample(text)));
+    }
+    arr.iter().map(|x| number_of(x).ok_or_else(|| format!("not a number in the list: {}", sample(&x.to_string())))).collect()
+}
+
+/// Several numbers as a payload: one as [`write_number`]; more as a JSON array (in `field`).
+pub fn write_numbers(xs: &[f64], field: Option<&str>) -> Vec<u8> {
+    if xs.len() == 1 {
+        return write_number(xs[0], field);
+    }
+    let arr = Json::Array(xs.iter().map(|x| if x.is_finite() { json!(x) } else { Json::Null }).collect());
+    match field.map(str::trim).filter(|f| !f.is_empty()) {
+        None => arr.to_string().into_bytes(),
+        Some(f) => {
+            let mut v = arr;
+            for key in f.replace('[', ".").replace(']', "").rsplit('.').filter(|k| !k.is_empty()) {
+                v = json!({ key: v });
+            }
+            v.to_string().into_bytes()
+        }
+    }
+}
+
 /// The value at a path such as `a.b.0` or `a.b[0]` (array elements counted from 0).
 pub fn pick<'a>(v: &'a Json, path: &str) -> Option<&'a Json> {
     let normal = path.replace('[', ".").replace(']', "");
@@ -155,6 +198,18 @@ mod tests {
         assert!(read_number(p, Some("sensors.2.value")).unwrap_err().contains("no field"));
         assert!(read_number(p, Some("sensors")).unwrap_err().contains("not a number"));
         assert!(read_number(b"hello", Some("x")).unwrap_err().contains("not JSON"));
+    }
+
+    #[test]
+    fn several_numbers() {
+        assert_eq!(read_numbers(b"[1, 2.5, true]", None, 3), Ok(vec![1.0, 2.5, 1.0]));
+        assert_eq!(read_numbers(br#"{"a":{"v":[3,4]}}"#, Some("a.v"), 2), Ok(vec![3.0, 4.0]));
+        assert_eq!(read_numbers(b"1, 2", None, 2), Ok(vec![1.0, 2.0]));
+        assert!(read_numbers(b"[1]", None, 2).unwrap_err().contains("expected 2 numbers"));
+        assert_eq!(read_numbers(b"7", None, 1), Ok(vec![7.0]));
+        assert_eq!(write_numbers(&[1.0, 2.5], None), b"[1.0,2.5]");
+        assert_eq!(write_numbers(&[1.0, 2.0], Some("p.q")), br#"{"p":{"q":[1.0,2.0]}}"#);
+        assert_eq!(write_numbers(&[4.0], None), b"4");
     }
 
     #[test]

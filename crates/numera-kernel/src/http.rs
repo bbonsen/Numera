@@ -198,7 +198,7 @@ pub fn test(c: &Connection) -> Result<String, String> {
 
 #[derive(Default)]
 struct Latest {
-    value: Option<(f64, Instant)>,
+    value: Option<(Vec<f64>, Instant)>,
     error: Option<String>,
     requests: u64,
 }
@@ -212,6 +212,11 @@ pub struct Poll {
 
 impl Poll {
     pub fn start(target: Target, path: &str, interval: Duration, field: Option<String>) -> Result<Poll, String> {
+        Self::start_width(target, path, interval, field, 1)
+    }
+
+    /// The same for `width` numbers per answer ([`payload::read_numbers`]).
+    pub fn start_width(target: Target, path: &str, interval: Duration, field: Option<String>, width: usize) -> Result<Poll, String> {
         let path = target.join(path)?;
         let latest = Arc::new(Mutex::new(Latest::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -224,7 +229,7 @@ impl Poll {
                     let began = Instant::now();
                     let r = target.request("GET", &path, None).and_then(|(status, body)| {
                         if (200..300).contains(&status) {
-                            payload::read_number(&body, field.as_deref())
+                            payload::read_numbers(&body, field.as_deref(), width)
                         } else {
                             Err(status_error(status, &target.address.origin()))
                         }
@@ -250,7 +255,12 @@ impl Poll {
 
     /// The newest number and when it came.
     pub fn value(&self) -> Option<(f64, Instant)> {
-        self.latest.lock().ok().and_then(|g| g.value)
+        self.values().map(|(v, at)| (v[0], at))
+    }
+
+    /// The newest numbers and when they came.
+    pub fn values(&self) -> Option<(Vec<f64>, Instant)> {
+        self.latest.lock().ok().and_then(|g| g.value.clone())
     }
 
     /// The last request's error, if it failed.
@@ -274,7 +284,7 @@ impl Drop for Poll {
 
 #[derive(Default)]
 struct Outbox {
-    pending: Option<f64>,
+    pending: Option<Vec<f64>>,
     error: Option<String>,
     sent: u64,
 }
@@ -324,7 +334,7 @@ impl Send {
                     };
                     let Some(x) = x else { continue };
                     last = Some(Instant::now());
-                    let body = payload::write_number(x, field.as_deref());
+                    let body = payload::write_numbers(&x, field.as_deref());
                     let r = target.request(&method, &path, Some((&body, ctype)));
                     let mut g = o.0.lock().unwrap_or_else(|e| e.into_inner());
                     match r {
@@ -346,9 +356,14 @@ impl Send {
 
     /// Queue `x`, replacing a number not sent yet.
     pub fn send(&self, x: f64) {
+        self.send_all(&[x]);
+    }
+
+    /// Queue several numbers (sent as a JSON array), replacing those not sent yet.
+    pub fn send_all(&self, xs: &[f64]) {
         let (m, cv) = &*self.outbox;
         if let Ok(mut g) = m.lock() {
-            g.pending = Some(x);
+            g.pending = Some(xs.to_vec());
         }
         cv.notify_one();
     }

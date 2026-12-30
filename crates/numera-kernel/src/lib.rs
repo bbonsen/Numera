@@ -6,6 +6,7 @@
 pub mod ai;
 pub mod connections;
 pub mod http;
+pub mod live;
 pub mod live_links;
 pub mod mqtt;
 pub mod payload;
@@ -76,6 +77,12 @@ struct SimJob {
     realtime: Option<numera_sim::RealTime>,
     /// A changed model for a real-time run, to take between two steps.
     update: Mutex<Option<numera_sim::Model>>,
+    /// The dashboard's control values waiting for the next step (`live_set`).
+    controls: live::Controls,
+    /// The ids of the model's controls.
+    control_ids: Vec<String>,
+    /// How each live point is doing.
+    live_status: live::Status,
 }
 
 #[derive(Default)]
@@ -130,6 +137,12 @@ fn rt_json(s: &numera_sim::RtStats, speed: f64) -> Json {
         "wall": s.wall,
         "updates": s.updates,
         "note": s.note,
+        "live_points": s.live_points,
+        "live_received": s.live_received,
+        "live_overwritten": s.live_overwritten,
+        "live_rejected": s.live_rejected,
+        "live_timeouts": s.live_timeouts,
+        "live_sent": s.live_sent,
     })
 }
 
@@ -1291,6 +1304,8 @@ fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
 
 impl Kernel {
     pub fn new() -> Self {
+        // real-time runs from the language use the stored connections (help "Live data")
+        live::install_factory();
         Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default(), live: Default::default() }
     }
 
@@ -1644,7 +1659,21 @@ impl Kernel {
                 }
                 self.next_job += 1;
                 let id = self.next_job;
-                let job = Arc::new(SimJob { model, state: Mutex::default(), stop: AtomicBool::new(false), realtime, update: Mutex::default() });
+                // live data: only in a real-time run, and only as the grant and trust allow
+                let grant = live::Grant::from_args(args);
+                let trusted = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).is_none_or(|p| trust::status(p)["trusted"] == true);
+                let control_ids = numera_sim::live::plan(&model)?.into_iter().filter(|p| numera_sim::live::is_control(&p.kind)).map(|p| p.block).collect();
+                let job = Arc::new(SimJob {
+                    model,
+                    state: Mutex::default(),
+                    stop: AtomicBool::new(false),
+                    realtime,
+                    update: Mutex::default(),
+                    controls: live::Controls::default(),
+                    control_ids,
+                    live_status: live::Status::default(),
+                });
+                let mut io = job.realtime.is_some().then(|| live::KernelLive::new(grant, trusted, job.controls.clone(), job.live_status.clone()));
                 self.sim_jobs.insert(id, job.clone());
                 std::thread::Builder::new()
                     .name("numera-sim".into())
@@ -1668,7 +1697,9 @@ impl Kernel {
                                     None => numera_sim::realtime::Control::Go,
                                 }
                             };
-                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| numera_sim::simulate_realtime(&job.model, opts, &mut control)))
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                numera_sim::realtime::simulate_realtime_live(&job.model, opts, &mut control, io.as_mut().map(|io| io as &mut dyn numera_sim::live::LiveIo))
+                            }))
                                 .unwrap_or_else(|_| Err("internal error in the simulator (please report this)".into()));
                             if let Ok(mut st) = job.state.lock() {
                                 st.done = Some(r.map(|(r, s)| {
@@ -1699,6 +1730,24 @@ impl Kernel {
                     .map_err(|e| format!("cannot start the simulation: {e}"))?;
                 Ok(json!({ "job": id }))
             }
+            "live_set" => {
+                let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
+                let job = self.sim_jobs.get(&id).cloned().ok_or("no such simulation")?;
+                let block = str_arg(args, "block")?;
+                let value = args.get("value").and_then(|v| v.as_f64().or_else(|| v.as_bool().map(|b| b as u8 as f64))).ok_or("`value` must be a number or true/false")?;
+                if job.realtime.is_none() {
+                    return Err("controls are set while a model runs in real time".into());
+                }
+                if !job.control_ids.iter().any(|c| c == block) {
+                    return Err(format!("the model has no knob, slider, toggle or push button `{block}`"));
+                }
+                job.controls.lock().map_err(|e| e.to_string())?.insert(block.to_string(), value);
+                Ok(json!({}))
+            }
+            "live_plan" => {
+                let model = model_arg(args, &mut self.interp)?;
+                live::plan(&model, args.get("path").and_then(Json::as_str))
+            }
             "simulate_model_poll" => {
                 let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
                 let job = self.sim_jobs.get(&id).cloned().ok_or("no such simulation")?;
@@ -1708,7 +1757,11 @@ impl Kernel {
                     (st.snapshot.clone(), st.done.take(), st.rt.clone())
                 };
                 let speed = job.realtime.as_ref().map(|o| o.speed);
-                let rt = rt.zip(speed).map(|(s, speed)| rt_json(&s, speed));
+                let rt = rt.zip(speed).map(|(s, speed)| {
+                    let mut j = rt_json(&s, speed);
+                    j["live"] = json!(job.live_status.lock().map(|l| l.clone()).unwrap_or_default());
+                    j
+                });
                 if let Some(r) = done {
                     self.sim_jobs.remove(&id);
                     let r = r?;
