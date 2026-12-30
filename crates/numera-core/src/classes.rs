@@ -786,7 +786,7 @@ impl Interpreter {
                     Ok(vec![v])
                 }
                 Some(Value::Cell(c)) => {
-                    let wanted: Vec<String> = c.data.iter().map(|x| x.text().ok_or_else(|| Error::msg("get: property names must be text")).and_then(&resolve)).collect::<Result<_>>()?;
+                    let wanted: Vec<String> = c.data.iter().map(|x| x.text().ok_or_else(|| Error::msg("get: property names must be text")).and_then(resolve)).collect::<Result<_>>()?;
                     let (r, m) = (elems.len(), wanted.len());
                     let mut data = vec![crate::containers::empty(); r * m];
                     for (i, e) in elems.iter().enumerate() {
