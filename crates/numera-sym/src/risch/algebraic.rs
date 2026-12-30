@@ -1391,7 +1391,7 @@ fn torsion_function(field: &Field, gp: &Rp, gu: &UPoly, places: &[(Place, i64)],
                             for d in 0..sz as i64 {
                                 let shift = big_m - d - i as i64 * e;
                                 let idx = s - shift;
-                                let c = if shift >= 0 && idx >= 0 { ys[i].get(idx as usize).cloned().unwrap_or(Num::ZERO).mul(&gm.powi(i as i64)) } else { Num::ZERO };
+                                let c = if shift >= 0 && idx >= 0 { ys[i].get(idx as usize).cloned().unwrap_or(Num::ZERO).mul(gm.powi(i as i64)) } else { Num::ZERO };
                                 row.push(c);
                             }
                         }

@@ -513,8 +513,8 @@ fn recurrence_sum(f: &Expr, k: &Expr, lo: &Expr, hi: &Expr, m: &Expr, c: i128, o
     let mut rows: Vec<Vec<Expr>> = (0..s).map(|i| terms.iter().map(|t| at(t, m0 + i as i128)).chain([values[i].clone()]).collect()).collect();
     let cs = crate::matrix::gauss_jordan(&mut rows, s).ok()?;
     let g = Expr::add(cs.iter().zip(&terms).map(|(c, t)| binomials(&tidy(&(crate::algebra::cancel(c) * t.clone())))).collect());
-    for i in s..s + 3 {
-        if !crate::algebra::cancel(&(at(&g, m0 + i as i128) - values[i].clone())).is_zero() {
+    for (i, value) in values.iter().enumerate().skip(s) {
+        if !crate::algebra::cancel(&(at(&g, m0 + i as i128) - value.clone())).is_zero() {
             return None;
         }
     }
