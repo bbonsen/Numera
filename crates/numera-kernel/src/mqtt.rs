@@ -6,12 +6,13 @@
 //! thread of its own: a simulation step only reads the newest message of a subscription and
 //! queues messages to publish, and never waits for the network.
 //!
-//! Plain `mqtt://` only; `mqtts://` is refused until the kernel has TLS.
+//! `mqtt://` is plain; `mqtts://` is encrypted with TLS ([`crate::tls`]), the broker's
+//! certificate and name always checked.
 
 use crate::connections::{parse_address, Address, Connection};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use crate::tls::Stream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -189,6 +190,8 @@ pub struct Options {
     pub keep_alive: u16,
     pub clean_session: bool,
     pub timeout: Duration,
+    /// For `mqtts://`.
+    pub tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl std::fmt::Debug for Options {
@@ -207,7 +210,7 @@ fn unique_id() -> String {
 
 impl Options {
     pub fn new(address: Address) -> Options {
-        Options { address, client_id: unique_id(), username: None, password: None, keep_alive: 30, clean_session: true, timeout: Duration::from_secs(5) }
+        Options { address, client_id: unique_id(), username: None, password: None, keep_alive: 30, clean_session: true, timeout: Duration::from_secs(5), tls: None }
     }
 
     pub fn with_login(mut self, username: &str, password: Option<&str>) -> Options {
@@ -230,30 +233,23 @@ impl Options {
         if let Some(cs) = c.flag("clean_session") {
             o.clean_session = cs;
         }
+        if o.address.tls {
+            o.tls = Some(crate::tls::client_config(c)?);
+        }
         Ok(o)
     }
 }
 
-/// Connect and wait for the broker's CONNACK; the stream and whether the broker kept a
-/// session.
-fn handshake(o: &Options) -> Result<(TcpStream, Vec<u8>), String> {
+/// Connect and wait for the broker's CONNACK; the stream and what arrived after it.
+fn handshake(o: &Options) -> Result<(Stream, Vec<u8>), String> {
     let a = &o.address;
-    let addrs: Vec<_> = (a.host.as_str(), a.port).to_socket_addrs().map_err(|e| format!("cannot find {}: {e}", a.host))?.collect();
-    let mut last = format!("cannot find {}", a.host);
-    let mut stream = None;
-    for addr in &addrs {
-        match TcpStream::connect_timeout(addr, o.timeout) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(e) => last = format!("cannot reach the broker {}: {e}", a.origin()),
-        }
-    }
-    let mut s = stream.ok_or(last)?;
-    let _ = s.set_nodelay(true);
-    let _ = s.set_write_timeout(Some(o.timeout));
-    let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+    let tls = match (&o.tls, a.tls) {
+        (Some(t), true) => Some(t),
+        (None, true) => return Err(format!("{} needs the connection's TLS settings", a.origin())),
+        _ => None,
+    };
+    let mut s = crate::tls::connect(a, o.timeout, tls, "the broker")?;
+    s.set_read_timeout(Some(Duration::from_millis(50)));
     s.write_all(&connect_packet(o)).map_err(|e| format!("cannot send to the broker {}: {e}", a.origin()))?;
     let start = Instant::now();
     let mut buf = Vec::new();
@@ -528,7 +524,7 @@ fn run(sh: &Shared, o: &Options) {
 /// One connection, until it fails (`Err`) or the client stops (`Ok`).
 fn session(sh: &Shared, o: &Options) -> Result<(), String> {
     let (mut s, mut buf) = handshake(o)?;
-    let _ = s.set_read_timeout(Some(Duration::from_millis(5)));
+    s.set_read_timeout(Some(Duration::from_millis(5)));
     let origin = o.address.origin();
     let lost = |e: std::io::Error| format!("the connection to the broker {origin} broke: {e}");
     let mut last_sent = Instant::now();
@@ -673,7 +669,7 @@ pub(crate) mod broker {
     //! A small MQTT broker for tests, on 127.0.0.1 with a free port: QoS 0 and 1, retained
     //! messages, wildcards, PINGREQ and an optional user name and password.
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default)]

@@ -29,6 +29,9 @@
       ["client_id", "Client id", "text", "automatic"],
       ["keep_alive", "Keep-alive (s)", "number", 30],
       ["clean_session", "Clean session", "check", true],
+      ["ca_file", "CA file", "text", "system certificates", "mqtts:// and https:// only: a PEM file with the server's own CA, trusted instead of this computer's"],
+      ["client_cert", "Client cert.", "text", "", "a PEM file, for servers that want a client certificate (with its key)"],
+      ["client_key", "Client key", "text", "", "the path of its PEM key file; only the path is stored"],
     ],
     http: [
       ["url", "Address", "text", "http://192.168.1.10:8080/api"],
@@ -36,6 +39,9 @@
       ["password", "Password", "secret", ""],
       ["token", "Token", "secret", "", "sent as “Authorization: Bearer …”"],
       ["timeout", "Timeout (s)", "number", 5],
+      ["ca_file", "CA file", "text", "system certificates", "mqtts:// and https:// only: a PEM file with the server's own CA, trusted instead of this computer's"],
+      ["client_cert", "Client cert.", "text", "", "a PEM file, for servers that want a client certificate (with its key)"],
+      ["client_key", "Client key", "text", "", "the path of its PEM key file; only the path is stored"],
     ],
     serial: [
       ["port", "Port", "port", ""],
@@ -69,23 +75,27 @@
     return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h);
   }
 
-  /** Problems and warnings for an address being typed, before the kernel sees it. */
+  /** Problems with an address being typed, before the kernel sees it. */
   function addressNote(kind, url) {
     const u = (url || "").trim();
     if (!u || !(kind === "mqtt" || kind === "http")) return null;
     const scheme = (/^([a-z]+):\/\//i.exec(u) || [])[1]?.toLowerCase();
-    if (scheme === "mqtts" || scheme === "https" || scheme === "ssl" || scheme === "tls") {
-      return { error: `${scheme}:// (encrypted) connections are not available yet: Numera has no TLS so far.` };
-    }
-    if (!scheme) return { error: `Write the address as ${kind}://host:port.` };
+    if (!scheme) return { error: `Write the address as ${kind}://host:port, or ${kind}s:// for an encrypted connection.` };
+    const ok = kind === "mqtt" ? ["mqtt", "tcp", "mqtts", "ssl", "tls"] : ["http", "https"];
+    if (!ok.includes(scheme)) return { error: `An ${kind.toUpperCase()} connection needs a ${kind}:// or ${kind}s:// address.` };
     return null;
+  }
+
+  /** Whether the address is encrypted (TLS). */
+  function isEncrypted(url) {
+    return /^\s*(mqtts|ssl|tls|https):\/\//i.test(url || "");
   }
 
   /** The warning shown when a password or token would go unencrypted to another computer. */
   function plainSecretWarning(kind, url, secrets) {
     if (!(kind === "mqtt" || kind === "http")) return "";
     const host = hostOf(url);
-    if (!host || hostIsLocal(host) || addressNote(kind, url)) return "";
+    if (!host || hostIsLocal(host) || addressNote(kind, url) || isEncrypted(url)) return "";
     const which = SECRETS.filter((k) => secrets[k]);
     if (!which.length) return "";
     return `The ${which.join(" and the ")} would go unencrypted to ${host}: anyone on the network between can read ${which.length > 1 ? "them" : "it"}.`;
@@ -126,7 +136,7 @@
     return out;
   }
 
-  const api = { KINDS, FIELDS, kindLabel, hostOf, hostIsLocal, addressNote, plainSecretWarning, formToSettings, planLines };
+  const api = { KINDS, FIELDS, kindLabel, hostOf, hostIsLocal, addressNote, isEncrypted, plainSecretWarning, formToSettings, planLines };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;

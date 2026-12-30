@@ -1783,9 +1783,12 @@ Passwords and tokens are never shown again, and never go into a model, notebook,
   (<code>21.5 °C</code>), <code>true</code>/<code>false</code>/<code>on</code>/<code>off</code>, or JSON with a <b>field</b> to pick:
   <code>temp</code>, <code>sensors.0.value</code> or <code>sensors[0].value</code>. Sent values are a plain number, or
   <code>{"field": value}</code> with a field.</li>
-  <li><b>Encryption.</b> <code>mqtts://</code> and <code>https://</code> are not available yet. A password or token sent to another
-  computer over plain MQTT or HTTP can be read by anyone on the network between: the dialog warns before you save one, and
-  before a run. Use them on your own network, or a broker on this computer.</li>
+  <li><b>Encryption.</b> <code>mqtts://</code> (port 8883) and <code>https://</code> (443) are encrypted with TLS. The server's
+  certificate and name are always checked, against this computer's own certificates; for a broker or server with a CA of its own
+  (such as a Mosquitto with a self-made certificate), give that CA's PEM file as <b>CA file</b>, which is then trusted instead.
+  There is no way to skip the check. For servers that want a client certificate, give <b>client cert.</b> and <b>client key</b>
+  (PEM files; only their paths are stored). A password or token sent to another computer over plain <code>mqtt://</code> or
+  <code>http://</code> can be read by anyone on the network between: the dialog warns before you save one, and before a run.</li>
   <li><b>Safety.</b> Opening a model never connects to anything. Before a run that uses connections, Numera shows what it will read and
   where it will write, and you allow <b>reading</b> and <b>writing</b> separately (writing is off until you tick it). A model from
   elsewhere (see Files from elsewhere) connects to nothing until you trust it. In <code>numera web</code> all of this goes through the

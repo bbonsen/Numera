@@ -47,6 +47,8 @@ pub struct Address {
     pub port: u16,
     /// Starts with `/`; with the query, if any.
     pub path: String,
+    /// `mqtts://` or `https://`: TLS, with the certificate and host name checked.
+    pub tls: bool,
 }
 
 impl Address {
@@ -71,22 +73,18 @@ impl Address {
     }
 }
 
-/// Parse an address for `kind` ("mqtt" or "http"). Encrypted addresses (`mqtts://`,
-/// `https://`) are refused for now: the kernel has no TLS.
+/// Parse an address for `kind` ("mqtt" or "http"): `mqtt://` and `http://` are plain,
+/// `mqtts://` and `https://` encrypted (TLS).
 pub fn parse_address(url: &str, kind: &str) -> Result<Address, String> {
     let url = url.trim();
     let (scheme, rest) = url.split_once("://").ok_or_else(|| format!("`{url}` is not an address: write it as {kind}://host:port"))?;
     let scheme = scheme.to_ascii_lowercase();
-    let default_port = match (kind, scheme.as_str()) {
-        ("mqtt", "mqtt" | "tcp") => 1883,
-        ("http", "http") => 80,
-        ("mqtt", "mqtts" | "ssl" | "tls") | ("http", "https") => {
-            return Err(format!(
-                "{scheme}:// (encrypted) connections are not available yet: Numera has no TLS so far. Use {} on your own network or this computer, or a broker or server that also listens without encryption",
-                if kind == "mqtt" { "mqtt://" } else { "http://" }
-            ))
-        }
-        _ => return Err(format!("a {} connection needs a {kind}:// address, not {scheme}://", kind.to_uppercase())),
+    let (default_port, tls) = match (kind, scheme.as_str()) {
+        ("mqtt", "mqtt" | "tcp") => (1883, false),
+        ("mqtt", "mqtts" | "ssl" | "tls") => (8883, true),
+        ("http", "http") => (80, false),
+        ("http", "https") => (443, true),
+        _ => return Err(format!("a {} connection needs a {kind}:// or {kind}s:// address, not {scheme}://", kind.to_uppercase())),
     };
     if rest.contains('@') {
         return Err("put the user name and password in their own fields, not in the address".into());
@@ -116,7 +114,7 @@ pub fn parse_address(url: &str, kind: &str) -> Result<Address, String> {
     if path.chars().any(|c| c.is_control() || c == ' ') {
         return Err(format!("`{url}`: the path has a space or a control character (write %20)"));
     }
-    Ok(Address { scheme: if kind == "mqtt" { "mqtt".into() } else { "http".into() }, host, port, path })
+    Ok(Address { scheme: format!("{kind}{}", if tls { "s" } else { "" }), host, port, path, tls })
 }
 
 // ---------------------------------------------------------------- the store
@@ -233,9 +231,18 @@ fn check_settings(kind: &str, s: &Map<String, Json>) -> Result<(), String> {
             }
         }
     }
+    if matches!(kind, "mqtt" | "http") {
+        let tls = parse_address(text("url"), kind)?.tls;
+        let files = ["ca_file", "client_cert", "client_key"].into_iter().filter(|k| !text(k).trim().is_empty()).collect::<Vec<_>>();
+        if !tls && !files.is_empty() {
+            return Err(format!("{} is for encrypted addresses ({kind}s://)", files.join(", ")));
+        }
+        if text("client_cert").is_empty() != text("client_key").is_empty() {
+            return Err("a client certificate needs both client_cert and client_key".into());
+        }
+    }
     match kind {
         "mqtt" => {
-            parse_address(text("url"), "mqtt")?;
             positive("keep_alive", 65535.0)?;
             if !text("password").is_empty() && text("username").is_empty() {
                 return Err("MQTT sends a password only with a user name".into());
@@ -243,7 +250,6 @@ fn check_settings(kind: &str, s: &Map<String, Json>) -> Result<(), String> {
             Ok(())
         }
         "http" => {
-            parse_address(text("url"), "http")?;
             positive("timeout", 60.0)?;
             if !text("password").is_empty() && !text("token").is_empty() {
                 return Err("give a password (with a user name) or a token, not both".into());
@@ -293,7 +299,7 @@ pub fn warnings(c: &Connection) -> Vec<String> {
     let mut w = Vec::new();
     if matches!(c.kind.as_str(), "mqtt" | "http") {
         if let Some(a) = c.str("url").and_then(|u| parse_address(u, &c.kind).ok()) {
-            if !a.is_local() {
+            if !a.is_local() && !a.tls {
                 for k in SECRETS {
                     if c.str(k).is_some() {
                         w.push(format!("the {k} goes unencrypted to {}: anyone on the network between can read it", a.host));
@@ -479,8 +485,11 @@ mod tests {
         assert_eq!((a.port, a.path.as_str(), a.is_local()), (8080, "/api/v1?x=1", true));
         let a = parse_address("http://[::1]:9000", "http").unwrap();
         assert_eq!((a.host.as_str(), a.port, a.is_local(), a.host_port()), ("::1", 9000, true, "[::1]:9000".to_string()));
-        assert!(parse_address("mqtts://broker:8883", "mqtt").unwrap_err().contains("not available yet"));
-        assert!(parse_address("https://x", "http").unwrap_err().contains("TLS"));
+        let a = parse_address("mqtts://broker", "mqtt").unwrap();
+        assert_eq!((a.port, a.tls, a.origin()), (8883, true, "mqtts://broker:8883".to_string()));
+        let a = parse_address("https://x/y", "http").unwrap();
+        assert_eq!((a.port, a.tls, a.path.as_str()), (443, true, "/y"));
+        assert!(!parse_address("http://x", "http").unwrap().tls);
         assert!(parse_address("http://u:p@host", "http").unwrap_err().contains("own fields"));
         assert!(parse_address("mqtt://host:99999", "mqtt").is_err());
         assert!(parse_address("host:1883", "mqtt").is_err());
@@ -514,6 +523,9 @@ mod tests {
         // ... unless it comes with it; an empty one removes it
         set_at(&path, &json!({ "name": "Plant", "settings": { "url": "mqtt://localhost", "password": "pw2" } })).unwrap();
         assert!(warnings(&resolve_at(&path, "Plant").unwrap()).is_empty());
+        // encrypted: no warning
+        set_at(&path, &json!({ "name": "Plant", "settings": { "url": "mqtts://10.0.0.9", "password": "pw3" } })).unwrap();
+        assert!(warnings(&resolve_at(&path, "Plant").unwrap()).is_empty());
         set_at(&path, &json!({ "name": "Plant", "settings": { "password": "" } })).unwrap();
         assert_eq!(resolve_at(&path, "Plant").unwrap().str("password"), None);
         // renaming, removing
@@ -528,7 +540,8 @@ mod tests {
     fn settings_are_checked() {
         let path = store("checks");
         let bad = |kind: &str, s: Json| add_at(&path, &json!({ "name": "x", "kind": kind, "settings": s })).unwrap_err();
-        assert!(bad("mqtt", json!({ "url": "mqtts://b" })).contains("not available yet"));
+        assert!(bad("mqtt", json!({ "url": "mqtt://b", "ca_file": "/x/ca.pem" })).contains("encrypted addresses"));
+        assert!(bad("http", json!({ "url": "https://b", "client_cert": "/x/c.pem" })).contains("both client_cert and client_key"));
         assert!(bad("mqtt", json!({ "url": "mqtt://b", "password": "p" })).contains("user name"));
         assert!(bad("http", json!({ "url": "http://b", "password": "p", "token": "t" })).contains("not both"));
         assert!(bad("http", json!({ "url": "http://b", "timeout": -1 })).contains("timeout"));

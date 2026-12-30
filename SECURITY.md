@@ -38,9 +38,10 @@ one is like running any other program you download.
   Passwords and tokens are never shown again and never go into a model, notebook, export, log or
   error message, and a changed address forgets them. Opening a model never connects: before a
   run Numera shows what it will read and write, and reading and writing are allowed separately.
-  A model from elsewhere connects to nothing until you trust it. Encrypted `mqtts://` and
-  `https://` are not supported yet; Numera warns before a password goes unencrypted to another
-  computer.
+  A model from elsewhere connects to nothing until you trust it. `mqtts://` and `https://` use
+  TLS (rustls) with the certificate and host name always checked, against the system's trust
+  store or a CA file given for the connection; Numera warns before a password goes unencrypted
+  over plain `mqtt://` or `http://` to another computer.
 - **The MCP server** runs code that the connected assistant sends; give it only to assistants
   you trust. Each call has a time limit.
 

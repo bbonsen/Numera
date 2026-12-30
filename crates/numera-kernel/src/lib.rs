@@ -9,6 +9,7 @@ pub mod http;
 pub mod live_links;
 pub mod mqtt;
 pub mod payload;
+pub mod tls;
 pub mod figures;
 pub mod serial;
 pub mod recovery;

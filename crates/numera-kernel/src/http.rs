@@ -1,11 +1,10 @@
 //! Plain HTTP for live data: read a number with a GET at an interval, send one with POST or
-//! PUT (help "Connections"). HTTP/1.1 on the standard library; `https://` is refused until
-//! the kernel has TLS ([`crate::connections::parse_address`]).
+//! PUT (help "Connections"). HTTP/1.1 on the standard library; `https://` with TLS
+//! ([`crate::tls`]), the server's certificate and name always checked.
 
 use crate::connections::{parse_address, Address, Connection};
 use crate::payload;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +19,7 @@ pub struct Target {
     /// `Authorization` header value; never shown.
     auth: Option<String>,
     pub timeout: Duration,
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl std::fmt::Debug for Target {
@@ -37,7 +37,8 @@ impl Target {
             _ => None,
         };
         let timeout = Duration::from_secs_f64(c.num("timeout").unwrap_or(5.0).clamp(0.1, 60.0));
-        Ok(Target { address, auth, timeout })
+        let tls = if address.tls { Some(crate::tls::client_config(c)?) } else { None };
+        Ok(Target { address, auth, timeout, tls })
     }
 
     /// The path of a request: the block's `path` after the connection's own (`/api` + `temp`
@@ -61,23 +62,8 @@ impl Target {
     /// One request; the status and the body. `path` is a whole path from [`Target::join`].
     pub fn request(&self, method: &str, path: &str, body: Option<(&[u8], &str)>) -> Result<(u16, Vec<u8>), String> {
         let a = &self.address;
-        let addrs: Vec<_> = (a.host.as_str(), a.port).to_socket_addrs().map_err(|e| format!("cannot find {}: {e}", a.host))?.collect();
-        let mut last = format!("cannot find {}", a.host);
-        let mut stream = None;
-        for addr in &addrs {
-            match TcpStream::connect_timeout(addr, self.timeout) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => last = format!("cannot reach {}: {e}", a.origin()),
-            }
-        }
-        let mut s = stream.ok_or(last)?;
-        let _ = s.set_read_timeout(Some(self.timeout));
-        let _ = s.set_write_timeout(Some(self.timeout));
-        let _ = s.set_nodelay(true);
-        let host = if a.port == 80 { a.host.clone() } else { a.host_port() };
+        let mut s = crate::tls::connect(a, self.timeout, self.tls.as_ref(), "the server")?;
+        let host = if a.port == (if a.tls { 443 } else { 80 }) { a.host.clone() } else { a.host_port() };
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: application/json, text/plain, */*\r\nUser-Agent: Numera\r\n");
         if let Some(auth) = &self.auth {
             req.push_str(&format!("Authorization: {auth}\r\n"));

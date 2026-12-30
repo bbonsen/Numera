@@ -11,6 +11,8 @@ numera-doc.workspace = true
 numera-sim.workspace = true
 numera-data.workspace = true
 serde_json.workspace = true
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "=0.7.1"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [target.'cfg(unix)'.dependencies]
