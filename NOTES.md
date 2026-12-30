@@ -527,10 +527,12 @@ generated C's DBC packing and number lines (compared bit for bit with that C in 
 the runner times `new`, `timed_out` and the periods. A run has one serial connection (a stored
 `serial` or `udp` one) and one CAN connection (`can` or `udp`); blocks without one are simulated,
 and nothing is sent anywhere unless the run names it. On stop, error and end each sending block
-with a safe value (`set_safe`) sends it once; a port waits (at most 1 s) until those bytes are
+with a safe value (its `safe` field, one number per signal, or `set_safe`) sends it once; a port waits (at most 1 s) until those bytes are
 out, then closes. Stored settings: serial `{ port, baud: 115200 }`; udp `{ host: "127.0.0.1",
 port, local_port: 0 }`; can `{ interface }` (SocketCAN) or `{ port, bitrate: 500000 }` (slcan).
-`live_links::test(kind, settings)` opens and closes one without sending anything on a bus.
+`live_links::test(kind, settings)` opens and closes one without sending anything on a bus;
+`check_settings` and `address` check and show the settings for desktop's stored connections. A
+connection that fails for good (`LiveIo::error`) stops the run.
 
 Adapters that need their maker's driver are not there yet. PEAK (PCAN-USB) needs PCANBasic
 (`PCANBasic.dll` on Windows, `libPCBUSB` on macOS) loaded at run time: `CAN_Initialize(channel,

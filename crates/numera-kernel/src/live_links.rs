@@ -477,6 +477,36 @@ impl CanLink {
     }
 }
 
+/// Checks the settings of a stored connection of `kind` ("serial", "udp" or "can").
+pub fn check_settings(kind: &str, s: &serde_json::Map<String, Json>) -> Result<(), String> {
+    let s = Json::Object(s.clone());
+    match kind {
+        "serial" => SerialLink::from_stored(kind, &s).map(|_| ()),
+        "udp" => udp_of(&s).map(|_| ()),
+        "can" => CanLink::from_stored(kind, &s).map(|_| ()),
+        _ => Err(format!("`{kind}` is not a kind of connection")),
+    }
+}
+
+/// A short text for lists: `COM3, 115200 bit/s`, `udp://10.0.0.2:17730`, `can0`,
+/// `slcan /dev/cu.usbmodem1, 500 kbit/s`.
+pub fn address(kind: &str, s: &serde_json::Map<String, Json>) -> String {
+    let s = Json::Object(s.clone());
+    match kind {
+        "serial" => match SerialLink::from_stored(kind, &s) {
+            Ok(SerialLink::Port { port, baud }) => format!("{port}, {baud} bit/s"),
+            _ => String::new(),
+        },
+        "udp" => udp_of(&s).map(|(_, to)| format!("udp://{to}")).unwrap_or_default(),
+        "can" => match CanLink::from_stored(kind, &s) {
+            Ok(CanLink::SocketCan { interface }) => interface,
+            Ok(CanLink::Slcan { port, bitrate }) => format!("slcan {port}, {} kbit/s", bitrate / 1000),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
 /// Tries a stored connection: opens its port or socket and closes it again, without sending a
 /// frame or a line. (An slcan adapter gets its set-up commands and then `C`: nothing goes on the bus.)
 pub fn test(kind: &str, settings: &Json) -> Result<String, String> {
@@ -556,7 +586,8 @@ impl LiveLinks {
         Ok(LiveLinks::new(serial.map(|(k, s)| SerialLink::from_stored(k, s)).transpose()?, can.map(|(k, s)| CanLink::from_stored(k, s)).transpose()?))
     }
 
-    /// The safe values of a sending block: sent once when the run ends, stops or fails.
+    /// The safe values of a sending block, in place of its `safe` field: sent once when the
+    /// run ends, stops or fails.
     pub fn set_safe(&mut self, block: &str, values: Vec<f64>) {
         self.safe.retain(|(b, _)| b != block);
         self.safe.push((block.to_string(), values));
@@ -570,6 +601,18 @@ impl LiveLinks {
     /// Why a connection stopped working, if one did: the run should stop.
     pub fn error(&self) -> Option<String> {
         self.serial.as_ref().and_then(Link::error).or_else(|| self.can.as_ref().and_then(CanBus::error))
+    }
+
+    /// A block's `safe` field, unless [`LiveLinks::set_safe`] gave it one already.
+    fn safe_of(&mut self, block: &str, safe: &Option<Vec<f64>>, n: usize) -> Result<(), String> {
+        let Some(v) = safe else { return Ok(()) };
+        if v.len() != n || v.iter().any(|x| !x.is_finite()) {
+            return Err(format!("{block}: `safe` has one number per signal ({n})"));
+        }
+        if !self.safe.iter().any(|(b, _)| b == block) {
+            self.safe.push((block.to_string(), v.clone()));
+        }
+        Ok(())
     }
 
     /// The errors of the last close.
@@ -589,9 +632,10 @@ impl LiveIo for LiveLinks {
                     any_fd |= message_length(signals) > 8;
                     Served::CanIn { message: *message, extended: *extended, signals: signals.clone() }
                 }
-                BlockKind::CanTransmit { message, extended, signals, bytes, .. } if has_can => {
+                BlockKind::CanTransmit { message, extended, signals, bytes, safe, .. } if has_can => {
                     let len = bytes.map_or_else(|| message_length(signals), |b| b as usize);
                     any_fd |= len > 8;
+                    self.safe_of(&p.block, safe, signals.len())?;
                     Served::CanOut(*message, *extended, signals.clone(), len, len > 8)
                 }
                 BlockKind::SerialReceive { signals, .. } if has_serial => {
@@ -600,7 +644,10 @@ impl LiveIo for LiveLinks {
                     }
                     Served::SerialIn
                 }
-                BlockKind::SerialTransmit { .. } if has_serial => Served::SerialOut,
+                BlockKind::SerialTransmit { signals, safe, .. } if has_serial => {
+                    self.safe_of(&p.block, safe, signals.len())?;
+                    Served::SerialOut
+                }
                 _ => continue,
             };
             flags[i] = true;
@@ -667,6 +714,10 @@ impl LiveIo for LiveLinks {
             }
             _ => {}
         }
+    }
+
+    fn error(&mut self) -> Option<String> {
+        LiveLinks::error(self)
     }
 
     fn close(&mut self) {
@@ -1004,7 +1055,7 @@ mod tests {
              "signals":[{"name":"speed","start":0,"length":16,"scale":0.1,"offset":-5,"value":1},{"name":"temp","start":16,"length":12,"signed":true,"scale":0.5}]},
             {"id":"g","type":"gain","k":2},
             {"id":"tx","type":"can_transmit","message":512,"extended":true,
-             "signals":[{"name":"twice","start":0,"length":16,"signed":true,"scale":0.25}]},
+             "signals":[{"name":"twice","start":0,"length":16,"signed":true,"scale":0.25}],"safe":[0]},
             {"id":"srx","type":"serial_receive","signals":[{"name":"a","value":3},{"name":"b"}]},
             {"id":"stx","type":"serial_transmit","period":0.05,"signals":[{"name":"sum"}]},
             {"id":"add","type":"sum","signs":"++"},
@@ -1025,7 +1076,6 @@ mod tests {
             Some(SerialLink::Port { port: pts, baud: 115_200 }),
             Some(CanLink::Udp { local: format!("127.0.0.1:{port}"), to: other.local_addr().unwrap().to_string() }),
         );
-        links.set_safe("tx", vec![0.0]);
         links.set_safe("stx", vec![-1.0]);
         // the frame that a board sends: speed 123.4 (raw 1284 with the offset), temp -3 (raw -6)
         let rx_signals = match &model.blocks[0].kind {
@@ -1087,5 +1137,65 @@ mod tests {
         assert!(lines.len() > 8 && lines.contains(&"3.75") && lines[0] == "3", "{lines:?}");
         assert_eq!(*lines.last().unwrap(), "-1");
         assert!(links.close_errors().is_empty(), "{:?}", links.close_errors());
+    }
+
+    #[test]
+    fn settings_checked_and_shown_for_lists() {
+        use serde_json::json;
+        let map = |v: Json| v.as_object().unwrap().clone();
+        assert!(check_settings("serial", &map(json!({ "port": "COM3" }))).is_ok());
+        assert!(check_settings("can", &map(json!({ "interface": "can0", "port": "COM5" }))).is_err());
+        assert!(check_settings("udp", &map(json!({ "host": "h" }))).is_err());
+        assert!(check_settings("mqtt", &map(json!({}))).is_err());
+        assert_eq!(address("serial", &map(json!({ "port": "COM3", "baud": 9600 }))), "COM3, 9600 bit/s");
+        assert_eq!(address("udp", &map(json!({ "host": "10.0.0.2", "port": 17730 }))), "udp://10.0.0.2:17730");
+        assert_eq!(address("can", &map(json!({ "interface": "vcan0" }))), "vcan0");
+        assert_eq!(address("can", &map(json!({ "port": "/dev/cu.usbmodem1" }))), "slcan /dev/cu.usbmodem1, 500 kbit/s");
+    }
+
+    #[test]
+    fn a_safe_value_needs_one_number_per_signal() {
+        let model = numera_sim::parse_model(
+            r#"{"name":"m","dt":0.01,"t_end":1,"blocks":[{"id":"c","type":"constant","value":1},
+            {"id":"tx","type":"can_transmit","message":1,"signals":[{"name":"a","start":0,"length":8}],"safe":[0,1]}],
+            "connections":[["c","tx"]]}"#,
+        )
+        .unwrap();
+        let points = numera_sim::live::plan(&model).unwrap();
+        let mut links = LiveLinks::new(None, Some(CanLink::Udp { local: "127.0.0.1:0".into(), to: "127.0.0.1:9".into() }));
+        assert!(links.open(&points).unwrap_err().contains("one number per signal"));
+        assert!(links.can.is_none(), "nothing opened");
+    }
+
+    /// A port that goes away stops the run with the reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_stops_when_its_port_goes_away() {
+        use numera_sim::realtime::{simulate_realtime_live, Control, RealTime};
+        let model = numera_sim::parse_model(
+            r#"{"name":"m","dt":0.01,"t_end":10,"blocks":[{"id":"rx","type":"serial_receive","signals":[{"name":"a"}]},{"id":"o","type":"outport"}],
+            "connections":[["rx","o"]]}"#,
+        )
+        .unwrap();
+        let (master, pts) = pty();
+        let mut master = Some(master);
+        let mut links = LiveLinks::new(Some(SerialLink::Port { port: pts, baud: 115_200 }), None);
+        let run = RealTime { speed: 1.0, duration: Some(10.0), ..RealTime::default() };
+        let started = Instant::now();
+        let r = simulate_realtime_live(
+            &model,
+            &run,
+            &mut |res, _| {
+                if res.t.last().is_some_and(|t| *t >= 0.1) {
+                    // the device is unplugged
+                    master = None;
+                }
+                Control::Go
+            },
+            Some(&mut links),
+        );
+        let Err(e) = r else { panic!("the run went on") };
+        assert!(e.contains("disconnected"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(8), "it stopped early");
     }
 }

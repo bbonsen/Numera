@@ -94,7 +94,7 @@ fn link_end(link: &Link, id: &str, names: &[String], values: &[f64], receive: bo
             let kind = if receive {
                 BlockKind::SerialReceive { signals, status: false, timeout: 1.0, sim_input: false }
             } else {
-                BlockKind::SerialTransmit { signals, period: None }
+                BlockKind::SerialTransmit { signals, period: None, safe: None }
             };
             Ok((vec![Block::new(id, kind)], (1..=names.len()).map(|p| (id.to_string(), p)).collect()))
         }
@@ -117,7 +117,7 @@ fn link_end(link: &Link, id: &str, names: &[String], values: &[f64], receive: bo
                 let kind = if receive {
                     BlockKind::CanReceive { message, extended: false, signals, status: false, timeout: 1.0, sim_input: false }
                 } else {
-                    BlockKind::CanTransmit { message, extended: false, signals, period: None, bytes: None }
+                    BlockKind::CanTransmit { message, extended: false, signals, period: None, bytes: None, safe: None }
                 };
                 blocks.push(Block::new(&bid, kind));
             }

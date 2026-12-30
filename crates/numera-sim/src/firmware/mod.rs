@@ -760,7 +760,7 @@ fn check_serial(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> bool {
                     errors.push(format!("{id}: the time-out must be above 0 s"));
                 }
             }
-            BlockKind::SerialTransmit { signals, period } => {
+            BlockKind::SerialTransmit { signals, period, .. } => {
                 if let Some(other) = transmit.replace(id) {
                     errors.push(format!("{other} and {id} both send on the serial port; use one block with all numbers"));
                 }
@@ -1101,7 +1101,7 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
                 let values: Vec<String> = (0..n).map(|k| format!("{id}_numbers[{k}]")).collect();
                 receive_code(&mut other, &mut reads, model, name, io, &format!("serial_receive({id}_numbers, {n}u)"), &values, *status, *timeout);
             }
-            BlockKind::SerialTransmit { signals, period } => {
+            BlockKind::SerialTransmit { signals, period, .. } => {
                 other.push_str(SERIAL_TRANSMIT_C);
                 let n = signals.len();
                 let mut send = format!("        char line[{}];\n        unsigned n = 0;\n", 15 * n);

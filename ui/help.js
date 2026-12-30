@@ -1779,6 +1779,13 @@ input, and CAN and serial blocks get their live data the same way. The connectio
 out sends to a topic, the live in blocks of that topic read one step later. See <code>examples/live_dashboard.nsim</code>, and in code
 <code>[t, y, names, info] = simulate("live_dashboard.nsim", "RealTime", 1, "Duration", 60)</code>; <code>"Live", false</code> runs
 without live connections, and <code>info</code> counts the live values taken, sent and timed out.</p>
+<p><b>Live CAN and serial.</b> In a real-time run the CAN receive and transmit blocks use the computer's CAN connection chosen for the
+run, and the serial blocks its serial connection: a serial port (<code>COM3</code> on Windows, where it has not been tried on a real
+computer yet), an slcan USB adapter (the usual way to a CAN bus on macOS and Windows; classic CAN, not CAN FD), a SocketCAN
+interface such as <code>can0</code> on Linux, or UDP (a line of numbers, or a CAN frame as the desktop program sends it, in each
+datagram). The messages and lines are read and written exactly as on a board, with the same <b>new</b> and <b>timed out</b>
+outputs; a block without a connection runs as in a simulation. A transmit block's <b>safe</b> (one number per signal) is sent once
+when the run ends, is stopped or fails, before the port closes.</p>
 <p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
 (under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
 As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,
