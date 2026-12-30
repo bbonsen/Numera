@@ -112,8 +112,9 @@ fn single(eq: &Expr, x: &Expr) -> Result<Conditional, String> {
 
 /// The conditions under which `eq` can hold, from the ranges of the functions that are
 /// inverted to reach `x` when one side of `eq` is free of `x`: `sqrt(u) == w` needs
-/// `0 <= real(w)`, `log(u) == w` needs `-pi < imag(w) <= pi`, `asin`, `acos` and `atan`
-/// bound `real(w)`. Conditions that hold are left out; `None` when one fails (no solution).
+/// `0 <= real(w)`, another fractional power `u^r == w` (`0 < |r| < 1`) needs
+/// `-|r|*pi < angle(w) <= |r|*pi` (`0 <= w` for a real `w`), `log(u) == w` needs
+/// `-pi < imag(w) <= pi`, `asin`, `acos` and `atan` bound `real(w)`. Conditions that hold are left out; `None` when one fails (no solution).
 pub fn domain_of(eq: &Expr, x: &Expr) -> Option<Vec<Expr>> {
     let (l, r) = match eq.node() {
         Node::Eq(a, b) => (a.clone(), b.clone()),
@@ -155,6 +156,43 @@ fn inverse_ranges(side: &Expr, w: &Expr, x: &Expr, out: &mut Vec<Expr>) -> Optio
             let re = real_part(w);
             condition(Expr::relation(Cmp::Le, Expr::zero(), re), out)?;
             return inverse_ranges(u, &simplify(&w.powi(2)), x, out);
+        }
+        Node::Pow(u, k) if k.as_num().is_some_and(|k| k.is_exact() && !k.is_integer()) => {
+            // the principal branch: u^r = exp(r·log u) has −|r|·π < angle ≤ |r|·π (for r < 0
+            // the ends swap and 0 is left out); for |r| ≥ 1 that covers every angle
+            let r = k.as_num()?;
+            let rf = r.to_f64();
+            if let Ok(z) = crate::eval::eval_const(w) {
+                if z.re == 0.0 && z.im == 0.0 {
+                    if rf < 0.0 {
+                        return None;
+                    }
+                } else if rf.abs() < 1.0 {
+                    let arg = z.im.atan2(z.re);
+                    let lim = rf.abs() * std::f64::consts::PI;
+                    let tol = 1e-12;
+                    let inside = if rf > 0.0 { arg > -lim + tol && arg <= lim + tol } else { arg >= -lim - tol && arg < lim - tol };
+                    if !inside {
+                        return None;
+                    }
+                }
+            } else if rf.abs() < 1.0 {
+                if crate::assume::is_real(w) {
+                    condition(Expr::relation(if rf > 0.0 { Cmp::Le } else { Cmp::Lt }, Expr::zero(), w.clone()), out)?;
+                } else {
+                    let lim = Expr::num(r.abs()) * pi();
+                    let angle = Expr::pfun("angle", vec![w.clone()], vec![0]);
+                    let (lo, hi) = if rf > 0.0 { (Cmp::Lt, Cmp::Le) } else { (Cmp::Le, Cmp::Lt) };
+                    condition(Expr::relation(lo, lim.neg(), angle.clone()), out)?;
+                    condition(Expr::relation(hi, angle, lim), out)?;
+                    if rf < 0.0 {
+                        condition(Expr::relation(Cmp::Ne, w.clone(), Expr::zero()), out)?;
+                    }
+                }
+            } else if rf < 0.0 {
+                condition(Expr::relation(Cmp::Ne, w.clone(), Expr::zero()), out)?;
+            }
+            return inverse_ranges(u, &simplify(&Expr::pow(w.clone(), Expr::num(r.recip()))), x, out);
         }
         Node::Pow(b, _) if matches!(b.node(), Node::Const(Const::E)) => {
             // exp never vanishes; it is periodic, so the logarithm is one of many inverses
