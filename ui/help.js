@@ -1765,6 +1765,19 @@ a step whenever the board's outputs arrive, so its log follows <code>expected.ns
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
 In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>
+<p><b>Live data and dashboard controls.</b> A <b>knob</b> or <b>slider</b> (a value between <b>min</b> and <b>max</b>, in steps of
+<b>step</b>; 0 is any value), a <b>toggle</b> (<b>on</b> or <b>off</b>) and a <b>push button</b> (<b>on</b> while held, else <b>off</b>) are
+sources set from the model's dashboard while it runs in real time; turning one is a write between two steps, not a new start. In a
+simulation and in generated C they are constants (tunable on a board with live tuning). A <b>live in</b> block takes a value from a
+live connection of the computer: <b>connection</b> is its name (its address and passwords are stored on the computer, never in the
+model), <b>topic</b> the MQTT topic or HTTP path, <b>field</b> a field of a JSON message (<code>data.temp</code>). Until the first message it
+puts out its <b>value</b>; with <b>status</b> it also has <b>new</b> (1 in the step that took a message) and <b>timed_out</b> (1 without a
+message for <b>timeout</b> seconds), as the CAN receive block. A <b>live out</b> block sends its input when it changes, or every
+<b>period</b>. Without a live connection (a simulation, or not connected) they run on their value or, with <b>sim input</b>, on their
+input, and CAN and serial blocks get their live data the same way. The connection <code>loopback</code> needs no network: what a live
+out sends to a topic, the live in blocks of that topic read one step later. See <code>examples/live_dashboard.nsim</code>, and in code
+<code>[t, y, names, info] = simulate("live_dashboard.nsim", "RealTime", 1, "Duration", 60)</code>; <code>"Live", false</code> runs
+without live connections, and <code>info</code> counts the live values taken, sent and timed out.</p>
 <p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
 (under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
 As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,

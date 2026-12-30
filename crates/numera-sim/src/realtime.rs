@@ -6,9 +6,16 @@
 //! its period is an *overrun*; the run then does not hurry to catch up but goes on from now.
 //! Parameters change between two steps: the model is compiled again, and the run goes on with
 //! its states if the layout of the model stayed the same.
+//!
+//! Live data ([`simulate_realtime_live`]) needs no new compilation: between two steps a
+//! [`LiveIo`] hands over the newest values of the dashboard's controls and of live
+//! connections, which go into the run's state, and takes the outputs that are due.
 
-use crate::engine::{run_fixed_from, Carry, Compiled, Segment, SimResult};
-use crate::model::Model;
+use crate::engine::{run_fixed_from, Carry, Compiled, RunState, Segment, SimResult, StepIo};
+use crate::live::{self, LiveInbox, LiveIo, LivePoint};
+use crate::model::{flatten, BlockKind, Model, PATH_SEP};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// How to run in real time.
@@ -46,6 +53,18 @@ pub struct RtStats {
     pub updates: u32,
     /// Why the last change could not be taken while running.
     pub note: Option<String>,
+    /// Live points served by the run's [`LiveIo`].
+    pub live_points: u32,
+    /// Live values taken in by the steps, and values overwritten by a newer one before a step
+    /// took them (data faster than the step).
+    pub live_received: u64,
+    pub live_overwritten: u64,
+    /// Live values with the wrong number of elements, which were not taken.
+    pub live_rejected: u64,
+    /// Times a live input went without data for its `timeout`.
+    pub live_timeouts: u64,
+    /// Live values handed over to be sent.
+    pub live_sent: u64,
 }
 
 /// What the run does after a step; see [`simulate_realtime`].
@@ -63,6 +82,24 @@ const MOST_POINTS: usize = 400_000;
 /// results so far; it paces nothing itself and should return quickly. A run that is stopped
 /// ends with the results so far (not with an error).
 pub fn simulate_realtime(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control) -> Result<(SimResult, RtStats), String> {
+    simulate_realtime_live(model, opts, control, None)
+}
+
+/// [`simulate_realtime`] with live inputs and outputs: `io` serves the live points it chooses
+/// ([`LiveIo::open`]); between two steps the run takes their newest values and hands over the
+/// outputs that are due. It is closed when the run ends, also by an error.
+pub fn simulate_realtime_live(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control, io: Option<&mut dyn LiveIo>) -> Result<(SimResult, RtStats), String> {
+    match io {
+        None => run(model, opts, control, None),
+        Some(io) => {
+            let r = run(model, opts, control, Some(&mut *io));
+            io.close();
+            r
+        }
+    }
+}
+
+fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control, io: Option<&mut dyn LiveIo>) -> Result<(SimResult, RtStats), String> {
     if !model.solver.is_fixed_step() {
         return Err(format!("real-time runs need a fixed-step solver (euler, rk4 or ros2), not {:?}", model.solver).to_lowercase());
     }
@@ -73,12 +110,37 @@ pub fn simulate_realtime(model: &Model, opts: &RealTime, control: &mut dyn FnMut
     if duration.is_nan() || duration < 0.0 {
         return Err("the duration of a real-time run must be 0 or more (Inf: until stopped)".into());
     }
+    // the live points that `io` serves become inports, which the steps write
+    let mut served: HashSet<String> = HashSet::new();
+    let mut live_setup = None;
+    if let Some(io) = io {
+        let plain = Compiled::new(model)?;
+        let flat = flatten(model)?;
+        let widths: HashMap<String, usize> = flat
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::LiveOut { .. }))
+            .filter_map(|b| plain.width_into(&b.id).map(|w| (b.id.clone(), w)))
+            .collect();
+        let points = live::points(&flat, &widths);
+        let on = io.open(&points)?;
+        if on.len() != points.len() {
+            return Err(format!("the live connections answered for {} live points, not {}", on.len(), points.len()));
+        }
+        served = points.iter().zip(&on).filter(|(_, &s)| s).map(|(p, _)| p.block.clone()).collect();
+        live_setup = Some((io, points, on));
+    }
     let compile = |m: &Model| -> Result<Compiled, String> {
-        let mut c = Compiled::new(m)?;
+        let mut c = if served.is_empty() { Compiled::new(m)? } else { Compiled::new(&live::lower(&flatten(m)?, &served)?)? };
         c.model.t_end = duration; // may be infinite: Compiled::new wants a finite one
         Ok(c)
     };
     let mut c = compile(model)?;
+    let counts = LiveCounts::default();
+    let mut live = match live_setup {
+        Some((io, points, on)) => Some(LiveRun::new(&c, io, points, &on, &counts)?),
+        None => None,
+    };
     let dt = c.model.dt;
     let period = dt / opts.speed;
     let keep = ((opts.keep / dt).ceil() as usize).clamp(2, MOST_POINTS);
@@ -109,6 +171,7 @@ pub fn simulate_realtime(model: &Model, opts: &RealTime, control: &mut dyn FnMut
                 stats.wall = start.elapsed().as_secs_f64();
                 began = stats.wall;
                 deadline += period;
+                counts.copy_to(&mut stats);
                 match control(r, &stats) {
                     Control::Go => {}
                     Control::Stop => stop = true,
@@ -117,8 +180,9 @@ pub fn simulate_realtime(model: &Model, opts: &RealTime, control: &mut dyn FnMut
                 trim = r.t.len() >= 2 * keep;
                 !(stop || update.is_some() || trim)
             };
-            run_fixed_from(&c, Some(&mut observe), carry.take())?
+            run_fixed_from(&c, Some(&mut observe), carry.take(), live.as_mut().map(|l| l as &mut dyn StepIo))?
         };
+        counts.copy_to(&mut stats);
         let mut k = match segment {
             Segment::Done((r, ..)) => return Ok((r, stats)),
             Segment::Paused(k) => k,
@@ -140,6 +204,186 @@ pub fn simulate_realtime(model: &Model, opts: &RealTime, control: &mut dyn FnMut
             }
         }
         carry = Some(k);
+    }
+}
+
+/// The live counters of a run, shared by the steps (which count) and the observer (which
+/// reports them).
+#[derive(Default)]
+struct LiveCounts {
+    points: Cell<u32>,
+    received: Cell<u64>,
+    overwritten: Cell<u64>,
+    rejected: Cell<u64>,
+    timeouts: Cell<u64>,
+    sent: Cell<u64>,
+}
+
+impl LiveCounts {
+    fn copy_to(&self, s: &mut RtStats) {
+        s.live_points = self.points.get();
+        s.live_received = self.received.get();
+        s.live_overwritten = self.overwritten.get();
+        s.live_rejected = self.rejected.get();
+        s.live_timeouts = self.timeouts.get();
+        s.live_sent = self.sent.get();
+    }
+}
+
+/// A served live input: the inports its values go to, and its status.
+struct InSlot {
+    point: usize,
+    /// (inport id, width), in the order of the point's values.
+    to: Vec<(String, usize)>,
+    /// The inports of `new` and `timed_out`.
+    status: Option<[String; 2]>,
+    timeout: Option<f64>,
+    /// Model time of the last value (the start before the first).
+    last: f64,
+    timed_out: bool,
+    /// A control: its values are positions, mapped to its range.
+    control: Option<BlockKind>,
+}
+
+/// A served live output: where its values are in `y`, and when it is due.
+struct OutSlot {
+    point: usize,
+    at: Vec<(usize, usize)>,
+    /// Every `period` seconds; `None`: when the values change.
+    period: Option<f64>,
+    next: f64,
+    last: Option<Vec<f64>>,
+    buf: Vec<f64>,
+}
+
+/// The live inputs and outputs of a real-time run, between its steps.
+struct LiveRun<'a> {
+    io: &'a mut dyn LiveIo,
+    inbox: LiveInbox,
+    ins: Vec<InSlot>,
+    outs: Vec<OutSlot>,
+    counts: &'a LiveCounts,
+    buf: Vec<f64>,
+    dt: f64,
+}
+
+impl<'a> LiveRun<'a> {
+    fn new(c: &Compiled, io: &'a mut dyn LiveIo, points: Vec<LivePoint>, on: &[bool], counts: &'a LiveCounts) -> Result<LiveRun<'a>, String> {
+        let dt = c.model.dt;
+        let sub = |b: &str, n: &str| format!("{b}{PATH_SEP}{n}");
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        for (i, p) in points.iter().enumerate().filter(|(i, _)| on[*i]) {
+            let b = &p.block;
+            if p.input {
+                let (to, status, timeout) = match &p.kind {
+                    BlockKind::LiveIn { status, timeout, .. } => (vec![(b.clone(), p.width())], status.then(|| [sub(b, "new"), sub(b, "timed_out")]), *timeout),
+                    BlockKind::CanReceive { signals, status, timeout, .. } => (signals.iter().map(|s| (sub(b, &s.name), 1)).collect(), status.then(|| [sub(b, "new"), sub(b, "timed_out")]), Some(*timeout)),
+                    BlockKind::SerialReceive { signals, status, timeout, .. } => (signals.iter().map(|s| (sub(b, &s.name), 1)).collect(), status.then(|| [sub(b, "new"), sub(b, "timed_out")]), Some(*timeout)),
+                    _ => (vec![(b.clone(), 1)], None, None),
+                };
+                let ids = to.iter().map(|(id, _)| id).chain(status.iter().flatten());
+                if let Some(id) = ids.into_iter().find(|id| c.index_of(id).is_none()) {
+                    return Err(format!("internal error: the live input `{id}` has no inport"));
+                }
+                ins.push(InSlot { point: i, to, status, timeout, last: 0.0, timed_out: false, control: live::is_control(&p.kind).then(|| p.kind.clone()) });
+            } else {
+                let (from, period): (Vec<String>, Option<f64>) = match &p.kind {
+                    BlockKind::LiveOut { period, .. } => (vec![b.clone()], *period),
+                    BlockKind::CanTransmit { signals, period, .. } => (signals.iter().map(|s| sub(b, &s.name)).collect(), Some(period.unwrap_or(dt))),
+                    BlockKind::SerialTransmit { signals, period } => (signals.iter().map(|s| sub(b, &s.name)).collect(), Some(period.unwrap_or(dt))),
+                    _ => continue,
+                };
+                let at = from.iter().map(|id| c.input_slot(id).ok_or_else(|| format!("internal error: the live output `{id}` has no input"))).collect::<Result<Vec<_>, _>>()?;
+                let n = at.iter().map(|a| a.1).sum();
+                outs.push(OutSlot { point: i, at, period, next: 0.0, last: None, buf: vec![0.0; n] });
+            }
+        }
+        counts.points.set(on.iter().filter(|s| **s).count() as u32);
+        Ok(LiveRun { io, inbox: LiveInbox::new(&points), ins, outs, counts, buf: Vec::new(), dt })
+    }
+}
+
+/// Write `v` as the value of inport `id`.
+fn put(rs: &mut RunState, id: &str, v: &[f64]) {
+    match rs.inports.get_mut(id) {
+        Some(old) => {
+            old.clear();
+            old.extend_from_slice(v);
+        }
+        None => {
+            rs.inports.insert(id.to_string(), v.to_vec());
+        }
+    }
+}
+
+impl StepIo for LiveRun<'_> {
+    fn before(&mut self, t: f64, rs: &mut RunState) -> Result<(), String> {
+        self.io.read(t, &mut self.inbox);
+        if let Some(e) = self.io.error() {
+            return Err(e);
+        }
+        let eps = 1e-9 * self.dt;
+        for s in &mut self.ins {
+            let got = match self.inbox.take(s.point) {
+                Some(v) => {
+                    self.buf.clear();
+                    match &s.control {
+                        Some(k) => self.buf.extend(v.iter().map(|&x| live::control_value(k, x))),
+                        None => self.buf.extend_from_slice(v),
+                    }
+                    let mut k = 0;
+                    for (id, w) in &s.to {
+                        put(rs, id, &self.buf[k..k + w]);
+                        k += w;
+                    }
+                    s.last = t;
+                    self.counts.received.set(self.counts.received.get() + 1);
+                    true
+                }
+                None => false,
+            };
+            if let Some([new, timed_out]) = &s.status {
+                let late = s.timeout.is_some_and(|to| t - s.last > to + eps);
+                if late && !s.timed_out {
+                    self.counts.timeouts.set(self.counts.timeouts.get() + 1);
+                }
+                s.timed_out = late;
+                put(rs, new, &[got as u8 as f64]);
+                put(rs, timed_out, &[late as u8 as f64]);
+            }
+        }
+        self.counts.overwritten.set(self.inbox.overwritten);
+        self.counts.rejected.set(self.inbox.rejected);
+        Ok(())
+    }
+
+    fn after(&mut self, t: f64, y: &[f64]) {
+        let eps = 1e-9 * self.dt;
+        for s in &mut self.outs {
+            let mut k = 0;
+            for &(off, w) in &s.at {
+                s.buf[k..k + w].copy_from_slice(&y[off..off + w]);
+                k += w;
+            }
+            let due = match s.period {
+                Some(p) => {
+                    let due = t + eps >= s.next;
+                    while s.next <= t + eps {
+                        s.next += p;
+                    }
+                    due
+                }
+                None => s.last.as_deref() != Some(&s.buf[..]),
+            };
+            if due {
+                self.io.write(t, s.point, &s.buf);
+                match &mut s.last {
+                    Some(l) => l.copy_from_slice(&s.buf),
+                    None => s.last = Some(s.buf.clone()),
+                }
+                self.counts.sent.set(self.counts.sent.get() + 1);
+            }
+        }
     }
 }
 
