@@ -390,8 +390,8 @@
     "logic.op": ["and", "or", "xor", "not", "nand", "nor"].map((o) => [o, o]),
     "led.style": [["onoff", "on/off"], ["levels", "a colour per value"]],
     distribution: [["normal", "normal (Gaussian)"], ["uniform", "uniform"]],
-    "heat1d.left": [["temperature", "temperature (input TL)"], ["flux", "heat flux into the rod, W/m² (input qL)"]],
-    "heat1d.right": [["temperature", "temperature (input TR)"], ["flux", "heat flux into the rod, W/m² (input qR)"]],
+    "heat1d.left": [["temperature", "temperature (input TL)"], ["flux", "heat flux in (input qL)"]],
+    "heat1d.right": [["temperature", "temperature (input TR)"], ["flux", "heat flux in (input qR)"]],
   };
   // control ports of a conditional subsystem, on its top edge (after the data inputs)
   const CTL_PORTS = { enabled: ["en"], triggered: ["trig"], enabled_triggered: ["en", "trig"], action: ["act"] };
@@ -415,6 +415,8 @@
     "heat1d.k": "thermal conductivity in W/(m·K)",
     "heat1d.rho": "density in kg/m³",
     "heat1d.cp": "specific heat capacity in J/(kg·K)",
+    "heat1d.left": "the left end (x = 0): its temperature, or the heat flux into the rod in W/m² (0: insulated)",
+    "heat1d.right": "the right end (x = L): its temperature, or the heat flux into the rod in W/m² (0: insulated)",
     "heat1d.source": "a third input q: heat generated in the rod, W/m³",
     "heat1d.t0": "initial temperature: one value, or one per node",
     "heat1d.points": "positions (m) to put out temperatures at, e.g. 0 0.5 1; empty: every node",
