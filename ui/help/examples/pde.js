@@ -270,6 +270,14 @@ specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
 r = adaptmesh(model, "Ngen", 6);
 pdemesh(model); axis equal
 title(sprintf("%d triangles after adaptive refinement", size(model.Mesh.Elements, 2)))</pre>
+<pre class="ex" data-fn="adaptmesh">% 3-D: a sharp source in a cube; tetrahedra are bisected where the error indicator is large
+model = createpde(); model.Geometry = multicuboid(1, 1, 1);
+generateMesh(model, "Hmax", 0.25, "GeometricOrder", "linear");
+applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", 0);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, ...
+    "f", @(l, s) 500*exp(-80*((l.x - 0.2).^2 + l.y.^2 + (l.z - 0.6).^2)));
+r = adaptmesh(model, "Ngen", 5, "Tripick", "pdeadgsc", "Par", 1);
+size(r.Mesh.Elements, 2)                    % tetrahedra after refining</pre>
 <pre class="ex" data-fn="multicuboid">model = createpde();
 model.Geometry = multicuboid(2, 1, 0.5);   % width, depth, height
 generateMesh(model, "Hmax", 0.25);
@@ -278,6 +286,17 @@ applyBoundaryCondition(model, "dirichlet", "Face", 2, "u", 1);   % the top
 specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0);
 r = solvepde(model);
 interpolateSolution(r, 0, 0, 0.25)          % u = z / 0.5 halfway up</pre>
+<pre class="ex" data-fn="multicuboid">% two layers, k = 1 below and 4 above: cells with their own coefficients
+gm = multicuboid(1, 1, [0.5 0.5], "ZOffset", [0 0.5]);
+model = createpde(); model.Geometry = gm;
+[gm.NumCells gm.NumFaces]                   % the shared face counts once
+generateMesh(model, "Hmax", 0.25);
+applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);   % bottom of cell 1
+applyBoundaryCondition(model, "dirichlet", "Face", 7, "u", 1);   % top of cell 2
+specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0, "Cell", 1);
+specifyCoefficients(model, "m", 0, "d", 0, "c", 4, "a", 0, "f", 0, "Cell", 2);
+r = solvepde(model);
+interpolateSolution(r, 0, 0, 0.5)           % 0.8: most of the drop is in the poor conductor</pre>
 <pre class="ex" data-fn="multicylinder">% heat flow along a rod of radius 0.1 and length 1
 model = createpde();
 model.Geometry = multicylinder(0.1, 1);

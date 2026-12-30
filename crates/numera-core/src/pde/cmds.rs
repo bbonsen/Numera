@@ -444,13 +444,18 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "specifyCoefficients",
-        "specifyCoefficients(model, \"m\", m, \"d\", d, \"c\", c, \"a\", a, \"f\", f) — the equation  m u'' + d u' − ∇·(c∇u) + a u = f.\n  All five are needed; each a number or a function @(location, state) returning one value per point (location.x, .y,\n  .subdomain; state.u, .ux, .uy, .time). c may be 2 values (c11, c22), 3 (c11, c12, c22) or 4 (c11, c21, c12, c22).\n  \"Face\", ids sets them for some faces only (subdomains with different materials).\n  Systems (createpde(N)): f is N×1; m, d, a are 1, N (diagonal), N(N+1)/2 (symmetric) or N² (full, column-major) values;\n  c is 1, N, 2N, 3N, 4N (blocks on the diagonal), N(N+1)/2, N² (isotropic coupling) or 4N² values (all 2×2 blocks,\n  [c11 c21 c12 c22] of block (i, j), blocks column-major). Functions get state.u, .ux, .uy as N×M and return a column per point.",
+        "specifyCoefficients(model, \"m\", m, \"d\", d, \"c\", c, \"a\", a, \"f\", f) — the equation  m u'' + d u' − ∇·(c∇u) + a u = f.\n  All five are needed; each a number or a function @(location, state) returning one value per point (location.x, .y,\n  .subdomain; state.u, .ux, .uy, .time). c may be 2 values (c11, c22), 3 (c11, c12, c22) or 4 (c11, c21, c12, c22).\n  \"Face\", ids sets them for some faces only (subdomains with different materials); \"Cell\", ids for cells of a 3-D geometry.\n  Systems (createpde(N)): f is N×1; m, d, a are 1, N (diagonal), N(N+1)/2 (symmetric) or N² (full, column-major) values;\n  c is 1, N, 2N, 3N, 4N (blocks on the diagonal), N(N+1)/2, N² (isotropic coupling) or 4N² values (all 2×2 blocks,\n  [c11 c21 c12 c22] of block (i, j), blocks column-major). Functions get state.u, .ux, .uy as N×M and return a column per point.",
         |_, a, _| {
             let m = model_of(a.first(), "specifyCoefficients")?;
             let o = name_values(&a[1..], &["m", "d", "c", "a", "f", "Face", "Cell"])?;
-            if let Some(v) = o.get("Cell") {
-                // 3-D geometries have one cell so far
-                ids(v, "cell", 1)?;
+            let ncells = m.0.borrow().solid.as_ref().map(|s| s.cells());
+            let cells = match (o.get("Cell"), ncells) {
+                (Some(v), Some(nc)) => Some(ids(v, "cell", nc)?),
+                (Some(_), None) => return Err(Error::msg("specifyCoefficients: \"Cell\" is for 3-D geometries").hint("use \"Face\" for the subdomains of a 2-D geometry")),
+                (None, _) => None,
+            };
+            if ncells.is_some() && o.has("Face") {
+                return Err(Error::msg("specifyCoefficients: the subdomains of a 3-D geometry are cells").hint("use \"Cell\", ids"));
             }
             for n in ["m", "d", "c", "a", "f"] {
                 if !o.has(n) {
@@ -465,6 +470,7 @@ pub fn register(it: &mut Interpreter) {
                 None => None,
             };
             let get = |n: &str| coef_of(o.get(n).expect("checked"), n);
+            let faces = faces.or(cells);
             let set = CoefSet { faces, m: get("m")?, d: get("d")?, c: get("c")?, a: get("a")?, f: get("f")? };
             m.0.borrow_mut().coefs.push(set);
             none()
@@ -548,7 +554,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "adaptmesh",
-        "results = adaptmesh(model) — solve a static problem while refining the mesh where a residual error indicator is large\n  (interior residual h·‖f − a·u‖ plus jumps of the normal flux n·c∇u across edges, on linear elements; marked triangles\n  are split by longest-edge bisection, which keeps the mesh conforming and its angles). model.Mesh becomes the final mesh\n  (made quadratic again if it was) and results are those of solvepde on it, with results.ErrorIndicator per triangle.\n  Options: \"Ngen\", k (most refinement rounds, 10), \"Maxt\", n (stop beyond n triangles, 50000), \"Tripick\" \"pdeadworst\"\n  (refine η ≥ Par·max η, the default) or \"pdeadgsc\" (η ≥ Par·rms η), \"Par\", p (0.5), \"Toler\", t (stop once\n  √Σηₖ² ≤ t·max|u|; 0 by default).\n  Nonlinear problems (coefficients that depend on u) are found by themselves; each solution starts the next round on the refined\n  mesh. \"Toln\" (1e-10) and \"MaxIter\" (50) control that fixed-point iteration, \"Init\" its first guess (a value or one per node).",
+        "results = adaptmesh(model) — solve a static problem while refining the mesh where a residual error indicator is large\n  (interior residual h·‖f − a·u‖ plus jumps of the normal flux n·c∇u across edges, on linear elements; marked triangles\n  are split by longest-edge bisection, which keeps the mesh conforming and its angles). 3-D models refine their tetrahedra\n  the same way (flux jumps across faces; \"Maxt\" then counts tetrahedra). model.Mesh becomes the final mesh\n  (made quadratic again if it was) and results are those of solvepde on it, with results.ErrorIndicator per triangle.\n  Options: \"Ngen\", k (most refinement rounds, 10), \"Maxt\", n (stop beyond n triangles, 50000), \"Tripick\" \"pdeadworst\"\n  (refine η ≥ Par·max η, the default) or \"pdeadgsc\" (η ≥ Par·rms η), \"Par\", p (0.5), \"Toler\", t (stop once\n  √Σηₖ² ≤ t·max|u|; 0 by default).\n  Nonlinear problems (coefficients that depend on u) are found by themselves; each solution starts the next round on the refined\n  mesh. \"Toln\" (1e-10) and \"MaxIter\" (50) control that fixed-point iteration, \"Init\" its first guess (a value or one per node).",
         |it, a, _| {
             let m = model_of(a.first(), "adaptmesh")?;
             let o = name_values(&a[1..], &["Ngen", "Maxt", "Tripick", "Par", "Toler", "Nonlin", "Toln", "MaxIter", "Init"])?;
@@ -565,6 +571,9 @@ pub fn register(it: &mut Interpreter) {
                 Some("pdeadgsc") => false,
                 Some(other) => return Err(Error::msg(format!("adaptmesh: Tripick is \"pdeadworst\" or \"pdeadgsc\", got \"{other}\""))),
             };
+            if m.0.borrow().solid.is_some() {
+                return three::adaptmesh(it, &m, three::Adapt { ngen, maxt, par, toler, worst, toln, maxiter, init: init_v });
+            }
             let (g, mesh0, coefs, bcs, neq) = {
                 let d = m.0.borrow();
                 let g = d.geom.clone().ok_or_else(|| Error::msg("the model has no geometry yet"))?;

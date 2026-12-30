@@ -31,6 +31,8 @@ pub struct At<'a> {
     pub g: &'a [P3],
     pub neq: usize,
     pub time: f64,
+    /// the cell (1-based) of each point; None: all in cell 1
+    pub sub: Option<&'a [f64]>,
 }
 
 fn row(v: impl Iterator<Item = f64>) -> Value {
@@ -57,7 +59,10 @@ pub fn eval(it: &mut Interpreter, c: &Coef, at: &At, what: &str) -> Result<(usiz
                 ("x".to_string(), row(at.p.iter().map(|q| q[0]))),
                 ("y".to_string(), row(at.p.iter().map(|q| q[1]))),
                 ("z".to_string(), row(at.p.iter().map(|q| q[2]))),
-                ("subdomain".to_string(), row(std::iter::repeat_n(1.0, npts))),
+                ("subdomain".to_string(), match at.sub {
+                    Some(s) => row(s.iter().copied()),
+                    None => row(std::iter::repeat_n(1.0, npts)),
+                }),
             ];
             if let Some(nn) = at.n {
                 for (k, name) in ["nx", "ny", "nz"].iter().enumerate() {
@@ -256,8 +261,22 @@ pub struct Problem3<'a> {
 }
 
 impl Problem3<'_> {
-    fn set(&self) -> Result<&CoefSet> {
-        self.coefs.iter().rev().find(|s| s.faces.as_ref().is_none_or(|f| f.contains(&1))).ok_or_else(|| Error::msg("the model has no coefficients for cell 1"))
+    /// The coefficient set of each tetrahedron: the last one naming its cell (or all cells).
+    pub(crate) fn sets(&self) -> Result<Vec<usize>> {
+        let mut memo: Vec<Option<usize>> = Vec::new();
+        (0..self.mesh.t.len())
+            .map(|e| {
+                let c = self.mesh.cell_of(e);
+                if memo.len() <= c {
+                    memo.resize(c + 1, None);
+                }
+                if memo[c].is_none() {
+                    let k = (0..self.coefs.len()).rev().find(|&k| self.coefs[k].faces.as_ref().is_none_or(|f| f.contains(&(c + 1))));
+                    memo[c] = Some(k.ok_or_else(|| Error::msg(format!("no coefficients for cell {}", c + 1)).hint("call specifyCoefficients for every cell, or without \"Cell\""))?);
+                }
+                Ok(memo[c].expect("set above"))
+            })
+            .collect()
     }
     /// For each face (1-based) and equation: the condition that applies (the last naming both).
     fn owners(&self) -> Vec<Vec<Option<usize>>> {
@@ -291,7 +310,7 @@ impl Disc for Problem3<'_> {
         let np = m.p.len();
         let dim = np * n;
         let order = m.order();
-        let set = self.set()?;
+        let which = self.sets()?;
         let rule = tet_rule(order);
         let refs: Vec<(Vec<f64>, Vec<P3>)> = rule.iter().map(|(l, _)| basis(order, *l)).collect();
         let ne = m.t.len();
@@ -326,25 +345,47 @@ impl Disc for Problem3<'_> {
                 grads.push(g);
             }
         }
-        let at = At { p: &xs, n: None, u: &us, g: &ug, neq: n, time };
-        let (cr, cv) = eval(it, &set.c, &at, "c")?;
-        let cb = c_blocks(cr, &cv, n)?;
-        let matc = |it: &mut Interpreter, c: &Coef, what: &str| -> Result<Option<Vec<Vec<f64>>>> {
-            if c.is_zero() {
-                return Ok(None);
+        // the coefficients at every quadrature point, each cell's from its own set
+        let npt = ne * nq;
+        let mut cb: Vec<Vec<[f64; 9]>> = vec![Vec::new(); npt];
+        // a, d, m: one n×n matrix per point, when some cell's is not zero
+        type PerPoint = Option<Vec<Vec<f64>>>;
+        let (mut av, mut dv, mut mv): (PerPoint, PerPoint, PerPoint) = (None, None, None);
+        let mut fv: Option<Vec<f64>> = None;
+        for (si, set) in self.coefs.iter().enumerate() {
+            let elems: Vec<usize> = (0..ne).filter(|&e| which[e] == si).collect();
+            if elems.is_empty() {
+                continue;
             }
-            let (r, v) = eval(it, c, &at, what)?;
-            mat_coef(r, &v, n, what).map(Some)
-        };
-        let av = matc(it, &set.a, "a")?;
-        let dv = matc(it, &set.d, "d")?;
-        let mv = matc(it, &set.m, "m")?;
-        let fv = if set.f.is_zero() {
-            None
-        } else {
-            let (r, v) = eval(it, &set.f, &at, "f")?;
-            Some(vec_coef(r, &v, n, "f")?)
-        };
+            let idx: Vec<usize> = elems.iter().flat_map(|&e| (0..nq).map(move |q| e * nq + q)).collect();
+            let px: Vec<P3> = idx.iter().map(|&i| xs[i]).collect();
+            let pu: Vec<f64> = idx.iter().flat_map(|&i| us[i * n..(i + 1) * n].iter().copied()).collect();
+            let pg: Vec<P3> = idx.iter().flat_map(|&i| ug[i * n..(i + 1) * n].iter().copied()).collect();
+            let sub: Vec<f64> = elems.iter().flat_map(|&e| std::iter::repeat_n((m.cell_of(e) + 1) as f64, nq)).collect();
+            let at = At { p: &px, n: None, u: &pu, g: &pg, neq: n, time, sub: Some(&sub) };
+            let (cr, cv) = eval(it, &set.c, &at, "c")?;
+            for (k, blk) in c_blocks(cr, &cv, n)?.into_iter().enumerate() {
+                cb[idx[k]] = blk;
+            }
+            for (coef, slot, what) in [(&set.a, &mut av, "a"), (&set.d, &mut dv, "d"), (&set.m, &mut mv, "m")] {
+                if coef.is_zero() {
+                    continue;
+                }
+                let (r, v) = eval(it, coef, &at, what)?;
+                let full = slot.get_or_insert_with(|| vec![vec![0.0; n * n]; npt]);
+                for (k, x) in mat_coef(r, &v, n, what)?.into_iter().enumerate() {
+                    full[idx[k]] = x;
+                }
+            }
+            if !set.f.is_zero() {
+                let (r, v) = eval(it, &set.f, &at, "f")?;
+                let v = vec_coef(r, &v, n, "f")?;
+                let full = fv.get_or_insert_with(|| vec![0.0; npt * n]);
+                for (k, &i) in idx.iter().enumerate() {
+                    full[i * n..(i + 1) * n].copy_from_slice(&v[k * n..(k + 1) * n]);
+                }
+            }
+        }
         let nn = refs[0].0.len();
         let mut tk = Vec::with_capacity(ne * nn * nn * n);
         let mut td = Vec::new();
@@ -460,7 +501,7 @@ impl Disc for Problem3<'_> {
                 }
             }
             let zg = vec![[0.0; 3]; ub.len()];
-            let at = At { p: &pts, n: Some(&nrm), u: &ub, g: &zg, neq: n, time };
+            let at = At { p: &pts, n: Some(&nrm), u: &ub, g: &zg, neq: n, time, sub: None };
             let (gr, gv) = eval(it, g, &at, "g")?;
             let gv = vec_coef(gr, &gv, nc, "g")?;
             let (qr, qv) = eval(it, q, &at, "q")?;
@@ -531,7 +572,7 @@ impl Disc for Problem3<'_> {
             let pts: Vec<P3> = nodes.iter().map(|&v| m.p[v]).collect();
             let un: Vec<f64> = nodes.iter().flat_map(|&nd| (0..n).map(move |c| u.map_or(0.0, |u| u[c * np + nd]))).collect();
             let zg = vec![[0.0; 3]; un.len()];
-            let at = At { p: &pts, n: None, u: &un, g: &zg, neq: n, time };
+            let at = At { p: &pts, n: None, u: &un, g: &zg, neq: n, time, sub: None };
             let (rr, rv) = eval(it, r, &at, "u (or r)")?;
             let rv = vec_coef(rr, &rv, nc, "u (or r)")?;
             let (hr, hv) = eval(it, h, &at, "h")?;
@@ -595,6 +636,94 @@ pub fn gradients(m: &TetMesh, u: &[f64]) -> Vec<P3> {
 
 fn dot(a: P3, b: P3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Residual error indicators per tetrahedron of a linear mesh, the 3-D form of the 2-D
+/// `adaptmesh` indicator: ηₖ² = hₖ²·‖f − a·u‖²ₖ plus half of h_F·‖[n·c∇u]‖²_F over the
+/// interior faces of the tetrahedron (h: longest edge, values at centroids).
+pub fn indicators(it: &mut Interpreter, pb: &Problem3, u: &[f64]) -> Result<Vec<f64>> {
+    let m = pb.mesh;
+    let n = pb.n;
+    let np = m.p.len();
+    let ne = m.t.len();
+    let which = pb.sets()?;
+    let mut eta2 = vec![0.0; ne];
+    let mut flux = vec![vec![[0.0; 3]; n]; ne];
+    for (si, set) in pb.coefs.iter().enumerate() {
+        let elems: Vec<usize> = (0..ne).filter(|&e| which[e] == si).collect();
+        if elems.is_empty() {
+            continue;
+        }
+        let (mut xs, mut sub, mut uu, mut ug) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for &e in &elems {
+            let g = bary_grads(m, e);
+            let tet = m.t[e];
+            xs.push([0, 1, 2].map(|k| tet.iter().map(|&v| m.p[v][k]).sum::<f64>() / 4.0));
+            sub.push((m.cell_of(e) + 1) as f64);
+            for c in 0..n {
+                let v = |j: usize| u[c * np + tet[j]];
+                uu.push((0..4).map(|j| v(j) / 4.0).sum::<f64>());
+                ug.push([0, 1, 2].map(|d| (0..4).map(|j| g[j][d] * v(j)).sum::<f64>()));
+            }
+        }
+        let at = At { p: &xs, n: None, u: &uu, g: &ug, neq: n, time: f64::NAN, sub: Some(&sub) };
+        let (cr, cv) = eval(it, &set.c, &at, "c")?;
+        let cb = c_blocks(cr, &cv, n)?;
+        let av = if set.a.is_zero() { None } else {
+            let (r, v) = eval(it, &set.a, &at, "a")?;
+            Some(mat_coef(r, &v, n, "a")?)
+        };
+        let fv = if set.f.is_zero() { None } else {
+            let (r, v) = eval(it, &set.f, &at, "f")?;
+            Some(vec_coef(r, &v, n, "f")?)
+        };
+        for (k, &e) in elems.iter().enumerate() {
+            let tet = m.t[e];
+            let h2 = super::solid::TET_EDGES.iter().map(|&(i, j)| (0..3).map(|d| (m.p[tet[i]][d] - m.p[tet[j]][d]).powi(2)).sum::<f64>()).fold(0.0, f64::max);
+            let mut r2 = 0.0;
+            for i in 0..n {
+                let mut r = fv.as_ref().map_or(0.0, |f| f[k * n + i]);
+                if let Some(a) = &av {
+                    for j in 0..n {
+                        r -= a[k][i * n + j] * uu[k * n + j];
+                    }
+                }
+                r2 += r * r;
+                let mut fl = [0.0; 3];
+                for j in 0..n {
+                    let c = &cb[k][i * n + j];
+                    let g = ug[k * n + j];
+                    for (d, x) in fl.iter_mut().enumerate() {
+                        *x += c[d] * g[0] + c[3 + d] * g[1] + c[6 + d] * g[2];
+                    }
+                }
+                flux[e][i] = fl;
+            }
+            eta2[e] += h2 * m.volume(e).abs() * r2;
+        }
+    }
+    let mut first: std::collections::HashMap<[usize; 3], usize> = std::collections::HashMap::new();
+    for (e, tet) in m.t.iter().enumerate() {
+        let [a, b, c, d] = *tet;
+        for f in [[b, c, d], [a, c, d], [a, b, d], [a, b, c]] {
+            let mut key = f;
+            key.sort_unstable();
+            if let Some(o) = first.remove(&key) {
+                let (p0, p1, p2) = (m.p[key[0]], m.p[key[1]], m.p[key[2]]);
+                let nrm = cross([0, 1, 2].map(|k| p1[k] - p0[k]), [0, 1, 2].map(|k| p2[k] - p0[k]));
+                let area2 = dot(nrm, nrm).sqrt();
+                let unit = nrm.map(|x| x / area2);
+                let diam = [(p0, p1), (p1, p2), (p0, p2)].iter().map(|&(x, y)| (0..3).map(|k| (x[k] - y[k]).powi(2)).sum::<f64>()).fold(0.0, f64::max).sqrt();
+                let jump: f64 = (0..n).map(|c| dot([0, 1, 2].map(|k| flux[e][c][k] - flux[o][c][k]), unit).powi(2)).sum();
+                let add = 0.5 * diam * (area2 / 2.0) * jump;
+                eta2[e] += add;
+                eta2[o] += add;
+            } else {
+                first.insert(key, e);
+            }
+        }
+    }
+    Ok(eta2.into_iter().map(f64::sqrt).collect())
 }
 
 /// Gradients of the barycentric coordinates of the straight tetrahedron e.
