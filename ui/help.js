@@ -1895,7 +1895,9 @@ widgets are stacked, at least half as wide as the window, in the order of the gr
 not slow the simulation. Live blocks (<b>Live in</b>, <b>Live out</b>) read and send values over a connection by its name, MQTT or HTTP
 for example: choose it in the block's properties (<b>Connections…</b>); during a run a dot on the block shows whether it is live
 (green), not live in this run (gray: it runs as in a simulation, for example when reading or writing was not allowed) or failed (red);
-its properties say why.</p>`,
+its properties say why. CAN and serial blocks use the connection chosen for real-time runs next to the speed (<b>CAN:</b> and
+<b>serial:</b>, shown when the model has such blocks); kept on this computer, not in the model. With <b>simulated</b> they run as in a
+simulation.</p>`,
     },
     {
       id: "physical",
