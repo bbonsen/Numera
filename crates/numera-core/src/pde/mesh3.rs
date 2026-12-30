@@ -86,7 +86,7 @@ fn inside_tets(s: &TriSurface, pts: &[P3], h: f64) -> Result<Vec<[usize; 4]>> {
                     l = l.max(dist2(pts[t[i]], pts[t[j]]));
                 }
             }
-            s.distance(c).0 < -(1e-9 * h).max(1e-6 * l.sqrt())
+            s.outer(c) < -(1e-9 * h).max(1e-6 * l.sqrt())
         })
         .collect())
 }
@@ -116,12 +116,29 @@ fn conforms(s: &TriSurface, pts: &[P3], t: &[[usize; 4]], nsurf: usize, h: f64) 
     if (vol - want).abs() > 1e-6 * want {
         return false;
     }
-    boundary(t).iter().all(|f| {
+    let on_surface = |f: &[usize; 3]| {
         if f.iter().any(|&v| v >= nsurf) {
             return false;
         }
         let c = [0, 1, 2].map(|k| f.iter().map(|&v| pts[v][k]).sum::<f64>() / 3.0);
         s.distance(c).0.abs() <= 0.02 * h
+    };
+    if !boundary(t).iter().all(on_surface) {
+        return false;
+    }
+    if s.shells.is_empty() {
+        return true;
+    }
+    // several cells: each cell's tetrahedra fill it and end on surfaces
+    let want = s.cell_volumes();
+    let mut by_cell: Vec<Vec<[usize; 4]>> = vec![Vec::new(); want.len()];
+    for q in t {
+        let c = [0, 1, 2].map(|k| q.iter().map(|&v| pts[v][k]).sum::<f64>() / 4.0);
+        by_cell[s.cell(c)].push(*q);
+    }
+    by_cell.iter().zip(&want).all(|(ts, &w)| {
+        let vol: f64 = ts.iter().map(|q| super::solid::volume(pts[q[0]], pts[q[1]], pts[q[2]], pts[q[3]]).abs()).sum();
+        (vol - w).abs() <= 1e-6 * want[0].max(w) && boundary(ts).iter().all(on_surface)
     })
 }
 
@@ -180,7 +197,7 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
                 for off in [0.0, 0.5] {
                     let q = [lo[0] + (i as f64 + off) * h, lo[1] + (j as f64 + off) * h, lo[2] + (k as f64 + off) * h];
                     let q = q.map(|x| x + 1e-3 * h * rnd());
-                    if s.distance(q).0 < -0.5 * h {
+                    if s.well_inside(q, 0.5 * h) {
                         lattice.push(q);
                     }
                 }
@@ -217,7 +234,7 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
                 .collect();
             bad.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (_, c) in bad {
-                if s.distance(c).0 < -0.5 * h && !near.near(c, 0.35 * h) {
+                if s.well_inside(c, 0.5 * h) && !near.near(c, 0.35 * h) {
                     near.insert(c);
                     pts.push(c);
                     added += 1;
@@ -254,7 +271,7 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
             // a point near the centroid breaks the tie
             for tet in slivers.iter().filter(|tet| tet.iter().all(|&v| v < nsurf)) {
                 let c = [0, 1, 2].map(|k| tet.iter().map(|&v| pts[v][k]).sum::<f64>() / 4.0 + 0.02 * h * rnd());
-                if s.distance(c).0 < -0.05 * h {
+                if s.well_inside(c, 0.05 * h) {
                     trial.push(c);
                 }
             }
@@ -264,7 +281,7 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
             for &v in &movable {
                 for _ in 0..4 {
                     let q = [0, 1, 2].map(|k| pts[v][k] + 0.25 * h * rnd());
-                    if s.distance(q).0 < -0.3 * h {
+                    if s.well_inside(q, 0.3 * h) {
                         trial[v] = q;
                         break;
                     }
@@ -327,7 +344,11 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
         }
         let t: Vec<[usize; 4]> = t.iter().map(|tet| tet.map(|v| map[v])).collect();
         let _ = size;
-        return finish_with(p, t, h, |c| s.face_at(c));
+        let mut m = finish_with(p, t, h, |c| s.face_at(c))?;
+        if !s.shells.is_empty() {
+            m.cell = m.t.iter().map(|tet| s.cell([0, 1, 2].map(|k| tet.iter().map(|&v| m.p[v][k]).sum::<f64>() / 4.0))).collect();
+        }
+        return Ok(m);
     }
     Err(Error::msg("generateMesh: could not recover the surface in the tetrahedral mesh").hint("try a smaller Hmax, or check the STL for thin features and self-intersections"))
 }
@@ -380,6 +401,38 @@ mod tests {
         let m = mesh_surface(&b, 0.3).unwrap();
         assert!((total(&m) - b.volume()).abs() < 0.02 * b.volume(), "{} {}", total(&m), b.volume());
         assert!(min_quality(&m) > 0.01, "{}", min_quality(&m));
+    }
+
+    /// Nested closed parts are cells: each cell's tetrahedra fill exactly its volume, the
+    /// interface is made of tetrahedron faces, and its triangles get faces of their own.
+    #[test]
+    fn nested_parts_are_cells() {
+        let shift = |t: Vec<[P3; 3]>, d: f64, s: f64| -> Vec<[P3; 3]> { t.into_iter().map(|tri| tri.map(|p| p.map(|x| x * s + d))).collect() };
+        // a 1×1×1 cube inside a 2×2×2 box, then a ball inside the box
+        let mut tris = box_tris(2.0, 2.0, 2.0);
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), 0.5, 1.0));
+        let s = TriSurface::new(&tris).unwrap();
+        assert_eq!((s.cells(), s.nfaces), (2, 12));
+        let m = mesh_surface(&s, 0.25).unwrap();
+        let vol = |c: usize| (0..m.t.len()).filter(|&e| m.cell_of(e) == c).map(|e| m.volume(e)).sum::<f64>();
+        assert!((vol(0) - 7.0).abs() < 1e-9 && (vol(1) - 1.0).abs() < 1e-9, "{} {}", vol(0), vol(1));
+        // only the outer box's faces are on the boundary
+        assert!(m.tri.iter().all(|t| t.1 <= 6));
+        assert!(min_quality(&m) > 0.01, "{}", min_quality(&m));
+        let mut tris = box_tris(2.0, 2.0, 2.0);
+        tris.extend(shift(icosphere(2), 1.0, 0.5));
+        let s = TriSurface::new(&tris).unwrap();
+        let m = mesh_surface(&s, 0.25).unwrap();
+        let vol = |c: usize| (0..m.t.len()).filter(|&e| m.cell_of(e) == c).map(|e| m.volume(e)).sum::<f64>();
+        let ball = s.shells[1].volume();
+        assert!((vol(1) - ball).abs() < 1e-6 && (vol(0) + vol(1) - 8.0).abs() < 1e-9, "{} {} {ball}", vol(0), vol(1));
+        // crossing and separate parts are refused
+        let mut tris = box_tris(2.0, 2.0, 2.0);
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), 1.5, 1.0));
+        assert!(TriSurface::new(&tris).is_err());
+        let mut tris = box_tris(1.0, 1.0, 1.0);
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), 3.0, 1.0));
+        assert!(TriSurface::new(&tris).is_err());
     }
 
     /// Smallest dihedral angle of a tetrahedron, in degrees.

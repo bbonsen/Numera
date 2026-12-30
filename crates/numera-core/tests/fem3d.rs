@@ -499,3 +499,138 @@ fn imported_torus_accuracy() {
     assert!(eq[0] < 1e-9, "{eq:?}");
     convergence("torus", &e);
 }
+
+/// Stacked blocks with a conductivity per cell: u = 0 at the bottom, 1 at the top, insulated
+/// sides. The exact u is linear in each layer (flux 1/Σ(hₖ/cₖ)), which linear and quadratic
+/// tetrahedra both reproduce; nested blocks count their cells and faces.
+#[test]
+fn multicuboid_stacks_with_coefficients_per_cell() {
+    let it = run(r#"
+        gm = multicuboid(1, 0.8, [0.5 0.3 0.2], "ZOffset", [0 0.5 0.8]);
+        nc = gm.NumCells; nf = gm.NumFaces; ned = gm.NumEdges; nv = gm.NumVertices;
+        cs = [1 4 2];
+        q = 1 / sum([0.5 0.3 0.2] ./ cs);
+        ex = @(z) q * (min(z, 0.5)/1 + max(min(z, 0.8) - 0.5, 0)/4 + max(z - 0.8, 0)/2);
+        e = zeros(1, 2); orders = ["linear", "quadratic"];
+        for k = 1:2
+            model = createpde(); model.Geometry = gm;
+            generateMesh(model, "Hmax", 0.25, "GeometricOrder", orders(k));
+            applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);
+            applyBoundaryCondition(model, "dirichlet", "Face", 12, "u", 1);   % top of cell 3
+            for c = 1:3
+                specifyCoefficients(model, "m", 0, "d", 0, "c", cs(c), "a", 0, "f", 0, "Cell", c);
+            end
+            r = solvepde(model); p = r.Mesh.Nodes;
+            e(k) = max(abs(r.NodalSolution - ex(p(3, :))'));
+        end
+        uq = interpolateSolution(r, [0.1 0.2 -0.3], [0 0.1 0.2], [0.25 0.65 0.9]);
+        eq = max(abs(uq' - ex([0.25 0.65 0.9])));
+        gn = multicuboid([2 1], [2 1], [2 1], "ZOffset", [0 0.5]);
+        nested = [gn.NumCells gn.NumFaces];
+    "#);
+    assert_eq!((scalar(&it, "nc"), scalar(&it, "nf"), scalar(&it, "ned"), scalar(&it, "nv")), (3.0, 16.0, 28.0, 16.0));
+    assert!(scalar(&it, "eq") < 1e-10, "eq = {}", scalar(&it, "eq"));
+    let e = num(&it, "e");
+    assert!(e[0] < 1e-10 && e[1] < 1e-10, "{e:?}");
+    assert_eq!(num(&it, "nested"), vec![2.0, 12.0]);
+    let mut it = Interpreter::new();
+    it.eval("model = createpde(); model.Geometry = multicuboid(1, 1, [1 1], \"ZOffset\", [0 1]); generateMesh(model, \"Hmax\", 0.5);").unwrap();
+    let e = it.eval("specifyCoefficients(model, \"m\", 0, \"d\", 0, \"c\", 1, \"a\", 0, \"f\", 0, \"Cell\", 3)").unwrap_err().to_string();
+    assert!(e.contains("cell 3 does not exist"), "{e}");
+    let e = it.eval("specifyCoefficients(model, \"m\", 0, \"d\", 0, \"c\", 1, \"a\", 0, \"f\", 0, \"Face\", 1)").unwrap_err().to_string();
+    assert!(e.contains("cells"), "{e}");
+    it.eval("specifyCoefficients(model, \"m\", 0, \"d\", 0, \"c\", 1, \"a\", 0, \"f\", 0, \"Cell\", 1); applyBoundaryCondition(model, \"dirichlet\", \"Face\", 1, \"u\", 0);").unwrap();
+    let e = it.eval("solvepde(model)").unwrap_err().to_string();
+    assert!(e.contains("no coefficients for cell 2"), "{e}");
+    let e = it.eval("multicuboid(1, 1, [1 1], \"ZOffset\", [0 3])").unwrap_err().to_string();
+    assert!(e.contains("one piece"), "{e}");
+    let e = it.eval("multicuboid([1 2], 1, [1 1 1])").unwrap_err().to_string();
+    assert!(e.contains("W has 2 values for 3 cells"), "{e}");
+}
+
+/// An STL with a cube nested in a box makes two cells. A heat source in the inclusion only
+/// (f = 1 there, u = 0 outside) gives the same temperatures as the same problem on nested
+/// multicuboid cells, to discretisation accuracy, and differs from f = 1 everywhere.
+#[test]
+fn imported_inclusion_is_a_cell() {
+    let shifted = |t: Vec<[stl::P3; 3]>, d: [f64; 3]| -> Vec<[stl::P3; 3]> { t.into_iter().map(|tri| tri.map(|p| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])).collect() };
+    let cube = |a: f64| -> Vec<[stl::P3; 3]> {
+        let v = |i: usize| [if i & 1 != 0 { a } else { 0.0 }, if i & 2 != 0 { a } else { 0.0 }, if i & 4 != 0 { a } else { 0.0 }];
+        let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        quads.iter().flat_map(|q| [[v(q[0]), v(q[1]), v(q[2])], [v(q[0]), v(q[2]), v(q[3])]]).collect()
+    };
+    let mut tris = shifted(cube(2.0), [-1.0, -1.0, 0.0]);
+    tris.extend(shifted(cube(1.0), [-0.5, -0.5, 0.5]));
+    let f = stl::file("inclusion", &tris);
+    let it = run(&format!(r#"
+        u = zeros(2, 3);
+        for k = 1:2
+            model = createpde();
+            if k == 1
+                gm = importGeometry(model, "{f}"); nc = gm.NumCells; nf = gm.NumFaces;
+            else
+                model.Geometry = multicuboid([2 1], [2 1], [2 1], "ZOffset", [0 0.5]);
+            end
+            generateMesh(model, "Hmax", 0.2);
+            applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", 0);
+            specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0, "Cell", 1);
+            specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1, "Cell", 2);
+            r = solvepde(model);
+            u(k, :) = interpolateSolution(r, [0 0.7 0], [0 0 0], [1 1 0.3])';
+        end
+        specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1);
+        r = solvepde(model); uall = interpolateSolution(r, 0, 0, 1);
+    "#));
+    assert_eq!((scalar(&it, "nc"), scalar(&it, "nf")), (2.0, 12.0));
+    let u = num(&it, "u");
+    // u is 2×3, column-major
+    for j in 0..3 {
+        let (a, b) = (u[2 * j], u[2 * j + 1]);
+        assert!((a - b).abs() < 0.03 * b.abs().max(0.02), "point {j}: {a} vs {b}");
+    }
+    assert!(scalar(&it, "uall") > 1.5 * u[1], "{} {}", scalar(&it, "uall"), u[1]);
+}
+
+/// adaptmesh in 3-D. A sharp Gaussian bump (exact u, f = −Δu): the refined mesh beats a
+/// uniform mesh with more tetrahedra. Layers with c = 1 and 4 and f = 1: the piecewise
+/// quadratic u is exact on the final quadratic mesh, so the refined cells kept their
+/// coefficients. model.Mesh becomes the refined mesh.
+#[test]
+fn adaptive_refinement_in_3d() {
+    let it = run(r#"
+        a = 60; c0 = [-0.2 -0.2 0.3];
+        ex = @(x, y, z) exp(-a*((x-c0(1)).^2 + (y-c0(2)).^2 + (z-c0(3)).^2));
+        fr = @(x, y, z) (6*a - 4*a^2*((x-c0(1)).^2 + (y-c0(2)).^2 + (z-c0(3)).^2)) .* ex(x, y, z);
+        model = createpde(); model.Geometry = multicuboid(1, 1, 1);
+        applyBoundaryCondition(model, "dirichlet", "Face", 1:6, "u", @(l, s) ex(l.x, l.y, l.z));
+        specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", @(l, s) fr(l.x, l.y, l.z));
+        generateMesh(model, "Hmax", 0.25, "GeometricOrder", "linear");
+        r = adaptmesh(model, "Ngen", 8, "Tripick", "pdeadgsc", "Par", 1);
+        p = r.Mesh.Nodes; nt = size(r.Mesh.Elements, 2); neta = numel(r.ErrorIndicator);
+        same = isequal(model.Mesh.Nodes, p);
+        ea = max(abs(r.NodalSolution - ex(p(1,:), p(2,:), p(3,:))'));
+        generateMesh(model, "Hmax", 0.1, "GeometricOrder", "linear");
+        r2 = solvepde(model); p2 = r2.Mesh.Nodes; nt2 = size(r2.Mesh.Elements, 2);
+        eu = max(abs(r2.NodalSolution - ex(p2(1,:), p2(2,:), p2(3,:))'));
+        K = 0.35;
+        lay = @(z) (z <= 0.5) .* (K*z - z.^2/2) + (z > 0.5) .* (K*0.5 - 0.125 + (K*(z - 0.5) - (z.^2 - 0.25)/2)/4);
+        m2 = createpde(); m2.Geometry = multicuboid(1, 1, [0.5 0.5], "ZOffset", [0 0.5]);
+        generateMesh(m2, "Hmax", 0.3);
+        applyBoundaryCondition(m2, "dirichlet", "Face", [1 7], "u", 0);
+        specifyCoefficients(m2, "m", 0, "d", 0, "c", 1, "a", 0, "f", 1, "Cell", 1);
+        specifyCoefficients(m2, "m", 0, "d", 0, "c", 4, "a", 0, "f", 1, "Cell", 2);
+        n0 = size(m2.Mesh.Elements, 2);
+        r3 = adaptmesh(m2, "Ngen", 3, "Tripick", "pdeadgsc", "Par", 1);
+        n3 = size(r3.Mesh.Elements); q = r3.Mesh.Nodes;
+        e3 = max(abs(r3.NodalSolution - lay(q(3,:))'));
+    "#);
+    let (nt, nt2) = (scalar(&it, "nt"), scalar(&it, "nt2"));
+    assert_eq!(scalar(&it, "neta"), nt);
+    assert_eq!(scalar(&it, "same"), 1.0);
+    assert!(nt < nt2, "{nt} {nt2}");
+    assert!(scalar(&it, "ea") < 0.7 * scalar(&it, "eu"), "adaptive {} on {nt}, uniform {} on {nt2}", scalar(&it, "ea"), scalar(&it, "eu"));
+    let n3 = num(&it, "n3");
+    assert_eq!(n3[0], 10.0, "quadratic again");
+    assert!(n3[1] > scalar(&it, "n0"));
+    assert!(scalar(&it, "e3") < 1e-10, "{}", scalar(&it, "e3"));
+}

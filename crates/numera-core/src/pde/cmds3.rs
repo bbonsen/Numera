@@ -14,7 +14,7 @@ use crate::interp::Interpreter;
 use crate::matrix::Matrix;
 use crate::value::Value;
 
-/// A 3-D geometry (`multicuboid` and friends): one cell.
+/// A 3-D geometry (`multicuboid` and friends).
 #[derive(Clone, Debug)]
 pub struct Geometry3(pub Solid);
 
@@ -24,7 +24,7 @@ impl Object for Geometry3 {
     }
     fn display(&self, name: &str) -> String {
         let (e, v) = self.0.edges_vertices();
-        format!("{name} =\n  DiscreteGeometry ({}) with properties:\n\n       NumCells: 1\n       NumFaces: {}\n       NumEdges: {e}\n    NumVertices: {v}\n", self.0.name(), self.0.faces())
+        format!("{name} =\n  DiscreteGeometry ({}) with properties:\n\n       NumCells: {}\n       NumFaces: {}\n       NumEdges: {e}\n    NumVertices: {v}\n", self.0.name(), self.0.cells(), self.0.faces())
     }
     fn describe(&self) -> String {
         format!("3-D geometry ({})", self.0.name())
@@ -32,7 +32,7 @@ impl Object for Geometry3 {
     fn property(&self, name: &str) -> Option<Value> {
         let (e, v) = self.0.edges_vertices();
         Some(match name {
-            "NumCells" => Value::scalar(1.0),
+            "NumCells" => Value::scalar(self.0.cells() as f64),
             "NumFaces" => Value::scalar(self.0.faces() as f64),
             "NumEdges" => Value::scalar(e as f64),
             "NumVertices" => Value::scalar(v as f64),
@@ -66,7 +66,7 @@ fn read_geometry(path: &str) -> Result<Geometry3> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "importGeometry",
-        "gm = importGeometry(model, \"part.stl\") — read a closed surface from an STL file (ASCII or binary) as the model's 3-D geometry;\n  gm = importGeometry(\"part.stl\") reads it on its own (then model.Geometry = gm). Vertices that agree to 1e-9 of the size are merged,\n  triangles are oriented outward, and the surface splits into faces where neighbouring triangles meet at more than 30°\n  (faces numbered in file order). generateMesh then fills it with a Delaunay tetrahedral mesh. The surface must be watertight\n  (every edge in two triangles) and in one piece.",
+        "gm = importGeometry(model, \"part.stl\") — read a closed surface from an STL file (ASCII or binary) as the model's 3-D geometry;\n  gm = importGeometry(\"part.stl\") reads it on its own (then model.Geometry = gm). Vertices that agree to 1e-9 of the size are merged,\n  triangles are oriented outward, and the surface splits into faces where neighbouring triangles meet at more than 30°\n  (faces numbered in file order). generateMesh then fills it with a Delaunay tetrahedral mesh. The surface must be watertight\n  (every edge in two triangles). Closed parts nested inside the outer one are cells (inclusions): cell 1 is the outer part less\n  the parts inside it, the others follow in file order; give them coefficients with specifyCoefficients(…, \"Cell\", k).",
         |_, a, _| {
             let (model, file) = match a.len() {
                 1 => (None, &a[0]),
@@ -87,12 +87,43 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "multicuboid",
-        "gm = multicuboid(W, D, H) — a block W wide (x), D deep (y) and H high (z), centred on the z axis with 0 ≤ z ≤ H.\n  model.Geometry = gm; faces: 1 bottom, 2 top, 3 front (y = −D/2), 4 right (x = W/2), 5 back (y = D/2), 6 left.\n  One cell (arrays of blocks are not supported yet).",
+        "gm = multicuboid(W, D, H) — a block W wide (x), D deep (y) and H high (z), centred on the z axis with 0 ≤ z ≤ H.\n  model.Geometry = gm; faces: 1 bottom, 2 top, 3 front (y = −D/2), 4 right (x = W/2), 5 back (y = D/2), 6 left.\n  Vectors W, D, H (scalars are repeated) make one cell per entry: nested blocks on z = 0, or stacked with\n  multicuboid(W, D, H, \"ZOffset\", z0) (cell k spans z0(k) ≤ z ≤ z0(k) + H(k)). A cell is its block less the smaller\n  blocks inside it. Faces are numbered cell by cell (bottom, top, front, right, back, left; a face two cells share once).\n  Give each cell its coefficients with specifyCoefficients(model, …, \"Cell\", k).\n  e.g. gm = multicuboid(1, 1, [0.5 0.5], \"ZOffset\", [0 0.5])   % two layers",
         |_, a, _| {
-            if a.len() > 3 {
-                return Err(Error::msg("multicuboid(W, D, H) makes one block; several cells are not supported yet"));
+            let nums = a.iter().take_while(|v| v.text().is_none()).count();
+            if nums != 3 {
+                return Err(Error::msg("multicuboid(W, D, H) or multicuboid(W, D, H, \"ZOffset\", z0)"));
             }
-            one(object_val(Geometry3(Solid::Block { w: positive(&a, 0, "W", "multicuboid")?, d: positive(&a, 1, "D", "multicuboid")?, h: positive(&a, 2, "H", "multicuboid")? })))
+            let o = crate::options::name_values(&a[3..], &["ZOffset"])?;
+            let vals = |v: &Value, what: &str| -> Result<Vec<f64>> {
+                let m = v.to_matrix()?;
+                if m.data.is_empty() || m.data.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+                    return Err(Error::msg(format!("multicuboid: {what} must be positive numbers")));
+                }
+                Ok(m.data)
+            };
+            let (w, d, h) = (vals(&a[0], "W")?, vals(&a[1], "D")?, vals(&a[2], "H")?);
+            let z0 = match o.get("ZOffset") {
+                Some(v) => {
+                    let m = v.to_matrix()?;
+                    if m.data.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::msg("multicuboid: ZOffset must be finite numbers"));
+                    }
+                    Some(m.data)
+                }
+                None => None,
+            };
+            let n = [w.len(), d.len(), h.len(), z0.as_ref().map_or(1, Vec::len)].into_iter().max().unwrap_or(1);
+            for (v, what) in [(w.len(), "W"), (d.len(), "D"), (h.len(), "H"), (z0.as_ref().map_or(1, Vec::len), "ZOffset")] {
+                if v != 1 && v != n {
+                    return Err(Error::msg(format!("multicuboid: {what} has {v} values for {n} cells")).hint("give one value, or one per cell"));
+                }
+            }
+            let at = |v: &[f64], k: usize| if v.len() == 1 { v[0] } else { v[k] };
+            if n == 1 && z0.as_ref().is_none_or(|z| z[0] == 0.0) {
+                return one(object_val(Geometry3(Solid::Block { w: w[0], d: d[0], h: h[0] })));
+            }
+            let boxes: Vec<(f64, f64, f64, f64)> = (0..n).map(|k| (at(&w, k), at(&d, k), at(&h, k), z0.as_ref().map_or(0.0, |z| at(z, k)))).collect();
+            one(object_val(Geometry3(Solid::Blocks(std::rc::Rc::new(solid::Blocks::new(&boxes)?)))))
         },
     );
     it.register(
@@ -174,7 +205,7 @@ fn mesh_of(v: &Value) -> Option<Result<TetMesh>> {
                 mid.push([node(4, c)?, node(5, c)?, node(6, c)?, node(7, c)?, node(8, c)?, node(9, c)?]);
             }
         }
-        Ok(TetMesh { p, t, tri: vec![], hmax: 0.0, mid, tri_mid: vec![] })
+        Ok(TetMesh { p, t, tri: vec![], hmax: 0.0, mid, tri_mid: vec![], cell: vec![] })
     })())
 }
 
@@ -338,6 +369,120 @@ pub fn solvepdeeig(it: &mut Interpreter, m: &PdeModel, lo: f64, hi: f64) -> Resu
         ("Eigenvalues".into(), col(vals)),
         ("Eigenvectors".into(), if neq == 1 { mat(np, ne, v) } else { Value::Num(Matrix::nd(&[np, neq, ne], v)) }),
         ("Mesh".into(), mesh_value(mesh)),
+    ])))
+}
+
+/// adaptmesh's settings.
+pub struct Adapt {
+    pub ngen: usize,
+    pub maxt: f64,
+    pub par: f64,
+    pub toler: f64,
+    pub worst: bool,
+    pub toln: f64,
+    pub maxiter: usize,
+    pub init: Option<Matrix>,
+}
+
+/// adaptmesh for a 3-D model: solve on linear tetrahedra, mark by the residual indicator,
+/// bisect, repeat; then solve once more on the final mesh (quadratic again if it was).
+pub fn adaptmesh(it: &mut Interpreter, m: &PdeModel, o: Adapt) -> Result<Vec<Value>> {
+    let (s, mesh0, coefs, bcs, neq, faces) = {
+        let d = m.0.borrow();
+        let mesh = d.tets.clone().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
+        if d.coefs.is_empty() {
+            return Err(Error::msg("the model has no coefficients yet"));
+        }
+        if d.coefs.iter().any(|c| !c.m.is_zero() || !c.d.is_zero()) {
+            return Err(Error::msg("adaptmesh is for static problems (m = d = 0)"));
+        }
+        let s = d.solid.clone().expect("a 3-D model");
+        let faces = s.faces();
+        (s, mesh, d.coefs.clone(), d.bcs.clone(), d.neq(), faces)
+    };
+    let quadratic = mesh0.order() == 2;
+    let mut mesh = mesh0.linear();
+    let np0 = mesh.p.len();
+    let mut guess: Option<Vec<f64>> = match &o.init {
+        None => None,
+        Some(v) if v.numel() == 1 || v.numel() == neq => Some((0..neq).flat_map(|k| std::iter::repeat_n(v.data[k.min(v.numel() - 1)], np0)).collect()),
+        Some(v) if v.numel() == np0 * neq => Some(v.data.clone()),
+        Some(v) => return Err(Error::msg(format!("adaptmesh: Init has {} values; give 1, {neq} or one per node ({})", v.numel(), np0 * neq))),
+    };
+    // new nodes are edge midpoints: they start from the mean of the edge's ends
+    let carry = |u: &[f64], np_old: usize, parents: &[(usize, usize)]| -> Vec<f64> {
+        let np = np_old + parents.len();
+        let mut out = vec![0.0; np * neq];
+        for c in 0..neq {
+            out[c * np..c * np + np_old].copy_from_slice(&u[c * np_old..(c + 1) * np_old]);
+            for (k, &(a, b)) in parents.iter().enumerate() {
+                out[c * np + np_old + k] = (out[c * np + a] + out[c * np + b]) / 2.0;
+            }
+        }
+        out
+    };
+    let mut gen = 0;
+    let (eta, u_last) = loop {
+        let pb = fem3::Problem3 { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, faces };
+        let u = fem::solve_static_from(it, &pb, guess.take(), o.toln, o.maxiter)?;
+        let eta = fem3::indicators(it, &pb, &u)?;
+        if gen >= o.ngen || mesh.t.len() as f64 >= o.maxt {
+            break (eta, u);
+        }
+        let total = eta.iter().map(|e| e * e).sum::<f64>().sqrt();
+        let size = u.iter().fold(0.0f64, |a, &b| a.max(b.abs()));
+        if total <= o.toler * size {
+            break (eta, u);
+        }
+        let cut = if o.worst {
+            o.par * eta.iter().copied().fold(0.0, f64::max)
+        } else {
+            o.par * (eta.iter().map(|e| e * e).sum::<f64>() / eta.len().max(1) as f64).sqrt()
+        };
+        let marked: Vec<bool> = eta.iter().map(|&e| e >= cut && e > 0.0).collect();
+        if !marked.iter().any(|&b| b) {
+            break (eta, u);
+        }
+        let (finer, parents) = mesh.refine_marked(&s, &marked)?;
+        guess = Some(carry(&u, mesh.p.len(), &parents));
+        mesh = finer;
+        gen += 1;
+        crate::interrupt::check()?;
+    };
+    let u = if quadratic {
+        let lin_np = mesh.p.len();
+        mesh = mesh.quadratic(|q, f| s.snap(q, f));
+        // midside values start as the means of their corners
+        let np = mesh.p.len();
+        let mut start = vec![0.0; np * neq];
+        let mut ends: Vec<(usize, usize)> = vec![(0, 0); np - lin_np];
+        for (e, mids) in mesh.mid.iter().enumerate() {
+            for (k, &(i, j)) in solid::TET_EDGES.iter().enumerate() {
+                ends[mids[k] - lin_np] = (mesh.t[e][i], mesh.t[e][j]);
+            }
+        }
+        for c in 0..neq {
+            start[c * np..c * np + lin_np].copy_from_slice(&u_last[c * lin_np..(c + 1) * lin_np]);
+            for (k, &(a, b)) in ends.iter().enumerate() {
+                start[c * np + lin_np + k] = (start[c * np + a] + start[c * np + b]) / 2.0;
+            }
+        }
+        let pb = fem3::Problem3 { mesh: &mesh, n: neq, coefs: &coefs, bcs: &bcs, faces };
+        fem::solve_static_from(it, &pb, Some(start), o.toln, o.maxiter)?
+    } else {
+        u_last
+    };
+    let [gx, gy, gz] = grads_of(&mesh, &u, neq);
+    let np = mesh.p.len();
+    let mv = mesh_value(&mesh);
+    m.0.borrow_mut().tets = Some(mesh);
+    one(struct_val(StructArray::scalar(vec![
+        ("NodalSolution".into(), mat(np, neq, u)),
+        ("XGradients".into(), mat(np, neq, gx)),
+        ("YGradients".into(), mat(np, neq, gy)),
+        ("ZGradients".into(), mat(np, neq, gz)),
+        ("ErrorIndicator".into(), col(eta)),
+        ("Mesh".into(), mv),
     ])))
 }
 

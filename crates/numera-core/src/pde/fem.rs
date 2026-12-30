@@ -42,7 +42,8 @@ impl Coef {
     }
 }
 
-/// The equation coefficients for some faces (all faces when `faces` is None).
+/// The equation coefficients for some faces of a 2-D geometry, or cells of a 3-D one (all when
+/// `faces` is None).
 #[derive(Clone, Debug)]
 pub struct CoefSet {
     pub faces: Option<Vec<usize>>,

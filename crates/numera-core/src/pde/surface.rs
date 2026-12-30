@@ -29,6 +29,11 @@ pub struct TriSurface {
     edge_normal: HashMap<(usize, usize), P3>,
     vertex_normal: Vec<P3>,
     grid: Grid,
+    /// Several closed shells (cells): each one on its own, the outermost first (its region is
+    /// cell 1), then the others in file order. Empty for a surface of one shell.
+    pub shells: Vec<TriSurface>,
+    /// the shell (index into `shells`) each shell lies directly inside
+    pub parent: Vec<Option<usize>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -183,11 +188,13 @@ impl TriSurface {
         // consistent orientation by a walk across edges: a neighbour runs a shared edge the other way
         let mut done = vec![false; t.len()];
         let mut components = 0;
+        let mut comp = vec![0usize; t.len()];
         for s in 0..t.len() {
             if done[s] {
                 continue;
             }
             components += 1;
+            comp[s] = components - 1;
             done[s] = true;
             let mut stack = vec![s];
             let mut members = vec![s];
@@ -203,6 +210,7 @@ impl TriSurface {
                             t[j].swap(0, 1);
                         }
                         done[j] = true;
+                        comp[j] = components - 1;
                         stack.push(j);
                         members.push(j);
                     }
@@ -216,9 +224,7 @@ impl TriSurface {
                 }
             }
         }
-        if components > 1 {
-            return Err(Error::msg(format!("the surface has {components} separate parts")).hint("one closed solid at a time is supported"));
-        }
+        let (shells, parent) = if components > 1 { nest(&p, &t, &comp, components)? } else { (vec![], vec![]) };
         let normal: Vec<P3> = t.iter().map(|tri| unit(cross(sub(p[tri[1]], p[tri[0]]), sub(p[tri[2]], p[tri[0]])))).collect();
         // faces by the feature angle
         let cos_max = FEATURE_ANGLE.to_radians().cos();
@@ -255,7 +261,65 @@ impl TriSurface {
             }
         }
         let grid = Grid::new(&p, &t);
-        Ok(TriSurface { p, t, face, nfaces, normal, edge_normal, vertex_normal, grid })
+        Ok(TriSurface { p, t, face, nfaces, normal, edge_normal, vertex_normal, grid, shells, parent })
+    }
+
+    /// The number of cells: the shells, or 1.
+    pub fn cells(&self) -> usize {
+        self.shells.len().max(1)
+    }
+
+    /// The signed distance to the outer boundary (negative inside the solid).
+    pub fn outer(&self, q: P3) -> f64 {
+        match self.shells.first() {
+            Some(o) => o.distance(q).0,
+            None => self.distance(q).0,
+        }
+    }
+
+    /// Whether q lies inside the solid, more than `d` from every surface (the outer boundary
+    /// and those between cells).
+    pub fn well_inside(&self, q: P3, d: f64) -> bool {
+        if self.shells.is_empty() {
+            self.distance(q).0 < -d
+        } else {
+            self.outer(q) < -d && self.distance(q).0.abs() > d
+        }
+    }
+
+    /// The cell (0-based) of a point inside: the innermost shell around it.
+    pub fn cell(&self, q: P3) -> usize {
+        let mut best = 0;
+        let mut depth = 0;
+        for k in 1..self.shells.len() {
+            if self.shells[k].distance(q).0 < 0.0 {
+                let mut d = 0;
+                let mut at = Some(k);
+                while let Some(a) = at {
+                    d += 1;
+                    at = self.parent[a];
+                }
+                if d > depth {
+                    depth = d;
+                    best = k;
+                }
+            }
+        }
+        best
+    }
+
+    /// The volume of each cell: its shell less the shells directly inside it.
+    pub fn cell_volumes(&self) -> Vec<f64> {
+        if self.shells.is_empty() {
+            return vec![self.volume()];
+        }
+        let mut v: Vec<f64> = self.shells.iter().map(|s| s.volume()).collect();
+        for k in 0..self.shells.len() {
+            if let Some(par) = self.parent[k] {
+                v[par] -= self.shells[k].volume();
+            }
+        }
+        v
     }
 
     pub fn extent(&self) -> (P3, P3) {
@@ -270,8 +334,11 @@ impl TriSurface {
         (lo, hi)
     }
 
-    /// The enclosed volume.
+    /// The enclosed volume (of the outer shell, when there are several).
     pub fn volume(&self) -> f64 {
+        if let Some(o) = self.shells.first() {
+            return o.volume();
+        }
         self.t.iter().map(|t| dot(self.p[t[0]], cross(self.p[t[1]], self.p[t[2]])) / 6.0).sum()
     }
 
@@ -494,6 +561,65 @@ impl Grid {
             r += 1;
         }
         best.expect("a surface has triangles")
+    }
+}
+
+/// Shells of a surface with several closed parts: each one alone, ordered outermost first, and
+/// the shell each lies directly inside. They must nest (one outermost, no two crossing).
+fn nest(p: &[P3], t: &[[usize; 3]], comp: &[usize], n: usize) -> Result<(Vec<TriSurface>, Vec<Option<usize>>)> {
+    let mut parts: Vec<TriSurface> = (0..n)
+        .map(|c| {
+            let corners: Vec<[P3; 3]> = t.iter().zip(comp).filter(|&(_, &k)| k == c).map(|(tri, _)| tri.map(|v| p[v])).collect();
+            TriSurface::new(&corners)
+        })
+        .collect::<Result<_>>()?;
+    // inside[j][i]: shell j lies inside shell i (all of its vertices, or none)
+    let mut inside = vec![vec![false; n]; n];
+    for j in 0..n {
+        for i in 0..n {
+            if i == j {
+                continue;
+            }
+            let signs: Vec<bool> = parts[j].p.iter().map(|&q| parts[i].distance(q).0 < 0.0).collect();
+            if signs.iter().any(|&a| a) && !signs.iter().all(|&a| a) {
+                return Err(Error::msg(format!("the surface has parts that cross each other (parts {} and {})", j + 1, i + 1)).hint("the closed parts of an STL must be nested, each cell inside another without touching"));
+            }
+            inside[j][i] = signs[0];
+        }
+    }
+    let tops: Vec<usize> = (0..n).filter(|&j| !inside[j].iter().any(|&b| b)).collect();
+    if tops.len() != 1 {
+        return Err(Error::msg(format!("the surface has {} separate parts", tops.len())).hint("several closed parts are cells nested in one outer part; separate solids are not supported"));
+    }
+    let mut order = vec![tops[0]];
+    order.extend((0..n).filter(|&j| j != tops[0]));
+    let vol: Vec<f64> = parts.iter().map(|s| s.volume()).collect();
+    let parent: Vec<Option<usize>> = order
+        .iter()
+        .map(|&j| (0..n).filter(|&i| inside[j][i]).min_by(|&a, &b| vol[a].total_cmp(&vol[b])).map(|i| order.iter().position(|&o| o == i).expect("a part")))
+        .collect();
+    let mut sorted = Vec::with_capacity(n);
+    for &j in &order {
+        sorted.push(std::mem::replace(&mut parts[j], TriSurface::empty()));
+    }
+    Ok((sorted, parent))
+}
+
+impl TriSurface {
+    /// A placeholder (no triangles).
+    fn empty() -> TriSurface {
+        TriSurface {
+            p: vec![],
+            t: vec![],
+            face: vec![],
+            nfaces: 0,
+            normal: vec![],
+            edge_normal: HashMap::new(),
+            vertex_normal: vec![],
+            grid: Grid { lo: [0.0; 3], cell: 1.0, n: [0; 3], cells: vec![] },
+            shells: vec![],
+            parent: vec![],
+        }
     }
 }
 

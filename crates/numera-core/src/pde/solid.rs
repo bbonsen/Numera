@@ -31,6 +31,8 @@ pub enum Solid {
     Block { w: f64, d: f64, h: f64 },
     Cylinder { r: f64, h: f64 },
     Sphere { r: f64 },
+    /// several blocks (stacked or nested cells)
+    Blocks(std::rc::Rc<Blocks>),
     /// a closed triangulated surface (`importGeometry` of an STL file), meshed by the
     /// general Delaunay mesher
     Surface(std::rc::Rc<super::surface::TriSurface>),
@@ -42,7 +44,16 @@ impl Solid {
             Solid::Block { .. } => 6,
             Solid::Cylinder { .. } => 3,
             Solid::Sphere { .. } => 1,
+            Solid::Blocks(b) => b.faces.len(),
             Solid::Surface(s) => s.nfaces,
+        }
+    }
+    /// The number of cells.
+    pub fn cells(&self) -> usize {
+        match self {
+            Solid::Blocks(b) => b.cells.len(),
+            Solid::Surface(s) => s.cells(),
+            _ => 1,
         }
     }
     pub fn name(&self) -> &'static str {
@@ -50,6 +61,7 @@ impl Solid {
             Solid::Block { .. } => "block",
             Solid::Cylinder { .. } => "cylinder",
             Solid::Sphere { .. } => "sphere",
+            Solid::Blocks(_) => "blocks",
             Solid::Surface(_) => "imported surface",
         }
     }
@@ -59,6 +71,7 @@ impl Solid {
             Solid::Block { .. } => (12, 8),
             Solid::Cylinder { .. } => (2, 2),
             Solid::Sphere { .. } => (0, 0),
+            Solid::Blocks(b) => b.edges_vertices(),
             Solid::Surface(s) => s.edges_vertices(),
         }
     }
@@ -67,17 +80,23 @@ impl Solid {
         if let Solid::Surface(s) = self {
             return s.extent();
         }
+        if let Solid::Blocks(b) = self {
+            return b.extent();
+        }
         match *self {
             Solid::Block { w, d, h } => ([-w / 2.0, -d / 2.0, 0.0], [w / 2.0, d / 2.0, h]),
             Solid::Cylinder { r, h } => ([-r, -r, 0.0], [r, r, h]),
             Solid::Sphere { r } => ([-r, -r, -r], [r, r, r]),
-            Solid::Surface(_) => unreachable!("handled above"),
+            Solid::Surface(_) | Solid::Blocks(_) => unreachable!("handled above"),
         }
     }
     /// The face (1-based) a boundary triangle with this centroid lies on.
     fn face_of(&self, c: P3) -> usize {
         if let Solid::Surface(s) = self {
             return s.face_at(c);
+        }
+        if let Solid::Blocks(b) = self {
+            return b.face_of(c);
         }
         match *self {
             Solid::Block { w, d, h } => {
@@ -95,7 +114,7 @@ impl Solid {
                 }
             }
             Solid::Sphere { .. } => 1,
-            Solid::Surface(_) => unreachable!("handled above"),
+            Solid::Surface(_) | Solid::Blocks(_) => unreachable!("handled above"),
         }
     }
 }
@@ -114,6 +133,139 @@ pub struct TetMesh {
     /// each boundary triangle, on (0,1), (1,2), (2,0). Empty for linear meshes.
     pub mid: Vec<[usize; 6]>,
     pub tri_mid: Vec<[usize; 3]>,
+    /// The cell (0-based) of each tetrahedron; empty when the geometry has one cell.
+    pub cell: Vec<usize>,
+}
+
+impl TetMesh {
+    /// The linear mesh under a quadratic one (its corner nodes come first).
+    pub fn linear(&self) -> TetMesh {
+        if self.mid.is_empty() {
+            return self.clone();
+        }
+        let nc = self.corners();
+        TetMesh { p: self.p[..nc].to_vec(), t: self.t.clone(), tri: self.tri.clone(), hmax: self.hmax, mid: vec![], tri_mid: vec![], cell: self.cell.clone() }
+    }
+
+    /// Refines a linear mesh where `marked`: longest-edge bisection (Rivara). The longest edge
+    /// of every marked tetrahedron is split; a tetrahedron with a split edge is bisected at its
+    /// own longest edge, which is then split too, until no edge has a node in its middle that a
+    /// tetrahedron does not use (the mesh is conforming again). Children keep their parent's
+    /// cell. New boundary nodes are moved onto curved faces of `solid` where that leaves every
+    /// tetrahedron positive. Also returns the two ends of each new node's edge, in order.
+    pub fn refine_marked(&self, solid: &Solid, marked: &[bool]) -> Result<(TetMesh, Vec<(usize, usize)>)> {
+        use std::collections::HashSet;
+        let key = |a: usize, b: usize| (a.min(b), a.max(b));
+        let mut p = self.p.clone();
+        let np0 = p.len();
+        let mut t = self.t.clone();
+        let mut cell = if self.cell.is_empty() { vec![0; t.len()] } else { self.cell.clone() };
+        let len2 = |p: &[P3], a: usize, b: usize| (0..3).map(|k| (p[a][k] - p[b][k]).powi(2)).sum::<f64>();
+        // the longest edge, ties broken by the vertex numbers (so neighbours agree)
+        let longest = |p: &[P3], tet: &[usize; 4]| -> (usize, usize) {
+            let mut best = (f64::NEG_INFINITY, (0, 0));
+            for (i, j) in TET_EDGES {
+                let e = key(tet[i], tet[j]);
+                let l = len2(p, e.0, e.1);
+                if l > best.0 || (l == best.0 && e < best.1) {
+                    best = (l, e);
+                }
+            }
+            best.1
+        };
+        let edges = |tet: &[usize; 4]| TET_EDGES.map(|(i, j)| key(tet[i], tet[j]));
+        let mut pending: HashSet<(usize, usize)> = t.iter().zip(marked).filter(|(_, &m)| m).map(|(tet, _)| longest(&p, tet)).collect();
+        let mut mid: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut parents = Vec::new();
+        for _round in 0..200 {
+            // closure: a tetrahedron with a pending edge splits its longest edge
+            loop {
+                let mut grew = false;
+                for tet in &t {
+                    if edges(tet).iter().any(|e| pending.contains(e)) {
+                        let le = longest(&p, tet);
+                        grew |= pending.insert(le);
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            if !t.iter().any(|tet| edges(tet).iter().any(|e| pending.contains(e))) {
+                break;
+            }
+            let mut t2 = Vec::with_capacity(t.len() * 2);
+            let mut c2 = Vec::with_capacity(t.len() * 2);
+            for (tet, &c) in t.iter().zip(&cell) {
+                if !edges(tet).iter().any(|e| pending.contains(e)) {
+                    t2.push(*tet);
+                    c2.push(c);
+                    continue;
+                }
+                let (a, b) = longest(&p, tet);
+                let m = *mid.entry((a, b)).or_insert_with(|| {
+                    p.push([0, 1, 2].map(|k| (p[a][k] + p[b][k]) / 2.0));
+                    parents.push((a, b));
+                    p.len() - 1
+                });
+                // a corner moved to the middle of its own edge keeps the orientation
+                t2.push(tet.map(|v| if v == a { m } else { v }));
+                t2.push(tet.map(|v| if v == b { m } else { v }));
+                c2.extend([c, c]);
+            }
+            t = t2;
+            cell = c2;
+            // still to split: edges with a node in the middle, and pending ones not split yet
+            let mut next = HashSet::new();
+            for tet in &t {
+                for e in edges(tet) {
+                    if mid.contains_key(&e) || pending.contains(&e) {
+                        next.insert(e);
+                    }
+                }
+            }
+            pending = next;
+            crate::interrupt::check()?;
+        }
+        if !pending.is_empty() && t.iter().any(|tet| edges(tet).iter().any(|e| pending.contains(e))) {
+            return Err(Error::msg("adaptmesh: the 3-D refinement did not close (internal error)"));
+        }
+        let mut m = finish_with(p, t, self.hmax, |c| solid.face_of(c))?;
+        // new nodes on curved faces move onto them, unless that inverts a tetrahedron
+        let mut moved: HashMap<usize, P3> = HashMap::new();
+        for (tri, f) in &m.tri {
+            for &v in tri {
+                if v >= np0 && !moved.contains_key(&v) {
+                    let q = solid.snap(m.p[v], *f);
+                    if q != m.p[v] {
+                        moved.insert(v, m.p[v]);
+                        m.p[v] = q;
+                    }
+                }
+            }
+        }
+        if !moved.is_empty() {
+            loop {
+                let bad: Vec<usize> = m.t.iter().filter(|tet| volume(m.p[tet[0]], m.p[tet[1]], m.p[tet[2]], m.p[tet[3]]) <= 0.0).flat_map(|tet| tet.iter().copied().filter(|v| moved.contains_key(v)).collect::<Vec<_>>()).collect();
+                if bad.is_empty() {
+                    break;
+                }
+                for v in bad {
+                    if let Some(q) = moved.remove(&v) {
+                        m.p[v] = q;
+                    }
+                }
+            }
+        }
+        // finish_with keeps the order of the tetrahedra, so the cells still match
+        m.cell = if self.cell.is_empty() && cell.iter().all(|&c| c == 0) { vec![] } else { cell };
+        Ok((m, parents))
+    }
+
+    /// The cell (0-based) of tetrahedron e.
+    pub fn cell_of(&self, e: usize) -> usize {
+        self.cell.get(e).copied().unwrap_or(0)
+    }
 }
 
 /// The edges of a tetrahedron in the order of its midside nodes.
@@ -179,7 +331,7 @@ impl TetMesh {
                 p[m] = snap(p[m], *f);
             }
         }
-        TetMesh { p, t: self.t.clone(), tri: self.tri.clone(), hmax: self.hmax, mid, tri_mid }
+        TetMesh { p, t: self.t.clone(), tri: self.tri.clone(), hmax: self.hmax, mid, tri_mid, cell: self.cell.clone() }
     }
 }
 
@@ -281,7 +433,7 @@ pub fn finish_with(p: Vec<P3>, mut t: Vec<[usize; 4]>, hmax: f64, face_of: impl 
         })
         .collect();
     tri.sort_unstable();
-    Ok(TetMesh { p, t, tri, hmax, mid: vec![], tri_mid: vec![] })
+    Ok(TetMesh { p, t, tri, hmax, mid: vec![], tri_mid: vec![], cell: vec![] })
 }
 
 /// A tetrahedral mesh of the solid with edges of about `hmax` or less.
@@ -299,8 +451,11 @@ pub fn generate(solid: &Solid, hmax: f64) -> Result<TetMesh> {
     if let Solid::Surface(s) = solid {
         return super::mesh3::mesh_surface(s, hmax);
     }
+    if let Solid::Blocks(b) = solid {
+        return b.mesh(hmax);
+    }
     match *solid {
-        Solid::Surface(_) => unreachable!("handled above"),
+        Solid::Surface(_) | Solid::Blocks(_) => unreachable!("handled above"),
         Solid::Block { w, d, h } => {
             let n = [cells(w)?, cells(d)?, cells(h)?];
             let (p, t) = kuhn(n, false, |i, j, k| [-w / 2.0 + w * i as f64 / n[0] as f64, -d / 2.0 + d * j as f64 / n[1] as f64, h * k as f64 / n[2] as f64]);
@@ -353,6 +508,229 @@ pub fn generate(solid: &Solid, hmax: f64) -> Result<TetMesh> {
     }
 }
 
+/// Several axis-aligned blocks (`multicuboid` with vectors, or "ZOffset"): stacked or nested
+/// cells centred on the z axis. A cell owns the parts of its box that no smaller box covers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blocks {
+    /// each cell's box (min, max), in the order given
+    pub cells: Vec<(P3, P3)>,
+    /// the faces: rectangles on the planes of the boxes, numbered cell by cell (bottom, top,
+    /// front, right, back, left), a rectangle that repeats an earlier one only once
+    pub faces: Vec<Rect>,
+}
+
+/// A rectangle in the plane coordinate `axis` = `at`, spanning `lo..hi` in the other two
+/// coordinates (in increasing axis order).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub axis: usize,
+    pub at: f64,
+    pub lo: [f64; 2],
+    pub hi: [f64; 2],
+}
+
+impl Rect {
+    fn others(axis: usize) -> [usize; 2] {
+        match axis {
+            0 => [1, 2],
+            1 => [0, 2],
+            _ => [0, 1],
+        }
+    }
+    fn area(&self) -> f64 {
+        (self.hi[0] - self.lo[0]) * (self.hi[1] - self.lo[1])
+    }
+    /// Whether the point lies on the rectangle (within tol).
+    fn holds(&self, c: P3, tol: f64) -> bool {
+        let o = Rect::others(self.axis);
+        (c[self.axis] - self.at).abs() <= tol && (0..2).all(|k| c[o[k]] >= self.lo[k] - tol && c[o[k]] <= self.hi[k] + tol)
+    }
+}
+
+impl Blocks {
+    /// Boxes W×D×H centred on the z axis from z0: checks that every cell keeps some volume
+    /// of its own and that the union is connected.
+    pub fn new(boxes: &[(f64, f64, f64, f64)]) -> Result<Blocks> {
+        let cells: Vec<(P3, P3)> = boxes.iter().map(|&(w, d, h, z0)| ([-w / 2.0, -d / 2.0, z0], [w / 2.0, d / 2.0, z0 + h])).collect();
+        let mut faces: Vec<Rect> = Vec::new();
+        for &(lo, hi) in &cells {
+            let rects = [
+                Rect { axis: 2, at: lo[2], lo: [lo[0], lo[1]], hi: [hi[0], hi[1]] },
+                Rect { axis: 2, at: hi[2], lo: [lo[0], lo[1]], hi: [hi[0], hi[1]] },
+                Rect { axis: 1, at: lo[1], lo: [lo[0], lo[2]], hi: [hi[0], hi[2]] },
+                Rect { axis: 0, at: hi[0], lo: [lo[1], lo[2]], hi: [hi[1], hi[2]] },
+                Rect { axis: 1, at: hi[1], lo: [lo[0], lo[2]], hi: [hi[0], hi[2]] },
+                Rect { axis: 0, at: lo[0], lo: [lo[1], lo[2]], hi: [hi[1], hi[2]] },
+            ];
+            for r in rects {
+                if !faces.contains(&r) {
+                    faces.push(r);
+                }
+            }
+        }
+        let b = Blocks { cells, faces };
+        let g = b.grid(f64::INFINITY);
+        let owners = b.owners(&g);
+        for k in 0..b.cells.len() {
+            if !owners.contains(&Some(k)) {
+                return Err(Error::msg(format!("multicuboid: cell {} lies inside the others and has no volume of its own", k + 1)));
+            }
+        }
+        // connected: flood over grid boxes sharing a face
+        let n = [g[0].len() - 1, g[1].len() - 1, g[2].len() - 1];
+        let id = |i: usize, j: usize, k: usize| i + n[0] * (j + n[1] * k);
+        let start = owners.iter().position(|o| o.is_some()).unwrap_or(0);
+        let mut seen = vec![false; owners.len()];
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(c) = stack.pop() {
+            let (i, j, k) = (c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1]));
+            let mut nb = Vec::new();
+            if i > 0 { nb.push(id(i - 1, j, k)); }
+            if i + 1 < n[0] { nb.push(id(i + 1, j, k)); }
+            if j > 0 { nb.push(id(i, j - 1, k)); }
+            if j + 1 < n[1] { nb.push(id(i, j + 1, k)); }
+            if k > 0 { nb.push(id(i, j, k - 1)); }
+            if k + 1 < n[2] { nb.push(id(i, j, k + 1)); }
+            for q in nb {
+                if !seen[q] && owners[q].is_some() {
+                    seen[q] = true;
+                    stack.push(q);
+                }
+            }
+        }
+        if owners.iter().zip(&seen).any(|(o, s)| o.is_some() && !s) {
+            return Err(Error::msg("multicuboid: the cells do not touch: the geometry must be in one piece").hint("stack them with \"ZOffset\" so that each starts where another ends"));
+        }
+        Ok(b)
+    }
+
+    /// The grid lines per axis: every box side, each interval split into pieces of at most h.
+    fn grid(&self, h: f64) -> [Vec<f64>; 3] {
+        std::array::from_fn(|a| {
+            let mut v: Vec<f64> = self.cells.iter().flat_map(|(lo, hi)| [lo[a], hi[a]]).collect();
+            v.sort_by(f64::total_cmp);
+            v.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 * (1.0 + y.abs()));
+            let mut out = vec![v[0]];
+            for w in v.windows(2) {
+                let m = if h.is_finite() { ((w[1] - w[0]) / h).ceil().max(1.0) as usize } else { 1 };
+                for s in 1..=m {
+                    out.push(w[0] + (w[1] - w[0]) * s as f64 / m as f64);
+                }
+            }
+            out
+        })
+    }
+
+    /// The cell owning each box of the grid (x fastest): the smallest cell containing it.
+    fn owners(&self, g: &[Vec<f64>; 3]) -> Vec<Option<usize>> {
+        let n = [g[0].len() - 1, g[1].len() - 1, g[2].len() - 1];
+        let vol = |(lo, hi): &(P3, P3)| (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+        let mut out = Vec::with_capacity(n[0] * n[1] * n[2]);
+        for k in 0..n[2] {
+            for j in 0..n[1] {
+                for i in 0..n[0] {
+                    let c = [(g[0][i] + g[0][i + 1]) / 2.0, (g[1][j] + g[1][j + 1]) / 2.0, (g[2][k] + g[2][k + 1]) / 2.0];
+                    let mut best: Option<usize> = None;
+                    for (q, cell) in self.cells.iter().enumerate() {
+                        if (0..3).all(|a| c[a] > cell.0[a] && c[a] < cell.1[a]) && best.is_none_or(|b| vol(cell) < vol(&self.cells[b])) {
+                            best = Some(q);
+                        }
+                    }
+                    out.push(best);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn extent(&self) -> (P3, P3) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for (a, b) in &self.cells {
+            for k in 0..3 {
+                lo[k] = lo[k].min(a[k]);
+                hi[k] = hi[k].max(b[k]);
+            }
+        }
+        (lo, hi)
+    }
+
+    /// The face of a point on a box side: the smallest rectangle holding it.
+    fn face_of(&self, c: P3) -> usize {
+        let (lo, hi) = self.extent();
+        let tol = 1e-9 * (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
+        let mut best: Option<usize> = None;
+        for (f, r) in self.faces.iter().enumerate() {
+            if r.holds(c, tol) && best.is_none_or(|b| r.area() < self.faces[b].area()) {
+                best = Some(f);
+            }
+        }
+        best.map_or(0, |b| b + 1)
+    }
+
+    /// Edges and vertices, counted as the distinct sides and corners of the face rectangles.
+    fn edges_vertices(&self) -> (usize, usize) {
+        let key = |p: P3| p.map(|x| (x * 1e9).round() as i64);
+        let mut verts = std::collections::HashSet::new();
+        let mut edges = std::collections::HashSet::new();
+        for r in &self.faces {
+            let o = Rect::others(r.axis);
+            let corner = |u: f64, v: f64| {
+                let mut p = [0.0; 3];
+                p[r.axis] = r.at;
+                p[o[0]] = u;
+                p[o[1]] = v;
+                key(p)
+            };
+            let c = [corner(r.lo[0], r.lo[1]), corner(r.hi[0], r.lo[1]), corner(r.hi[0], r.hi[1]), corner(r.lo[0], r.hi[1])];
+            for i in 0..4 {
+                verts.insert(c[i]);
+                let (a, b) = (c[i], c[(i + 1) % 4]);
+                edges.insert(if a < b { (a, b) } else { (b, a) });
+            }
+        }
+        (edges.len(), verts.len())
+    }
+
+    /// The mesh: Kuhn tetrahedra on the common grid, each grid box in the cell that owns it.
+    fn mesh(&self, hmax: f64) -> Result<TetMesh> {
+        let g = self.grid(hmax);
+        let n = [g[0].len() - 1, g[1].len() - 1, g[2].len() - 1];
+        if n.iter().product::<usize>() > 400 * 400 * 400 {
+            return Err(Error::msg(format!("generateMesh: Hmax {hmax} is too small for this solid")).hint("a 3-D mesh grows with (size/Hmax)³"));
+        }
+        let owners = self.owners(&g);
+        let (p, t) = kuhn(n, false, |i, j, k| [g[0][i], g[1][j], g[2][k]]);
+        // six tetrahedra per grid box, boxes x fastest
+        let mut keep = Vec::new();
+        let mut cell = Vec::new();
+        for (b, o) in owners.iter().enumerate() {
+            if let Some(c) = o {
+                for s in 0..6 {
+                    keep.push(t[6 * b + s]);
+                    cell.push(*c);
+                }
+            }
+        }
+        // drop unused points
+        let mut map = vec![usize::MAX; p.len()];
+        let mut q = Vec::new();
+        for tet in keep.iter_mut() {
+            for v in tet.iter_mut() {
+                if map[*v] == usize::MAX {
+                    map[*v] = q.len();
+                    q.push(p[*v]);
+                }
+                *v = map[*v];
+            }
+        }
+        let mut m = finish_with(q, keep, hmax, |c| self.face_of(c))?;
+        m.cell = cell;
+        Ok(m)
+    }
+}
+
 /// The smallest dihedral-angle measure of quality used in tests: the ratio of 3√3·inradius
 /// to circumradius-free size, here 12·V / (√2·(longest edge)³) — 1 for the regular tetrahedron.
 pub fn min_quality(m: &TetMesh) -> f64 {
@@ -389,6 +767,53 @@ mod tests {
                 (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() / 2.0
             })
             .sum()
+    }
+
+    /// Bisection near a point, five times over: the mesh stays conforming (every boundary
+    /// triangle on the sphere, so no hanging node leaves a hole inside), keeps its volume up to
+    /// the boundary nodes moved onto the sphere, and its quality stays bounded; cells follow.
+    #[test]
+    fn refinement_stays_conforming() {
+        let ball = Solid::Sphere { r: 1.0 };
+        let mut m = generate(&ball, 0.5).unwrap();
+        let q0 = min_quality(&m);
+        let n0 = m.t.len();
+        for _ in 0..5 {
+            let near: Vec<bool> = (0..m.t.len())
+                .map(|e| {
+                    let c = [0, 1, 2].map(|k| m.t[e].iter().map(|&v| m.p[v][k]).sum::<f64>() / 4.0);
+                    (c[0] - 0.7).powi(2) + c[1].powi(2) + c[2].powi(2) < 0.15
+                })
+                .collect();
+            let before = m.p.len();
+            let (finer, parents) = m.refine_marked(&ball, &near).unwrap();
+            assert_eq!(finer.p.len(), before + parents.len());
+            m = finer;
+        }
+        assert!(m.t.len() > 3 * n0, "{} {n0}", m.t.len());
+        for (t, _) in &m.tri {
+            for &v in t {
+                let r = (m.p[v][0].powi(2) + m.p[v][1].powi(2) + m.p[v][2].powi(2)).sqrt();
+                assert!((r - 1.0).abs() < 1e-12, "boundary node {v} at radius {r}");
+            }
+        }
+        assert!((0..m.t.len()).all(|e| m.volume(e) > 0.0));
+        assert!(min_quality(&m) > 0.25 * q0, "{} {q0}", min_quality(&m));
+        // a two-cell stack keeps each cell's volume
+        let b = Blocks::new(&[(1.0, 1.0, 0.5, 0.0), (1.0, 1.0, 0.5, 0.5)]).unwrap();
+        let st = Solid::Blocks(std::rc::Rc::new(b));
+        let m = generate(&st, 0.25).unwrap();
+        let marked: Vec<bool> = (0..m.t.len()).map(|e| e % 3 == 0).collect();
+        let (f, _) = m.refine_marked(&st, &marked).unwrap();
+        assert!(f.t.len() > m.t.len());
+        for c in 0..2 {
+            let v: f64 = (0..f.t.len()).filter(|&e| f.cell_of(e) == c).map(|e| f.volume(e)).sum();
+            assert!((v - 0.5).abs() < 1e-12, "cell {c}: {v}");
+            assert!((0..f.t.len()).filter(|&e| f.cell_of(e) == c).all(|e| {
+                let z = f.t[e].iter().map(|&v| f.p[v][2]).sum::<f64>() / 4.0;
+                (z < 0.5) == (c == 0)
+            }));
+        }
     }
 
     #[test]

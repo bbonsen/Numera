@@ -221,18 +221,26 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "ilu",
-        "[L, U] = ilu(A) — incomplete LU factors (no fill-in, ILU(0)) of a sparse square A: L*U ≈ A on A's pattern, L unit lower triangular.\n  [L, U] = ilu(A, opts) with a struct: type \"nofill\" (default), \"crout\" or \"ilutp\" (threshold dropping: entries of U with |U(i,j)| < droptol·‖A(:,j)‖ and of L with |L(i,j)·U(j,j)| < droptol·‖A(:,j)‖ are dropped; droptol default 0 gives the complete LU), udiag 1 (replace zero pivots by the local drop tolerance), milu \"row\" or \"col\" (the modified factorization: dropped entries go to the diagonal of U so that the row sums, L*U*e = A*e, or the column sums, e'*L*U = e'*A, are kept; \"off\" by default).\n  \"ilutp\" does not pivot here (thresh is ignored, [L, U, P] gives P = I).\n  W = ilu(A) gives L + U - I. A preconditioner for gmres and bicgstab: gmres(A, b, [], tol, maxit, L, U).\n  e.g. [L, U] = ilu(A, struct(\"type\", \"crout\", \"droptol\", 1e-3))",
+        "[L, U] = ilu(A) — incomplete LU factors (no fill-in, ILU(0)) of a sparse square A: L*U ≈ A on A's pattern, L unit lower triangular.\n  [L, U] = ilu(A, opts) with a struct: type \"nofill\" (default), \"crout\" or \"ilutp\" (threshold dropping: entries of U with |U(i,j)| < droptol·‖A(:,j)‖ and of L with |L(i,j)·U(j,j)| < droptol·‖A(:,j)‖ are dropped; droptol default 0 gives the complete LU), udiag 1 (replace zero pivots by the local drop tolerance), milu \"row\" or \"col\" (the modified factorization: dropped entries go to the diagonal of U so that the row sums, L*U*e = A*e, or the column sums, e'*L*U = e'*A, are kept; \"off\" by default).\n  \"ilutp\" pivots rows: [L, U, P] = ilu(A, opts) gives L*U ≈ P*A, choosing in each column the entry of largest size\n  unless the diagonal one is at least thresh times it (thresh between 0, never pivot, and 1, the default); with two outputs\n  L comes back permuted (L*U ≈ A). Its drop tolerances are relative to the row norms of A, and milu needs thresh 0.\n  W = ilu(A) gives L + U - I. A preconditioner for gmres and bicgstab: gmres(A, b, [], tol, maxit, L, U).\n  e.g. [L, U] = ilu(A, struct(\"type\", \"crout\", \"droptol\", 1e-3))",
         |_, a, nargout| {
             let s = of_value(arg(&a, 0)?)?;
             let o = a.get(1);
             let mut drop = None;
             let mut udiag = false;
             let mut milu = Milu::Off;
+            let mut thresh = 0.0;
             if let Some(Value::Struct(_)) = o {
                 if let Some(t) = super::field(o, "type").and_then(|v| v.text().map(str::to_lowercase)) {
                     match t.as_str() {
                         "nofill" => {}
-                        "crout" | "ilutp" => drop = Some(super::field(o, "droptol").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.0)),
+                        "crout" => drop = Some(super::field(o, "droptol").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.0)),
+                        "ilutp" => {
+                            drop = Some(super::field(o, "droptol").map(|v| v.as_scalar()).transpose()?.unwrap_or(0.0));
+                            thresh = super::field(o, "thresh").map(|v| v.as_scalar()).transpose()?.unwrap_or(1.0);
+                            if !(0.0..=1.0).contains(&thresh) {
+                                return Err(Error::msg(format!("ilu: thresh must be between 0 and 1, got {thresh}")));
+                            }
+                        }
                         _ => return Err(Error::msg(format!("ilu: unknown type \"{t}\"")).hint("types: \"nofill\", \"crout\", \"ilutp\"")),
                     }
                 }
@@ -243,6 +251,29 @@ pub fn register(it: &mut Interpreter) {
                     Some(m) => return Err(Error::msg(format!("ilu: milu must be \"row\", \"col\" or \"off\", got \"{m}\""))),
                 };
                 udiag = super::field(o, "udiag").is_some_and(|v| v.is_true());
+            }
+            if thresh > 0.0 {
+                if !matches!(milu, Milu::Off) {
+                    return Err(Error::msg("ilu: milu with \"ilutp\" pivoting is not supported").hint("set thresh to 0, or use type \"crout\""));
+                }
+                // row pivoting: A' with column pivoting, A'(:, q) ≈ L1*U1, gives
+                // A(q, :) ≈ (U1' D⁻¹)(D L1') with D = diag(U1)
+                let n = s.rows;
+                let (l1, u1, q) = ilut_colpiv(&s.transpose(), drop.unwrap_or(0.0), thresh, udiag)?;
+                let d: Vec<f64> = (0..n).map(|i| u1.get(i, i)).collect();
+                let lt: Vec<_> = u1.triplets().into_iter().map(|(r, c, v)| (c, r, v / d[r])).collect();
+                let u = SparseMatrix::from_triplets(n, n, &l1.triplets().into_iter().map(|(r, c, v)| (c, r, v * d[c])).collect::<Vec<_>>());
+                let l = SparseMatrix::from_triplets(n, n, &lt);
+                let p = SparseMatrix::from_triplets(n, n, &q.iter().enumerate().map(|(i, &qi)| (i, qi, 1.0)).collect::<Vec<_>>());
+                return if nargout >= 3 {
+                    Ok(vec![value(l), value(u), value(p)])
+                } else if nargout >= 2 {
+                    // P'·L, so that L*U ≈ A
+                    let pl: Vec<_> = lt.iter().map(|&(r, c, v)| (q[r], c, v)).collect();
+                    Ok(vec![value(SparseMatrix::from_triplets(n, n, &pl)), value(u)])
+                } else {
+                    one(value(l.add(&u, 1.0, 1.0).add(&SparseMatrix::eye(n, n), 1.0, -1.0)))
+                };
             }
             let factor = |a: &SparseMatrix, modified: bool| match drop {
                 Some(t) => ilu_t(a, t, udiag, modified),
@@ -896,6 +927,99 @@ pub fn ilu_t(a: &SparseMatrix, droptol: f64, udiag: bool, modified: bool) -> Res
         urows.push(urow);
     }
     Ok((SparseMatrix::from_triplets(n, n, &ltrip), SparseMatrix::from_triplets(n, n, &utrip)))
+}
+
+/// ILUT with column pivoting (Saad's ILUTP): A(:, q) ≈ L·U, L unit lower. Row i is eliminated
+/// and dropped as in [`ilu_t`]; then, of the entries left in columns not yet used as pivots, the
+/// largest becomes the pivot unless the one in the current diagonal column is at least `thresh`
+/// times as large. Columns are kept under their own numbers until the end; q lists them in
+/// pivot order.
+pub fn ilut_colpiv(a: &SparseMatrix, droptol: f64, thresh: f64, udiag: bool) -> Result<(SparseMatrix, SparseMatrix, Vec<usize>)> {
+    if a.rows != a.cols {
+        return Err(Error::msg("ilu needs a square matrix"));
+    }
+    let n = a.rows;
+    let cn: Vec<f64> = (0..n).map(|c| (a.colptr[c]..a.colptr[c + 1]).map(|k| a.vals[k] * a.vals[k]).sum::<f64>().sqrt()).collect();
+    let arows = rows_of(a);
+    let mut pos: Vec<usize> = (0..n).collect(); // position of each column
+    let mut col_at: Vec<usize> = (0..n).collect(); // column at each position
+    let mut urows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n); // by column number, pivot first
+    let mut ltrip = Vec::new();
+    let mut w = vec![0.0; n];
+    let mut mark = vec![usize::MAX; n];
+    for (i, arow) in arows.iter().enumerate() {
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut cols: Vec<usize> = Vec::new();
+        for &(c, v) in arow {
+            w[c] = v;
+            mark[c] = i;
+            cols.push(c);
+            if pos[c] < i {
+                heap.push(std::cmp::Reverse(pos[c]));
+            }
+        }
+        while let Some(std::cmp::Reverse(k)) = heap.pop() {
+            let c = col_at[k];
+            let ukk = urows[k][0].1;
+            let lik = w[c] / ukk;
+            if lik == 0.0 || (lik * ukk).abs() < droptol * cn[c] {
+                w[c] = 0.0;
+                continue;
+            }
+            w[c] = lik;
+            for &(j, ukj) in &urows[k][1..] {
+                if mark[j] != i {
+                    mark[j] = i;
+                    w[j] = 0.0;
+                    cols.push(j);
+                    if pos[j] < i {
+                        heap.push(std::cmp::Reverse(pos[j]));
+                    }
+                }
+                w[j] -= lik * ukj;
+            }
+        }
+        let cd = col_at[i];
+        if mark[cd] != i {
+            mark[cd] = i;
+            w[cd] = 0.0;
+            cols.push(cd);
+        }
+        // the pivot
+        let cmax = cols.iter().copied().filter(|&c| pos[c] >= i).max_by(|&x, &y| w[x].abs().total_cmp(&w[y].abs()).then(y.cmp(&x))).unwrap_or(cd);
+        let piv = if w[cmax].abs() > 0.0 && w[cd].abs() < thresh * w[cmax].abs() { cmax } else { cd };
+        if piv != cd {
+            let pk = pos[piv];
+            col_at[i] = piv;
+            col_at[pk] = cd;
+            pos[piv] = i;
+            pos[cd] = pk;
+        }
+        let mut d = w[piv];
+        if d == 0.0 {
+            if udiag {
+                d = (droptol * cn[piv]).max(f64::MIN_POSITIVE);
+            } else {
+                return Err(Error::msg(format!("ilu: zero pivot at row {}", i + 1)).hint("lower droptol, set opts.udiag = 1, or add a diagonal shift"));
+            }
+        }
+        let mut urow = vec![(piv, d)];
+        cols.sort_unstable();
+        for &c in &cols {
+            let v = w[c];
+            if pos[c] < i {
+                if v != 0.0 {
+                    ltrip.push((i, pos[c], v));
+                }
+            } else if c != piv && v != 0.0 && v.abs() >= droptol * cn[c] {
+                urow.push((c, v));
+            }
+        }
+        ltrip.push((i, i, 1.0));
+        urows.push(urow);
+    }
+    let utrip: Vec<_> = urows.iter().enumerate().flat_map(|(i, row)| row.iter().map(move |&(c, v)| (i, c, v))).map(|(i, c, v)| (i, pos[c], v)).collect();
+    Ok((SparseMatrix::from_triplets(n, n, &ltrip), SparseMatrix::from_triplets(n, n, &utrip), col_at))
 }
 
 /// ILU(0): unit lower L and upper U on A's pattern. `modified`: the fill-in left out is added
