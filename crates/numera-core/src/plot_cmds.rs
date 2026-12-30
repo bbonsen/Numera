@@ -1592,7 +1592,8 @@ fn plot3_figure(a: Vec<Value>) -> Result<Figure> {
                 if nums.len() == 3 {
                     flush(&mut fig, &mut zs, &mut nums)?;
                 }
-                nums.push(v.to_matrix()?);
+                let m = axis3_data(&mut fig, nums.len(), v)?;
+                nums.push(m);
             }
         }
         i += 1;
@@ -1650,7 +1651,8 @@ fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
     if nums.len() < 3 {
         return Err(Error::msg("scatter3 needs x, y and z").hint("e.g. scatter3(randn(50, 1), randn(50, 1), randn(50, 1))"));
     }
-    let (x, y, z) = (nums[0].to_matrix()?.data, nums[1].to_matrix()?.data, nums[2].to_matrix()?.data);
+    let mut times = Figure::default();
+    let (x, y, z) = (axis3_data(&mut times, 0, nums[0])?.data, axis3_data(&mut times, 1, nums[1])?.data, axis3_data(&mut times, 2, nums[2])?.data);
     if x.len() != y.len() || x.len() != z.len() {
         return Err(Error::msg(format!("x, y and z must have the same number of points ({}, {} and {})", x.len(), y.len(), z.len())));
     }
@@ -1690,7 +1692,7 @@ fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
         spec.color = color;
     }
     spec.dash = None;
-    let mut fig = Figure { grid: true, ..Default::default() };
+    let mut fig = Figure { grid: true, xtime: times.xtime, ytime: times.ytime, ztime: times.ztime, ..Default::default() };
     fig.series.push(Series { x, y, label: None, kind: PlotKind::Scatter });
     fig.styles.push(spec);
     let mut out = curves_from_series(fig, vec![z], &a[i..], false)?;
@@ -1701,12 +1703,59 @@ fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
     Ok(out)
 }
 
+/// X, Y and Z of the same size where X and Y are not a meshgrid (rows of X alike, columns of
+/// Y alike): the points of a parametric surface, row by row.
+fn parametric(data: &[Matrix]) -> Option<Surface> {
+    let [x, y, z] = data else { return None };
+    let (r, c) = (z.rows, z.cols);
+    if r < 2 || c < 2 || (x.rows, x.cols) != (r, c) || (y.rows, y.cols) != (r, c) {
+        return None;
+    }
+    let rows_alike = (1..r).all(|i| (0..c).all(|j| x.get(i, j) == x.get(0, j)));
+    let cols_alike = (1..c).all(|j| (0..r).all(|i| y.get(i, j) == y.get(i, 0)));
+    if rows_alike && cols_alike {
+        return None;
+    }
+    let flat = |m: &Matrix| (0..r).flat_map(|i| (0..c).map(move |j| m.get(i, j))).collect::<Vec<f64>>();
+    Some(Surface { x: flat(x), y: flat(y), z: flat(z), pgrid: Some((r, c)), ..Default::default() })
+}
+
+/// `surf(X, Y, Z, options)` as a figure.
+pub(crate) fn surf_figure(a: Vec<Value>) -> Result<Figure> {
+    surface(a, false)
+}
+
+/// Data argument `k` (0: x, 1: y, 2: z) of a 3-D plot as numbers; datetimes and durations
+/// become seconds and make that axis a time axis.
+fn axis3_data(fig: &mut Figure, k: usize, v: &Value) -> Result<Matrix> {
+    match v {
+        Value::Time(t) => {
+            let slot = match k % 3 {
+                0 => &mut fig.xtime,
+                1 => &mut fig.ytime,
+                _ => &mut fig.ztime,
+            };
+            set_time(slot, Some(t.kind), ["x", "y", "z"][k % 3])?;
+            Ok(t.local())
+        }
+        v => v.to_matrix(),
+    }
+}
+
 fn surface(a: Vec<Value>, mesh: bool) -> Result<Figure> {
     let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
-    let data: Vec<Matrix> = a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?;
-    let (x, y, z) = grid_args(&data)?;
-    let mut sf = Surface { x, y, z, mesh, az: -37.5, el: 30.0, ..Default::default() };
     let mut fig = Figure::default();
+    // surf(Z) has its heights as the only data argument
+    let z_only = split == 1;
+    let data: Vec<Matrix> = a[..split].iter().enumerate().map(|(k, v)| axis3_data(&mut fig, if z_only { 2 } else { k }, v)).collect::<Result<_>>()?;
+    let mut sf = match parametric(&data) {
+        Some(sf) => sf,
+        None => {
+            let (x, y, z) = grid_args(&data)?;
+            Surface { x, y, z, ..Default::default() }
+        }
+    };
+    (sf.mesh, sf.az, sf.el) = (mesh, -37.5, 30.0);
     apply_options(&mut fig, &a[split..], |_, key, val| {
         if key == "view" {
             (sf.az, sf.el) = pair(val, "view")?;
@@ -2482,6 +2531,7 @@ pub fn register(it: &mut Interpreter) {
     register_export(it);
     crate::plot_annot::register(it);
     crate::plot_patch::register(it);
+    crate::plot_shapes::register(it);
     for (name, kind, help) in [
         ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\").\n  f = plot(...) also gives the figure's number, for figure(f) or saveas(f, \"plot.png\")."),
         ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot.\n  scatter(x, y, s, c) sizes each marker (area in points², 36 is the usual size; one or one per point) and colours it:\n  c is one colour (\"r\", [1 0 0]), one value per point (through the colormap; colorbar shows the scale) or N×3 RGB rows.\n  Then a marker (\"^\", \"s\", \"d\") and \"filled\" for solid markers (outlines otherwise)"),
@@ -2667,11 +2717,12 @@ pub fn register(it: &mut Interpreter) {
         },
     );
     for (name, mesh, help) in [
-        ("surf", false, "surf(Z) / surf(X, Y, Z) — 3-D surface coloured by height; option \"view\", [az el] (default [-37.5 30])"),
-        ("mesh", true, "mesh(Z) / mesh(X, Y, Z) — 3-D wire-frame surface; option \"view\", [az el]"),
+        ("surf", false, "surf(Z) / surf(X, Y, Z) — 3-D surface coloured by height; X and Y from meshgrid, or matrices of any shape for a\n  parametric surface ([X, Y, Z] = sphere). Options \"view\", [az el] (default [-37.5 30]), \"FaceAlpha\""),
+        ("mesh", true, "mesh(Z) / mesh(X, Y, Z) — 3-D wire-frame surface, also of parametric X, Y, Z (sphere, cylinder); option \"view\", [az el]"),
     ] {
         it.register(name, help, move |it, a, _| {
             let fig = surface(a, mesh)?;
+            it.check_hold_units(&fig)?;
             it.push_figure(fig);
             none()
         });

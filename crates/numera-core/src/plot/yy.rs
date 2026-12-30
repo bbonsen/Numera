@@ -61,6 +61,11 @@ impl Figure {
         std::mem::swap(&mut self.ytime, &mut o.ytime);
         std::mem::swap(&mut self.yticklabels, &mut o.yticklabels);
         std::mem::swap(&mut self.yreverse, &mut o.yreverse);
+        // lines and bands across the y axis (yline, yregion) belong to a side; those across x to both
+        let (shared, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut self.refs).into_iter().partition(|r| r.vertical);
+        self.refs = shared.into_iter().chain(std::mem::replace(&mut o.refs, mine)).collect();
+        let (shared, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut self.regions).into_iter().partition(|g| g.vertical);
+        self.regions = shared.into_iter().chain(std::mem::replace(&mut o.regions, mine)).collect();
     }
 
     /// A new plot without `hold` replaces the plots of the active side only.
@@ -97,6 +102,8 @@ impl Figure {
             ytime: other.ytime,
             yticklabels: other.yticklabels.clone(),
             yreverse: other.yreverse,
+            refs: other.refs.clone(),
+            regions: other.regions.clone(),
             ..Figure::default()
         };
         // the x axis is shared
@@ -115,8 +122,13 @@ impl Figure {
             left.xlabel = right.xlabel.take();
             left.grid = std::mem::take(&mut right.grid);
             left.notes = std::mem::take(&mut right.notes);
-            left.refs = std::mem::take(&mut right.refs);
-            left.regions = std::mem::take(&mut right.regions);
+            // lines across x go with the left view; the right's lines across y stay with it
+            let (shared, own): (Vec<_>, Vec<_>) = std::mem::take(&mut right.refs).into_iter().partition(|r| r.vertical);
+            left.refs.extend(shared);
+            right.refs = own;
+            let (shared, own): (Vec<_>, Vec<_>) = std::mem::take(&mut right.regions).into_iter().partition(|g| g.vertical);
+            left.regions.extend(shared);
+            right.regions = own;
             left.texts = std::mem::take(&mut right.texts);
             left.theme = right.theme;
             left.size = right.size;

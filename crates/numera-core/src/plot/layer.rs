@@ -62,11 +62,17 @@ pub struct Surface {
     /// `"FaceAlpha"`: opacity of the faces, 0–1 (None: opaque). The faces behind show through,
     /// drawn back to front.
     pub alpha: Option<f64>,
+    /// A parametric surface (`surf(X, Y, Z)` with X and Y not a meshgrid, `sphere`): rows ×
+    /// columns of points, row by row, in `x`, `y` and `z`, joined to their neighbours by faces.
+    pub pgrid: Option<(usize, usize)>,
 }
 
 impl Surface {
     /// Does the layer have a grid to draw faces from?
     pub fn has_grid(&self) -> bool {
+        if let Some((r, c)) = self.pgrid {
+            return self.tri.is_empty() && r >= 2 && c >= 2 && self.x.len().min(self.y.len()).min(self.z.len()) >= r * c;
+        }
         self.tri.is_empty() && self.x.len() >= 2 && self.y.len() >= 2 && self.z.len() >= self.x.len() * self.y.len()
     }
 }

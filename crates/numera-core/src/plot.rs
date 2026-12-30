@@ -152,6 +152,8 @@ pub struct Figure {
     /// The x (y) values are datetimes or durations in seconds: calendar ticks and labels.
     pub xtime: Option<crate::time::TimeKind>,
     pub ytime: Option<crate::time::TimeKind>,
+    /// The same for z on 3-D axes (`plot3`, `scatter3`, `surf` of datetimes).
+    pub ztime: Option<crate::time::TimeKind>,
     /// Colours of fields, surfaces and colorbars (`colormap("plasma")`, default viridis).
     pub colormap: Colormap,
     /// The layers were drawn before the series (`histogram`, `hold on`, `plot`): they come
@@ -540,6 +542,7 @@ impl Figure {
             self.colormap = other.colormap;
         }
         self.ytime = self.ytime.or(other.ytime);
+        self.ztime = self.ztime.or(other.ztime);
         self.theme = self.theme.or(other.theme);
         self.geo = self.geo.or(other.geo);
         self.axes_off |= other.axes_off;
@@ -1001,6 +1004,9 @@ impl Figure {
             }
         }
         annot::draw_regions(self, &ax, s);
+        if let (Some(r), Some(ra)) = (right, &rax) {
+            annot::draw_regions(r, ra, s);
+        }
         for (i, ser) in self.series.iter().enumerate() {
             let g = self.style(i).open_group(s);
             self.draw_series(s, &ax, i, ser);
@@ -1038,6 +1044,9 @@ impl Figure {
             }
         }
         annot::draw_lines(self, &ax, s);
+        if let (Some(r), Some(ra)) = (right, &rax) {
+            annot::draw_lines(r, ra, s);
+        }
         s.push_str("</g>");
         annot::draw_notes(self, &ax, s);
         if !self.axes_off {

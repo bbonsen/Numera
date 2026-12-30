@@ -33,6 +33,17 @@ pub(crate) struct LineHandle {
     cell: Option<usize>,
     target: Target,
     stamp: u64,
+    /// The side of a plot with two y axes (`yyaxis`) the line is on: true for the right.
+    side: Option<bool>,
+}
+
+/// The side of `axes` a line is on: the axes' own fields when that side is active, else the
+/// other side that `yyaxis` keeps.
+fn side_mut(axes: &mut Figure, side: Option<bool>) -> Option<&mut Figure> {
+    match side {
+        Some(right) if axes.right_active() != right => axes.yy.as_mut()?.other.as_deref_mut(),
+        _ => Some(axes),
+    }
 }
 
 /// The data a handle points at, as a fingerprint (None if it is not there).
@@ -102,7 +113,8 @@ impl Interpreter {
                 targets.push(Target::Layer(li));
             }
         }
-        let made: Vec<LineHandle> = targets.into_iter().filter_map(|t| Some(LineHandle { fig: n, cell, target: t, stamp: stamp(axes, t)? })).collect();
+        let side = axes.yy.as_ref().map(|y| y.right);
+        let made: Vec<LineHandle> = targets.into_iter().filter_map(|t| Some(LineHandle { fig: n, cell, target: t, stamp: stamp(axes, t)?, side })).collect();
         let st = &mut self.plot_state;
         let mut out = Vec::with_capacity(made.len());
         for h in made {
@@ -122,8 +134,9 @@ impl Interpreter {
         m.data.iter().map(|&x| key_of(x).and_then(|k| self.plot_state.handles.get(&k).cloned())).collect()
     }
 
-    /// The axes a handle's line is in, read only.
-    fn axes_of(&self, h: &LineHandle) -> Result<&Figure> {
+    /// The axes a handle's line is in, read only: with two y axes a view of the line's side,
+    /// with its colours.
+    fn axes_of(&self, h: &LineHandle) -> Result<std::borrow::Cow<'_, Figure>> {
         let fig = self
             .figures
             .iter()
@@ -135,7 +148,11 @@ impl Interpreter {
             Some(k) => fig.panels.get(k).ok_or_else(gone)?,
             None => fig,
         };
-        if stamp(axes, h.target) != Some(h.stamp) {
+        let axes = match (h.side, axes.side_views()) {
+            (Some(right), Some((l, r))) if axes.right_active() != right => std::borrow::Cow::Owned(if right { r } else { l }),
+            _ => std::borrow::Cow::Borrowed(axes),
+        };
+        if stamp(&axes, h.target) != Some(h.stamp) {
             return Err(gone());
         }
         Ok(axes)
@@ -171,7 +188,8 @@ pub(crate) fn set(it: &mut Interpreter, hs: Vec<LineHandle>, pairs: &[Value]) ->
         for kv in pairs.chunks(2) {
             let key = str_of(&kv[0], "the property name")?.to_lowercase();
             if LINE_KEYS.contains(&key.as_str()) {
-                let (st, label) = parts_mut(axes, h.target).ok_or_else(gone)?;
+                let line_axes = side_mut(axes, h.side).ok_or_else(gone)?;
+                let (st, label) = parts_mut(line_axes, h.target).ok_or_else(gone)?;
                 set_prop(st, label, &key, &kv[1])?;
             } else if key == "legend" || key == "size" || !crate::plot_cmds::apply_option(axes, &key, &kv[1])? {
                 // the plot's own properties (XLim, Title, …) go to the plot the line is in
@@ -251,7 +269,7 @@ pub(crate) fn get(it: &Interpreter, hs: &[LineHandle], prop: Option<&str>) -> Re
     let mut out = Vec::with_capacity(hs.len());
     for h in hs {
         let axes = it.axes_of(h)?;
-        let fields = props(axes, h.target);
+        let fields = props(&axes, h.target);
         out.push(match prop {
             None => Value::Struct(Rc::new(StructArray::scalar(fields))),
             Some(p) => fields
