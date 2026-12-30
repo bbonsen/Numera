@@ -455,11 +455,6 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     let div = c.step_divisors()?;
     let doff = c.step_offsets()?;
     let model = &c.model;
-    // the C of a fixed-point subsystem holds its outputs from 0 until their first hit, not from
-    // the blocks' initial values, which a hit after 0 would show
-    if let Some(b) = model.blocks.iter().zip(&doff).find(|(b, o)| **o > 0 && fixed.contains(&b.id)).map(|(b, _)| b) {
-        return Err(format!("{}: sample-time offsets inside a fixed-point subsystem are not supported in generated C yet", b.id));
-    }
     let name = c_name(model);
     let target = model.target.as_ref().filter(|t| t.tuning);
     let tuning = target.map(|_| name.as_str());

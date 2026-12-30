@@ -1569,8 +1569,8 @@ fn sample_time_offsets_move_the_hits() {
     }
 }
 
-/// A unit delay with a sample-time offset inside a fixed-point subsystem: it simulates, and the
-/// C refuses it by name (its fixed-point outputs would hold 0 until the first hit, not x0).
+/// A unit delay with a sample-time offset inside a fixed-point subsystem: the model's C runs it
+/// at the offset hits and holds x0 until the first, as the simulation does (within its step).
 #[test]
 fn a_sample_time_offset_inside_a_fixed_point_subsystem() {
     let json = r#"{"name":"fxoff","dt":0.01,"t_end":1,"solver":"rk4","blocks":[
@@ -1585,8 +1585,9 @@ fn a_sample_time_offset_inside_a_fixed_point_subsystem() {
     let k = |t: f64| sim.t.iter().position(|x| (x - t).abs() < 1e-9).unwrap();
     assert_eq!(sim.signals["o"][k(0.1)], 0.75);
     assert!((sim.signals["o"][k(0.14)] - 0.08).abs() < 1e-12);
-    let e = generate_c(&model).unwrap_err();
-    assert!(e.contains("fx__d") && e.contains("fixed-point subsystem"), "{e}");
+    let Some((names, rows)) = run_generated_c(&model, "fxoff") else { return };
+    let worst = rows.iter().enumerate().map(|(s, row)| (row[1] - sim.signals[&names[0]][s]).abs()).fold(0.0, f64::max);
+    assert!(worst < 1e-3, "{worst:e}: {:?} against {:?}", &rows[..20].iter().map(|r| r[1]).collect::<Vec<_>>(), &sim.signals[&names[0]][..20]);
 }
 
 /// A heat1d block (a temperature end driven by a sine, a flux end, a source) at its nodes and
