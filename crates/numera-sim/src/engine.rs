@@ -491,11 +491,28 @@ fn broadcast(ws: &[usize]) -> Option<usize> {
 }
 
 impl Compiled {
+    /// The position of block `id` in the compiled (flattened) model.
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.model.blocks.iter().position(|b| b.id == id)
+    }
+
+    /// Where the signal into the first input of block `id` is in `y`: (offset, width).
+    pub fn input_slot(&self, id: &str) -> Option<(usize, usize)> {
+        let s = *self.inputs.get(self.index_of(id)?)?.first()?;
+        Some((self.sig_off[s], self.sig_w[s]))
+    }
+
+    /// The width of the signal into the first input of block `id`.
+    pub fn width_into(&self, id: &str) -> Option<usize> {
+        self.input_slot(id).map(|(_, w)| w)
+    }
+
     pub fn new(model: &Model) -> Result<Compiled, String> {
         if !(model.dt > 0.0 && model.dt.is_finite()) || !(model.t_end >= 0.0 && model.t_end.is_finite()) {
             return Err("dt must be > 0 and t_end >= 0".into());
         }
-        let mut model = crate::firmware::lower_for_simulation(&crate::physical::lower(&flatten(model)?)?)?;
+        let flat = crate::live::lower(&flatten(model)?, &Default::default())?;
+        let mut model = crate::firmware::lower_for_simulation(&crate::physical::lower(&flat)?)?;
         load_data_files(&mut model.blocks)?;
         lower_signal_builders(&mut model.blocks)?;
         crate::truth_table::lower(&mut model.blocks)?;
@@ -3097,7 +3114,7 @@ fn run_fixed<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult)
             "t_end / dt = {n:.3e} steps is more than the limit of {MAX_STEPS:.0}: choose a larger dt or a shorter t_end"
         ));
     }
-    match run_fixed_from(c, observer, None)? {
+    match run_fixed_from(c, observer, None, None)? {
         Segment::Done(f) => Ok(f),
         Segment::Paused(_) => Err(STOPPED.into()),
     }
@@ -3119,9 +3136,16 @@ pub(crate) enum Segment {
     Paused(Carry),
 }
 
+/// Live inputs and outputs of a fixed-step run (see [`crate::live`]): `before` each step may
+/// write the run's inport values, `after` it (once its point is recorded) reads its signals.
+pub(crate) trait StepIo {
+    fn before(&mut self, t: f64, rs: &mut RunState) -> Result<(), String>;
+    fn after(&mut self, t: f64, y: &[f64]);
+}
+
 /// A fixed-step run from the start, or from where it paused. When the observer returns
 /// false, the step whose point it saw is completed and the run pauses.
-pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>, carry: Option<Carry>) -> Result<Segment, String> {
+pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>, carry: Option<Carry>, mut io: Option<&mut dyn StepIo>) -> Result<Segment, String> {
     let div = c.step_divisors()?;
     let doff = c.step_offsets()?;
     let nx = c.n_states;
@@ -3152,6 +3176,9 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
         for (i, d) in div.iter().enumerate() {
             sim.rs.hit[i] = crate::timing::is_hit(step as u64, *d, doff[i]);
         }
+        if let Some(io) = io.as_deref_mut() {
+            io.before(t, &mut sim.rs)?;
+        }
         sim.eval(t, &x, Upd::ALL);
         if c.major_resets(&sim.y, &mut sim.rs, &mut x) {
             sim.eval(t, &x, Upd::ALL);
@@ -3166,6 +3193,9 @@ pub(crate) fn run_fixed_from<'a>(c: &'a Compiled, observer: Option<&'a mut dyn F
         sim.record(t);
         if let Some(e) = sim.rs.error.take() {
             return Err(e);
+        }
+        if let Some(io) = io.as_deref_mut() {
+            io.after(t, &sim.y);
         }
         if step == steps {
             break;

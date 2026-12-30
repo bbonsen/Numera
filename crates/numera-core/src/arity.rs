@@ -147,7 +147,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "interpolateSolution" | "evaluateGradient" => 5,
         "assema" => 5,
         // the model, then the options "RealTime" and "Duration" with their values
-        "simulate" => 5,
+        "simulate" => 7,
         // show(x), show(x, format), show(name, x, format)
         "show" => 3,
         "typeset" => 1,
