@@ -15,6 +15,8 @@ name: Release
 # before building when any platform's signing secrets are missing; a manual run may still
 # build unsigned (review GR-3). A manual run with macos_unsigned skips Apple signing and
 # notarization while the secrets are set, for when a certificate or API key is not accepted.
+# Before anything is built, the signing preflight (preflight.yml) checks the secrets that are
+# set, in about a minute; it can be run by hand too.
 #
 # Automatic updates: with the TAURI_SIGNING_PRIVATE_KEY secret (a minisign key made with
 # `tauri signer generate`, separate from the certificates above) each app job also builds the
@@ -62,12 +64,24 @@ env:
   WINDOWS_TIMESTAMP_URL: http://timestamp.digicert.com
 
 jobs:
+  # The signing secrets, checked in about a minute before anything is built
+  # (.github/workflows/preflight.yml, which can also be run by hand). The Apple checks are
+  # skipped when macOS is not built or is built with macos_unsigned.
+  preflight:
+    name: Signing preflight
+    uses: ./.github/workflows/preflight.yml
+    with:
+      skip_apple: ${{ inputs.macos_unsigned == true || inputs.platforms == 'windows-linux' }}
+      ref: ${{ inputs.tag || github.ref_name }}
+    secrets: inherit
+
   # Releases of this repository are immutable once published (Settings → General →
   # Releases): nothing can be added to them afterwards. So the release starts as a draft,
   # every job uploads to the draft, and the Checksums job publishes it when every platform
   # built. Notes come from docs/release-notes/<tag>.md when that file exists.
   release:
     name: Create the release
+    needs: preflight
     runs-on: ubuntu-latest
     outputs:
       id: ${{ steps.create.outputs.id }}
