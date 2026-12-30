@@ -531,8 +531,9 @@ with a safe value (its `safe` field, one number per signal, or `set_safe`) sends
 out, then closes. Stored settings: serial `{ port, baud: 115200 }`; udp `{ host: "127.0.0.1",
 port, local_port: 0 }`; can `{ interface }` (SocketCAN) or `{ port, bitrate: 500000 }` (slcan).
 `live_links::test(kind, settings)` opens and closes one without sending anything on a bus;
-`check_settings` and `address` check and show the settings for desktop's stored connections. A
-connection that fails for good (`LiveIo::error`) stops the run.
+`check_settings` and `address_text` check and show the settings for desktop's stored connections. A
+connection that fails for good (`LiveIo::error`) stops the run. `LiveLinks::new(serial, can,
+read, write)` serves receiving blocks only with `read` and sending blocks only with `write`.
 
 Adapters that need their maker's driver are not there yet. PEAK (PCAN-USB) needs PCANBasic
 (`PCANBasic.dll` on Windows, `libPCBUSB` on macOS) loaded at run time: `CAN_Initialize(channel,

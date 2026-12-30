@@ -431,7 +431,7 @@ fn udp_of(s: &Json) -> Result<(String, String), String> {
     let host = text(s, "host")?.unwrap_or_else(|| "127.0.0.1".into());
     let port = whole(s, "port", 0)?;
     if port == 0 || port > 65535 {
-        return Err("a UDP connection needs the `port` its datagrams go to (1 to 65535)".into());
+        return Err("a UDP connection needs `port`: where its datagrams go (1 to 65535)".into());
     }
     let local = whole(s, "local_port", 0)?;
     if local > 65535 {
@@ -448,7 +448,7 @@ impl SerialLink {
     pub fn from_stored(kind: &str, s: &Json) -> Result<SerialLink, String> {
         match kind {
             "serial" => {
-                let port = text(s, "port")?.ok_or("a serial connection needs its `port` (such as COM3 or /dev/cu.usbserial-…)")?;
+                let port = text(s, "port")?.ok_or("a SERIAL connection needs `port` (such as COM3 or /dev/cu.usbserial-…)")?;
                 Ok(SerialLink::Port { port, baud: whole(s, "baud", 115_200)? })
             }
             "udp" => udp_of(s).map(|(local, to)| SerialLink::Udp { local, to }),
@@ -469,7 +469,7 @@ impl CanLink {
                     slcan_speed(bitrate)?;
                     Ok(CanLink::Slcan { port, bitrate })
                 }
-                _ => Err("a CAN connection has an `interface` (SocketCAN on Linux, such as can0) or the serial `port` of an slcan adapter, not both".into()),
+                _ => Err("a CAN connection needs `interface` (SocketCAN on Linux, such as can0) or `port` (the serial port of an slcan adapter), not both".into()),
             },
             "udp" => udp_of(s).map(|(local, to)| CanLink::Udp { local, to }),
             _ => Err(format!("the CAN blocks take a CAN or UDP connection, not {kind}")),
@@ -488,17 +488,16 @@ pub fn check_settings(kind: &str, s: &serde_json::Map<String, Json>) -> Result<(
     }
 }
 
-/// A short text for lists: `COM3, 115200 bit/s`, `udp://10.0.0.2:17730`, `can0`,
+/// A short text for lists: `COM3 at 115200`, `udp://10.0.0.2:17730`, `can0`,
 /// `slcan /dev/cu.usbmodem1, 500 kbit/s`.
-pub fn address(kind: &str, s: &serde_json::Map<String, Json>) -> String {
-    let s = Json::Object(s.clone());
+pub fn address_text(kind: &str, s: &Json) -> String {
     match kind {
-        "serial" => match SerialLink::from_stored(kind, &s) {
-            Ok(SerialLink::Port { port, baud }) => format!("{port}, {baud} bit/s"),
+        "serial" => match SerialLink::from_stored(kind, s) {
+            Ok(SerialLink::Port { port, baud }) => format!("{port} at {baud}"),
             _ => String::new(),
         },
-        "udp" => udp_of(&s).map(|(_, to)| format!("udp://{to}")).unwrap_or_default(),
-        "can" => match CanLink::from_stored(kind, &s) {
+        "udp" => udp_of(s).map(|(_, to)| format!("udp://{to}")).unwrap_or_default(),
+        "can" => match CanLink::from_stored(kind, s) {
             Ok(CanLink::SocketCan { interface }) => interface,
             Ok(CanLink::Slcan { port, bitrate }) => format!("slcan {port}, {} kbit/s", bitrate / 1000),
             _ => String::new(),
@@ -566,6 +565,9 @@ enum Served {
 pub struct LiveLinks {
     serial_link: Option<SerialLink>,
     can_link: Option<CanLink>,
+    /// May the run take data in, and send data out?
+    read: bool,
+    write: bool,
     served: Vec<(usize, String, Served)>,
     serial: Option<Link>,
     lines: Option<LineReader>,
@@ -575,15 +577,17 @@ pub struct LiveLinks {
 }
 
 impl LiveLinks {
-    /// The run's serial and CAN connections, as the user chose them; none is opened before
-    /// [`LiveIo::open`] finds a block that uses it.
-    pub fn new(serial: Option<SerialLink>, can: Option<CanLink>) -> LiveLinks {
-        LiveLinks { serial_link: serial, can_link: can, served: Vec::new(), serial: None, lines: None, can: None, safe: Vec::new(), errors: Vec::new() }
+    /// The run's serial and CAN connections, as the user chose them, and what the run may do:
+    /// without `read` no receiving block is served (nothing comes in), without `write` no
+    /// sending block (nothing goes out). None is opened before [`LiveIo::open`] finds a served
+    /// block that uses it.
+    pub fn new(serial: Option<SerialLink>, can: Option<CanLink>, read: bool, write: bool) -> LiveLinks {
+        LiveLinks { serial_link: serial, can_link: can, read, write, served: Vec::new(), serial: None, lines: None, can: None, safe: Vec::new(), errors: Vec::new() }
     }
 
-    /// From stored connections `(kind, settings)`.
-    pub fn from_stored(serial: Option<(&str, &Json)>, can: Option<(&str, &Json)>) -> Result<LiveLinks, String> {
-        Ok(LiveLinks::new(serial.map(|(k, s)| SerialLink::from_stored(k, s)).transpose()?, can.map(|(k, s)| CanLink::from_stored(k, s)).transpose()?))
+    /// From stored connections `(kind, settings)`, with what the run may do (as [`LiveLinks::new`]).
+    pub fn from_stored(serial: Option<(&str, &Json)>, can: Option<(&str, &Json)>, read: bool, write: bool) -> Result<LiveLinks, String> {
+        Ok(LiveLinks::new(serial.map(|(k, s)| SerialLink::from_stored(k, s)).transpose()?, can.map(|(k, s)| CanLink::from_stored(k, s)).transpose()?, read, write))
     }
 
     /// The safe values of a sending block, in place of its `safe` field: sent once when the
@@ -623,28 +627,28 @@ impl LiveLinks {
 
 impl LiveIo for LiveLinks {
     fn open(&mut self, points: &[LivePoint]) -> Result<Vec<bool>, String> {
-        let (has_serial, has_can) = (self.serial_link.is_some(), self.can_link.is_some());
+        let (has_serial, has_can, read, write) = (self.serial_link.is_some(), self.can_link.is_some(), self.read, self.write);
         let mut flags = vec![false; points.len()];
         let mut any_fd = false;
         for (i, p) in points.iter().enumerate() {
             let served = match &p.kind {
-                BlockKind::CanReceive { message, extended, signals, .. } if has_can => {
+                BlockKind::CanReceive { message, extended, signals, .. } if has_can && read => {
                     any_fd |= message_length(signals) > 8;
                     Served::CanIn { message: *message, extended: *extended, signals: signals.clone() }
                 }
-                BlockKind::CanTransmit { message, extended, signals, bytes, safe, .. } if has_can => {
+                BlockKind::CanTransmit { message, extended, signals, bytes, safe, .. } if has_can && write => {
                     let len = bytes.map_or_else(|| message_length(signals), |b| b as usize);
                     any_fd |= len > 8;
                     self.safe_of(&p.block, safe, signals.len())?;
                     Served::CanOut(*message, *extended, signals.clone(), len, len > 8)
                 }
-                BlockKind::SerialReceive { signals, .. } if has_serial => {
+                BlockKind::SerialReceive { signals, .. } if has_serial && read => {
                     if self.lines.replace(LineReader::new(signals.len())).is_some() {
                         return Err("one serial port takes one serial_receive block; use one block with all numbers".into());
                     }
                     Served::SerialIn
                 }
-                BlockKind::SerialTransmit { signals, safe, .. } if has_serial => {
+                BlockKind::SerialTransmit { signals, safe, .. } if has_serial && write => {
                     self.safe_of(&p.block, safe, signals.len())?;
                     Served::SerialOut
                 }
@@ -1075,6 +1079,8 @@ mod tests {
         let mut links = LiveLinks::new(
             Some(SerialLink::Port { port: pts, baud: 115_200 }),
             Some(CanLink::Udp { local: format!("127.0.0.1:{port}"), to: other.local_addr().unwrap().to_string() }),
+            true,
+            true,
         );
         links.set_safe("stx", vec![-1.0]);
         // the frame that a board sends: speed 123.4 (raw 1284 with the offset), temp -3 (raw -6)
@@ -1143,11 +1149,12 @@ mod tests {
     fn settings_checked_and_shown_for_lists() {
         use serde_json::json;
         let map = |v: Json| v.as_object().unwrap().clone();
+        let address = |k: &str, m: &serde_json::Map<String, Json>| address_text(k, &Json::Object(m.clone()));
         assert!(check_settings("serial", &map(json!({ "port": "COM3" }))).is_ok());
         assert!(check_settings("can", &map(json!({ "interface": "can0", "port": "COM5" }))).is_err());
         assert!(check_settings("udp", &map(json!({ "host": "h" }))).is_err());
         assert!(check_settings("mqtt", &map(json!({}))).is_err());
-        assert_eq!(address("serial", &map(json!({ "port": "COM3", "baud": 9600 }))), "COM3, 9600 bit/s");
+        assert_eq!(address("serial", &map(json!({ "port": "COM3", "baud": 9600 }))), "COM3 at 9600");
         assert_eq!(address("udp", &map(json!({ "host": "10.0.0.2", "port": 17730 }))), "udp://10.0.0.2:17730");
         assert_eq!(address("can", &map(json!({ "interface": "vcan0" }))), "vcan0");
         assert_eq!(address("can", &map(json!({ "port": "/dev/cu.usbmodem1" }))), "slcan /dev/cu.usbmodem1, 500 kbit/s");
@@ -1162,9 +1169,14 @@ mod tests {
         )
         .unwrap();
         let points = numera_sim::live::plan(&model).unwrap();
-        let mut links = LiveLinks::new(None, Some(CanLink::Udp { local: "127.0.0.1:0".into(), to: "127.0.0.1:9".into() }));
+        let udp = || Some(CanLink::Udp { local: "127.0.0.1:0".into(), to: "127.0.0.1:9".into() });
+        let mut links = LiveLinks::new(None, udp(), true, true);
         assert!(links.open(&points).unwrap_err().contains("one number per signal"));
         assert!(links.can.is_none(), "nothing opened");
+        // without the right to write, a sending block is not served, and no port opens
+        let mut links = LiveLinks::new(None, udp(), true, false);
+        assert_eq!(links.open(&points).unwrap(), [false]);
+        assert!(links.can.is_none() && links.served.is_empty());
     }
 
     /// A port that goes away stops the run with the reason.
@@ -1179,7 +1191,12 @@ mod tests {
         .unwrap();
         let (master, pts) = pty();
         let mut master = Some(master);
-        let mut links = LiveLinks::new(Some(SerialLink::Port { port: pts, baud: 115_200 }), None);
+        let mut links = LiveLinks::new(Some(SerialLink::Port { port: pts.clone(), baud: 115_200 }), None, true, true);
+        // without the right to read, a receiving block is not served (and its port not opened)
+        let points = numera_sim::live::plan(&model).unwrap();
+        let mut not_read = LiveLinks::new(Some(SerialLink::Port { port: pts, baud: 115_200 }), None, false, true);
+        assert_eq!(not_read.open(&points).unwrap(), [false]);
+        assert!(not_read.serial.is_none());
         let run = RealTime { speed: 1.0, duration: Some(10.0), ..RealTime::default() };
         let started = Instant::now();
         let r = simulate_realtime_live(
