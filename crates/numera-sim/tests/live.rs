@@ -152,11 +152,11 @@ fn live_values_go_in_between_steps_without_compiling_again() {
     assert_eq!(&rx[..4], &[7.0, 7.0, 20.0, 20.0]);
     assert_eq!(&new[..8], &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     assert_eq!(rx[6], 23.0);
-    // timed out 0.05 s after the last message (at step 6, t = 0.06): from t = 0.12 on, until
-    // the late message at step 20
+    // timed out as the generated C: 5 steps (0.05 s) without a message after step 6, so from
+    // step 11 on, until the late message at step 20
     let first_late = late.iter().position(|&v| v == 1.0).unwrap();
-    assert_eq!(first_late, 12, "{late:?}");
-    assert!(late[12..20].iter().all(|&v| v == 1.0) && late[20] == 0.0 && new[20] == 1.0 && rx[20] == 30.0, "{late:?}");
+    assert_eq!(first_late, 11, "{late:?}");
+    assert!(late[11..20].iter().all(|&v| v == 1.0) && late[20] == 0.0 && new[20] == 1.0 && rx[20] == 30.0, "{late:?}");
     // timed out twice: after step 6, and again 0.05 s after the late message
     assert_eq!((stats.live_overwritten, stats.live_rejected, stats.live_timeouts), (2, 1, 2));
     assert_eq!(stats.live_points, 5);
@@ -205,12 +205,18 @@ fn can_and_serial_blocks_get_their_live_data_through_the_same_trait() {
     assert_eq!(&r.signals["o1"][..3], &[1.0, 120.0, 120.0], "the signals' values before the first message, then the message");
     assert_eq!(&r.signals["o2"][..3], &[2.0, 45.0, 45.0]);
     assert_eq!(&r.signals["o3"][..3], &[0.0, 1.0, 0.0]);
-    assert_eq!(r.signals["o4"][4], 0.0);
-    assert_eq!(r.signals["o4"][5], 1.0, "timed out 0.03 s after the message");
+    // as the generated C: 3 steps without a message after the one at step 1
+    assert_eq!(r.signals["o4"][3], 0.0);
+    assert_eq!(r.signals["o4"][4], 1.0, "timed out 0.03 s after the message");
     // can_transmit: every 0.02 s
     let sent: Vec<(f64, Vec<f64>)> = fake.written.iter().map(|w| (w.0, w.2.clone())).collect();
     assert_eq!(sent.len(), 5, "{sent:?}");
     assert_eq!(sent[1], (0.02, vec![120.0, 45.0]));
+    // before the first message the timeout counts from one step before the start, as in C:
+    // timed out at step 2 (timeout 0.03 = 3 steps) when nothing ever comes
+    let mut quiet = Fake { serve: vec!["rx"], ..Fake::default() };
+    let (r, _) = simulate_realtime_live(&m, &fast(5, 0.01), &mut |_, _| Control::Go, Some(&mut quiet)).unwrap();
+    assert_eq!(&r.signals["o4"][..4], &[0.0, 0.0, 1.0, 1.0]);
 }
 
 #[test]
