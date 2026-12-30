@@ -47,7 +47,9 @@ fn generalized_eigs_for_stiffness_and_mass() {
         sf = sort(eig(full(K(1:50,1:50)), full(M(1:50,1:50))));
         % nonsymmetric A with B: compare with eig
         rng(4); N = sprandn(200, 200, 0.02) + spdiags((1:200)', 0, 200, 200); B = spdiags(1 + rand(200,1), 0, 200, 200);
-        dn = eigs(N, B, 3, 10.5); en = eig(full(N), full(B)); [~, k] = sort(abs(en - 10.5)); en3 = en(k(1:3));
+        % reference: B is diagonal, so eig(B\N) (dense QZ in a debug build takes the slow unblocked
+        % path, 17 s here; the QZ itself is checked on the 50×50 pencil above)
+        dn = eigs(N, B, 3, 10.5); en = eig(full(B)\full(N)); [~, k] = sort(abs(en - 10.5)); en3 = en(k(1:3));
     "#);
     let ef = num(&it, "ef");
     let n = ef.len();
