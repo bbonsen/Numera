@@ -275,7 +275,9 @@ pub fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
             let base = serde_json::json!({ "id": id, "type": ty });
             let outcome = |m: &J| serde_json::from_value::<Block>(m.clone()).map_err(|e| e.to_string());
             let plain = outcome(&base);
-            for k in obj.keys().filter(|k| !matches!(k.as_str(), "id" | "type") && !EDITOR_KEYS.contains(&k.as_str())) {
+            // a connection port's side is read by `flatten` and the editor, not by its kind
+            let side = |k: &str| ty == "connection_port" && k == "side";
+            for k in obj.keys().filter(|k| !matches!(k.as_str(), "id" | "type") && !EDITOR_KEYS.contains(&k.as_str()) && !side(k)) {
                 let mut m = base.clone();
                 m[k.as_str()] = probe.clone();
                 if outcome(&m) == plain {

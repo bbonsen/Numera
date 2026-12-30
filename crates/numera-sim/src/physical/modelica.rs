@@ -123,7 +123,10 @@ const LIBRARY: &[Mapping] = &[
     m("Blocks.Sources.Constant", "constant", &[("k", "value")], &[], &["y"]),
     m("Blocks.Sources.Step", "step", &[("startTime", "time")], &[], &["y"]),
     m("Blocks.Sources.Sine", "sine", &[("amplitude", "amplitude"), ("f", "frequency"), ("phase", "phase"), ("offset", "bias")], &[], &["y"]),
-    m("Blocks.Sources.Ramp", "ramp", &[], &[], &["y"]),
+    // offset, then a ramp of `height` over `duration` from `startTime`, then held
+    m("Blocks.Sources.Ramp", "signal_builder", &[], &[], &["y"]),
+    // [t, y; …] interpolated linearly, extrapolated through the first or last two points
+    m("Blocks.Sources.TimeTable", "signal_builder", &[], &[], &["y"]),
     m("Blocks.Math.Gain", "gain", &[("k", "k")], &["u"], &["y"]),
     mx("Blocks.Math.Add", "sum", &[], (&["u1", "u2"], &["y"]), &[], &[("signs", "\"++\"")]),
     mx("Blocks.Math.Feedback", "sum", &[], (&["u1", "u2"], &["y"]), &[], &[("signs", "\"+-\"")]),
@@ -142,6 +145,14 @@ const LIBRARY: &[Mapping] = &[
     m("Blocks.Math.Abs", "abs", &[], &["u"], &["y"]),
     m("Blocks.Math.Sign", "sign", &[], &["u"], &["y"]),
     m("Blocks.Nonlinear.DeadZone", "dead_zone", &[("uMax", "end"), ("uMin", "start")], &["u"], &["y"]),
+    mx("Blocks.Math.Add3", "sum", &[], (&["u1", "u2", "u3"], &["y"]), &[], &[("signs", "\"+++\"")]),
+    mx("Blocks.Math.Max", "min_max", &[], (&["u1", "u2"], &["y"]), &[], &[("function", "\"max\""), ("inputs", "2")]),
+    mx("Blocks.Math.Min", "min_max", &[], (&["u1", "u2"], &["y"]), &[], &[("function", "\"min\""), ("inputs", "2")]),
+    // Falling defaults to -Rising
+    m("Blocks.Nonlinear.SlewRateLimiter", "rate_limiter", &[("Rising", "rising"), ("Falling", "falling")], &["u"], &["y"]),
+    m("Blocks.Nonlinear.FixedDelay", "transport_delay", &[("delayTime", "delay")], &["u"], &["y"]),
+    // outMin defaults to -outMax
+    m("Blocks.Continuous.LimIntegrator", "integrator", &[("y_start", "x0"), ("outMax", "upper"), ("outMin", "lower")], &["u"], &["y"]),
     m("Blocks.Sources.Pulse", "pulse", &[("amplitude", "amplitude"), ("period", "period"), ("startTime", "delay")], &[], &["y"]),
 ];
 
@@ -340,6 +351,25 @@ fn split_list(toks: &[Tok]) -> Vec<&[Tok]> {
     }
     out.push(&inner[st..]);
     out
+}
+
+/// The rows of a matrix `[a, b; c, d]` of numbers.
+fn table_rows(toks: &[Tok]) -> Option<Vec<Vec<f64>>> {
+    let inner = match toks {
+        [Tok::Sym('['), inner @ .., Tok::Sym(']')] => inner,
+        _ => return None,
+    };
+    inner
+        .split(|t| *t == Tok::Sym(';'))
+        .map(|row| {
+            row.split(|t| *t == Tok::Sym(','))
+                .map(|x| match value(x) {
+                    J::Number(v) => v.as_f64(),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// `name = value, sub(start = value), …` → (path, value tokens), e.g. ("v.start", [1.5]).
@@ -2168,6 +2198,17 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
         modifiers(mods, "", &mut ms).map_err(|e| format!("line {line}: {e}"))?;
         // the step's height and offset become its values before and after
         let (mut height, mut offset) = (json!(1.0), json!(0.0));
+        // modifiers a class reads itself, below: start values, a ramp's and a table's
+        let class_name = map.msl.rsplit('.').next().unwrap_or("");
+        let special = |class: &str, p: &str| match class {
+            "Ramp" => matches!(p, "height" | "duration" | "offset" | "startTime"),
+            "TimeTable" => matches!(p, "table" | "offset" | "startTime"),
+            "FirstOrder" | "SecondOrder" | "Derivative" | "PI" | "PID" | "TransferFunction" => {
+                matches!(p, "initType" | "y_start" | "yd_start" | "x_start" | "xi_start" | "xd_start")
+            }
+            _ => false,
+        };
+        let mut raw: std::collections::BTreeMap<String, Vec<Tok>> = std::collections::BTreeMap::new();
         for (path, v) in ms {
             if v.is_empty() {
                 continue;
@@ -2177,14 +2218,11 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
                 continue;
             }
             match (map.numera, path.as_str()) {
+                (_, p) if special(class_name, p) => {
+                    raw.insert(p.to_string(), v.clone());
+                }
                 ("step", "height") => height = value(&v),
                 ("step", "offset") => offset = value(&v),
-                ("ramp", "height" | "duration" | "offset" | "startTime") => {
-                    return Err(format!("line {line}: `{id}`: a ramp is imported only with its defaults; set {path} in Numera"));
-                }
-                ("transfer_fn" | "pid", "y_start" | "initType" | "x_start" | "xi_start" | "xd_start") => {
-                    return Err(format!("line {line}: `{id}`: a continuous block is imported starting from rest; set {path} in Numera"));
-                }
                 ("transfer_fn", "b" | "a") if map.msl.ends_with("TransferFunction") => {
                     let mut xs = Vec::new();
                     for part in split_list(&v) {
@@ -2232,8 +2270,114 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
                 Some(_) => Err(format!("line {line}: `{id}`: its {k} must be a number here")),
             }
         };
-        let class_name = map.msl.rsplit('.').next().unwrap_or("");
+        // a number from the collected modifiers, with MSL's default
+        let rawnum = |raw: &std::collections::BTreeMap<String, Vec<Tok>>, k: &str, d: f64| -> Result<f64, String> {
+            match raw.get(k).map(|v| value(v)) {
+                None => Ok(d),
+                Some(J::Number(x)) => Ok(x.as_f64().unwrap_or(d)),
+                Some(_) => Err(format!("line {line}: `{id}`: its {k} must be a number here")),
+            }
+        };
+        // start values: the block becomes a state space with them (MSL's equations); without
+        // any it is the Numera block from rest, below
+        let starts = raw.keys().any(|k| k != "initType") || raw.get("initType").is_some_and(|t| !text(t).ends_with("NoInit"));
+        if starts && class_name != "Ramp" && class_name != "TimeTable" {
+            let init = raw.get("initType").map(|t| text(t)).unwrap_or_default();
+            let init = init.rsplit('.').next().unwrap_or("").to_string();
+            if init == "SteadyState" {
+                return Err(format!("line {line}: `{id}`: initType = SteadyState depends on the input at the start, which the import does not know; give start values (InitialState)"));
+            }
+            if init == "InitialOutput" && matches!(class_name, "Derivative" | "PI" | "PID") {
+                return Err(format!("line {line}: `{id}`: initType = InitialOutput depends on the input at the start; give the states' start values (InitialState)"));
+            }
+            if class_name == "TransferFunction" {
+                return Err(format!("line {line}: `{id}`: a transfer function is imported starting from rest; set its start values in Numera"));
+            }
+            // (A, B, C, D, x0) of a single-input single-output state space
+            type Ss = (Vec<Vec<f64>>, Vec<f64>, Vec<f64>, f64, Vec<f64>);
+            let (a, bm, cm, d, x0): Ss = match class_name {
+                "FirstOrder" => {
+                    let (k, t) = (num(&mut b, "k", 1.0)?, num(&mut b, "T", 1.0)?);
+                    (vec![vec![-1.0 / t]], vec![k / t], vec![1.0], 0.0, vec![rawnum(&raw, "y_start", 0.0)?])
+                }
+                "SecondOrder" => {
+                    let (k, w, dd) = (num(&mut b, "k", 1.0)?, num(&mut b, "w", 1.0)?, num(&mut b, "D", 1.0)?);
+                    (vec![vec![0.0, 1.0], vec![-w * w, -2.0 * dd * w]], vec![0.0, k * w * w], vec![1.0, 0.0], 0.0, vec![rawnum(&raw, "y_start", 0.0)?, rawnum(&raw, "yd_start", 0.0)?])
+                }
+                "Derivative" => {
+                    let (k, t) = (num(&mut b, "k", 1.0)?, num(&mut b, "T", 0.01)?);
+                    if t <= 0.0 {
+                        return Err(format!("line {line}: `{id}`: a derivative block needs T > 0 here (an ideal derivative is not imported)"));
+                    }
+                    // y = k/T (u - x), der(x) = (u - x)/T
+                    (vec![vec![-1.0 / t]], vec![1.0 / t], vec![-k / t], k / t, vec![rawnum(&raw, "x_start", 0.0)?])
+                }
+                "PI" => {
+                    let (k, t) = (num(&mut b, "k", 1.0)?, num(&mut b, "T", 1.0)?);
+                    // y = k (x + u), der(x) = u/T
+                    (vec![vec![0.0]], vec![1.0 / t], vec![k], k, vec![rawnum(&raw, "x_start", 0.0)?])
+                }
+                "PID" => {
+                    let (k, ti, td, nd) = (num(&mut b, "k", 1.0)?, num(&mut b, "Ti", 0.5)?, num(&mut b, "Td", 0.1)?, num(&mut b, "Nd", 10.0)?);
+                    // y = k (u + xi + Td/Tf (u - xd)), der(xi) = u/Ti, der(xd) = (u - xd)/Tf
+                    let tf = (td / nd).max(1e-14);
+                    (vec![vec![0.0, 0.0], vec![0.0, -1.0 / tf]], vec![1.0 / ti, 1.0 / tf], vec![k, -k * td / tf], k * (1.0 + td / tf), vec![rawnum(&raw, "xi_start", 0.0)?, rawnum(&raw, "xd_start", 0.0)?])
+                }
+                _ => unreachable!(),
+            };
+            for k in ["num", "den", "kp", "ki", "kd", "n"] {
+                b.remove(k);
+            }
+            b.insert("type".into(), json!("state_space"));
+            b.insert("a".into(), json!(a));
+            b.insert("b".into(), json!(bm));
+            b.insert("c".into(), json!(cm));
+            b.insert("d".into(), json!(d));
+            b.insert("x0".into(), json!(x0));
+        } else {
         match class_name {
+            "Ramp" => {
+                let (h, dur, off, st) = (rawnum(&raw, "height", 1.0)?, rawnum(&raw, "duration", 2.0)?, rawnum(&raw, "offset", 0.0)?, rawnum(&raw, "startTime", 0.0)?);
+                if dur <= 0.0 {
+                    return Err(format!("line {line}: `{id}`: a ramp needs a duration > 0 here (use a Step)"));
+                }
+                b.insert("time".into(), json!([st, st + dur]));
+                b.insert("values".into(), json!([off, off + h]));
+            }
+            "TimeTable" => {
+                let off = rawnum(&raw, "offset", 0.0)?;
+                if rawnum(&raw, "startTime", 0.0)? != 0.0 {
+                    return Err(format!("line {line}: `{id}`: a time table is imported with startTime = 0; shift its times instead"));
+                }
+                let rows = raw.get("table").and_then(|t| table_rows(t)).filter(|r| r.len() >= 2 && r.iter().all(|x| x.len() == 2)).ok_or_else(|| {
+                    format!("line {line}: `{id}`: the table must be numbers [t1, y1; t2, y2; …] with two columns and at least two rows")
+                })?;
+                if rows.windows(2).any(|w| w[1][0] <= w[0][0]) {
+                    return Err(format!("line {line}: `{id}`: the table's times must increase"));
+                }
+                b.insert("time".into(), json!(rows.iter().map(|r| r[0]).collect::<Vec<_>>()));
+                b.insert("values".into(), json!(rows.iter().map(|r| r[1] + off).collect::<Vec<_>>()));
+                b.insert("extrap".into(), json!("linear"));
+            }
+            "SlewRateLimiter" => {
+                if let (Some(r), false) = (b.get("rising").cloned(), b.contains_key("falling")) {
+                    let f = match r {
+                        J::Number(x) => json!(-x.as_f64().unwrap_or(1.0)),
+                        x => J::String(format!("-({})", js(&x))),
+                    };
+                    b.insert("falling".into(), f);
+                }
+            }
+            "LimIntegrator" => {
+                let hi = b.get("upper").cloned().ok_or_else(|| format!("line {line}: `{id}`: a limited integrator needs outMax"))?;
+                if !b.contains_key("lower") {
+                    let lo = match hi {
+                        J::Number(x) => json!(-x.as_f64().unwrap_or(0.0)),
+                        x => J::String(format!("-({})", js(&x))),
+                    };
+                    b.insert("lower".into(), lo);
+                }
+            }
             "FirstOrder" => {
                 let (k, t) = (num(&mut b, "k", 1.0)?, num(&mut b, "T", 1.0)?);
                 b.insert("num".into(), json!([k]));
@@ -2266,7 +2410,9 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
                 b.insert("kp".into(), json!(k));
                 b.insert("ki".into(), json!(k / ti));
                 b.insert("kd".into(), json!(k * td));
-                b.insert("n".into(), json!(nd / td));
+                if td > 0.0 {
+                    b.insert("n".into(), json!(nd / td));
+                }
             }
             "DeadZone" => {
                 let hi = num(&mut b, "end", 1.0)?;
@@ -2275,6 +2421,7 @@ fn import_with(src: &str, name: Option<&str>, mut classes: Vec<Class>, mut impor
                 b.insert("start".into(), json!(lo));
             }
             _ => {}
+        }
         }
         if map.numera == "step" {
             let after = match (&height, &offset) {
