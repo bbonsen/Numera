@@ -53,7 +53,8 @@
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
   const isMac = navigator.platform.toUpperCase().includes("MAC");
-  const MOD = isMac ? "⌘" : "Ctrl";
+  // the web version is read on every system, so scripts/help-site.mjs asks for both names
+  const MOD = window.NUMERA_HELP_MOD || (isMac ? "⌘" : "Ctrl");
 
   // The tutorial: worked examples from start to finish, one part per file in ui/help/tutorial/
   // (each pushes { order, id, title, html } to window.NUMERA_TUTORIAL; parts with no html are left out).
@@ -535,7 +536,7 @@ At the <code>numera</code> prompt <kbd>Ctrl</kbd>+<kbd>C</kbd> stops the line an
   back under its opening line. The step is the one the text uses (2 spaces unless it uses 4 or tabs).</li>
   <li><kbd>${MOD}</kbd>+<kbd>/</kbd> comments or uncomments the selected lines; <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> indent and outdent them.</li>
   <li><kbd>${MOD}</kbd>+<kbd>F</kbd> finds in all cells of the notebook or script (match case, whole words, regular expressions);
-  ${MOD === "⌘" ? "<kbd>⌘</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd>" : "<kbd>Ctrl</kbd>+<kbd>H</kbd>"} also replaces. <b>All</b> replaces every result, one undo step per cell.</li>
+  ${{ "⌘": "<kbd>⌘</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd>", Ctrl: "<kbd>Ctrl</kbd>+<kbd>H</kbd>" }[MOD] || "<kbd>Ctrl</kbd>+<kbd>H</kbd> (<kbd>⌘</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> on a Mac)"} also replaces. <b>All</b> replaces every result, one undo step per cell.</li>
   <li>Every edit, these included, can be undone step by step with <kbd>${MOD}</kbd>+<kbd>Z</kbd>.</li>
 </ul>
 <h3>From the keyboard</h3>
@@ -2018,7 +2019,7 @@ citation-style: ieee
     },
   ];
 
-  // site: the web version of the help (scripts/help-site.mjs), a page of its own with no app behind it
+  // site: making the pages of the web version (scripts/help-site.mjs), with no app behind them
   const st = { functions: [], byName: new Map(), root: null, current: "guide:start", runInConsole: null, site: false };
   const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const $ = (s, el = document) => el.querySelector(s);
@@ -2116,14 +2117,6 @@ citation-style: ieee
         $(".help-box", st.root).appendChild(z);
         return;
       }
-      const copyBtn = e.target.closest("[data-copy]");
-      if (copyBtn) {
-        navigator.clipboard?.writeText(copyBtn.closest(".ex-wrap").querySelector("pre").textContent).then(() => {
-          copyBtn.textContent = "Copied";
-          setTimeout(() => (copyBtn.textContent = "Copy"), 1500);
-        });
-        return;
-      }
       const runBtn = e.target.closest("[data-run]");
       if (runBtn && st.runInConsole) {
         st.runInConsole(runBtn.closest(".ex-wrap").querySelector("pre").textContent);
@@ -2152,7 +2145,7 @@ citation-style: ieee
         if ($("#helpSearch").value) {
           $("#helpSearch").value = "";
           renderNav();
-        } else if (!st.site) close();
+        } else close();
       }
     });
     $("#helpSearch", root).addEventListener("input", renderNav);
@@ -2181,31 +2174,36 @@ citation-style: ieee
   function renderNav() {
     const q = $("#helpSearch").value.trim().toLowerCase();
     const nav = $(".help-nav", st.root);
-    const guides = GUIDES.filter((g) => !q || g.title.toLowerCase().includes(q) || g.html.toLowerCase().includes(q));
-    const inTutorial = st.current === "guide:tutorial" || st.current.startsWith("tut:");
-    const parts = TUTORIAL.filter((p) => q ? p.title.toLowerCase().includes(q) || p.html.toLowerCase().includes(q) : inTutorial);
-    const partLinks = parts.map((p) => `<a href="#" class="sub" data-goto="tut:${p.id}">${esc(p.title)}</a>`).join("");
-    st.navTutorial = !q && inTutorial;
-    const guideHtml = guides.length || parts.length
-      ? `<div class="help-group">Guides</div>` + guides.map((g) => `<a href="#" data-goto="guide:${g.id}">${esc(g.title)}</a>` +
-        (g.id === "tutorial" ? partLinks : "")).join("") + (guides.some((g) => g.id === "tutorial") ? "" : partLinks)
-      : "";
+    nav.innerHTML = q ? "" : contentsHtml(st.current);
+    st.navTutorial = !q && inTutorial(st.current);
+    if (!q) return markCurrent();
+    const guides = GUIDES.filter((g) => g.title.toLowerCase().includes(q) || g.html.toLowerCase().includes(q));
+    const parts = TUTORIAL.filter((p) => p.title.toLowerCase().includes(q) || p.html.toLowerCase().includes(q));
+    // matching functions first (exact and prefix matches on top), then guides
+    const fns = st.functions.filter((f) => f.name.toLowerCase().includes(q) || f.help.toLowerCase().includes(q));
+    fns.sort((a, b) => rank(a, q) - rank(b, q) || a.name.localeCompare(b.name));
     let html = "";
-    if (q) {
-      // searching: matching functions first (exact and prefix matches on top), then guides
-      const fns = st.functions.filter((f) => f.name.toLowerCase().includes(q) || f.help.toLowerCase().includes(q));
-      fns.sort((a, b) => rank(a, q) - rank(b, q) || a.name.localeCompare(b.name));
-      if (fns.length) html += `<div class="help-group">Functions</div>` + fns.map((f) => `<a href="#" class="fn" data-goto="fn:${f.name}">${f.name}</a>`).join("");
-      html += guideHtml;
-    } else {
-      html += guideHtml + `<div class="help-group">Function reference</div><a href="#" data-goto="fn:">All functions by topic</a>`;
-      for (const g of allGroups()) {
-        if (st.functions.some((f) => groupOf(f.name) === g)) html += `<a href="#" class="sub" data-goto="group:${esc(g)}">${esc(g)}</a>`;
-      }
-    }
-    if (!html) html = `<p class="help-none">Nothing matches “${esc(q)}”.</p>`;
-    nav.innerHTML = html;
+    if (fns.length) html += `<div class="help-group">Functions</div>` + fns.map((f) => `<a href="#" class="fn" data-goto="fn:${f.name}">${f.name}</a>`).join("");
+    if (guides.length || parts.length) html += guideLinks(guides, parts);
+    nav.innerHTML = html || `<p class="help-none">Nothing matches “${esc(q)}”.</p>`;
     markCurrent();
+  }
+
+  // the tutorial's parts are listed in the contents while one of its pages is open
+  const inTutorial = (target) => target === "guide:tutorial" || target.startsWith("tut:");
+
+  function guideLinks(guides, parts) {
+    const partLinks = parts.map((p) => `<a href="#" class="sub" data-goto="tut:${p.id}">${esc(p.title)}</a>`).join("");
+    return `<div class="help-group">Guides</div>` + guides.map((g) => `<a href="#" data-goto="guide:${g.id}">${esc(g.title)}</a>` +
+      (g.id === "tutorial" ? partLinks : "")).join("") + (guides.some((g) => g.id === "tutorial") ? "" : partLinks);
+  }
+
+  // The contents beside the page `target`.
+  function contentsHtml(target) {
+    return guideLinks(GUIDES, inTutorial(target) ? TUTORIAL : []) +
+      `<div class="help-group">Function reference</div><a href="#" data-goto="fn:">All functions by topic</a>` +
+      allGroups().filter((g) => st.functions.some((f) => groupOf(f.name) === g))
+        .map((g) => `<a href="#" class="sub" data-goto="group:${esc(g)}">${esc(g)}</a>`).join("");
   }
 
   function rank(f, q) {
@@ -2222,7 +2220,7 @@ citation-style: ieee
   function figures(name) {
     const files = (name && window.NUMERA_HELP_FIGURES?.[name]) || [];
     return files.length
-      ? `<div class="help-fig">${files.map((f) => `<img src="help/${f}" alt="The plot this example draws" loading="lazy">`).join("")}</div>`
+      ? `<div class="help-fig">${files.map((f) => `<img src="help/${f}" alt="${name.startsWith("fn-") ? `Plot drawn by the ${name.split("-")[1]} example` : "The plot this example draws"}" loading="lazy">`).join("")}</div>`
       : "";
   }
 
@@ -2268,20 +2266,17 @@ citation-style: ieee
     </section>`;
   }
 
-  function show(target, fromHistory) {
-    st.current = target;
-    // on the web the address names the page, so links to it and the back button work
-    if (st.site && !fromHistory && location.hash !== "#" + target) history.pushState(null, "", "#" + target);
-    const page = $(".help-page", st.root);
+  // The page `target` ("guide:plots", "tut:pde", "group:Plotting", "fn:plot", "fn:" for all functions).
+  function pageHtml(target) {
     const [kind, arg] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
     if (kind === "guide") {
       const g = GUIDES.find((x) => x.id === arg) || GUIDES[0];
-      page.innerHTML = `<h2>${esc(g.title)}</h2>${exampleBlocks(g.html)}`;
+      return `<h2>${esc(g.title)}</h2>${exampleBlocks(g.html)}`;
     } else if (kind === "tut") {
       const i = TUTORIAL.findIndex((p) => p.id === arg);
       const p = TUTORIAL[i], prev = TUTORIAL[i - 1], next = TUTORIAL[i + 1];
       const step = (x, cls, label) => x ? `<a href="#" class="${cls}" data-goto="tut:${x.id}"><span>${label}</span>${esc(x.title)}</a>` : "";
-      page.innerHTML = p
+      return p
         ? `<div class="crumb"><a href="#" data-goto="guide:tutorial">Tutorial</a> · part ${i + 1} of ${TUTORIAL.length}</div>
           <h2>${esc(p.title)}</h2>${exampleBlocks(p.html)}
           <nav class="tut-steps" aria-label="Tutorial parts">${step(prev, "prev", "Previous")}${step(next, "next", "Next")}</nav>`
@@ -2289,19 +2284,19 @@ citation-style: ieee
     } else if (kind === "group") {
       const fns = st.functions.filter((f) => groupOf(f.name) === arg);
       const intro = arg === MINE ? `<p>Function files on your search path: your library folder, your <code>addpath</code> folders and the current folder. Their help is the comment right after the <code>function</code> line.</p>` : "";
-      page.innerHTML = `<h2>${esc(arg)}</h2>${intro}` + fns.map((f) => fnCard(f, false)).join("");
+      return `<h2>${esc(arg)}</h2>${intro}` + fns.map((f) => fnCard(f, false)).join("");
     } else if (kind === "fn" && arg) {
       const f = st.byName.get(arg);
       if (!f) {
-        page.innerHTML = `<h2>${esc(arg)}</h2><p>There is no function called <code>${esc(arg)}</code>, built in or as <code>${esc(arg)}.nm</code> on the search path.
+        return `<h2>${esc(arg)}</h2><p>There is no function called <code>${esc(arg)}</code>, built in or as <code>${esc(arg)}.nm</code> on the search path.
           Try searching, or see <a href="#" data-goto="fn:">all functions</a>. To add your own, save <code>${esc(arg)}.nm</code> in your library folder (<code>userpath</code>); see <a href="#" data-goto="guide:path">Your functions and packages</a>.</p>`;
       } else {
         const g = groupOf(f.name);
         const related = st.functions.filter((x) => x.name !== f.name && groupOf(x.name) === g).slice(0, 40);
-        page.innerHTML = `<div class="crumb"><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></div>
+        return `<div class="crumb"><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></div>
           <h2><code>${esc(f.name)}</code></h2>${fnCard(f, true).replace(/<h3>[\s\S]*?<\/h3>/, "")}${f.user ? "" : fnExample(f.name)}
           ${f.user ? `<p class="fn-file">${f.script ? "Script" : "Function"} file <code>${esc(f.file)}</code>${f.package ? ` in package <b>${esc(f.package)}</b>` : ""}</p>` : ""}
-          <p${st.site ? " hidden" : ""}><button class="insert" data-insert="${esc(f.name)}${f.script ? "" : "("}">Use in the console</button>${f.user && window.NumeraApp?.openFile ? ` <button class="insert" data-open="${esc(f.file)}">Open the file</button>` : ""}</p>
+          ${st.site ? "" : `<p><button class="insert" data-insert="${esc(f.name)}${f.script ? "" : "("}">Use in the console</button>${f.user && window.NumeraApp?.openFile ? ` <button class="insert" data-open="${esc(f.file)}">Open the file</button>` : ""}</p>`}
           ${related.length ? `<h3 class="related">Related</h3><p class="related-list">${related
             .map((x) => `<a href="#" data-goto="fn:${x.name}"><code>${x.name}</code></a>`).join(" ")}</p>` : ""}`;
       }
@@ -2314,12 +2309,16 @@ citation-style: ieee
         html += `<h3><a href="#" data-goto="group:${esc(g)}">${esc(g)}</a></h3><dl class="fn-index">` +
           fns.map((f) => `<dt><a href="#" data-goto="fn:${f.name}"><code>${f.name}</code></a></dt><dd>${esc(parse(f).desc)}</dd>`).join("") + "</dl>";
       }
-      page.innerHTML = html;
+      return html;
     }
+  }
+
+  function show(target) {
+    st.current = target;
+    const page = $(".help-page", st.root);
+    page.innerHTML = pageHtml(target);
     page.scrollTop = 0;
-    // the tutorial's parts are listed in the contents while one of its pages is open
-    const inTutorial = target === "guide:tutorial" || kind === "tut";
-    if (inTutorial !== !!st.navTutorial && !$("#helpSearch").value.trim()) renderNav();
+    if (inTutorial(target) !== !!st.navTutorial && !$("#helpSearch").value.trim()) renderNav();
     markCurrent();
   }
 
@@ -2346,30 +2345,32 @@ citation-style: ieee
   }
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "F1" && !st.site) {
+    if (e.key === "F1") {
       e.preventDefault();
       isOpen() ? close() : open();
     }
   });
 
-  // The web version: the help fills the page; `links` ([label, url] pairs) go in its head.
-  function site({ functions, title = "Numera help", links = [] }) {
+  // The web version (scripts/help-site.mjs): every page as plain HTML, so search engines can
+  // read it. Gives the pages in the order of the contents; the links in `html` and `nav` are
+  // still data-goto="<target>", for the script to turn into addresses.
+  function staticPages(functions) {
     st.site = true;
     setFunctions(functions);
-    build();
-    st.root.classList.add("help-site");
-    st.root.removeAttribute("aria-modal");
-    st.root.setAttribute("role", "main");
-    $(".help-title", st.root).textContent = title;
-    $(".help-head [data-close]", st.root).remove();
-    $(".help-head", st.root).insertAdjacentHTML("beforeend", `<nav class="help-links">${links
-      .map(([label, url]) => `<a href="${esc(url)}">${esc(label)}</a>`).join("")}</nav>`);
-    renderNav();
-    st.root.classList.remove("hidden");
-    const fromHash = () => decodeURIComponent(location.hash.slice(1)) || "guide:start";
-    show(fromHash(), true);
-    window.addEventListener("popstate", () => show(fromHash(), true));
+    const text = (html) => html.replace(/<pre[\s\S]*?<\/pre>|<svg[\s\S]*?<\/svg>/g, " ").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+    const groups = allGroups().map((g) => [g, st.functions.filter((f) => groupOf(f.name) === g)]).filter(([, fns]) => fns.length);
+    const list = [
+      ...GUIDES.map((g) => ({ target: `guide:${g.id}`, title: g.title, about: text(g.html), search: g.html })),
+      ...TUTORIAL.map((p) => ({ target: `tut:${p.id}`, title: p.title, about: text(p.html), search: p.html })),
+      { target: "fn:", title: "Function reference", about: `All ${st.functions.length} built-in functions of Numera by topic, with examples.`, search: "" },
+      ...groups.map(([g, fns]) => ({ target: `group:${g}`, title: g, about: `${g} functions in Numera: ${fns.map((f) => f.name).join(", ")}.`, search: "" })),
+      ...st.functions.map((f) => {
+        const p = parse(f);
+        return { target: `fn:${f.name}`, title: f.name, about: `${p.sig}: ${p.desc}`, search: esc(f.help) };
+      }),
+    ];
+    return list.map((p) => ({ ...p, html: pageHtml(p.target), nav: contentsHtml(p.target) }));
   }
 
-  window.NumeraHelp = { open, close, isOpen, setFunctions, site, onRun: (fn) => (st.runInConsole = fn), groups: GROUPS };
+  window.NumeraHelp = { open, close, isOpen, setFunctions, staticPages, onRun: (fn) => (st.runInConsole = fn), groups: GROUPS };
 })();

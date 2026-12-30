@@ -71,7 +71,9 @@ page lists the parts in `ui/help/tutorial/*.js`, one part per file in `order`; e
 (`tut:<id>`, with links to the parts before and after it), and its sample files go in
 `examples/tutorial/`. A new file there must also be listed in `ui/index.html`
 (`ui/tests/help-parts.test.mjs` checks this). `node scripts/help-site.mjs` builds the web version of
-the help in `site/` (`numera functions` gives its function reference); the **Help site** workflow
+the help in `site/`: a plain HTML page for every guide, tutorial part, topic and function (`fn/plot.html`),
+with a title, a description and a `sitemap.xml`, so search engines can read it without JavaScript
+(`numera functions` gives its function reference, `scripts/help-site.js` adds search and copy buttons); the **Help site** workflow
 publishes it at <https://bbonsen.github.io/Numera/> for every version tag.
 
 ### Downloads

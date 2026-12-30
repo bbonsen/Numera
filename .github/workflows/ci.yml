@@ -70,6 +70,10 @@ jobs:
         # Node 24 takes files or globs, not a folder
         # .github/scripts: the release scripts, and a check of the updater key in tauri.conf.json
         run: node --test "ui/tests/*.test.mjs" ".github/scripts/*.test.mjs"
+      - name: Help site builds
+        if: runner.os == 'Linux'
+        # with the real function list: a link to a function that is gone stops here, not on release day
+        run: NUMERA=target/debug/numera node scripts/help-site.mjs "$RUNNER_TEMP/site"
 
   esp-idf:
     # The ESP32 projects built with ESP-IDF in Espressif's own image. Allowed to fail until its

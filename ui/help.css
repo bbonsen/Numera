@@ -21,13 +21,13 @@
 .help-nav a.sub { padding-left: 18px; color: var(--muted); }
 .help-nav a.fn { font-family: var(--mono); font-size: 13px; }
 .help-nav a:hover, .help-nav a:focus-visible { background: var(--accent-soft); color: var(--accent); outline: none; }
-.help-nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.help-nav a.active, .help-nav a[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .help-group { margin: 12px 10px 4px; font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .help-group:first-child { margin-top: 2px; }
 .help-none { color: var(--muted); padding: 4px 10px; }
 .help-page { overflow: auto; padding: 18px 28px 40px; line-height: 1.55; outline: none; }
-.help-page h2 { margin: 0 0 12px; font-size: 1.45em; }
-.help-page h2 code { font-size: .95em; }
+.help-page h1, .help-page h2 { margin: 0 0 12px; font-size: 1.45em; }
+.help-page h1 code, .help-page h2 code { font-size: .95em; }
 .help-page h3 { margin: 1.4em 0 .4em; font-size: 1.05em; }
 .help-page a { color: var(--accent); text-decoration: none; }
 .help-page a:hover { text-decoration: underline; }
@@ -84,6 +84,7 @@ table.keys td { padding: 4px 18px 4px 0; vertical-align: top; }
 .help-site .help-backdrop { display: none; }
 .help-site .help-box { width: 100%; height: 100%; border: 0; border-radius: 0; box-shadow: none; }
 .help-site .help-head { padding-right: 16px; }
+.help-site a.help-title { color: var(--text); text-decoration: none; }
 .help-links { margin-left: auto; display: flex; gap: 16px; font-size: 13.5px; }
 .help-links a { color: var(--muted); text-decoration: none; }
 .help-links a:hover { color: var(--accent); }
