@@ -543,6 +543,13 @@ network: `examples/live_dashboard.nsim` runs a room's thermostat whose sensor re
 e.g. `simulate("live_dashboard.nsim", "RealTime", 1, "Duration", 60)`. For programs around the
 simulator: implement `numera_sim::live::LiveIo` and run `realtime::simulate_realtime_live`.
 
+**Connections** for live data are stored on the computer (Connections for live data, in the command
+palette): MQTT (`mqtt://`, or `mqtts://` with TLS) and HTTP (`http://`, `https://`) with a user name and
+password or a token, and later serial, UDP and CAN. A real-time run started from the editor shows first what
+it will read and write, and reading and writing are allowed separately; a model from elsewhere connects to
+nothing until trusted. Runs started from code (`simulate(..., "RealTime", 1)`) use the stored connections
+and may read and write.
+
 More examples: `digital_control.nsim` (a sampled PI controller in a subsystem, with
 code generation), `bouncing_ball.nsim` (adaptive solver, an integrator reset by a
 zero-crossing event), `cruise_control.nsim` (a 2-D engine map, rate limiter and a

@@ -1805,7 +1805,10 @@ Passwords and tokens are never shown again, and never go into a model, notebook,
   <li><b>Safety.</b> Opening a model never connects to anything. Before a run that uses connections, Numera shows what it will read and
   where it will write, and you allow <b>reading</b> and <b>writing</b> separately (writing is off until you tick it). A model from
   elsewhere (see Files from elsewhere) connects to nothing until you trust it. In <code>numera web</code> all of this goes through the
-  session's token, like every other call.</li>
+  session's token, like every other call. A point that is not allowed, or whose connection is missing, runs as in a
+  simulation, and the run's status says why. A real-time run started from code
+  (<code>simulate("model.nsim", "RealTime", 1)</code>) uses the stored connections and may read and write: code runs only when you
+  run it, and a file from elsewhere only once you trust it.</li>
 </ul>
 <p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
 (under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
