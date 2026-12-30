@@ -247,7 +247,7 @@ impl KernelLive {
             c.as_ref().map(|c| (c.kind.as_str(), &c.settings))
         }
         let sub: Vec<LivePoint> = map.iter().map(|&i| points[i].clone()).collect();
-        let opened = LiveLinks::from_stored(pair(&stored[0]), pair(&stored[1])).and_then(|mut l| l.open(&sub).map(|f| (l, f)));
+        let opened = LiveLinks::from_stored(pair(&stored[0]), pair(&stored[1]), self.grant.read, self.grant.write).and_then(|mut l| l.open(&sub).map(|f| (l, f)));
         let fail = |me: &mut KernelLive, m: String, map: &[usize]| {
             for &i in map {
                 me.links[i] = Link::Off;
