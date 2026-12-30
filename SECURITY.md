@@ -33,6 +33,14 @@ one is like running any other program you download.
 - **The AI assistant** asks before it runs code (or once per conversation, if you allow that),
   shows the code it wants to run, sends your API key only to the address you configured, refuses
   plain `http` to anything but your own computer, and forgets the key when that address changes.
+- **Live data connections** (MQTT, HTTP, serial, UDP, CAN) are stored in `connections.json`
+  in Numera's settings folder, readable by you only; a model holds only a connection's name.
+  Passwords and tokens are never shown again and never go into a model, notebook, export, log or
+  error message, and a changed address forgets them. Opening a model never connects: before a
+  run Numera shows what it will read and write, and reading and writing are allowed separately.
+  A model from elsewhere connects to nothing until you trust it. Encrypted `mqtts://` and
+  `https://` are not supported yet; Numera warns before a password goes unencrypted to another
+  computer.
 - **The MCP server** runs code that the connected assistant sends; give it only to assistants
   you trust. Each call has a time limit.
 

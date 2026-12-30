@@ -94,7 +94,7 @@ impl Target {
         let mut raw = Vec::new();
         let mut buf = [0u8; 8192];
         let deadline = Instant::now() + self.timeout * 2;
-        let mut head: Option<(usize, u16, Option<usize>, bool, Option<String>)> = None;
+        let mut head: Option<Head> = None;
         loop {
             let n = match s.read(&mut buf) {
                 Ok(n) => n,
@@ -111,10 +111,10 @@ impl Target {
                     let field = |name: &str| text.lines().skip(1).find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
                     let len = field("content-length").and_then(|v| v.parse().ok());
                     let chunked = field("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-                    head = Some((i + 4, status, len, chunked, field("location")));
+                    head = Some(Head { start: i + 4, status, len, chunked, location: field("location") });
                 }
             }
-            if let Some((start, status, len, chunked, ref location)) = head {
+            if let Some(Head { start, status, len, chunked, ref location }) = head {
                 let body = &raw[start..];
                 let complete = match (len, chunked) {
                     (Some(l), false) => body.len() >= l,
@@ -143,6 +143,16 @@ impl Target {
             }
         }
     }
+}
+
+/// What the head of an answer says.
+struct Head {
+    /// Where the body starts.
+    start: usize,
+    status: u16,
+    len: Option<usize>,
+    chunked: bool,
+    location: Option<String>,
 }
 
 fn dechunk(raw: &[u8]) -> Vec<u8> {
@@ -385,9 +395,12 @@ pub(crate) mod tests {
 
     /// A small HTTP server on 127.0.0.1 with a free port: answers each request with
     /// `answer(method, path, headers, body)` and records the requests.
+    /// Requests seen: method, path, head and body.
+    pub type Seen = Arc<Mutex<Vec<(String, String, String, String)>>>;
+
     pub struct Server {
         pub port: u16,
-        pub seen: Arc<Mutex<Vec<(String, String, String, String)>>>,
+        pub seen: Seen,
     }
 
     pub fn server(answer: impl Fn(&str, &str, &str, &str) -> (u16, String) + std::marker::Send + 'static) -> Server {

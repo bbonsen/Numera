@@ -45,8 +45,11 @@ fn packet(first: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A whole packet at the start of `buf`: its first byte, its body and its length in `buf`.
-fn split_packet(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, String> {
+/// A packet's first byte, its body and its length in the buffer.
+type Split<'a> = Option<(u8, &'a [u8], usize)>;
+
+/// A whole packet at the start of `buf`, or `None` if it has not all arrived.
+fn split_packet(buf: &[u8]) -> Result<Split<'_>, String> {
     if buf.is_empty() {
         return Ok(None);
     }
@@ -643,14 +646,12 @@ fn session(sh: &Shared, o: &Options) -> Result<(), String> {
                     let codes = &body[2..];
                     // the subscriptions of that packet are the ones sent and not acked, in order
                     let mut refused = Vec::new();
-                    let mut k = 0;
-                    for x in g.subs.iter_mut().filter(|x| x.sent && !x.acked) {
-                        match codes.get(k) {
-                            Some(0x80) => refused.push(x.filter.clone()),
-                            Some(_) => x.acked = true,
-                            None => break,
+                    for (x, code) in g.subs.iter_mut().filter(|x| x.sent && !x.acked).zip(codes) {
+                        if *code == 0x80 {
+                            refused.push(x.filter.clone());
+                        } else {
+                            x.acked = true;
                         }
-                        k += 1;
                     }
                     if !refused.is_empty() {
                         g.error = Some(format!("the broker refuses the subscription to {}", refused.join(", ")));
