@@ -2068,7 +2068,8 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   it, as the receiver skips up to its first line end: without it the board lost the bench's first
   line and the inputs had two steps of delay.
 - **Fixed-point C** (`firmware/fixed.rs`, `numera codegen --fixed SUB`): a subsystem with the rest of the
-  model as test bench. Scopes on every signal of the flattened subsystem log the ranges; each signal
+  model as test bench (a port with a nonvirtual bus is a member of the bus's raw struct type in
+  `<prefix>_U`/`<prefix>_Y`, the typedefs in the header). Scopes on every signal of the flattened subsystem log the ranges; each signal
   gets a signed format of W bits with `frac = W − 1 − ⌈log2(margin·max|x|)⌉`; coefficients are 32-bit
   with their own fraction; products in 64 bits, results shifted with round-to-nearest and saturated;
   sums with 8 guard bits; the discrete integrator's state keeps 16 more fraction bits. A generated
@@ -2085,11 +2086,13 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   the board projects use it the same way. Refused when nested. A nonvirtual bus may cross the subsystem's border: its
   elements are planned per element (the simulation logs them by name, `id.a`), and a member whose
   output is such a bus also writes its floating-point signals, from which the model's C fills the
-  bus's struct (round 8's struct-typed delays, switches and merges then work outside). A unit
-  delay of a bus inside keeps a struct of raw values (`<prefix>_<Bus>_q`, one `int32_t` per leaf,
-  `<prefix>_D<slot>`), and each port of the subsystem with a bus has a conversion between the model's
+  bus's struct (round 8's struct-typed delays, switches and merges then work outside). Board projects call `use_bus_ports()` too. Each element of a bus has its own format (`FixedSignal::elements`,
+  `Inp::at(k)`, `FxBlock::formats`; integer types frac 0 in their own word, overrides by dotted name),
+  through the routing blocks and element-wise arithmetic (others refuse a bus). A unit
+  delay of a bus inside keeps a struct of raw values (`<prefix>_<Bus>_q`, an `int8_t`/`int16_t`/`int32_t` per leaf
+  as wide as that element's widest format, `<prefix>_D<slot>`), and each port of the subsystem with a bus has a conversion between the model's
   struct and the raw values (`FixedCodegen::bus_port`/`bus_port_c`: `<prefix>_in<k>(const Bus *)`,
-  `<prefix>_out<k>(Bus *)`; `bus_port_fns(sub)` lists them), which codegen.rs's hook calls in place
+  `<prefix>_out<k>(Bus *)`), which codegen.rs's hook calls in place
   of the numbers and the fill after `use_bus_ports()` (then `output` leaves those ports' numbers out
   of y, except with live tuning). lookup2d: the region per axis among
   its bounds, then a Q30 weight from `(x − breakpoint)` times a coefficient of the segment's inverse
