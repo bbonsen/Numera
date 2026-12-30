@@ -283,7 +283,8 @@ impl LineReader {
 }
 
 /// The `new` and `timed_out` outputs of a receiving block, step by step, as the generated C
-/// counts them: `timed_out` once no message came for `timeout` (at least one step).
+/// counts them: `timed_out` once no message came for `timeout` (at least one step). (A
+/// real-time run's runner times these itself; this is the reference it should agree with.)
 #[derive(Debug, Clone)]
 pub struct Freshness {
     age: u32,
@@ -310,36 +311,6 @@ impl Freshness {
             }
         }
         (arrived, self.timed_out)
-    }
-}
-
-/// Steps between two messages of a sending block with `period` (none: every step), as the
-/// generated C rounds it.
-pub fn period_steps(period: Option<f64>, dt: f64) -> u32 {
-    super::steps_of(period.unwrap_or(dt), dt).unwrap_or(1)
-}
-
-/// When a sending block sends, as the generated C counts: at the first step and then every
-/// `period` steps.
-#[derive(Debug, Clone)]
-pub struct Every {
-    wait: u32,
-    n: u32,
-}
-
-impl Every {
-    pub fn new(steps: u32) -> Every {
-        Every { wait: 0, n: steps.max(1) }
-    }
-
-    /// One step: whether to send in it.
-    pub fn step(&mut self) -> bool {
-        let now = self.wait == 0;
-        if now {
-            self.wait = self.n;
-        }
-        self.wait -= 1;
-        now
     }
 }
 
@@ -415,9 +386,6 @@ mod tests {
         let mut f = Freshness::new(0.03, 0.01);
         let seen: Vec<(bool, bool)> = [true, false, false, false, false, true].iter().map(|a| f.step(*a)).collect();
         assert_eq!(seen, [(true, false), (false, false), (false, false), (false, true), (false, true), (true, false)]);
-        let mut e = Every::new(3);
-        let sent: Vec<bool> = (0..7).map(|_| e.step()).collect();
-        assert_eq!(sent, [true, false, false, true, false, false, true]);
     }
 
     /// The same bytes give the same numbers here as in the generated C, and the same numbers
