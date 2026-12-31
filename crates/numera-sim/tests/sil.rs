@@ -1722,6 +1722,36 @@ fn generated_c_matches_simulation_network_in_triggered_subsystem() {
     }
 }
 
+/// Round 15's library components in generated C: a Zener clamp on a sine, power and
+/// potential sensors, a flywheel on a flexible coupling slowed by a fan load, bearing friction
+/// that sticks, and a thermal resistor with a fixed heat flow.
+#[test]
+fn generated_c_matches_simulation_msl_components() {
+    for solver in ["rk4", "ros2"] {
+        let json = r#"{"name":"msl15","dt":0.0005,"t_end":3,"solver":"SOLVER",
+          "blocks":[{"id":"s","type":"sine","amplitude":12,"frequency":6},{"id":"V","type":"SignalVoltage"},{"id":"R","type":"Resistor","R":1000},
+            {"id":"Z","type":"ZDiode","Vz":5.1,"Vf":0.6},{"id":"GL","type":"Conductor","G":1e-4},{"id":"GND","type":"Ground"},
+            {"id":"PS","type":"PowerSensor"},{"id":"PH","type":"PotentialSensor"},
+            {"id":"J1","type":"Inertia","J":0.5,"w0":20},{"id":"K","type":"RotationalSpringDamper","c":50,"d":0.5},{"id":"J2","type":"Inertia","J":0.2},
+            {"id":"fan","type":"QuadraticSpeedDependentTorque","tau_nominal":-2,"w_nominal":20},{"id":"lin","type":"LinearSpeedDependentTorque","tau_nominal":-0.2,"w_nominal":20},
+            {"id":"B","type":"RotationalFriction","tau_s":8,"tau_c":6},{"id":"F","type":"RotationalFixed"},{"id":"W","type":"AngularSpeedSensor"},
+            {"id":"Q","type":"FixedHeatFlow","Q_flow":10},{"id":"C","type":"HeatCapacitor","C":100,"T0":300},{"id":"RT","type":"ThermalResistor","R":2},
+            {"id":"A","type":"FixedTemperature","T":300},{"id":"DT","type":"RelativeTemperatureSensor"},
+            {"id":"vz","type":"outport"},{"id":"p","type":"outport"},{"id":"w","type":"outport"},{"id":"dT","type":"outport"}],
+          "connections":[["s","V"],["PH","vz"],["PS","p"],["W","w"],["DT","dT"]],
+          "links":[["V.p","PS.pc"],["PS.nc","R.p"],["R.n","Z.n"],["Z.p","GND.p"],["R.n","GL.p"],["GL.n","GND.p"],["V.n","GND.p"],["PS.pv","V.p"],["PS.nv","GND.p"],["PH.p","R.n"],
+            ["J1.flange_b","K.flange_a"],["K.flange_b","J2.flange_a"],["J2.flange_b","fan.flange"],["J1.flange_a","lin.flange"],["J2.flange_b","B.flange_a"],["B.flange_b","F.flange"],["W.flange","J2.flange_a"],
+            ["Q.port","C.port"],["C.port","RT.port_a"],["RT.port_b","A.port"],["DT.port_a","C.port"],["DT.port_b","A.port"]]}"#;
+        let m = parse_model(&json.replace("SOLVER", solver)).unwrap();
+        let r = simulate(&m).unwrap();
+        // the clamp holds the node between −Vf and Vz, and the friction and loads slow the
+        // shafts from 20 rad/s (the coupling still rings, and the friction catches it now and then)
+        assert!(r.signals["vz"].iter().all(|v| (-0.61..=5.11).contains(v)), "clamp");
+        assert!(r.signals["w"].last().unwrap().abs() < 1.0, "the shafts slow: {}", r.signals["w"].last().unwrap());
+        check_sil(&m, &format!("msl15_{solver}"));
+    }
+}
+
 /// The pneumatic example (a 5/2 valve, a double-acting cylinder, end stops): gas chambers with
 /// choked and subsonic orifices, temperatures that follow compression, in generated C.
 #[test]
