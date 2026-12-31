@@ -15,6 +15,10 @@ use super::solid::P3;
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 
+/// Triangles with edges shorter than this times Hmax get layers grading the mesh to Hmax (a
+/// surface only a few times finer than Hmax meshes as well without them).
+pub const GRADE_BELOW: f64 = 0.2;
+
 /// Neighbouring triangles whose normals differ by more than this (degrees) start new faces.
 pub const FEATURE_ANGLE: f64 = 30.0;
 
@@ -419,6 +423,94 @@ impl TriSurface {
     /// The face (1-based) nearest to a point.
     pub fn face_at(&self, q: P3) -> usize {
         self.face[self.distance(q).1]
+    }
+
+    /// Points inside the solid that grade the mesh from a surface much finer than `h` to `h`:
+    /// below each triangle whose edges are shorter than [`GRADE_BELOW`]·h on average, layers of
+    /// points at growing depth, each spaced 1.5 times wider than the one above it, down to
+    /// spacing h. The levels (spacing and depth) are the same under every triangle, so the layers
+    /// of neighbours line up; each level is thinned to its spacing and kept clear of every
+    /// surface. Interface triangles (between cells) get layers on both sides. Empty when no
+    /// triangle is that fine.
+    pub fn graded(&self, h: f64) -> Vec<P3> {
+        const GROWTH: f64 = 1.5;
+        let size_of = |tri: &[usize; 3]| (norm(sub(self.p[tri[1]], self.p[tri[0]])) + norm(sub(self.p[tri[2]], self.p[tri[1]])) + norm(sub(self.p[tri[0]], self.p[tri[2]]))) / 3.0;
+        let spacing: Vec<f64> = self.t.iter().map(size_of).collect();
+        if spacing.iter().all(|&s| s >= GRADE_BELOW * h) {
+            return vec![];
+        }
+        let mut seed = 0x6c07_8965_d1b2_e3a7u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        // the levels, the same everywhere: spacing 1.5ᵏ times the finest edges, at depths that
+        // grow by 0.8 of the spacing, down to spacing h
+        let finest = spacing.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut plan: Vec<(f64, f64)> = Vec::new();
+        let (mut sp, mut depth) = (finest, 0.0);
+        while sp < h {
+            sp = (sp * GROWTH).min(h);
+            depth += 0.8 * sp;
+            plan.push((sp, depth));
+        }
+        let mut levels: Vec<HashMap<[i64; 3], Vec<P3>>> = vec![HashMap::new(); plan.len()];
+        let mut out = Vec::new();
+        // whether a level already has a point within 0.7 of its spacing
+        let taken = |levels: &[HashMap<[i64; 3], Vec<P3>>], q: P3, lv: usize, cell: f64| -> bool {
+            let k = q.map(|x| (x / cell).floor() as i64);
+            let r2 = (0.7 * cell).powi(2);
+            (-1..=1).any(|x| (-1..=1).any(|y| (-1..=1).any(|z| levels[lv].get(&[k[0] + x, k[1] + y, k[2] + z]).is_some_and(|v| v.iter().any(|p| norm(sub(*p, q)).powi(2) < r2)))))
+        };
+        for (i, tri) in self.t.iter().enumerate() {
+            let s0 = spacing[i];
+            if s0 >= GRADE_BELOW * h {
+                continue;
+            }
+            let (a, b, c) = (self.p[tri[0]], self.p[tri[1]], self.p[tri[2]]);
+            let n = self.normal[i];
+            let centre = scale(add(add(a, b), c), 1.0 / 3.0);
+            // the outer boundary has the solid on its inner side only
+            let outer = self.shells.is_empty() || self.shells[0].distance(centre).0.abs() <= 1e-9 * s0;
+            let sides: &[f64] = if outer { &[-1.0] } else { &[-1.0, 1.0] };
+            let longest = norm(sub(b, a)).max(norm(sub(c, b))).max(norm(sub(a, c)));
+            // the levels below this triangle: from the first spaced wider than its edges
+            for (lv, &(sp, depth)) in plan.iter().enumerate() {
+                if sp < GROWTH * s0 * 0.999 {
+                    continue;
+                }
+                let m = (longest / sp).ceil().max(1.0) as usize;
+                let mut at = Vec::new();
+                if m == 1 {
+                    at.push(centre);
+                } else {
+                    for ii in 0..m {
+                        for jj in 0..m - ii {
+                            let (u, v) = ((ii as f64 + 1.0 / 3.0) / m as f64, (jj as f64 + 1.0 / 3.0) / m as f64);
+                            at.push(add(a, add(scale(sub(b, a), u), scale(sub(c, a), v))));
+                        }
+                    }
+                }
+                for x in at {
+                    for &side in sides {
+                        let q = add(x, scale(n, side * depth)).map(|t| t + 1e-3 * sp * rnd());
+                        if taken(&levels, q, lv, sp) {
+                            continue;
+                        }
+                        // clear of every surface (not folded onto another part of it) and inside
+                        let d = self.distance(q).0;
+                        let inside = if self.shells.is_empty() { d < 0.0 } else { self.outer(q) < 0.0 };
+                        if inside && d.abs() >= (0.6 * depth).max(0.45 * sp) {
+                            levels[lv].entry(q.map(|x| (x / sp).floor() as i64)).or_default().push(q);
+                            out.push(q);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Points on the surface about `h` apart: the vertices, points along every edge, and a

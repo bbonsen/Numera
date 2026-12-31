@@ -3,7 +3,9 @@
 //! 1. Sample the surface about h apart ([`TriSurface::sample`]: vertices, edges, a lattice
 //!    inside each triangle) and fill the inside with a body-centred cubic lattice of
 //!    spacing h, keeping only lattice points at least 0.5·h inside. (The BCC lattice has a
-//!    unique Delaunay triangulation of well-shaped tetrahedra.)
+//!    unique Delaunay triangulation of well-shaped tetrahedra.) Under triangles much finer
+//!    than h, layers of points grade from their size to h ([`TriSurface::graded`]), and the
+//!    lattice starts beyond them.
 //! 2. Delaunay-tetrahedralize all points ([`crate::delaunay3::tetrahedralize`], exact predicates)
 //!    and keep the
 //!    tetrahedra whose centroids are inside.
@@ -172,6 +174,11 @@ fn quality(p: [P3; 4]) -> f64 {
 
 /// A tetrahedral mesh of the inside of a closed surface with edges of about h.
 pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
+    mesh_surface_graded(s, h, true)
+}
+
+/// [`mesh_surface`], with or without the layers under a surface finer than h.
+fn mesh_surface_graded(s: &TriSurface, h: f64, grade: bool) -> Result<TetMesh> {
     if h.is_nan() || h <= 0.0 || h.is_infinite() {
         return Err(Error::msg("generateMesh: Hmax must be a positive number"));
     }
@@ -190,6 +197,13 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
         seed ^= seed << 17;
         (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
     };
+    // a surface finer than h: layers that grade from it to h, and the lattice only beyond them
+    let graded = if grade { s.graded(h) } else { vec![] };
+    let mut grade_hash = Hash::new(h);
+    for &q in &graded {
+        grade_hash.insert(q);
+    }
+    lattice.extend_from_slice(&graded);
     let n: [usize; 3] = std::array::from_fn(|k| ((hi[k] - lo[k]) / h).ceil() as usize + 1);
     for k in 0..=n[2] {
         for j in 0..=n[1] {
@@ -197,7 +211,7 @@ pub fn mesh_surface(s: &TriSurface, h: f64) -> Result<TetMesh> {
                 for off in [0.0, 0.5] {
                     let q = [lo[0] + (i as f64 + off) * h, lo[1] + (j as f64 + off) * h, lo[2] + (k as f64 + off) * h];
                     let q = q.map(|x| x + 1e-3 * h * rnd());
-                    if s.well_inside(q, 0.5 * h) {
+                    if s.well_inside(q, 0.5 * h) && (graded.is_empty() || !grade_hash.near(q, 0.6 * h)) {
                         lattice.push(q);
                     }
                 }
@@ -475,6 +489,30 @@ mod tests {
         tris.extend(shift(box_tris(1.0, 1.0, 1.0), [1.0, 1.0, 0.0]));
         let e = TriSurface::new(&tris).unwrap_err().message;
         assert!(e.contains("not across faces"), "{e}");
+    }
+
+    /// A surface much finer than Hmax (an icosphere of 5120 triangles, edges about 0.08, Hmax
+    /// 0.8): layers grade the mesh from the surface to Hmax. Without them the tetrahedra next to
+    /// the surface are needles (most have a radius–edge ratio over 2); with them almost none,
+    /// and the volume is still the surface's. A surface only a few times finer gets no layers.
+    #[test]
+    fn a_fine_surface_is_graded_to_hmax() {
+        let s = TriSurface::new(&icosphere(4)).unwrap();
+        let h = 0.8;
+        assert!(!s.graded(h).is_empty() && s.graded(0.3).is_empty());
+        let stats = |m: &TetMesh| {
+            let needles = (0..m.t.len()).filter(|&e| radius_edge(m.t[e].map(|v| m.p[v])).0 > 2.0).count();
+            let mean = (0..m.t.len()).map(|e| quality(m.t[e].map(|v| m.p[v]))).sum::<f64>() / m.t.len() as f64;
+            (needles as f64 / m.t.len() as f64, mean)
+        };
+        let graded = mesh_surface(&s, h).unwrap();
+        let plain = mesh_surface_graded(&s, h, false).unwrap();
+        let (gn, gq) = stats(&graded);
+        let (pn, pq) = stats(&plain);
+        eprintln!("graded: {:.1}% needles, mean quality {gq:.3}, {} tets; plain: {:.1}% needles, mean quality {pq:.3}, {} tets", 100.0 * gn, graded.t.len(), 100.0 * pn, plain.t.len());
+        assert!((total(&graded) - s.volume()).abs() < 1e-6 * s.volume());
+        assert!(gn < 0.01 && pn > 0.5, "needles: graded {gn}, plain {pn}");
+        assert!(gq > 2.0 * pq, "mean quality: graded {gq}, plain {pq}");
     }
 
     /// Smallest dihedral angle of a tetrahedron, in degrees.
