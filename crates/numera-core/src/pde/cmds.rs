@@ -1217,7 +1217,7 @@ fn nodal_data(v: &Value, m: &Mesh, what: &str) -> Result<Vec<f64>> {
 fn register_plots(it: &mut Interpreter) {
     it.register(
         "pdeplot",
-        "pdeplot(model, \"XYData\", u) — the solution coloured over the mesh (u = results.NodalSolution, one value per node);\n  \"ZData\", u for a 3-D surface, \"Contour\", \"on\" for contour lines (\"Levels\", n or a vector), \"Mesh\", \"on\" for the triangles,\n  \"ColorMap\", name, \"Title\", text. Also pdeplot(results.Mesh, …) and pdeplot(p, e, t, …).",
+        "pdeplot(model, \"XYData\", u) — the solution coloured over the mesh (u = results.NodalSolution, one value per node);\n  \"ZData\", u for a 3-D surface, \"Contour\", \"on\" for contour lines (\"Levels\", n or a vector), \"Mesh\", \"on\" for the triangles,\n  \"ColorMap\", name, \"Title\", text, \"ColorLimits\", [lo hi] and \"ZLim\", [lo hi] (fixed scales, for the frames of an animation).\n  Also pdeplot(results.Mesh, …) and pdeplot(p, e, t, …).",
         |it, a, _| {
             if let Some(fig) = crate::plot_cmds::solid_plot(&a, "pdeplot") {
                 // a 3-D model, results or mesh: drawn by the plots of solids
@@ -1225,8 +1225,26 @@ fn register_plots(it: &mut Interpreter) {
                 return Ok(vec![]);
             }
             let (m, start) = plot_mesh(&a, "pdeplot")?;
-            let o = name_values(&a[start..], &["XYData", "ZData", "Contour", "Mesh", "ColorMap", "ColorBar", "Title", "Levels", "XYStyle", "FaceAlpha", "View"])?;
+            let o = name_values(&a[start..], &["XYData", "ZData", "Contour", "Mesh", "ColorMap", "ColorBar", "Title", "Levels", "XYStyle", "FaceAlpha", "View", "ColorLimits", "ZLim"])?;
             let mut fig = Figure { axis_equal: true, ..Default::default() };
+            // fixed colour (and height) limits, so that the frames of an animation compare
+            if let Some(c) = o.get("ColorLimits") {
+                let d = c.to_matrix()?.data;
+                if d.len() != 2 || d[0].partial_cmp(&d[1]) != Some(std::cmp::Ordering::Less) {
+                    return Err(Error::msg("ColorLimits is [low high] with low < high"));
+                }
+                fig.clim = Some((d[0], d[1]));
+            }
+            let zlim = match o.get("ZLim") {
+                Some(z) => {
+                    let d = z.to_matrix()?.data;
+                    if d.len() != 2 || d[0].partial_cmp(&d[1]) != Some(std::cmp::Ordering::Less) {
+                        return Err(Error::msg("ZLim is [low high] with low < high"));
+                    }
+                    Some((d[0], d[1]))
+                }
+                None => None,
+            };
             if let Some(t) = o.text("Title")? {
                 fig.title = Some(t);
             }
@@ -1262,6 +1280,7 @@ fn register_plots(it: &mut Interpreter) {
                     None => (-37.5, 30.0),
                 };
                 fig.axis_equal = false;
+                fig.zlim = zlim;
                 fig.layers.push(Layer::Surface(Surface { x: xs, y: ys, z: zs, mesh: false, az, el, ..Default::default() }));
                 it.push_figure(fig);
                 return Ok(vec![]);
