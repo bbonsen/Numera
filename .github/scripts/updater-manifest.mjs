@@ -31,6 +31,14 @@ const RULES = [
 /** The platforms a complete release must offer. */
 export const REQUIRED = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "linux-x86_64"];
 
+/** Each kind of installer's own key. A copy whose key is missing is not offered another kind's
+ *  file (crates/numera-app/src/updates.rs) and is sent to the download page instead. */
+export const INSTALLERS = {
+  "darwin-aarch64-app": "macOS Apple Silicon", "darwin-x86_64-app": "macOS Intel",
+  "windows-x86_64-nsis": "Windows setup (.exe)", "windows-x86_64-msi": "Windows MSI",
+  "linux-x86_64-appimage": "AppImage", "linux-x86_64-deb": ".deb", "linux-x86_64-rpm": ".rpm",
+};
+
 /**
  * @param {string[]} names asset file names
  * @param {(name: string) => string} readSig contents of `<name>.sig`
@@ -68,6 +76,7 @@ export function buildManifest(names, readSig, { tag, repo, notes = "", pubDate =
     manifest: { version: tag.replace(/^v/, ""), notes, pub_date: pubDate, platforms: sorted },
     used,
     missing: REQUIRED.filter((k) => !platforms[k]),
+    byHand: Object.keys(INSTALLERS).filter((k) => !platforms[k]).map((k) => INSTALLERS[k]),
   };
 }
 
@@ -78,9 +87,10 @@ function main() {
     process.exit(2);
   }
   const notes = notesFile && existsSync(notesFile) ? readFileSync(notesFile, "utf8").trim() : "";
-  const { manifest, used, missing } = buildManifest(readdirSync(dir), (n) => readFileSync(join(dir, `${n}.sig`), "utf8"), { tag, repo, notes });
+  const { manifest, used, missing, byHand } = buildManifest(readdirSync(dir), (n) => readFileSync(join(dir, `${n}.sig`), "utf8"), { tag, repo, notes });
   console.error(`latest.json for ${tag}: ${used.length ? used.join(", ") : "no signed updater artifacts"}`);
   if (missing.length) console.error(`missing platforms: ${missing.join(", ")}`);
+  if (byHand.length) console.error(`no automatic update for copies installed from: ${byHand.join(", ")} (they are told to download it)`);
   process.stdout.write(JSON.stringify(manifest, null, 2) + "\n");
   // a manifest without every platform would leave some users without updates: fail loudly
   if (missing.length) process.exit(3);
