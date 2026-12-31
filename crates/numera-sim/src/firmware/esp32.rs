@@ -928,18 +928,16 @@ int32_t board_read_counts(uint32_t k)
 "#;
 
 const BOARD_C_INDEX: &str = r#"
-/* Index pulses: the count at the last one, and whether one came since the last read. */
+/* Index pulses: whether one came since the last read. The interrupt only notes it: it does not
+ * read the counter (ESP-IDF's pulse counter is read from the step's task only), so the index is
+ * taken where the count is at the next step, at most the counts of one step after the pulse. */
 static portMUX_TYPE index_lock = portMUX_INITIALIZER_UNLOCKED;
-static volatile int index_count[@n@];
 static volatile uint8_t index_seen[@n@];
 
 static void index_pulse(void *context)
 {
     const uint32_t k = (uint32_t)(uintptr_t)context;
-    int now = 0;
-    (void)pcnt_unit_get_count(counters[k], &now);
     portENTER_CRITICAL_ISR(&index_lock);
-    index_count[k] = now;
     index_seen[k] = 1u;
     portEXIT_CRITICAL_ISR(&index_lock);
 }
@@ -961,16 +959,15 @@ static void index_init(uint32_t k, int z, gpio_pull_mode_t pull)
 
 int32_t board_read_counts_index(uint32_t k, int32_t *at, int32_t *index)
 {
-    int now = last_count[k], edge;
+    int now = last_count[k];
     int32_t moved;
     (void)pcnt_unit_get_count(counters[k], &now);
     portENTER_CRITICAL(&index_lock);
-    edge = index_count[k];
     *index = index_seen[k];
     index_seen[k] = 0u;
     portEXIT_CRITICAL(&index_lock);
-    *at = (int32_t)((uint32_t)edge - (uint32_t)last_count[k]);
     moved = (int32_t)((uint32_t)now - (uint32_t)last_count[k]);
+    *at = moved;  /* the pulse is taken where the count is now */
     last_count[k] = now;
     return moved;
 }

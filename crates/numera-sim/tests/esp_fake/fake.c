@@ -83,7 +83,8 @@ static void *isr_context[40];
 esp_err_t gpio_set_intr_type(gpio_num_t pin, gpio_int_type_t type) { printf("pin %d interrupt %d\n", pin, (int)type); return ESP_OK; }
 esp_err_t gpio_install_isr_service(int flags) { printf("isr service %d\n", flags); return ESP_OK; }
 esp_err_t gpio_isr_handler_add(gpio_num_t pin, gpio_isr_t handler, void *context) { isr[pin] = handler; isr_context[pin] = context; return ESP_OK; }
-void fake_gpio_interrupt(gpio_num_t pin) { if (isr[pin]) isr[pin](isr_context[pin]); }
+static int in_interrupt;  /* the pulse counter is not read from an interrupt */
+void fake_gpio_interrupt(gpio_num_t pin) { in_interrupt = 1; if (isr[pin]) isr[pin](isr_context[pin]); in_interrupt = 0; }
 
 /* GPTimer */
 static int timer_made;
@@ -185,7 +186,12 @@ esp_err_t pcnt_unit_add_watch_point(pcnt_unit_handle_t unit, int value) { (void)
 esp_err_t pcnt_unit_enable(pcnt_unit_handle_t unit) { (void)unit; return ESP_OK; }
 esp_err_t pcnt_unit_clear_count(pcnt_unit_handle_t unit) { fake_count[*(int *)unit] = 0; return ESP_OK; }
 esp_err_t pcnt_unit_start(pcnt_unit_handle_t unit) { (void)unit; return ESP_OK; }
-esp_err_t pcnt_unit_get_count(pcnt_unit_handle_t unit, int *value) { *value = fake_count[*(int *)unit]; return ESP_OK; }
+esp_err_t pcnt_unit_get_count(pcnt_unit_handle_t unit, int *value)
+{
+    if (in_interrupt) printf("pcnt read in an interrupt\n");
+    *value = fake_count[*(int *)unit];
+    return ESP_OK;
+}
 
 /* TWAI: one message waits at most */
 static twai_message_t arrived;
