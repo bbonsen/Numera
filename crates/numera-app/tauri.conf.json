@@ -23,7 +23,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVEQzI5OENBMjZFN0IyQjQKUldTMHN1Y215cGpDN1hYTVJIQnlhYlFpNDFuQzltUExaamtIRG5BZXE0a1djQ3VhdUhqZlFkUkUK",
       "endpoints": ["https://github.com/bbonsen/Numera/releases/latest/download/latest.json"],
       "requireSignedVersion": true
     }
