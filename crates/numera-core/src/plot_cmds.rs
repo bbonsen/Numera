@@ -2533,6 +2533,21 @@ fn check_size(w: f64, h: f64) -> Result<()> {
 
 /// `saveas(fig, file)` / `print -dpng file` / `exportgraphics(fig, file)`: write figure
 /// `number`, or the current one.
+/// `exportgraphics(…, "Append", true)`: the figure as a frame at the end of the GIF at `path`.
+fn append_gif_file(it: &mut Interpreter, number: usize, path: &str, dpi: Option<f64>) -> Result<()> {
+    let fig = it.figures.iter().chain(&it.plot_state.shown).find(|f| f.number == number).ok_or_else(|| no_figure(number))?;
+    let scale = dpi.map_or(1.0, |d| d / 96.0);
+    if !(0.25..=10.0).contains(&scale) {
+        return Err(Error::msg("the resolution must be between 24 and 960 dpi"));
+    }
+    let new = export::animated_gif(fig, scale).map_err(Error::msg)?;
+    let bytes = match std::fs::read(path) {
+        Ok(old) if !old.is_empty() => export::append_gif(&old, &new).map_err(|e| Error::msg(e).hint("append to a GIF this loop made, or delete the file first"))?,
+        _ => new,
+    };
+    std::fs::write(path, bytes).map_err(|e| Error::msg(format!("cannot write \"{path}\": {e}")))
+}
+
 fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: Option<ImageFormat>, dpi: Option<f64>) -> Result<()> {
     let n = number
         .or_else(|| it.current_figure_or_formula())
@@ -2642,15 +2657,27 @@ fn register_export(it: &mut Interpreter) {
     );
     it.register(
         "exportgraphics",
-        "exportgraphics(gcf, \"plot.png\") — save a figure (PNG, PDF or SVG by extension); option \"Resolution\", 300 (dpi, PNG)",
+        "exportgraphics(gcf, \"plot.png\") — save a figure (PNG, PDF, SVG or GIF by extension); option \"Resolution\", 300 (dpi, PNG and GIF).\n  exportgraphics(gcf, \"anim.gif\", \"Append\", true) adds the figure as a frame to an animated GIF (made if there is none), in a\n  loop that draws: for k = 1:n, plot(...); exportgraphics(gcf, \"anim.gif\", \"Append\", true); end (12 frames a second)",
         |it, a, _| {
             let index = figure_number(a.first().ok_or_else(|| Error::msg("give exportgraphics(gcf, \"plot.png\")"))?)?;
             let path = str_of(a.get(1).ok_or_else(|| Error::msg("missing the file name"))?, "the file name")?;
-            let dpi = match (a.get(2), a.get(3)) {
-                (Some(k), Some(v)) if str_of(k, "an option")?.eq_ignore_ascii_case("resolution") => Some(v.as_scalar()?),
-                (None, _) => None,
-                _ => return Err(Error::msg("the only option is \"Resolution\", dpi")),
-            };
+            let (mut dpi, mut append) = (None, false);
+            for pair in a[2..].chunks(2) {
+                let [k, v] = pair else { return Err(Error::msg("options come in name/value pairs: \"Resolution\", 300 or \"Append\", true")) };
+                match str_of(k, "an option")?.to_ascii_lowercase().as_str() {
+                    "resolution" => dpi = Some(v.as_scalar()?),
+                    "append" => append = on_off(std::slice::from_ref(v), false)?,
+                    // MATLAB's, with no effect on Numera's output
+                    "contenttype" | "backgroundcolor" | "colorspace" => {}
+                    other => return Err(Error::msg(format!("unknown exportgraphics option \"{other}\"")).hint("the options are \"Resolution\" and \"Append\"")),
+                }
+            }
+            if append {
+                if !path.to_ascii_lowercase().ends_with(".gif") {
+                    return Err(Error::msg("\"Append\" adds frames to a GIF file").hint("give a file name ending in .gif"));
+                }
+                return append_gif_file(it, index, &path, dpi).and_then(|_| none());
+            }
             save_figure(it, Some(index), &path, None, dpi)?;
             none()
         },
