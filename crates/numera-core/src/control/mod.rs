@@ -188,10 +188,10 @@ fn set_delay(g: Lti, key: &str, v: Vec<f64>) -> Result<Lti> {
             g.with_delays(inp, v)
         }
         "iodelay" => {
-            if p != 1 || m != 1 {
-                return Err(Error::msg("IODelay is only supported for single-input single-output systems").hint("use InputDelay and OutputDelay"));
+            if p == 1 && m == 1 {
+                return g.with_delays(v, vec![]);
             }
-            g.with_delays(v, vec![])
+            g.with_io_delay(v)
         }
         _ => Err(Error::msg(format!("unknown option \"{key}\"")).hint("options: InputDelay, OutputDelay, IODelay")),
     }
@@ -235,6 +235,10 @@ pub fn get_field(g: &Lti, name: &str) -> Result<Value> {
         ("inputdelay", _) => col(g.in_delays()),
         ("outputdelay", _) => col(g.out_delays()),
         ("iodelay", _) if g.is_siso() && !g.is_lft() => Value::scalar(g.siso_delay()),
+        ("iodelay", _) if !g.is_lft() => {
+            let (p, m) = g.io();
+            num(Matrix::new(p, m, g.io_delays()))
+        }
         ("internaldelay", _) => col(g.internal_delays()),
         ("ts", _) => Value::scalar(g.ts),
         ("a" | "b" | "c" | "d", _) => {
@@ -564,7 +568,7 @@ fn freq_vector(gs: &[&Lti], spec: Option<&Value>) -> Result<Vec<f64>> {
         None => {
             let w = analysis::freq_grid(gs, 80)?;
             // a delay's phase grows without bound: stop where it reaches -540°
-            let d = gs.iter().map(|g| g.in_delays().iter().cloned().fold(0.0, f64::max) + g.out_delays().iter().cloned().fold(0.0, f64::max)).fold(0.0, f64::max);
+            let d = gs.iter().map(|g| g.max_io_delay()).fold(0.0, f64::max);
             if d > 0.0 {
                 let cap = 3.0 * std::f64::consts::PI / d;
                 let kept: Vec<f64> = w.iter().copied().filter(|x| *x <= cap).collect();
@@ -864,7 +868,7 @@ fn lqr_impl(a: &[Value], nargout: usize, discrete: bool) -> Result<Vec<Value>> {
 pub fn register(it: &mut Interpreter) {
     it.register(
         "tf",
-        "G = tf(num, den) — transfer function from coefficient vectors (highest power first); tf(num, den, Ts) — discrete.\n  s = tf(\"s\") lets you write G = (s + 2) / (s^2 + 3*s + 2); z = tf(\"z\", Ts) for discrete time.\n  tf(sys) converts (a MIMO ss model becomes a transfer-function matrix); tf(K) is a static gain (matrix).\n  Build MIMO models with [G11 G12; G21 G22]. Options: \"InputDelay\", \"OutputDelay\", \"IODelay\" (seconds).",
+        "G = tf(num, den) — transfer function from coefficient vectors (highest power first); tf(num, den, Ts) — discrete.\n  s = tf(\"s\") lets you write G = (s + 2) / (s^2 + 3*s + 2); z = tf(\"z\", Ts) for discrete time.\n  tf(sys) converts (a MIMO ss model becomes a transfer-function matrix); tf(K) is a static gain (matrix).\n  Build MIMO models with [G11 G12; G21 G22]. Options: \"InputDelay\", \"OutputDelay\", \"IODelay\" (seconds;\n  for MIMO models an ny×nu matrix, one delay per input-output pair, also made by [exp(-s)/(s+1), exp(-2*s)/(s+2); …]).",
         |_, a, _| {
             let (a, opts) = split_opts(&a);
             let max = match a.first() {
@@ -1607,8 +1611,18 @@ fn register_more(it: &mut Interpreter) {
     );
     it.register(
         "armax",
-        "[sys, fit] = armax(data, [na nb nc nk]) — ARMAX model A(q) y = B(q) u[k-nk] + C(q) e (A and C monic, C stable),\n  fitted by minimising the one-step prediction error (Levenberg–Marquardt from a Hannan–Rissanen start).\n  armax(y, u, Ts, orders) also works. Several inputs: [na nb1 … nbm nc nk1 … nkm]; MIMO data: a ny×(ny+2nu+1)\n  matrix [na nb nc nk] with na diagonal, or \"na\", \"nb\", \"nc\", \"nk\" pairs; each output is fitted on its own.\n  sys is G = B/A with the noise model H = C/A (shown, and used by predict, resid and compare with a horizon);\n  fit is the simulation fit in percent, one per output.",
+        "[sys, fit] = armax(data, [na nb nc nk]) — ARMAX model A(q) y = B(q) u[k-nk] + C(q) e (A and C monic, C stable),\n  fitted by minimising the one-step prediction error (Levenberg–Marquardt from a Hannan–Rissanen start).\n  armax(y, u, Ts, orders) also works; armax(data, [na nc]) for a time series (ARMA, no inputs). Several inputs: [na nb1 … nbm nc nk1 … nkm]; MIMO data: a ny×(ny+2nu+1)\n  matrix [na nb nc nk] with na diagonal, or \"na\", \"nb\", \"nc\", \"nk\" pairs; each output is fitted on its own.\n  sys is G = B/A with the noise model H = C/A (shown, and used by predict, resid and compare with a horizon);\n  fit is the simulation fit in percent, one per output.",
         |_, a, _| iddata::polyest_builtin(&a, "armax"),
+    );
+    it.register(
+        "bj",
+        "[sys, fit] = bj(data, [nb nc nd nf nk]) — Box–Jenkins model y = B(q)/F(q) u[k-nk] + C(q)/D(q) e: separate\n  dynamics for the input (B/F) and the noise (C/D, both monic and stable), fitted by minimising the one-step\n  prediction error (from an output-error fit and an ARMA fit of its residuals). bj(y, u, Ts, orders) also works.\n  Several inputs: [nb1 … nbm nc nd nf1 … nfm nk1 … nkm]; MIMO data: a ny×(3nu+2) matrix, or \"nb\", \"nc\", \"nd\",\n  \"nf\", \"nk\" pairs; each output is fitted on its own. sys is G = B/F with the noise model H = C/D.",
+        |_, a, _| iddata::polyest_builtin(&a, "bj"),
+    );
+    it.register(
+        "ar",
+        "[sys, fit] = ar(y, n) — AR model A(q) y = e of order n for a time series (a vector, sample time 1, or an iddata\n  object without inputs). ar(y, n, method): \"fb\" forward-backward least squares (default), \"ls\" forward least\n  squares, \"yw\" Yule–Walker, \"burg\". sys is a time-series model (no inputs; its noise model is H = 1/A); fit is\n  the one-step prediction fit in percent. ARMA models: armax(data, [na nc]).",
+        |_, a, _| iddata::ar_builtin(&a),
     );
     it.register(
         "compare",
@@ -1627,7 +1641,7 @@ fn register_more(it: &mut Interpreter) {
     );
     it.register(
         "tfest",
-        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.\n  tfest(data, np, nz) takes an iddata object. MIMO data: np and nz are one number or ny×nu matrices (the poles and\n  zeros of each G(i, j)); each output is fitted on its own, with all inputs together, and fit has one value per output.\n  Input delays: tfest(data, np, nz, iodelay) or \"InputDelay\", d (seconds; one per input, the same for every output);\n  NaN estimates a delay (whole samples from ARX models, then the fraction by the fit's error).\n  tfest(H, np[, nz]) fits frequency-response data H (an frd model; continuous or discrete as H is), stable poles.",
+        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.\n  tfest(data, np, nz) takes an iddata object. MIMO data: np and nz are one number or ny×nu matrices (the poles and\n  zeros of each G(i, j)); each output is fitted on its own, with all inputs together, and fit has one value per output.\n  Delays: tfest(data, np, nz, iodelay), one per input or an ny×nu matrix (one per input-output pair, kept as\n  IODelay), or \"InputDelay\", d (one per input, the same for every output); seconds; NaN estimates a delay (whole samples from ARX models, then the fraction by the fit's error).\n  tfest(H, np[, nz]) fits frequency-response data H (an frd model; continuous or discrete as H is), stable poles.",
         |_, a, _| {
             if let Some(Value::Sys(h)) = a.first() {
                 if !lti::is_frd(h) {

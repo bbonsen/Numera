@@ -291,23 +291,24 @@ fn fit_value(fit: Vec<f64>) -> Value {
 }
 
 /// The delay matrix of tfest (scalar, 1×nu or ny×nu; NaN means "estimate") as one delay per input.
-fn delay_arg(v: &Value, ny: usize, nu: usize, what: &str) -> Result<Vec<f64>> {
+/// The delays of tfest, one row per output (seconds; NaN to estimate): one number, one per
+/// input (the same for every output), or an ny×nu matrix of input-output pair delays.
+fn delay_arg(v: &Value, ny: usize, nu: usize, what: &str) -> Result<Vec<Vec<f64>>> {
     let m = v.to_matrix()?;
     if m.data.iter().any(|&d| !(d.is_nan() || (d >= 0.0 && d.is_finite()))) {
         return Err(Error::msg(format!("tfest: {what} must be zero or positive (in seconds), or NaN to estimate it")));
     }
-    let same = |a: f64, b: f64| a == b || (a.is_nan() && b.is_nan());
     if m.numel() == 1 {
-        return Ok(vec![m.data[0]; nu]);
+        return Ok(vec![vec![m.data[0]; nu]; ny]);
     }
     if m.rows * m.cols == nu && (m.rows == 1 || m.cols == 1) && (what == "InputDelay" || ny == 1) {
-        return Ok(m.data.to_vec());
+        return Ok(vec![m.data.to_vec(); ny]);
     }
-    if m.rows == ny && m.cols == nu {
-        if (0..nu).any(|j| (1..ny).any(|i| !same(m.get(i, j), m.get(0, j)))) {
-            return Err(Error::msg(format!("tfest: the {what} of an input must be the same for every output")).hint("give one delay per input (\"InputDelay\")"));
-        }
-        return Ok((0..nu).map(|j| m.get(0, j)).collect());
+    if m.rows == ny && m.cols == nu && what == "IODelay" {
+        return Ok((0..ny).map(|i| (0..nu).map(|j| m.get(i, j)).collect()).collect());
+    }
+    if what == "InputDelay" {
+        return Err(Error::msg(format!("tfest: InputDelay must be one number or one per input ({nu})")).hint("delays of single input-output pairs: \"IODelay\", an ny×nu matrix"));
     }
     Err(Error::msg(format!("tfest: {what} must be one number, one per input, or {ny}×{nu}")))
 }
@@ -435,10 +436,13 @@ pub(crate) fn tfest_data(a: &[Value]) -> Result<Vec<Value>> {
         }
         _ => np.iter().map(|r| r.iter().map(|p| p.saturating_sub(1)).collect()).collect(),
     };
-    let mut tau = vec![0.0; nu];
+    let mut tau = vec![vec![0.0; nu]; ny];
+    // pair delays come out as IODelay, delays per input as InputDelay
+    let mut pairs = false;
     if let Some(v) = a.get(k) {
         if v.text().is_none() {
             tau = delay_arg(v, ny, nu, "IODelay")?;
+            pairs = true;
             k += 1;
         }
     }
@@ -446,16 +450,37 @@ pub(crate) fn tfest_data(a: &[Value]) -> Result<Vec<Value>> {
         let name = a[k].text().ok_or_else(|| Error::msg(format!("tfest: argument {} should be an option name", k + 1)))?.to_lowercase();
         let v = a.get(k + 1).ok_or_else(|| Error::msg(format!("tfest: option \"{name}\" needs a value")))?;
         match name.as_str() {
-            "inputdelay" => tau = delay_arg(v, ny, nu, "InputDelay")?,
-            "iodelay" => tau = delay_arg(v, ny, nu, "IODelay")?,
+            "inputdelay" => {
+                tau = delay_arg(v, ny, nu, "InputDelay")?;
+                pairs = false;
+            }
+            "iodelay" => {
+                tau = delay_arg(v, ny, nu, "IODelay")?;
+                pairs = true;
+            }
             other => return Err(Error::msg(format!("tfest: unknown option \"{other}\"")).hint("options: \"InputDelay\", \"IODelay\" (seconds; NaN to estimate)")),
         }
         k += 2;
     }
-    if tau.iter().any(|d| d.is_nan()) {
-        estimate_delays(&y, &u, ts, &np, &nz, &mut tau)?;
+    // each output is fitted on its own, with its own delays
+    let (mut gs, mut fits) = (Vec::new(), Vec::new());
+    for r in 0..ny {
+        let yr = &y[r..=r];
+        let (npr, nzr) = (&np[r..=r], &nz[r..=r]);
+        if tau[r].iter().any(|d| d.is_nan()) {
+            if !pairs && r > 0 {
+                // one delay per input: estimated once, from all the outputs together
+                tau[r] = tau[0].clone();
+            } else if !pairs {
+                estimate_delays(&y, &u, ts, &np, &nz, &mut tau[0])?;
+            } else {
+                estimate_delays(yr, &u, ts, npr, nzr, &mut tau[r])?;
+            }
+        }
+        let (mut g1, mut f1, _) = tfest_all(yr, &u, ts, npr, nzr, &tau[r])?;
+        gs.push(g1.remove(0));
+        fits.push(f1.remove(0));
     }
-    let (gs, fits, _) = tfest_all(&y, &u, ts, &np, &nz, &tau)?;
     let (mut nums, mut dens) = (vec![Vec::new(); ny * nu], vec![Vec::new(); ny * nu]);
     for (r, row) in gs.iter().enumerate() {
         for (c, g) in row.iter().enumerate() {
@@ -465,22 +490,37 @@ pub(crate) fn tfest_data(a: &[Value]) -> Result<Vec<Value>> {
         }
     }
     let mut g = super::lti::Lti::tf_matrix(ny, nu, nums, dens, 0.0)?;
-    if tau.iter().any(|&d| d > 0.0) {
-        g = g.with_delays(tau, vec![])?;
+    if tau.iter().flatten().any(|&d| d > 0.0) {
+        g = if pairs && ny > 1 {
+            g.with_io_delay((0..nu).flat_map(|j| tau.iter().map(move |row| row[j])).collect())?
+        } else {
+            g.with_delays(tau[0].clone(), vec![])?
+        };
     }
     Ok(vec![Value::Sys(Rc::new(g)), fit_value(fits)])
 }
 
 // ---------------------------------------------------------------- oe and armax
 
-/// The orders of oe ("oe") or armax ("armax") for each output, from [nb nf nk] / [na nb nc nk]
-/// (one number each, or the per-output matrix) or name-value pairs.
+/// The orders of `oe`, `armax` or `bj` for each output: one number each ([nb nf nk],
+/// [na nb nc nk] or [na nc] for a time series, [nb nc nd nf nk]), the per-output matrix, or
+/// name-value pairs.
 fn poly_orders(a: &[Value], i: usize, ny: usize, nu: usize, fname: &str) -> Result<Vec<super::polyest::Orders>> {
-    let is_oe = fname == "oe";
-    let names: &[&str] = if is_oe { &["nb", "nf", "nk"] } else { &["na", "nb", "nc", "nk"] };
-    let example = if is_oe { "oe(data, [nb nf nk]), e.g. oe(data, [2 2 1])" } else { "armax(data, [na nb nc nk]), e.g. armax(data, [2 2 1 1])" };
+    let names: &[&str] = match fname {
+        "oe" => &["nb", "nf", "nk"],
+        "bj" => &["nb", "nc", "nd", "nf", "nk"],
+        _ if nu == 0 => &["na", "nc"],
+        _ => &["na", "nb", "nc", "nk"],
+    };
+    let example = match fname {
+        "oe" => "oe(data, [nb nf nk]), e.g. oe(data, [2 2 1])",
+        "bj" => "bj(data, [nb nc nd nf nk]), e.g. bj(data, [2 1 1 2 1])",
+        _ if nu == 0 => "armax(data, [na nc]) for a time series, e.g. armax(data, [2 1])",
+        _ => "armax(data, [na nb nc nk]), e.g. armax(data, [2 2 1 1])",
+    };
     let mut na = vec![0; ny];
     let mut nc = vec![0; ny];
+    let mut nd = vec![0; ny];
     let mut nb = vec![vec![1; nu]; ny];
     let mut nf = vec![vec![0; nu]; ny];
     let mut nk = vec![vec![1; nu]; ny];
@@ -490,22 +530,26 @@ fn poly_orders(a: &[Value], i: usize, ny: usize, nu: usize, fname: &str) -> Resu
         }
         Ok((0..ny).map(|r| m[r][r]).collect())
     };
+    let col = |v: &Value, what: &str| -> Result<Vec<usize>> { Ok(order_matrix(v, ny, 1, what, false)?.into_iter().map(|r| r[0]).collect()) };
     if a.get(i).is_some_and(|v| v.text().is_some()) {
-        let mut seen_nb = false;
+        let mut seen_nb = nu == 0;
         let mut k = i;
         while k < a.len() {
             let name = a[k].text().ok_or_else(|| Error::msg(format!("{fname}: expected an order name ({})", names.join(", "))))?.to_lowercase();
             let v = a.get(k + 1).ok_or_else(|| Error::msg(format!("{fname}: \"{name}\" needs a value")))?;
+            if !names.contains(&name.as_str()) {
+                return Err(Error::msg(format!("{fname}: unknown option \"{name}\"")).hint(format!("orders: {}", names.join(", "))));
+            }
             match name.as_str() {
-                "na" if !is_oe => na = diag_of(order_matrix(v, ny, ny, "na", true)?, "na")?,
-                "nc" if !is_oe => nc = order_matrix(v, ny, 1, "nc", false)?.into_iter().map(|r| r[0]).collect(),
-                "nf" if is_oe => nf = order_matrix(v, ny, nu, "nf", false)?,
+                "na" => na = diag_of(order_matrix(v, ny, ny, "na", true)?, "na")?,
+                "nc" => nc = col(v, "nc")?,
+                "nd" => nd = col(v, "nd")?,
+                "nf" => nf = order_matrix(v, ny, nu, "nf", false)?,
                 "nb" => {
                     nb = order_matrix(v, ny, nu, "nb", false)?;
                     seen_nb = true;
                 }
-                "nk" => nk = order_matrix(v, ny, nu, "nk", false)?,
-                other => return Err(Error::msg(format!("{fname}: unknown option \"{other}\"")).hint(format!("orders: {}", names.join(", ")))),
+                _ => nk = order_matrix(v, ny, nu, "nk", false)?,
             }
             k += 2;
         }
@@ -518,53 +562,112 @@ fn poly_orders(a: &[Value], i: usize, ny: usize, nu: usize, fname: &str) -> Resu
             return Err(Error::msg("the orders must be whole numbers from 0 to 50").hint(example));
         }
         let at = |r: usize, c: usize| o.get(r, c) as usize;
-        if o.numel() == names.len() {
-            let v: Vec<usize> = o.data.iter().map(|&x| x as usize).collect();
-            if is_oe {
-                nb = vec![vec![v[0]; nu]; ny];
-                nf = vec![vec![v[1]; nu]; ny];
-                nk = vec![vec![v[2]; nu]; ny];
-            } else {
-                na = vec![v[0]; ny];
-                nb = vec![vec![v[1]; nu]; ny];
-                nc = vec![v[2]; ny];
-                nk = vec![vec![v[3]; nu]; ny];
-            }
-        } else if is_oe && o.rows == ny && o.cols == 3 * nu {
+        let v: Vec<usize> = o.data.iter().map(|&x| x as usize).collect();
+        // columns of the per-output matrix: (name, width)
+        let layout: Vec<(&str, usize)> = match fname {
+            "oe" => vec![("nb", nu), ("nf", nu), ("nk", nu)],
+            "bj" => vec![("nb", nu), ("nc", 1), ("nd", 1), ("nf", nu), ("nk", nu)],
+            _ if nu == 0 => vec![("na", ny), ("nc", 1)],
+            _ => vec![("na", ny), ("nb", nu), ("nc", 1), ("nk", nu)],
+        };
+        let width: usize = layout.iter().map(|l| l.1).sum();
+        let scalars = o.numel() == names.len() && !(o.rows == ny && o.cols == width && ny > 1);
+        if !scalars && !(o.rows == ny && o.cols == width) {
+            return Err(Error::msg(format!("the orders must be {} numbers or a {ny}×{width} matrix [{}]", names.len(), names.join(" "))).hint(example));
+        }
+        let mut na_m = vec![vec![0; ny]; ny];
+        let mut c0 = 0;
+        for (name, w) in layout {
             for r in 0..ny {
-                nb[r] = (0..nu).map(|c| at(r, c)).collect();
-                nf[r] = (0..nu).map(|c| at(r, nu + c)).collect();
-                nk[r] = (0..nu).map(|c| at(r, 2 * nu + c)).collect();
+                let vals: Vec<usize> = if scalars {
+                    let s = v[names.iter().position(|n| *n == name).unwrap_or(0)];
+                    if name == "na" { (0..w).map(|c| if c == r { s } else { 0 }).collect() } else { vec![s; w] }
+                } else {
+                    (0..w).map(|c| at(r, c0 + c)).collect()
+                };
+                match name {
+                    "na" => na_m[r] = vals,
+                    "nb" => nb[r] = vals,
+                    "nc" => nc[r] = vals[0],
+                    "nd" => nd[r] = vals[0],
+                    "nf" => nf[r] = vals,
+                    _ => nk[r] = vals,
+                }
             }
-        } else if !is_oe && o.rows == ny && o.cols == ny + 2 * nu + 1 {
-            na = diag_of((0..ny).map(|r| (0..ny).map(|c| at(r, c)).collect()).collect(), "na")?;
-            for r in 0..ny {
-                nb[r] = (0..nu).map(|c| at(r, ny + c)).collect();
-                nc[r] = at(r, ny + nu);
-                nk[r] = (0..nu).map(|c| at(r, ny + nu + 1 + c)).collect();
-            }
-        } else {
-            let shape = if is_oe { format!("a {ny}×{} matrix [nb nf nk] (each {ny}×{nu})", 3 * nu) } else { format!("a {ny}×{} matrix [na nb nc nk] (na {ny}×{ny} diagonal, nb and nk {ny}×{nu}, nc {ny}×1)", ny + 2 * nu + 1) };
-            return Err(Error::msg(format!("the orders must be {} numbers or {shape}", names.len())).hint(example));
+            c0 += w;
+        }
+        if names.contains(&"na") {
+            na = diag_of(na_m, "na")?;
         }
     }
-    Ok((0..ny).map(|r| super::polyest::Orders { na: na[r], nb: nb[r].clone(), nc: nc[r], nf: nf[r].clone(), nk: nk[r].clone() }).collect())
+    Ok((0..ny).map(|r| super::polyest::Orders { na: na[r], nb: nb[r].clone(), nc: nc[r], nd: nd[r], nf: nf[r].clone(), nk: nk[r].clone() }).collect())
 }
 
-/// [sys, fit] = oe(data, [nb nf nk]) and armax(data, [na nb nc nk]).
+/// The data of a time-series estimator: an iddata object, or a vector or matrix (Ts = 1).
+/// Outputs, inputs (none for a time series) and sample time.
+type Series = (Vec<Vec<f64>>, Vec<Vec<f64>>, f64);
+
+fn series_data(a: &[Value], fname: &str) -> Result<Series> {
+    match a.first() {
+        Some(v) if iddata_of(v).is_some() => {
+            let d = iddata_of(v).unwrap_or_else(|| unreachable!());
+            Ok((IdData::channels(&d.0.y), IdData::channels(&d.0.u), d.0.ts))
+        }
+        Some(v) => Ok((IdData::channels(&as_channels(v.to_matrix()?)), Vec::new(), 1.0)),
+        None => Err(Error::msg(format!("{fname} needs data"))),
+    }
+}
+
+/// [sys, fit] = oe(data, [nb nf nk]), armax(data, [na nb nc nk]) (or [na nc] for a time series)
+/// and bj(data, [nb nc nd nf nk]).
 pub(crate) fn polyest_builtin(a: &[Value], fname: &str) -> Result<Vec<Value>> {
-    let (y, u, ts, i) = ident_data(a, fname)?;
+    let (y, u, ts, i) = match a.first() {
+        Some(v) if iddata_of(v).is_none() && fname == "armax" && a.len() == 2 => {
+            let (y, u, ts) = series_data(a, fname)?;
+            (y, u, ts, 1)
+        }
+        _ => ident_data(a, fname)?,
+    };
     if !(ts > 0.0 && ts.is_finite()) {
         return Err(Error::msg("the sample time Ts must be a positive number"));
     }
-    if u.is_empty() {
-        return Err(Error::msg(format!("{fname} needs input data")));
+    if u.is_empty() && fname != "armax" {
+        return Err(Error::msg(format!("{fname} needs input data")).hint("for a time series use ar(data, n) or armax(data, [na nc])"));
     }
     let orders = poly_orders(a, i, y.len(), u.len(), fname)?;
     let mut fits = Vec::new();
     for (r, o) in orders.into_iter().enumerate() {
-        let p = if fname == "oe" { super::polyest::oe_miso(&y[r], &u, &o.nb, &o.nf, &o.nk)? } else { super::polyest::armax_miso(&y[r], &u, o.na, &o.nb, o.nc, &o.nk)? };
+        let p = match fname {
+            "oe" => super::polyest::oe_miso(&y[r], &u, &o.nb, &o.nf, &o.nk)?,
+            "bj" => super::polyest::bj_miso(&y[r], &u, &o.nb, o.nc, o.nd, &o.nf, &o.nk)?,
+            _ => super::polyest::armax_miso(&y[r], &u, o.na, &o.nb, o.nc, &o.nk)?,
+        };
         fits.push((o, p));
+    }
+    let (g, fit) = super::polyest::assemble(&fits, &y, &u, ts)?;
+    Ok(vec![Value::Sys(Rc::new(g)), fit_value(fit)])
+}
+
+/// [sys, fit] = ar(data, n, method): an AR model A(q) y = e of each output of a time series.
+pub(crate) fn ar_builtin(a: &[Value]) -> Result<Vec<Value>> {
+    crate::arity::at_most("ar", 3, a.len())?;
+    let (y, u, ts) = series_data(a, "ar")?;
+    if !u.is_empty() {
+        return Err(Error::msg("ar estimates a model of a time series: the data must have no inputs").hint("use data(:, :, []) to drop the inputs, or arx for a model with inputs"));
+    }
+    let n = a.get(1).ok_or_else(|| Error::msg("ar(data, n) needs the order n"))?.as_scalar()?;
+    if !(1.0..=100.0).contains(&n) || n.fract() != 0.0 {
+        return Err(Error::msg("the AR order must be a whole number from 1 to 100"));
+    }
+    let method = match a.get(2) {
+        Some(v) => v.text().ok_or_else(|| Error::msg("ar: the method must be text (\"fb\", \"ls\", \"yw\" or \"burg\")"))?.to_lowercase(),
+        None => "fb".to_string(),
+    };
+    let mut fits = Vec::new();
+    for yr in &y {
+        let a = super::polyest::ar_fit(yr, n as usize, &method)?;
+        let o = super::polyest::Orders { na: a.len(), nb: vec![], nc: 0, nd: 0, nf: vec![], nk: vec![] };
+        fits.push((o, super::polyest::Polys { a, b: vec![], c: vec![], d: vec![], f: vec![] }));
     }
     let (g, fit) = super::polyest::assemble(&fits, &y, &u, ts)?;
     Ok(vec![Value::Sys(Rc::new(g)), fit_value(fit)])

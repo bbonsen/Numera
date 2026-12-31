@@ -264,6 +264,11 @@ impl Kernel {
         (0..n).map(|i| self.y_to_x(if n == 1 { (a + b) / 2.0 } else { a + (b - a) * i as f64 / (n - 1) as f64 })).collect()
     }
 
+    /// A copy with another bandwidth (2-D estimates use their own rule).
+    pub(super) fn with_bandwidth(&self, h: f64) -> Kernel {
+        Kernel { x: self.x.clone(), f: self.f.clone(), y: self.y.clone(), w: self.w.clone(), h, shape: self.shape, support: self.support }
+    }
+
     /// The interval where the density is not zero, for integration.
     fn range(&self) -> (f64, f64) {
         let bounded = self.support.0.is_finite() || self.support.1.is_finite();
@@ -411,4 +416,35 @@ impl Law {
             }
         }
     }
+}
+
+/// The bivariate product-kernel estimate (ksdensity with two columns) at the points (x1, x2):
+/// the density, or with `cdf` the distribution function. k1 and k2 hold the two columns, with
+/// the same weights.
+pub(super) fn density2(k1: &Kernel, k2: &Kernel, pts: &[(f64, f64)], cdf: bool) -> Vec<f64> {
+    pts.iter()
+        .map(|&(a, b)| {
+            if a.is_nan() || b.is_nan() {
+                return f64::NAN;
+            }
+            if cdf {
+                let (l1, l2) = (k1.support.0, k2.support.0);
+                let low = |k: &Kernel, v: f64, l: f64| (k.support.0.is_finite() || k.support.1.is_finite()) && v <= l;
+                if low(k1, a, l1) || low(k2, b, l2) {
+                    return 0.0;
+                }
+                let top = |k: &Kernel, v: f64| k.support.1.is_finite() && v >= k.support.1;
+                let y1 = if top(k1, a) { f64::INFINITY } else { k1.x_to_y(a) };
+                let y2 = if top(k2, b) { f64::INFINITY } else { k2.x_to_y(b) };
+                let c = |k: &Kernel, y: f64, yi: f64| if y.is_infinite() { 1.0 } else { k.shape.cdf((y - yi) / k.h) };
+                return (0..k1.y.len()).map(|i| k1.w[i] * c(k1, y1, k1.y[i]) * c(k2, y2, k2.y[i])).sum::<f64>().clamp(0.0, 1.0);
+            }
+            if !k1.inside(a) || !k2.inside(b) {
+                return 0.0;
+            }
+            let (y1, y2) = (k1.x_to_y(a), k2.x_to_y(b));
+            let s: f64 = (0..k1.y.len()).map(|i| k1.w[i] * k1.shape.pdf((y1 - k1.y[i]) / k1.h) * k2.shape.pdf((y2 - k2.y[i]) / k2.h)).sum();
+            s / (k1.h * k2.h) * k1.slope(a) * k2.slope(b)
+        })
+        .collect()
 }

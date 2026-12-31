@@ -18,6 +18,8 @@ pub struct Orders {
     pub na: usize,
     pub nb: Vec<usize>,
     pub nc: usize,
+    /// noise denominator order (Box–Jenkins); 0 otherwise
+    pub nd: usize,
     pub nf: Vec<usize>,
     pub nk: Vec<usize>,
 }
@@ -28,12 +30,13 @@ pub struct Polys {
     pub a: Vec<f64>,
     pub b: Vec<Vec<f64>>,
     pub c: Vec<f64>,
+    pub d: Vec<f64>,
     pub f: Vec<Vec<f64>>,
 }
 
 impl Orders {
     fn count(&self) -> usize {
-        self.na + self.nc + self.nb.iter().sum::<usize>() + self.nf.iter().sum::<usize>()
+        self.na + self.nc + self.nd + self.nb.iter().sum::<usize>() + self.nf.iter().sum::<usize>()
     }
     fn unpack(&self, th: &[f64]) -> Polys {
         let mut at = 0;
@@ -46,10 +49,11 @@ impl Orders {
         let b = self.nb.iter().map(|&n| take(n)).collect();
         let f = self.nf.iter().map(|&n| take(n)).collect();
         let c = take(self.nc);
-        Polys { a, b, c, f }
+        let d = take(self.nd);
+        Polys { a, b, c, d, f }
     }
     fn pack(p: &Polys) -> Vec<f64> {
-        p.a.iter().chain(p.b.iter().flatten()).chain(p.f.iter().flatten()).chain(&p.c).copied().collect()
+        p.a.iter().chain(p.b.iter().flatten()).chain(p.f.iter().flatten()).chain(&p.c).chain(&p.d).copied().collect()
     }
 }
 
@@ -73,7 +77,7 @@ fn filter_bf(b: &[f64], f: &[f64], nk: usize, u: &[f64]) -> Vec<f64> {
     w
 }
 
-/// The one-step prediction errors e = (A y − Σ B_j/F_j u_j) / C, from rest.
+/// The one-step prediction errors e = (D / C) (A y − Σ B_j/F_j u_j), from rest.
 fn errors(o: &Orders, p: &Polys, y: &[f64], u: &[Vec<f64>]) -> Vec<f64> {
     let n = y.len();
     let mut v: Vec<f64> = (0..n).map(|k| y[k] + p.a.iter().enumerate().filter(|(l, _)| k > *l).map(|(l, a)| a * y[k - 1 - l]).sum::<f64>()).collect();
@@ -82,7 +86,7 @@ fn errors(o: &Orders, p: &Polys, y: &[f64], u: &[Vec<f64>]) -> Vec<f64> {
             *vk -= w;
         }
     }
-    filter_bf(&[1.0], &p.c, 0, &v)
+    filter_bf(&monic(&p.d), &p.c, 0, &v)
 }
 
 /// Whether 1 + p1 z⁻¹ + … has all its roots inside the unit circle.
@@ -155,7 +159,7 @@ fn regress(y: &[f64], terms: &[(&[f64], usize, usize)]) -> Result<Vec<Vec<f64>>>
 fn minimise(o: &Orders, th0: Vec<f64>, y: &[f64], u: &[Vec<f64>]) -> Vec<f64> {
     let cost = |th: &[f64]| -> Option<(f64, Vec<f64>)> {
         let p = o.unpack(th);
-        if !stable(&p.c) || !p.f.iter().all(|f| stable(f)) {
+        if !stable(&p.c) || !stable(&p.d) || !p.f.iter().all(|f| stable(f)) {
             return None;
         }
         let e = errors(o, &p, y, u);
@@ -232,7 +236,7 @@ fn check(y: &[f64], u: &[Vec<f64>], o: &Orders) -> Result<()> {
     if y.len() < 2 * np + 4 {
         return Err(Error::msg(format!("too few samples ({}) to estimate {np} parameters", y.len())).hint("record a longer experiment"));
     }
-    if o.nb.iter().all(|&b| b == 0) {
+    if !u.is_empty() && o.nb.iter().all(|&b| b == 0) {
         return Err(Error::msg("the model needs an input term: nb must be at least 1 for some input"));
     }
     Ok(())
@@ -240,7 +244,7 @@ fn check(y: &[f64], u: &[Vec<f64>], o: &Orders) -> Result<()> {
 
 /// One output of an output-error model y = Σ_j B_j/F_j u_j[k − nk_j] + e.
 pub fn oe_miso(y: &[f64], u: &[Vec<f64>], nb: &[usize], nf: &[usize], nk: &[usize]) -> Result<Polys> {
-    let o = Orders { na: 0, nb: nb.to_vec(), nc: 0, nf: nf.to_vec(), nk: nk.to_vec() };
+    let o = Orders { na: 0, nb: nb.to_vec(), nc: 0, nd: 0, nf: nf.to_vec(), nk: nk.to_vec() };
     check(y, u, &o)?;
     // start: an ARX model with A of the largest order, A as every F_j (stabilised), then the
     // numerators by least squares for those F_j
@@ -253,13 +257,13 @@ pub fn oe_miso(y: &[f64], u: &[Vec<f64>], nb: &[usize], nf: &[usize], nk: &[usiz
     let th = regress(y, &terms)?;
     let f: Vec<Vec<f64>> = nf.iter().map(|&n| reflect(&(0..n).map(|l| th[0].get(l).copied().unwrap_or(0.0)).collect::<Vec<_>>())).collect();
     let b = numerators(y, u, &f, nb, nk).unwrap_or_else(|_| th[1..].to_vec());
-    let mut best = Orders::pack(&Polys { a: vec![], b, c: vec![], f });
+    let mut best = Orders::pack(&Polys { a: vec![], b, c: vec![], d: vec![], f });
     best = minimise(&o, best, y, u);
     // a second start from F = 1 guards against a poor ARX start (strong noise)
     if nmax > 0 {
         let f1: Vec<Vec<f64>> = nf.iter().map(|&n| vec![0.0; n]).collect();
         if let Ok(b1) = numerators(y, u, &f1, nb, nk) {
-            let alt = minimise(&o, Orders::pack(&Polys { a: vec![], b: b1, c: vec![], f: f1 }), y, u);
+            let alt = minimise(&o, Orders::pack(&Polys { a: vec![], b: b1, c: vec![], d: vec![], f: f1 }), y, u);
             let sse = |th: &[f64]| errors(&o, &o.unpack(th), y, u).iter().map(|v| v * v).sum::<f64>();
             if stable_all(&o, &alt) && sse(&alt) < sse(&best) * (1.0 - 1e-9) {
                 best = alt;
@@ -271,7 +275,7 @@ pub fn oe_miso(y: &[f64], u: &[Vec<f64>], nb: &[usize], nf: &[usize], nk: &[usiz
 
 fn stable_all(o: &Orders, th: &[f64]) -> bool {
     let p = o.unpack(th);
-    stable(&p.c) && p.f.iter().all(|f| stable(f))
+    stable(&p.c) && stable(&p.d) && p.f.iter().all(|f| stable(f))
 }
 
 /// The numerators B_j that best fit y for fixed F_j (a linear least-squares problem).
@@ -302,7 +306,7 @@ fn numerators(y: &[f64], u: &[Vec<f64>], f: &[Vec<f64>], nb: &[usize], nk: &[usi
 
 /// One output of an ARMAX model A y = Σ_j B_j u_j[k − nk_j] + C e.
 pub fn armax_miso(y: &[f64], u: &[Vec<f64>], na: usize, nb: &[usize], nc: usize, nk: &[usize]) -> Result<Polys> {
-    let o = Orders { na, nb: nb.to_vec(), nc, nf: vec![0; u.len()], nk: nk.to_vec() };
+    let o = Orders { na, nb: nb.to_vec(), nc, nd: 0, nf: vec![0; u.len()], nk: nk.to_vec() };
     check(y, u, &o)?;
     let ny = neg(y);
     // Hannan–Rissanen: a long ARX model gives estimates of e, then A, B and C by least squares
@@ -314,25 +318,137 @@ pub fn armax_miso(y: &[f64], u: &[Vec<f64>], na: usize, nb: &[usize], nc: usize,
     }
     let start = if nc > 0 {
         let th = regress(y, &terms)?;
-        let oh = Orders { na: nh, nb: terms[1..].iter().map(|t| t.2).collect(), nc: 0, nf: vec![0; u.len()], nk: nk.to_vec() };
-        let e = errors(&oh, &Polys { a: th[0].clone(), b: th[1..].to_vec(), c: vec![], f: vec![vec![]; u.len()] }, y, u);
+        let oh = Orders { na: nh, nb: terms[1..].iter().map(|t| t.2).collect(), nc: 0, nd: 0, nf: vec![0; u.len()], nk: nk.to_vec() };
+        let e = errors(&oh, &Polys { a: th[0].clone(), b: th[1..].to_vec(), c: vec![], d: vec![], f: vec![vec![]; u.len()] }, y, u);
         let mut t2: Vec<(&[f64], usize, usize)> = vec![(&ny, 1, na)];
         for (j, uj) in u.iter().enumerate() {
             t2.push((uj, nk[j], nb[j]));
         }
         t2.push((&e, 1, nc));
         let th = regress(y, &t2)?;
-        Polys { a: th[0].clone(), b: th[1..=u.len()].to_vec(), c: reflect(&th[u.len() + 1]), f: vec![vec![]; u.len()] }
+        Polys { a: th[0].clone(), b: th[1..=u.len()].to_vec(), c: reflect(&th[u.len() + 1]), d: vec![], f: vec![vec![]; u.len()] }
     } else {
         let mut t2: Vec<(&[f64], usize, usize)> = vec![(&ny, 1, na)];
         for (j, uj) in u.iter().enumerate() {
             t2.push((uj, nk[j], nb[j]));
         }
         let th = regress(y, &t2)?;
-        Polys { a: th[0].clone(), b: th[1..].to_vec(), c: vec![], f: vec![vec![]; u.len()] }
+        Polys { a: th[0].clone(), b: th[1..].to_vec(), c: vec![], d: vec![], f: vec![vec![]; u.len()] }
     };
     let th = minimise(&o, Orders::pack(&start), y, u);
     Ok(o.unpack(&th))
+}
+
+/// One output of a Box–Jenkins model y = Σ_j B_j/F_j u_j[k − nk_j] + C/D e. Start: an
+/// output-error fit for B and F, an ARMA(nd, nc) fit of its residuals for D and C; then the
+/// prediction errors (D/C)(y − Σ B/F u) are minimised together.
+pub fn bj_miso(y: &[f64], u: &[Vec<f64>], nb: &[usize], nc: usize, nd: usize, nf: &[usize], nk: &[usize]) -> Result<Polys> {
+    let o = Orders { na: 0, nb: nb.to_vec(), nc, nd, nf: nf.to_vec(), nk: nk.to_vec() };
+    check(y, u, &o)?;
+    let g = oe_miso(y, u, nb, nf, nk)?;
+    let oe_orders = Orders { na: 0, nb: nb.to_vec(), nc: 0, nd: 0, nf: nf.to_vec(), nk: nk.to_vec() };
+    let v = errors(&oe_orders, &g, y, u);
+    let (dpol, cpol) = if nc + nd > 0 {
+        let h = armax_miso(&v, &[], nd, &[], nc, &[])?;
+        (reflect(&h.a), h.c)
+    } else {
+        (vec![], vec![])
+    };
+    let start = Polys { a: vec![], b: g.b, c: cpol, d: dpol, f: g.f };
+    let th = minimise(&o, Orders::pack(&start), y, u);
+    Ok(o.unpack(&th))
+}
+
+/// AR model A(q) y = e of order n for a time series: "fb" forward-backward least squares (the
+/// default, as MATLAB), "ls" forward least squares, "yw" Yule–Walker (biased autocorrelation)
+/// or "burg". Returns a₁ … aₙ.
+pub fn ar_fit(y: &[f64], n: usize, method: &str) -> Result<Vec<f64>> {
+    let len = y.len();
+    if n == 0 {
+        return Err(Error::msg("the AR order must be at least 1"));
+    }
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err(Error::msg("the data contain NaN or Inf values"));
+    }
+    if len < 2 * n + 4 {
+        return Err(Error::msg(format!("too few samples ({len}) for an AR model of order {n}")).hint("record a longer series or lower the order"));
+    }
+    match method {
+        "ls" | "fb" => {
+            let back = method == "fb";
+            let rows = (len - n) * if back { 2 } else { 1 };
+            let mut phi = Matrix::zeros(rows, n);
+            let mut rhs = Matrix::zeros(rows, 1);
+            for (r, k) in (n..len).enumerate() {
+                for l in 1..=n {
+                    phi.set(r, l - 1, -y[k - l]);
+                }
+                rhs.set(r, 0, y[k]);
+            }
+            if back {
+                // the same model run backwards: y[k] + Σ a_l y[k + l] = e
+                for (r, k) in (0..len - n).enumerate() {
+                    for l in 1..=n {
+                        phi.set(len - n + r, l - 1, -y[k + l]);
+                    }
+                    rhs.set(len - n + r, 0, y[k]);
+                }
+            }
+            Ok(phi.solve(&rhs).map_err(|_| Error::msg("ar: the series does not determine the model (the regression is singular)"))?.data.into_vec())
+        }
+        "yw" => {
+            let r: Vec<f64> = (0..=n).map(|l| (l..len).map(|k| y[k] * y[k - l]).sum::<f64>() / len as f64).collect();
+            levinson(&r, n)
+        }
+        "burg" => {
+            let mut a: Vec<f64> = Vec::new();
+            let mut f = y.to_vec();
+            let mut b = y.to_vec();
+            for m in 0..n {
+                // f[k] (k ≥ m+1) and b[k − 1]
+                let (mut num, mut den) = (0.0, 0.0);
+                for k in m + 1..len {
+                    num += f[k] * b[k - 1];
+                    den += f[k] * f[k] + b[k - 1] * b[k - 1];
+                }
+                let kr = if den > 0.0 { -2.0 * num / den } else { 0.0 };
+                let mut na = a.clone();
+                na.push(kr);
+                for i in 0..m {
+                    na[i] = a[i] + kr * a[m - 1 - i];
+                }
+                a = na;
+                for k in (m + 1..len).rev() {
+                    let (fk, bk) = (f[k], b[k - 1]);
+                    f[k] = fk + kr * bk;
+                    b[k] = bk + kr * fk;
+                }
+            }
+            Ok(a)
+        }
+        other => Err(Error::msg(format!("ar: unknown method \"{other}\"")).hint("\"fb\" (default), \"ls\", \"yw\" or \"burg\"")),
+    }
+}
+
+/// a₁ … aₙ of the AR model from autocorrelations r₀ … rₙ (Levinson–Durbin).
+fn levinson(r: &[f64], n: usize) -> Result<Vec<f64>> {
+    if r[0] <= 0.0 {
+        return Err(Error::msg("ar: the series is zero"));
+    }
+    let mut a: Vec<f64> = Vec::new();
+    let mut e = r[0];
+    for m in 0..n {
+        let acc: f64 = r[m + 1] + (0..m).map(|i| a[i] * r[m - i]).sum::<f64>();
+        let k = -acc / e;
+        let mut na = a.clone();
+        na.push(k);
+        for i in 0..m {
+            na[i] = a[i] + k * a[m - 1 - i];
+        }
+        a = na;
+        e *= 1.0 - k * k;
+    }
+    Ok(a)
 }
 
 /// num/den in powers of q⁻¹ (lag 0 first) as a transfer function in positive powers of z.
@@ -363,20 +479,26 @@ pub fn assemble(fits: &[(Orders, Polys)], y: &[Vec<f64>], u: &[Vec<f64>], ts: f6
             dens[j * ny + i] = d;
         }
     }
-    let mut g = Lti::tf_matrix(ny, nu, nums, dens, ts)?;
-    if fits.iter().any(|(o, _)| o.na > 0 || o.nc > 0) {
+    let mut g = if nu == 0 { Lti::gain_matrix(&Matrix::zeros(ny, 0), ts) } else { Lti::tf_matrix(ny, nu, nums, dens, ts)? };
+    if nu == 0 || fits.iter().any(|(o, _)| o.na > 0 || o.nc > 0 || o.nd > 0) {
         let (mut hn, mut hd) = (Vec::new(), Vec::new());
         for j in 0..ny {
             for (i, (_, p)) in fits.iter().enumerate() {
-                let (n, d) = if i == j { zq(&monic(&p.c), &monic(&p.a)) } else { (vec![0.0], vec![1.0]) };
+                let (n, d) = if i == j { zq(&monic(&p.c), &poly::mul(&monic(&p.a), &monic(&p.d))) } else { (vec![0.0], vec![1.0]) };
                 hn.push(n);
                 hd.push(d);
             }
         }
         g.noise = Some(Rc::new(Lti::tf_matrix(ny, ny, hn, hd, ts)?));
     }
-    let yh = sim_mimo(&g, u, ts)?;
-    let fit = (0..ny).map(|i| fit_percent(&y[i], &yh[i])).collect();
+    // the simulation fit (for a time series, the fit of the one-step prediction)
+    let fit = if nu == 0 {
+        let (yh, _) = super::idpredict::response(&g, y, u, ts, Some(1), &super::idpredict::Init::Zero)?;
+        (0..ny).map(|i| fit_percent(&y[i], &yh[i])).collect()
+    } else {
+        let yh = sim_mimo(&g, u, ts)?;
+        (0..ny).map(|i| fit_percent(&y[i], &yh[i])).collect()
+    };
     Ok((g, fit))
 }
 

@@ -111,7 +111,7 @@ fn split_stable(a: &Matrix, b: &Matrix, c: &Matrix, discrete: bool) -> Result<(S
 }
 
 fn delay_free_ss(g: &Lti, what: &str) -> Result<(Matrix, Matrix, Matrix, Matrix)> {
-    if g.is_lft() {
+    if g.lft_like() {
         return Err(Error::msg(format!("{what} needs a system without internal time delays")).hint("use pade(sys) first"));
     }
     g.without_delays().ss_data()

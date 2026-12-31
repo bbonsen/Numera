@@ -479,6 +479,24 @@ hold on
 plot(xi, f, "LineWidth", 2)
 hold off
 title(sprintf("ksdensity, bandwidth %.3f", bw))</pre>
+<pre class="ex" data-fig="fn-ksdensity2">rng(4);
+X = [randn(300, 1), 0.6*randn(300, 1)];
+X(1:100, :) = X(1:100, :) + [3 2];
+[f, xi] = ksdensity(X);
+x1 = reshape(xi(:, 1), 30, 30);
+x2 = reshape(xi(:, 2), 30, 30);
+surf(x1, x2, reshape(f, 30, 30))
+title("A bivariate kernel density")</pre>
+<pre class="ex" data-fn="fitdist">rng(3);
+x = random(makedist("GeneralizedExtremeValue", "k", 0.1, "sigma", 2, "mu", 10), 300, 1);
+pd = fitdist(x, "gev")</pre>
+<pre class="out">pd =
+  GeneralizedExtremeValueDistribution
+
+  GeneralizedExtremeValue distribution
+        k = 0.1299   [0.0468, 0.2130]
+    sigma = 1.8863   [1.7117, 2.0787]
+       mu = 9.9596   [9.7195, 10.1996]</pre>
 <pre class="ex" data-fn="isoutlier">x = [10 11 9 10 52 11 10];
 isoutlier(x)</pre>
 <pre class="out">ans =

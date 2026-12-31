@@ -218,7 +218,7 @@ fn rat_result(num: Vec<Lti>, den: Vec<Lti>, ts: f64) -> Result<Lti> {
     if num.len() <= den.len() && !coef_is_zero(&den[0]) {
         return rat_to_lft(&num, &den, ts);
     }
-    Ok(Lti { model: Model::URat { num, den }, ts, in_delay: Vec::new(), out_delay: Vec::new(), noise: None })
+    Ok(Lti { model: Model::URat { num, den }, ts, in_delay: Vec::new(), out_delay: Vec::new(), noise: None, io_delay: Vec::new() })
 }
 
 fn rat_to_lft(num: &[Lti], den: &[Lti], ts: f64) -> Result<Lti> {
@@ -242,7 +242,7 @@ fn needs_rat(g1: &Lti, g2: &Lti) -> bool {
 }
 
 fn unc_lti(u: Unc, ts: f64) -> Lti {
-    Lti { model: Model::Unc(Box::new(merge_occurrences(u))), ts, in_delay: Vec::new(), out_delay: Vec::new(), noise: None }
+    Lti { model: Model::Unc(Box::new(merge_occurrences(u))), ts, in_delay: Vec::new(), out_delay: Vec::new(), noise: None, io_delay: Vec::new() }
 }
 
 /// Two occurrences of one atom whose z channels are identical signals (equal rows of [C D])
