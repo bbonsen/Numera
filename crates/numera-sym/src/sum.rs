@@ -402,8 +402,10 @@ fn boundary_tidy(e: &Expr, m: &Expr) -> Expr {
     if let Some(j) = whole(&a[1]).filter(|j| (0..=4).contains(j)) {
         return poly(&a[0], j);
     }
+    // nchoosek(c, m + j) for a whole c ≥ 0 is 0 from m = c − j + 1 on: also when that is
+    // a few values in, which `small_cases` then mends (nchoosek(1, m + 1) at m = 0)
     if let (Some(c), Some(j)) = (whole(&a[0]), whole(&crate::algebra::simplify(&(a[1].clone() - m.clone())))) {
-        if c >= 0 && j > c {
+        if c >= 0 && j > c - 3 {
             return Expr::zero();
         }
     }
@@ -1075,6 +1077,11 @@ mod closed_tests {
             (k().powi(3), Expr::one(), n.clone()),
             (nn(two.clone() * n.clone(), two.clone() * k()), Expr::zero(), n.clone()),
             (nn(n.clone(), two.clone() * k()), Expr::zero(), n.clone()),
+            // Fibonacci numbers and their kin: Hyper over ℚ(√5), ℚ(√13), ℚ(√−3)
+            (nn(n.clone() - k(), k()), Expr::zero(), n.clone()),
+            (nn(n.clone() - k(), k()) * Expr::pow(Expr::int(3), k()), Expr::zero(), n.clone()),
+            (nn(n.clone() + k(), two.clone() * k()), Expr::zero(), n.clone()),
+            (sign.clone() * nn(n.clone() - k(), k()), Expr::zero(), n.clone()),
         ];
         let mut closed_count = 0;
         for (f, lo, hi) in &cases {
@@ -1094,7 +1101,7 @@ mod closed_tests {
                 assert!(got.sub(want).re.hypot(got.sub(want).im) < 1e-9 * (1.0 + want.re.abs()), "{f} from {lo} to {hi}: {s} at n = {v} is {got:?}, not {want:?}");
             }
         }
-        assert!(closed_count >= 18, "only {closed_count} closed");
+        assert!(closed_count >= 26, "only {closed_count} closed");
         let s = symsum(&(sign * nn(n.clone(), k())), &k(), &Expr::zero(), &n).unwrap();
         assert_eq!(s.to_string(), "kroneckerDelta(n)");
     }

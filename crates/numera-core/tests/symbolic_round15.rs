@@ -183,3 +183,34 @@ fn kronecker_delta_everywhere() {
     assert_eq!(number(&mut it, "subs(diff(heaviside(t - 1)*(t - 1)^2, t, 2), t, 0.45)"), 0.0);
     assert_eq!(shown(&mut it, "double(subs(sinh(t)/exp(t), t, 1e4))"), "ans = NaN");
 }
+
+/// Sums whose recurrence has irrational characteristic roots (Hyper over ℚ(√d)), and
+/// integrals with a logarithm next to a radical or residues that are not torsion.
+#[test]
+fn fibonacci_sums_and_genus_one_integrals() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms k n x");
+    let fib = [1.0, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0, 34.0, 55.0, 89.0, 144.0, 233.0];
+    shown(&mut it, "S = symsum(nchoosek(n - k, k), k, 0, n);");
+    assert!(shown(&mut it, "S").contains("sqrt(5)"));
+    for (v, want) in fib.iter().enumerate() {
+        let got = number(&mut it, &format!("real(subs(S, n, {v}))"));
+        assert!(close(got, *want, 1e-12), "F({}) = {got}", v + 1);
+    }
+    // Σ (−1)^k·C(n − k, k) has period 6: 1 1 0 −1 −1 0
+    shown(&mut it, "T = symsum((-1)^k*nchoosek(n - k, k), k, 0, n);");
+    for (v, want) in [1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0].iter().enumerate() {
+        let got = number(&mut it, &format!("real(subs(T, n, {v}))"));
+        assert!(close(got, *want, 1e-12), "n = {v}: {got}");
+    }
+    // a logarithm next to a radical
+    shown(&mut it, "f = log(x)*x^2/sqrt(x^3 + 1); g = int(f, x);");
+    for t in ["0.7", "1.9", "3.2"] {
+        let d = number(&mut it, &format!("subs(diff(g, x) - f, x, {t})"));
+        assert!(d.abs() < 1e-10, "x = {t}: {d}");
+    }
+    for f in ["log(x)/(x*sqrt(x^3 + 1))", "sqrt(x^3 + 1)*log(x)", "1/((x^2 - 2)*sqrt(x^4 + 1))", "1/((x + 1)*sqrt(x^3 + 2))"] {
+        let e = it.eval(&format!("int({f}, x)")).expect_err(f).to_string();
+        assert!(e.contains("no elementary antiderivative"), "{f}: {e}");
+    }
+}
