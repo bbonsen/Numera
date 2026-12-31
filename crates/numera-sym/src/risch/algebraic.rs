@@ -34,7 +34,8 @@
 
 use super::*;
 
-/// `ℚ(x)[Y]/(Yⁿ − G)` and the way back to the integrand's radical `base^(1/n) = σ·Y`.
+/// `ℚ(x)[Y]/(Yⁿ − G)` and the way back to the integrand's radical `base^(1/n) = σ·c·Y`.
+#[derive(Clone)]
 struct Field {
     n: usize,
     g: R,
@@ -43,6 +44,8 @@ struct Field {
     /// The base as a quotient of polynomials, for the answer.
     shown: Expr,
     x: Expr,
+    /// A constant `c = s^(1/n)` taken out of `Y` ([`scaled_component`]); 1 otherwise.
+    scale: Expr,
 }
 
 /// An element `Σ aₖ·Yᵏ`, `k < n`.
@@ -163,9 +166,9 @@ impl Field {
             _ => Some(self.constant(ctx.conv(e)?)),
         }
     }
-    /// `Yᵏ` as an expression: `base^(k/n)/σᵏ`.
+    /// `Yᵏ` as an expression: `base^(k/n)/(σ·c)ᵏ`.
     fn y_expr(&self, ctx: &Ctx, k: i64) -> Expr {
-        Expr::pow(self.shown.clone(), Expr::num(Num::rat(k as i128, self.n as i128))) * ctx.expr(&self.sigma.powi(-k))
+        Expr::pow(self.shown.clone(), Expr::num(Num::rat(k as i128, self.n as i128))) * ctx.expr(&self.sigma.powi(-k)) / Expr::pow(self.scale.clone(), Expr::int(k as i128))
     }
     fn expr(&self, ctx: &Ctx, a: &Elt) -> Expr {
         Expr::add(
@@ -271,7 +274,7 @@ fn radical(ctx: &mut Ctx, base: Expr, n: usize, x: &Expr) -> Option<(Field, UPol
     // base^(1/n) = H·Y/D... with Y = G^(1/n): b^(1/n) = (G0)^(1/n)/D = H·Y/D
     let sigma = from_poly(&from_upoly(&h), XV).div(&from_poly(&den, XV));
     let shown = ctx.expr(&b);
-    Some((Field { n, g, sigma, base, shown, x: x.clone() }, gq))
+    Some((Field { n, g, sigma, base, shown, x: x.clone(), scale: Expr::one() }, gq))
 }
 
 fn gcd_usize(a: usize, b: usize) -> usize {
@@ -669,57 +672,14 @@ pub(super) fn algebraic(f: &Expr, x: &Expr, depth: usize) -> Verdict {
                 v[k] = b;
                 v
             })),
-            No if exact => match residues(&field, a, k) {
-                Some(res) if res.is_empty() => {
-                    trace("algebraic: no rational part and no residues");
-                    proof = true;
-                }
-                Some(res) if matches!(field.n, 3 | 4 | 6) => match higher_logs(&field, &mut ctx, a, k, &res) {
-                    Some((rem, log_expr)) => match ctx.rde(&r, &rem, 0) {
-                        Yes(b) => {
-                            let mut bv = field.zero();
-                            bv[k] = b;
-                            terms.push(field.expr(&ctx, &bv));
-                            terms.push(log_expr);
-                        }
-                        No if residues(&field, &rem, k).is_some_and(|r| r.is_empty()) => {
-                            trace("algebraic: a logarithmic part (higher root), and the rest is not elementary");
-                            proof = true;
-                        }
-                        _ => unknown = true,
-                    },
-                    None => unknown = true,
+            No if exact => match log_component(&field, &mut ctx, f, x, a, k, true) {
+                Part::Unknown => match scaled_component(&field, &mut ctx, f, x, a, k) {
+                    Part::Found(t) => terms.extend(t),
+                    Part::Proof => proof = true,
+                    Part::Unknown => unknown = true,
                 },
-                Some(res) if k == 1 && field.n == 2 => {
-                    let mut cands = literal_candidates(&field, &mut ctx, f);
-                    if let Some((_, v)) = log_part(&field, &res) {
-                        cands.push(v);
-                    }
-                    let Some((logs, rem)) = match_logs(&field, &ctx, a, &res, &cands) else {
-                        unknown = true;
-                        continue;
-                    };
-                    match ctx.rde(&r, &rem, 0) {
-                        Yes(b) => {
-                            let mut bv = field.zero();
-                            bv[1] = b;
-                            terms.push(field.expr(&ctx, &bv));
-                            for (c, v) in logs {
-                                let vb = vec![v[0].clone(), v[1].neg()];
-                                terms.push(Expr::num(c) * positive_log(&field.expr(&ctx, &v), &field.expr(&ctx, &vb), &field, &ctx, x));
-                            }
-                        }
-                        // the logarithmic part is fixed by the residues (two with the same
-                        // residues differ by one with none, which is 0): the rest must be
-                        // the derivative of b·Y
-                        No if residues(&field, &rem, 1).is_some_and(|r| r.is_empty()) => {
-                            trace("algebraic: a logarithmic part, and the rest is not elementary");
-                            proof = true;
-                        }
-                        _ => unknown = true,
-                    }
-                }
-                _ => unknown = true,
+                Part::Found(t) => terms.extend(t),
+                Part::Proof => proof = true,
             },
             _ => unknown = true,
         }
@@ -740,6 +700,164 @@ pub(super) fn algebraic(f: &Expr, x: &Expr, depth: usize) -> Verdict {
         trace("algebraic: an answer that does not check");
         Verdict::Unknown
     }
+}
+
+/// What [`log_component`] found for one component.
+enum Part {
+    Found(Vec<Expr>),
+    Proof,
+    Unknown,
+}
+
+/// `∫ a·Yᵏ` (`k ≥ 1`) when `b' + k·G'/(n·G)·b = a` has no solution in `ℚ(x)`: a
+/// logarithmic part from the residues, then the rest through that equation. `literal`
+/// lets sums in the integrand be candidates for the logarithms.
+fn log_component(field: &Field, ctx: &mut Ctx, f: &Expr, x: &Expr, a: &R, k: usize, literal: bool) -> Part {
+    let r = ctx.d(&field.g).div(&field.g).scale(&Num::rat(k as i128, field.n as i128));
+    let Some(res) = residues(field, a, k) else { return Part::Unknown };
+    if res.is_empty() {
+        trace("algebraic: no rational part and no residues");
+        return Part::Proof;
+    }
+    let slot = |b: R| {
+        let mut v = field.zero();
+        v[k] = b;
+        v
+    };
+    if matches!(field.n, 3 | 4 | 6) {
+        let Some((rem, log_expr)) = higher_logs(field, ctx, a, k, &res) else { return Part::Unknown };
+        return match ctx.rde(&r, &rem, 0) {
+            Yes(b) => Part::Found(vec![field.expr(ctx, &slot(b)), log_expr]),
+            No if residues(field, &rem, k).is_some_and(|r| r.is_empty()) => {
+                trace("algebraic: a logarithmic part (higher root), and the rest is not elementary");
+                Part::Proof
+            }
+            _ => Part::Unknown,
+        };
+    }
+    if k != 1 || field.n != 2 {
+        return Part::Unknown;
+    }
+    let mut cands = if literal { literal_candidates(field, ctx, f) } else { Vec::new() };
+    if let Some((_, v)) = log_part(field, &res) {
+        cands.push(v);
+    }
+    let Some((logs, rem)) = match_logs(field, ctx, a, &res, &cands) else { return Part::Unknown };
+    match ctx.rde(&r, &rem, 0) {
+        Yes(b) => {
+            let mut out = vec![field.expr(ctx, &slot(b))];
+            for (c, v) in logs {
+                let vb = vec![v[0].clone(), v[1].neg()];
+                out.push(Expr::num(c) * positive_log(&field.expr(ctx, &v), &field.expr(ctx, &vb), field, ctx, x));
+            }
+            Part::Found(out)
+        }
+        // the logarithmic part is fixed by the residues (two with the same residues
+        // differ by one with none, which is 0): the rest must be the derivative of b·Y
+        No if residues(field, &rem, 1).is_some_and(|r| r.is_empty()) => {
+            trace("algebraic: a logarithmic part, and the rest is not elementary");
+            Part::Proof
+        }
+        _ => Part::Unknown,
+    }
+}
+
+/// Residues over a number field: when the residues of `a·Yᵏ·dx` are rational multiples
+/// of `cᵏ` with `c = s^(1/n)` (`∫ dx/(x·√(x³ + 2))` has residues `±1/√2` at `x = 0`),
+/// `Y = c·Y'` with `Y'ⁿ = G/s` turns them into rational ones, and
+/// `∫ a·Yᵏ = cᵏ·∫ a·Y'ᵏ`. The candidates for `s` are the values of `G` at the rational
+/// poles of `a` (also irrational ones where the value is rational) and its leading
+/// coefficient, and for a square root the squares of the residues, without their `n`-th
+/// powers.
+fn scaled_component(field: &Field, ctx: &mut Ctx, f: &Expr, x: &Expr, a: &R, k: usize) -> Part {
+    let n = field.n;
+    let (gp, _) = frac(&field.g, XV);
+    let Some(gu) = to_upoly(&gp) else { return Part::Unknown };
+    let (_, ad) = frac(a, XV);
+    let Some(adu) = to_upoly(&ad) else { return Part::Unknown };
+    let mut values = vec![gu.lc()];
+    for (pf, _) in factor_upoly(&adu).1 {
+        if pf.deg() == 1 {
+            values.push(gu.eval(pf.0[0].div(&pf.0[1]).neg()));
+        } else {
+            // G(α) at an irrational root α, when it is rational
+            let (_, rem) = gu.divrem(&pf);
+            if rem.deg() == 0 {
+                values.push(rem.0.first().cloned().unwrap_or(Num::ZERO));
+            }
+        }
+    }
+    // for a square root, the squares ρ²·G(α) of the residues ρ·β themselves
+    if n == 2 {
+        for r in residues(field, a, k).unwrap_or_default() {
+            let Some(pf) = &r.p else { continue };
+            let fp = std::rc::Rc::new(from_upoly(pf));
+            let lift = |c: &R| Alg { c: Pl::new(vec![c.clone()]), f: fp.clone() };
+            let al = Alg { c: Pl::new(vec![R::zero(), R::one()]).divrem(&fp).1, f: fp.clone() };
+            let rho = Alg { c: Pl::new(r.v.iter().map(|c| R::num(c.clone())).collect()), f: fp.clone() };
+            let Some(g_al) = shifted(&gp, &al, &lift).0.first().cloned() else { continue };
+            let sq = rho.fmul(&rho).fmul(&g_al);
+            if sq.c.deg() <= 0 {
+                if let Some(v) = sq.c.0.first().and_then(|c| c.as_num()) {
+                    values.insert(0, v);
+                }
+            }
+        }
+    }
+    let mut seen: Vec<Num> = Vec::new();
+    for v in values {
+        let Some(s) = power_free(&v, n) else { continue };
+        if s.is_one() || seen.contains(&s) || (n % 2 == 0 && s.is_negative()) {
+            continue;
+        }
+        seen.push(s.clone());
+        // the real n-th root, also of a negative s for odd n
+        let root = Expr::pow(Expr::num(s.abs()), Expr::num(Num::rat(1, n as i128)));
+        let c = if s.is_negative() { root.neg() } else { root };
+        let scaled = Field { g: field.g.scale(&Num::ONE.div(&s)), scale: field.scale.clone() * c.clone(), ..field.clone() };
+        match log_component(&scaled, ctx, f, x, a, k, false) {
+            Part::Found(t) => {
+                trace("algebraic: residues in a number field");
+                let ck = Expr::pow(c, Expr::int(k as i128));
+                return Part::Found(t.into_iter().map(|e| ck.clone() * e).collect());
+            }
+            Part::Proof => return Part::Proof,
+            Part::Unknown => {}
+        }
+    }
+    Part::Unknown
+}
+
+/// `q` without its `n`-th powers, as a whole number `s` with `q/s` an `n`-th power
+/// (`8/3 → 9` for `n = 2`: `8/3 = 9·(2/3)²·…`). None when it is too large to factor.
+fn power_free(q: &Num, n: usize) -> Option<Num> {
+    if q.is_zero() {
+        return None;
+    }
+    // q = u/v = u·vⁿ⁻¹/vⁿ
+    let mut s = q.numer().mul(&q.denom().powi(n as i64 - 1)).as_integer()?;
+    let sign = s.signum();
+    s = s.abs();
+    let mut out: i128 = 1;
+    let mut p: i128 = 2;
+    while p * p <= s && p < 100_000 {
+        let mut e = 0;
+        while s % p == 0 {
+            s /= p;
+            e += 1;
+        }
+        for _ in 0..e % n {
+            out = out.checked_mul(p)?;
+        }
+        p += 1;
+    }
+    if s > 1 {
+        if s >= 100_000 * 100_000 {
+            return None;
+        }
+        out = out.checked_mul(s)?;
+    }
+    Some(Num::int(sign * out))
 }
 
 /// A radical of a linear fractional function, `b = (α·x + β)/(γ·x + δ)`: the curve has

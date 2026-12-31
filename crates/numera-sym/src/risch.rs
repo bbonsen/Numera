@@ -3595,6 +3595,21 @@ mod tests {
         found(Expr::one() / (x() * r(Expr::int(7) * x() + Expr::one(), 3)) - Expr::one() / ((x() - Expr::one()) * r(Expr::int(7) * x() + Expr::one(), 3)));
         none(r(c3.clone(), 3) / x() + r(c3.clone(), 3));
         none(x() * r(c3, 3).powi(2));
+        // residues in a number field: ±1/√2 at x = 0, through Y = √2·Y'
+        let two = Expr::int(2);
+        let three = Expr::int(3);
+        let sq = |e: Expr| e.sqrt();
+        found(Expr::one() / (x() * sq(x().powi(3) + two.clone())));
+        found(Expr::one() / (x() * r(x().powi(3) + two.clone(), 3)));
+        found(Expr::one() / (x() * r(x().powi(3) - two.clone(), 3)));
+        found(Expr::one() / (x() * sq(x().powi(4) + three.clone())));
+        found(Expr::one() / (x() * r(x().powi(4) + three.clone(), 4)));
+        // at irrational places: x³ = 2 (G = 3 there), x² = 3 (residues ±√10/40)
+        found(x().powi(2) / ((x().powi(3) - two.clone()) * sq(x().powi(3) + Expr::one())));
+        found(x() / ((x().powi(2) - three) * sq(x().powi(4) + Expr::one())));
+        // a logarithm over ℚ(√2), and an elliptic integral left over
+        none((Expr::one() / x() + Expr::one()) / sq(x().powi(3) + two.clone()));
+        none((Expr::one() / x() + x()) / r(x().powi(3) + two, 3));
     }
 
     #[test]
