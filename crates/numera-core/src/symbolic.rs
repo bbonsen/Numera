@@ -227,6 +227,12 @@ pub fn to_value(m: &SymMatrix) -> Result<Value> {
             Ok(z) => {
                 // round-off from evaluating in floating point: (1 + i)^2 is 2i, not 1e-16 + 2i
                 // (a part is dropped only next to a much larger other part, so 1e-15 stays)
+                // Inf/Inf in complex arithmetic is NaN + NaNi: NaN, as for doubles
+                if z.re.is_nan() && z.im.is_nan() {
+                    re.push(f64::NAN);
+                    im.push(0.0);
+                    continue;
+                }
                 re.push(if z.im != 0.0 && z.re.abs() <= 1e-12 * z.im.abs() { 0.0 } else { z.re });
                 im.push(if z.im.abs() <= 1e-12 * z.re.abs().max(1.0) { 0.0 } else { z.im });
             }
@@ -481,6 +487,12 @@ fn ast_to_sym(e: &ast::Expr) -> Result<SymMatrix> {
                 let (nu, x) = (ast_to_sym(&args[0])?, ast_to_sym(&args[1])?);
                 return nu.zip(&x, |n, u| cas::special::bessel(name, n.clone(), u.clone())).map_err(|e| Error::msg(format!("{name}: {e}")));
             }
+            if args.len() == 2 && matches!(name.as_str(), "nchoosek" | "kroneckerDelta") {
+                let (p, q) = (ast_to_sym(&args[0])?, ast_to_sym(&args[1])?);
+                return p
+                    .zip(&q, |a, b| if name == "nchoosek" { cas::special::nchoosek(a, b).unwrap_or_else(|_| Expr::pfun("nchoosek", vec![a.clone(), b.clone()], vec![0, 0])) } else { Expr::fun(Func::KroneckerDelta, a.clone() - b.clone()) })
+                    .map_err(|e| Error::msg(format!("{name}: {e}")));
+            }
             if args.len() != 1 {
                 return Err(Error::msg(format!("{name} with {} arguments is not supported in a symbolic expression", args.len())));
             }
@@ -506,6 +518,8 @@ fn apply_fun(name: &str, u: &Expr) -> Option<Expr> {
         "sqrt" => u.sqrt(),
         "log10" => u.log() / Expr::int(10).log(),
         "log2" => u.log() / Expr::int(2).log(),
+        "factorial" => cas::special::factorial(u).ok()?,
+        "harmonic" => cas::special::harmonic(u),
         _ => Expr::fun(Func::from_name(name)?, u.clone()),
     })
 }

@@ -945,12 +945,28 @@ pub fn iztrans(f: &Expr, z: &Expr, n: &Expr) -> Result<Expr, String> {
         return Ok(Expr::equation(iztrans(a, z, n)?, iztrans(b, z, n)?));
     }
     let (num, den) = numden(&cancel(f));
-    if coeffs(&num, z).is_none() || coeffs(&den, z).is_none() {
+    let (Some(cn), Some(cd)) = (coeffs(&num, z), coeffs(&den, z)) else {
         return Err(format!("no inverse Z transform found for {f}"));
+    };
+    // positive powers c·zʲ of the polynomial part are sequences shifted to n = −j:
+    // c·kroneckerDelta(n + j) (as in MATLAB; they add nothing for n ≥ 0 otherwise)
+    let mut out = Vec::new();
+    let mut num = num;
+    if cn.len() > cd.len() {
+        let (q, _) = poly_divrem(&cn, &cd);
+        let mut high = Vec::new();
+        for (j, c) in q.iter().enumerate().skip(1) {
+            if !c.is_zero() {
+                out.push(c.clone() * Expr::fun(Func::KroneckerDelta, n + &Expr::int(j as i128)));
+                high.push(c.clone() * z.powi(j as i128));
+            }
+        }
+        if !high.is_empty() {
+            num = expand_poly(&(num - Expr::add(high) * den.clone()));
+        }
     }
     // F(z)/z = z^(-m0)·h(z): Laurent part at 0 gives deltas, other poles residues of F z^(n-1)
     let g_den = expand_poly(&(den.clone() * z.clone()));
-    let mut out = Vec::new();
     let poles_all = poles(&g_den, z)?;
     if let Some((_, m0)) = poles_all.iter().find(|(p, _)| p.is_zero()) {
         // h(z) = num / (den·z / z^m0)
@@ -1127,6 +1143,9 @@ mod tests {
         let izt = |f: Expr| iztrans(&f, &z, &n).unwrap().to_string();
         assert_eq!(izt(z.clone() / (z.clone() - Expr::int(2))), "2^n");
         assert_eq!(izt(Expr::one()), "kroneckerDelta(n)");
+        // positive powers of z: sequences shifted to negative n (was 0 and 1)
+        assert_eq!(izt(z.clone()), "kroneckerDelta(n + 1)");
+        assert_eq!(izt(z.powi(2) / (z.clone() - Expr::one())), "kroneckerDelta(n + 1) + 1");
         for f in [Expr::pow(Expr::int(3), n.clone()) * n.clone(), n.powi(2), Expr::fun(Func::Cos, Expr::rat(1, 2) * Expr::pi() * n.clone())] {
             let back = iztrans(&ztrans(&f, &n, &z).unwrap(), &z, &n).unwrap();
             assert!(is_zero(&expand(&(back.clone() - f.clone()))), "{f} -> {back}");

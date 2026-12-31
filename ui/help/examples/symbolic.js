@@ -106,6 +106,13 @@ symsum((-1)^k*nchoosek(n, k), k, 0, n)
 symsum(nchoosek(2*n, 2*k), k, 0, n)</pre>
 <pre class="out">ans = kroneckerDelta(n)
 ans = 4^n/2 + kroneckerDelta(n)/2</pre>
+<pre class="ex" data-fn="symsum">syms k n
+F = symsum(nchoosek(n - k, k), k, 0, n)
+round(double(subs(F, n, 0:9)))</pre>
+<pre class="out">F = (1/2 + sqrt(5)/2)^n*(5 + sqrt(5))/10 + (1/2 - sqrt(5)/2)^n*(1/2 - sqrt(5)/10)
+ans =
+
+    1    1    2    3    5    8   13   21   34   55</pre>
 <pre class="ex" data-fn="int">syms x
 F = int(1/(x*(x^2 + 1)^(1/3)), x)
 abs(double(subs(diff(F, x) - 1/(x*(x^2 + 1)^(1/3)), x, 2))) &lt; 1e-12</pre>
@@ -123,6 +130,15 @@ int(exp(x^(1/3)), x)</pre>
 <pre class="out">ans = sqrt(2)*log((sqrt(2)*sqrt(x^3 + 2) - 2)/(sqrt(2)*sqrt(x^3 + 2) + 2))/6
 ans = -log(sqrt(exp(x) + 1) + 1) + log(sqrt(exp(x) + 1) - 1) + 2*sqrt(exp(x) + 1)
 ans = exp(x^(1/3))*(3*x^(2/3) - 6*x^(1/3) + 6)</pre>
+<pre class="ex" data-fn="int">syms x
+int(log(x)*x^2/sqrt(x^3 + 1), x)
+try
+  int(log(x)/(x*sqrt(x^3 + 1)), x)
+catch err
+  disp(err.message)
+end</pre>
+<pre class="out">ans = 2*log(x)*sqrt(x^3 + 1)/3 - 4*sqrt(x^3 + 1)/9 + 2*log((sqrt(x^3 + 1) + 1)/(sqrt(x^3 + 1) - 1))/9
+int: could not find a closed-form integral of log(x)/(x*sqrt(x^3 + 1)) with respect to x (it has no elementary antiderivative)</pre>
 <pre class="ex" data-fn="harmonic">syms k n
 harmonic(sym(10))
 h = symsum(1/k, k, 1, n)
@@ -216,6 +232,9 @@ ztrans(2^n, n, z)</pre>
 <pre class="ex" data-fn="iztrans">syms z n
 iztrans(z/(z - 0.5), z, n)</pre>
 <pre class="out">ans = (1/2)^n</pre>
+<pre class="ex" data-fn="iztrans">syms z n
+iztrans(z^2/(z - 1), z, n)</pre>
+<pre class="out">ans = kroneckerDelta(n + 1) + 1</pre>
 <pre class="ex" data-fn="partfrac">syms x
 partfrac((x + 3)/(x^2 + 3*x + 2), x)</pre>
 <pre class="out">ans = 2/(x + 1) - 1/(x + 2)</pre>

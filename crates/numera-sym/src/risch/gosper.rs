@@ -450,7 +450,8 @@ fn hyper_inner(coeffs: &[Expr], n: &Expr) -> Option<Vec<(Expr, Expr)>> {
             if zpoly.deg() < 1 {
                 continue;
             }
-            let Some((_, zs)) = linear_roots(&mut ctx, &zpoly, n) else { continue };
+            // the rational roots (none when the polynomial has irrational ones only)
+            let zs = linear_roots(&mut ctx, &zpoly, n).map(|r| r.1).unwrap_or_default();
             for z in zs.iter().filter(|z| !z.is_zero()) {
                 if z.as_num().is_none() && !ctx.expr(z).free_of(n) {
                     continue;
@@ -480,12 +481,96 @@ fn hyper_inner(coeffs: &[Expr], n: &Expr) -> Option<Vec<(Expr, Expr)>> {
                     found.push(pair);
                 }
             }
+            // Z = p ± q·√δ from an irreducible quadratic factor of the Z polynomial
+            for (zp, zq, dd) in quadratic_roots(&zpoly) {
+                let zexpr = Expr::num(zp.clone()) + Expr::num(zq.clone()) * Expr::num(dd.clone()).sqrt();
+                // Zʲ = uⱼ + vⱼ·√δ
+                let mut uv = vec![(Num::ONE, Num::ZERO)];
+                for _ in 0..order {
+                    let (u, v) = uv.last().unwrap().clone();
+                    uv.push((u.mul(&zp).add(v.mul(&zq).mul(&dd)), u.mul(&zq).add(v.mul(&zp))));
+                }
+                let mut c_found = None;
+                for dc in 0..=6i64 {
+                    // C = C₁ + √δ·C₂: the rational part and the √δ part of Σ Zʲ·Pⱼ·C(n + j),
+                    // stacked into one polynomial (the √δ part times n^K)
+                    let big_k = big_p.iter().map(|p| p.deg()).max().unwrap_or(0) + dc + 2;
+                    let nk = Pl::new((0..=big_k).map(|i| if i == big_k { R::one() } else { R::zero() }).collect::<Vec<_>>());
+                    let mono = |e: i64, j: usize| shift(&Pl::new((0..=e).map(|i| if i == e { R::one() } else { R::zero() }).collect::<Vec<_>>()), j as i64);
+                    let part = |e: i64, w: &dyn Fn(usize) -> Num| (0..=order).fold(Pl::zero(), |acc: Rp, j| acc.add(&big_p[j].mul(&mono(e, j)).mul(&Pl::new(vec![R::num(w(j))]))));
+                    let mut cols: Vec<Rp> = Vec::new();
+                    for e in 0..=dc {
+                        cols.push(part(e, &|j| uv[j].0.clone()).add(&nk.mul(&part(e, &|j| uv[j].1.clone()))));
+                    }
+                    for e in 0..=dc {
+                        cols.push(part(e, &|j| uv[j].1.mul(&dd)).add(&nk.mul(&part(e, &|j| uv[j].0.clone()))));
+                    }
+                    if let Some(v) = null_space(&cols).into_iter().next() {
+                        let w = (dc + 1) as usize;
+                        c_found = Some((Pl::new(v[..w].to_vec()), Pl::new(v[w..].to_vec())));
+                        break;
+                    }
+                }
+                let Some((c1, c2)) = c_found else { continue };
+                let ratio = zexpr * ctx.expr(&from_poly(&a, XV).div(&from_poly(&b, XV)));
+                let c = ctx.expr(&from_poly(&c1, XV)) + Expr::num(dd.clone()).sqrt() * ctx.expr(&from_poly(&c2, XV));
+                found.push((crate::algebra::cancel(&ratio), crate::algebra::expand(&c)));
+            }
             if BROKEN.with(|b| b.get()) {
                 return None;
             }
         }
     }
     Some(found)
+}
+
+/// The roots `p ± q·√δ` (`δ` a whole number without square factors) of the
+/// irreducible quadratic factors of a polynomial with rational coefficients.
+fn quadratic_roots(zpoly: &Rp) -> Vec<(Num, Num, Num)> {
+    let Some(cs) = zpoly.0.iter().map(|c| c.as_num()).collect::<Option<Vec<Num>>>() else { return Vec::new() };
+    let (_, fs) = factor_upoly(&UPoly::new(cs));
+    let mut out = Vec::new();
+    for (f, _) in fs.iter().filter(|(f, _)| f.deg() == 2) {
+        // z² + b·z + c: z = −b/2 ± √(b² − 4c)/2
+        let f = f.monic();
+        let (b, c) = (f.0[1].clone(), f.0[0].clone());
+        let disc = b.mul(&b).sub(c.mul(Num::int(4)));
+        // √disc = s·√δ with δ squarefree
+        let Some((s, dd)) = split_square(&disc) else { continue };
+        let p = b.neg().div(Num::int(2));
+        for sign in [1, -1] {
+            out.push((p.clone(), s.mul(Num::int(sign)).div(Num::int(2)), dd.clone()));
+        }
+    }
+    out
+}
+
+/// `q = s²·δ` with `δ` a whole number without square factors (small numbers only).
+fn split_square(q: &Num) -> Option<(Num, Num)> {
+    let (n, d) = (q.numer().as_integer()?, q.denom().as_integer()?);
+    // q = n·d/d²
+    let mut m = n.checked_mul(d)?;
+    let sign = m.signum();
+    m = m.abs();
+    let (mut s, mut dd) = (1i128, 1i128);
+    let mut p = 2i128;
+    while p * p <= m && p < 100_000 {
+        let mut e = 0;
+        while m % p == 0 {
+            m /= p;
+            e += 1;
+        }
+        s *= p.pow(e / 2);
+        if e % 2 == 1 {
+            dd *= p;
+        }
+        p += 1;
+    }
+    if m >= 100_000 * 100_000 {
+        return None;
+    }
+    dd *= m;
+    Some((Num::int(s).div(Num::int(d)), Num::int(sign * dd)))
 }
 
 /// `p` with the symbols other than `n` set to numbers (`shift[i]` added to the `i`-th).
@@ -606,4 +691,20 @@ pub fn hyper_product(rho: &Expr, n: &Expr, min_n0: i128) -> Option<(Expr, i128)>
     let c = crate::algebra::simplify(&c);
     fs.push(Expr::pow(c, n.clone() - Expr::int(n0)));
     Some((Expr::mul(fs), n0))
+}
+
+#[cfg(test)]
+mod hyper_tests {
+    use super::*;
+
+    /// Hyper with `Z` a quadratic irrationality: `y(n + 2) = y(n + 1) + y(n)`.
+    #[test]
+    fn hyper_over_quadratic_numbers() {
+        let n = Expr::sym("n");
+        let s = hyper(&[Expr::int(-1), Expr::int(-1), Expr::one()], &n);
+        let shown: Vec<String> = s.iter().map(|(r, c)| format!("{r} {c}")).collect();
+        assert_eq!(shown, ["1/2 + sqrt(5)/2 1", "1/2 - sqrt(5)/2 1"]);
+        // rational roots as before
+        assert_eq!(hyper(&[Expr::int(-2), Expr::int(-1), Expr::one()], &n).len(), 2);
+    }
 }

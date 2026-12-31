@@ -3735,7 +3735,12 @@ mod tests {
         found(x() / ((x().powi(2) - three) * sq(x().powi(4) + Expr::one())));
         // a logarithm over ℚ(√2), and an elliptic integral left over
         none((Expr::one() / x() + Expr::one()) / sq(x().powi(3) + two.clone()));
-        none((Expr::one() / x() + x()) / r(x().powi(3) + two, 3));
+        none((Expr::one() / x() + x()) / r(x().powi(3) + two.clone(), 3));
+        // residues that span one line, but a divisor that is not torsion: its orders in
+        // the reductions mod two primes differ
+        none(Expr::one() / ((x().powi(2) - two.clone()) * sq(x().powi(4) + Expr::one())));
+        none(Expr::one() / ((x() + Expr::one()) * sq(x().powi(3) + two)));
+        none(Expr::one() / (x() * sq(x().powi(4) + x() + Expr::one())));
     }
 
     #[test]
@@ -3798,7 +3803,16 @@ mod tests {
         none(x().sqrt() * x().exp());
         none(x().sqrt().exp() / x());
         none(x() * (x().exp() + one.clone()).sqrt());
-        none((x() + one.clone()).sqrt().exp() / ((x() + one.clone()).sqrt() + one));
+        none((x() + one.clone()).sqrt().exp() / ((x() + one.clone()).sqrt() + one.clone()));
+        // a logarithm over a curve of genus 1: ∫ f = c·θ² + Q·θ + (an integral in K)
+        let y3 = (x().powi(3) + one.clone()).sqrt();
+        found(Expr::int(3) * x().powi(2) * x().log() / (Expr::int(2) * y3.clone()) + y3.clone() / x());
+        found(x().log() * x().powi(2) / y3.clone());
+        found(x().log() * x().powi(3) / (x().powi(4) + one.clone()).sqrt());
+        found(x().log() * x().powi(2) / r(x().powi(3) + one.clone(), 3));
+        none(x().log() / (x() * y3.clone()));
+        none(y3.clone() * x().log());
+        none((x() + one.clone()).log() * x().powi(2) / y3);
     }
 
     /// Random elementary functions: their derivatives are never reported non-elementary.
