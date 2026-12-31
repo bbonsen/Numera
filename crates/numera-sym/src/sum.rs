@@ -978,6 +978,8 @@ mod closed_tests {
 
     #[test]
     fn closed_forms() {
+        // the answers depend on the work budgets only, not on the machine's load
+        crate::risch::set_time_scale(0);
         let n = Expr::sym("n");
         let inf = Expr::float(f64::INFINITY);
         closed(k(), Expr::one(), n.clone());
@@ -1036,6 +1038,8 @@ mod closed_tests {
     /// added up: the first values are where answers from recurrences go wrong.
     #[test]
     fn small_values() {
+        // the answers depend on the work budgets only, not on the machine's load
+        crate::risch::set_time_scale(0);
         let n = Expr::sym("n");
         let x = Expr::sym("x");
         let nn = |a: Expr, b: Expr| crate::special::nchoosek(&a, &b).unwrap();

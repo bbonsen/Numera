@@ -260,6 +260,11 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
                 (0..kv.re as u64).fold(Complex::real(1.0), |acc, i| acc.mul(nv.sub(Complex::real(i as f64))).div(Complex::real(i as f64 + 1.0)))
             }
         }
+        // the derivatives of dirac vanish away from 0
+        Node::Ufun(f, a, _) if &**f == "dirac" => match eval_complex(a, env)? {
+            z if z.im == 0.0 && z.re != 0.0 && z.re.is_finite() => Complex::real(0.0),
+            _ => return Err("dirac(...)".into()),
+        },
         Node::Ufun(f, ..) | Node::Pfun(f, ..) => return Err(format!("{f}(...)")),
     })
 }

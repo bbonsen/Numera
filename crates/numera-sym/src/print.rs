@@ -536,6 +536,15 @@ fn tex_p(e: &Expr) -> (String, u8) {
             (if f.neg { format!("-{s}") } else { s }, P_MUL)
         }
         Node::Fun(Func::Abs, a) => (format!("\\left|{}\\right|", tex(a, P_EQ)), P_ATOM),
+        // kroneckerDelta(n - c) as δ_{n,c}, apart from dirac's δ(x)
+        Node::Fun(Func::KroneckerDelta, a) => {
+            let (l, r) = match a.node() {
+                Node::Add(v) if v.len() == 2 && v[1].is_constant() => (v[0].clone(), v[1].neg()),
+                Node::Add(v) if v.len() == 2 && v[0].is_constant() => (v[1].clone(), v[0].neg()),
+                _ => (a.clone(), Expr::zero()),
+            };
+            (format!("\\delta_{{{},{}}}", tex(&l, P_EQ), tex(&r, P_EQ)), P_ATOM)
+        }
         Node::Fun(f, a) => (format!("{}{}", latex_fun(*f), paren(&tex(a, P_EQ))), P_ATOM),
     }
 }
@@ -604,5 +613,8 @@ mod tests {
         assert_eq!(latex_name("x1"), "x_{1}");
         assert_eq!((Expr::one() / (Expr::sym("s") + Expr::one())).latex(), "\\frac{1}{s + 1}");
         assert_eq!(x().sqrt().latex(), "\\sqrt{x}");
+        assert_eq!(Expr::fun(Func::KroneckerDelta, x()).latex(), "\\delta_{x,0}");
+        assert_eq!(Expr::fun(Func::KroneckerDelta, x() - Expr::int(2)).latex(), "\\delta_{x,2}");
+        assert_eq!(Expr::fun(Func::Dirac, x()).latex(), "\\delta\\left(x\\right)");
     }
 }

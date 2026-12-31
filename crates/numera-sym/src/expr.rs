@@ -346,6 +346,10 @@ impl Expr {
         intern(Node::Pfun(Rc::from(name), args, orders))
     }
     pub fn ufun(name: &str, arg: Expr, order: u32) -> Expr {
+        // a derivative of dirac at a point other than 0
+        if name == "dirac" && arg.as_num().is_some_and(|v| !v.is_zero()) {
+            return Expr::zero();
+        }
         intern(Node::Ufun(Rc::from(name), arg, order))
     }
 
@@ -432,7 +436,7 @@ impl Expr {
             Node::Eq(..) => Expr::equation(a[0].clone(), a[1].clone()),
             Node::Fun(f, _) => Expr::fun(*f, a[0].clone()),
             Node::Rel(o, ..) => Expr::relation(*o, a[0].clone(), a[1].clone()),
-            Node::Ufun(f, _, k) => intern(Node::Ufun(f.clone(), a[0].clone(), *k)),
+            Node::Ufun(f, _, k) => Expr::ufun(f, a[0].clone(), *k),
             Node::Pfun(f, _, k) if a.len() == 2 && k.iter().all(|&o| o == 0) && crate::special::is_bessel(f) => {
                 crate::special::bessel(f, a[0].clone(), a[1].clone())
             }
