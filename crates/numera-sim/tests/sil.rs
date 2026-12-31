@@ -1720,3 +1720,31 @@ fn generated_c_matches_simulation_pneumatic_cylinder() {
     assert!(*s.last().unwrap() < 0.09, "and back");
     check_sil(&m, "pneumatic_cylinder");
 }
+
+/// A 4/3 valve (closed centre) driven both ways by a 2 Hz sine, a cylinder whose chamber A
+/// exchanges heat with the room through a wall, a mass and a damper.
+#[test]
+fn generated_c_matches_simulation_pneumatic_four_three_valve_and_heat() {
+    let m = parse_model(
+        r#"{"name":"valve43_heat","dt":1e-4,"t_end":1.0,"solver":"ros2",
+  "blocks":[{"id":"cmd","type":"sine","amplitude":1,"frequency":12.566370614359172},
+    {"id":"valve","type":"GasValve43","A_max":3e-6},
+    {"id":"supply","type":"GasReservoir","p0":6e5},{"id":"exhaust","type":"GasReservoir"},
+    {"id":"cyl","type":"GasCylinder"},{"id":"wall","type":"ThermalConductor","G":0.05},{"id":"room","type":"FixedTemperature","T":293.15},
+    {"id":"load","type":"Mass","m":1},{"id":"fr","type":"Damper","d":400},{"id":"ground","type":"Fixed"},
+    {"id":"stops","type":"HardStop","s_min":0,"s_max":0.1},{"id":"pos","type":"PositionSensor"},{"id":"pa","type":"GasPressureSensor"},
+    {"id":"rod","type":"outport"},{"id":"p_a","type":"outport"},{"id":"T_a","type":"outport"}],
+  "connections":[["cmd","valve"],["pos","rod"],["pa:1","p_a"],["pa:2","T_a"]],
+  "links":[["supply.port","valve.P"],["valve.E","exhaust.port"],["valve.A","cyl.port_a"],["valve.B","cyl.port_b"],
+    ["cyl.heat_a","wall.port_a"],["wall.port_b","room.port"],
+    ["cyl.flange","load.flange_a"],["load.flange_b","fr.flange_a"],["fr.flange_b","ground.flange"],["pos.flange","load.flange_a"],["stops.flange","load.flange_a"],["pa.port","cyl.port_a"]]}"#,
+    )
+    .unwrap();
+    let r = simulate(&m).unwrap();
+    // the rod moves out, stepping back when the spool swaps (chamber A's larger area makes it
+    // creep outwards over the cycles)
+    let s = &r.signals["rod"];
+    assert!(*s.last().unwrap() > 0.02, "the rod moves");
+    assert!(s.windows(2).any(|w| w[1] < w[0] - 1e-6), "and steps back");
+    check_sil(&m, "pneumatic_valve43_heat");
+}

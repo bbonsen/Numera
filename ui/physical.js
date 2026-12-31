@@ -208,9 +208,17 @@
       body: path(`M0,30 H10`) + `<rect class="sym fill" x="10" y="14" width="80" height="32"/>` + path(`M50,14 V46 M40,0 V14 M60,0 V14 M30,46 V60 M50,46 V60 M70,46 V60`) +
         path(`M18,44 L26,16 M42,44 L34,16 M58,16 L82,44 M62,44 L86,16`, "thin"),
     },
+    // the heat ports of the two chambers on top, the air ports below
     gas_cylinder: {
-      w: 90, h: 40, ports: { port_a: [20, 40, B], port_b: [50, 40, B], flange: [90, 20, R] },
-      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M35,6 V34`, "thick") + path(`M35,20 H90`, "thick") + path(`M20,34 V40 M50,34 V40`) + `<path class="sym" d="M12,12 L17,20 L12,28"/>`,
+      w: 90, h: 40, ports: { port_a: [20, 40, B], port_b: [50, 40, B], flange: [90, 20, R], heat_a: [20, 0, T], heat_b: [50, 0, T] },
+      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M35,6 V34`, "thick") + path(`M35,20 H90`, "thick") + path(`M20,34 V40 M50,34 V40`) +
+        path(`M20,0 V6 M50,0 V6`, "thin") + `<path class="sym" d="M12,12 L17,20 L12,28"/>`,
+    },
+    // three cells of a spool: crossed (u < 0), closed centre, parallel (u > 0), with open triangles for air
+    valve43: {
+      w: 100, h: 60, ports: { A: [40, 0, T], B: [60, 0, T], P: [40, 60, B], E: [60, 60, B] }, ins: [[0, 30, L]],
+      body: path(`M0,30 H8`) + `<rect class="sym fill" x="8" y="14" width="84" height="32"/>` + path(`M36,14 V46 M64,14 V46 M40,0 V14 M60,0 V14 M40,46 V60 M60,46 V60`) +
+        path(`M14,44 L30,16 M30,44 L14,16 M70,44 V16 M86,16 V44 M44,22 H56 M44,38 H56`, "thin"),
     },
     gas_pressure_sensor: { w: 50, h: 50, ports: { port: [20, 50, B] }, outs: [[50, 10, R], [50, 30, R]], body: circle(20, 20, 12, "fill") + path(`M20,32 V50 M30,13 L36,10 H50 M30,27 L36,30 H50`), texts: [[20, 20, "p"]] },
     gas_flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "ṁ"]] },

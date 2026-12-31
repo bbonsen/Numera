@@ -557,7 +557,7 @@
     RotationalDamper: "friction", Torque: "torque", AngleSensor: "angle", AngularSpeedSensor: "speed", TorqueSensor: "tsensor",
     Diode: "D", IdealSwitch: "S", VariableResistor: "Rv", IdealOpAmp: "op", IdealTransformer: "T", SpeedSource: "drive", AngularSpeedSource: "drive", HardStop: "stop", Friction: "friction", IdealGear: "gear", RackPinion: "rack",
     Tank: "tank", SignalPressure: "supply", GasReservoir: "air", GasPressureSource: "supply", GasMassFlowSource: "flow", GasVolume: "tank", GasOrifice: "orifice",
-    GasValve: "valve", GasValve52: "valve", GasCylinder: "cylinder", GasPressureSensor: "p", GasFlowSensor: "mflow", SignalFlow: "flow", Pump: "pump", Pipe: "pipe", Orifice: "orifice", Valve: "valve", ProportionalValve: "valve",
+    GasValve: "valve", GasValve52: "valve", GasValve43: "valve", GasCylinder: "cylinder", GasPressureSensor: "p", GasFlowSensor: "mflow", SignalFlow: "flow", Pump: "pump", Pipe: "pipe", Orifice: "orifice", Valve: "valve", ProportionalValve: "valve",
     Cylinder: "cylinder", DoubleActingCylinder: "cylinder", DirectionalValve: "valve", Accumulator: "acc", PressureSensor: "pressure", FlowSensor: "flow", HeatCapacitor: "mass", ThermalConductor: "wall",
     Convection: "conv", Radiation: "rad", FixedTemperature: "outside", PrescribedTemperature: "temp", Heater: "heater", HeatingResistor: "Rh",
     TemperatureSensor: "T", HeatFlowSensor: "heatflow", PlanarFixed: "world", Body: "body", FixedTranslation: "bar", Revolute: "joint", Prismatic: "slide",

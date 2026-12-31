@@ -7,11 +7,11 @@ use numera_core::value::Value;
 
 /// A DC motor driven by the voltage `Vin` (rows [t v] from the workspace): R = 1 Ω,
 /// L = 1 mH, k = 0.05 N·m/A, an inertia J and viscous friction b; the speed is `w`.
-const MOTOR: &str = r#"{"name":"motor","dt":0.01,"t_end":1.2,"solver":"rodas4","rtol":1e-9,"atol":1e-12,"init":"J = 1e-3; b = 1e-3; J2 = 0;",
+const MOTOR: &str = r#"{"name":"motor","dt":0.01,"t_end":1.2,"solver":"rodas4","rtol":1e-9,"atol":1e-12,"init":"J = 1e-3; b = 1e-3; J2 = 0; w0 = 0;",
   "blocks":[{"id":"src","type":"from_workspace","data":"Vin"},
     {"id":"SV","type":"SignalVoltage"},{"id":"Rm","type":"Resistor","R":1},{"id":"La","type":"Inductor","L":1e-3},
     {"id":"M","type":"EMF","k":0.05},{"id":"G","type":"Ground"},
-    {"id":"J1","type":"Inertia","J":"J"},{"id":"J2","type":"Inertia","J":"J2"},
+    {"id":"J1","type":"Inertia","J":"J","w0":"w0"},{"id":"J2","type":"Inertia","J":"J2"},
     {"id":"D","type":"RotationalDamper","d":"b"},{"id":"F","type":"RotationalFixed"},
     {"id":"S","type":"AngularSpeedSensor"},{"id":"w","type":"scope"}],
   "connections":[["src","SV"],["S","w"]],
@@ -120,4 +120,43 @@ fn simfit_explains_its_mistakes() {
     assert_eq!(num(&it, "dK"), 0.0);
     let notes = it.get_var("notes").unwrap().as_str().unwrap().to_string();
     assert!(notes.contains("cannot determine K: the outputs do not change with it"), "{notes}");
+}
+
+/// Two experiments: the motor driven by two different voltages, the second one starting at
+/// 100 rad/s. J and b are shared, the initial speed w0 is fitted per experiment.
+#[test]
+fn several_experiments_share_parameters_and_fit_their_initial_conditions() {
+    let file = std::env::temp_dir().join(format!("numera_simfit_multi_{}.nsim", std::process::id()));
+    std::fs::write(&file, MOTOR).unwrap();
+    let path = file.display().to_string().replace('\\', "/");
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    let v: serde_json::Value = serde_json::from_str(MOTOR).unwrap();
+    let col = |v: &[f64]| Value::Num(numera_core::matrix::Matrix::new(v.len(), 1, v.to_vec()));
+    for (e, (vin, w0)) in [("[0 0; 0.1 12; 0.6 12; 0.7 -6; 1.2 -6]", 0.0), ("[0 6; 1.2 6]", 100.0)].iter().enumerate() {
+        it.eval(&format!("Vin = {vin};")).unwrap();
+        let m = numera_sim::prepare_model_setting(&v, &mut it, None, &[("J".into(), 2e-3), ("b".into(), 4e-4), ("w0".into(), *w0)]).unwrap();
+        let r = numera_sim::simulate(&m).unwrap();
+        let keep: Vec<usize> = (0..r.t.len()).filter(|&k| k + 1 == r.t.len() || r.t[k + 1] > r.t[k]).collect();
+        let t: Vec<f64> = keep.iter().map(|&k| r.t[k]).collect();
+        let w: Vec<f64> = keep.iter().map(|&k| r.signals["w"][k]).collect();
+        it.set_var("tt", col(&t));
+        it.set_var("ww", col(&w));
+        // the measured column has its own name; opts.outputs maps the model's w to it
+        it.eval(&format!("run{} = struct(\"t\", tt, \"speed\", ww, \"vars\", struct(\"Vin\", {vin}));", e + 1)).unwrap();
+    }
+    it.eval("clear Vin").unwrap();
+    it.eval(&format!(
+        r#"[p, info] = simfit("{path}", {{run1, run2}}, struct("J", [1e-3 1e-5 1e-1], "b", [1e-3 0 1e-1], "w0", struct("start", 0, "lower", -500, "upper", 500, "each", true)), struct("outputs", struct("w", "speed")));
+           J = p.J; b = p.b; w01 = p.w0(1); w02 = p.w0(2); f1 = info.fit.w(1); f2 = info.fit.w(2); ns = numel(info.sim); nw = numel(p.w0);
+           d = all(info.determined.w0) && info.determined.J && info.determined.b; s2 = size(info.ci95.w0, 1); vin = exist("Vin");"#
+    ))
+    .unwrap();
+    let n = |e: &str| it.get_var(e).unwrap_or_else(|| panic!("no {e}")).as_scalar().unwrap();
+    assert!((n("J") / 2e-3 - 1.0).abs() < 1e-4 && (n("b") / 4e-4 - 1.0).abs() < 1e-3, "J = {}, b = {}", n("J"), n("b"));
+    assert!(n("w01").abs() < 1e-3 && (n("w02") - 100.0).abs() < 1e-2, "w0 = {} {}", n("w01"), n("w02"));
+    assert!(n("f1") > 99.99 && n("f2") > 99.99, "fits {} {}", n("f1"), n("f2"));
+    assert_eq!((n("ns"), n("nw"), n("d"), n("s2")), (2.0, 2.0, 1.0, 2.0));
+    // the experiments' workspace values are not left behind
+    assert_eq!(n("vin"), 0.0);
 }

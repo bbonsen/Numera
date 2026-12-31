@@ -873,9 +873,71 @@ equation
   annotation(icon = "valve52", domain = "pneumatic");
 end GasValve52;
 
-model GasCylinder "Double-acting pneumatic cylinder: chamber A pushes the rod (flange) out, chamber B on the rod side pushes it in; the rod's own area sees the ambient pressure"
+model GasValve43 "4/3 directional valve for a gas, closed centre: u from 0 to 1 connects P to A and B to the exhaust E, from 0 to -1 P to B and A to E"
+  GasPort P, A, B, E;
+  input Real u "Spool position, -1 to 1";
+  parameter Real A_max(unit = "m2") = 1e-5 "Area of each path when fully open";
+  parameter Real A_leak(unit = "m2") = 1e-10 "Area of each path when closed";
+  parameter Real Cd = 0.8 "Discharge coefficient";
+  parameter Real pr_lam = 0.999 "Pressure ratio above which the flow is laminar (linear in the pressure drop)";
+  parameter Real R(unit = "J/(kg.K)") = 287.05 "Specific gas constant (air)";
+  parameter Real cp(unit = "J/(kg.K)") = 1004.5 "Specific heat at constant pressure (air)";
+  Real pu_pa(unit = "Pa") "Upstream pressure, P to A";
+  Real pr_pa "Pressure ratio (downstream / upstream, at least the critical ratio), P to A";
+  Real F_pa "Flow function of the pressure ratio, P to A";
+  Real T_pa(unit = "K") "Upstream temperature, P to A";
+  Real m_pa(unit = "kg/s") "Mass flow, P to A";
+  Real pu_br(unit = "Pa") "Upstream pressure, B to R";
+  Real pr_br "Pressure ratio (downstream / upstream, at least the critical ratio), B to R";
+  Real F_br "Flow function of the pressure ratio, B to R";
+  Real T_br(unit = "K") "Upstream temperature, B to R";
+  Real m_br(unit = "kg/s") "Mass flow, B to R";
+  Real pu_pb(unit = "Pa") "Upstream pressure, P to B";
+  Real pr_pb "Pressure ratio (downstream / upstream, at least the critical ratio), P to B";
+  Real F_pb "Flow function of the pressure ratio, P to B";
+  Real T_pb(unit = "K") "Upstream temperature, P to B";
+  Real m_pb(unit = "kg/s") "Mass flow, P to B";
+  Real pu_ar(unit = "Pa") "Upstream pressure, A to R";
+  Real pr_ar "Pressure ratio (downstream / upstream, at least the critical ratio), A to R";
+  Real F_ar "Flow function of the pressure ratio, A to R";
+  Real T_ar(unit = "K") "Upstream temperature, A to R";
+  Real m_ar(unit = "kg/s") "Mass flow, A to R";
+equation
+  pu_pa = (P.p + A.p + abs(P.p - A.p)) / 2;
+  pr_pa = (((P.p + A.p - abs(P.p - A.p)) / (2 * pu_pa)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((P.p + A.p - abs(P.p - A.p)) / (2 * pu_pa)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_pa = pr_pa ^ (2 * (cp - R) / cp) - pr_pa ^ ((2 * cp - R) / cp);
+  T_pa = (P.T + A.T) / 2 + sign((P.p - A.p) / pu_pa) * (P.T - A.T) / 2;
+  m_pa = Cd * (A_max * (u + abs(u)) / 2 + A_leak) * sign((P.p - A.p) / pu_pa) * pu_pa * sqrt(2 * cp / (R ^ 2 * T_pa)) * F_pa / (F_pa ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_br = (B.p + E.p + abs(B.p - E.p)) / 2;
+  pr_br = (((B.p + E.p - abs(B.p - E.p)) / (2 * pu_br)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((B.p + E.p - abs(B.p - E.p)) / (2 * pu_br)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_br = pr_br ^ (2 * (cp - R) / cp) - pr_br ^ ((2 * cp - R) / cp);
+  T_br = (B.T + E.T) / 2 + sign((B.p - E.p) / pu_br) * (B.T - E.T) / 2;
+  m_br = Cd * (A_max * (u + abs(u)) / 2 + A_leak) * sign((B.p - E.p) / pu_br) * pu_br * sqrt(2 * cp / (R ^ 2 * T_br)) * F_br / (F_br ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_pb = (P.p + B.p + abs(P.p - B.p)) / 2;
+  pr_pb = (((P.p + B.p - abs(P.p - B.p)) / (2 * pu_pb)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((P.p + B.p - abs(P.p - B.p)) / (2 * pu_pb)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_pb = pr_pb ^ (2 * (cp - R) / cp) - pr_pb ^ ((2 * cp - R) / cp);
+  T_pb = (P.T + B.T) / 2 + sign((P.p - B.p) / pu_pb) * (P.T - B.T) / 2;
+  m_pb = Cd * (A_max * (abs(u) - u) / 2 + A_leak) * sign((P.p - B.p) / pu_pb) * pu_pb * sqrt(2 * cp / (R ^ 2 * T_pb)) * F_pb / (F_pb ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_ar = (A.p + E.p + abs(A.p - E.p)) / 2;
+  pr_ar = (((A.p + E.p - abs(A.p - E.p)) / (2 * pu_ar)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((A.p + E.p - abs(A.p - E.p)) / (2 * pu_ar)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_ar = pr_ar ^ (2 * (cp - R) / cp) - pr_ar ^ ((2 * cp - R) / cp);
+  T_ar = (A.T + E.T) / 2 + sign((A.p - E.p) / pu_ar) * (A.T - E.T) / 2;
+  m_ar = Cd * (A_max * (abs(u) - u) / 2 + A_leak) * sign((A.p - E.p) / pu_ar) * pu_ar * sqrt(2 * cp / (R ^ 2 * T_ar)) * F_ar / (F_ar ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  P.mdot = m_pa + m_pb;
+  P.H = cp * (T_pa * m_pa + T_pb * m_pb);
+  A.mdot = m_ar - m_pa;
+  A.H = cp * (T_ar * m_ar - T_pa * m_pa);
+  B.mdot = m_br - m_pb;
+  B.H = cp * (T_br * m_br - T_pb * m_pb);
+  E.mdot = -(m_br + m_ar);
+  E.H = -cp * (T_br * m_br + T_ar * m_ar);
+  annotation(icon = "valve43", domain = "pneumatic");
+end GasValve43;
+
+model GasCylinder "Double-acting pneumatic cylinder: chamber A pushes the rod (flange) out, chamber B on the rod side pushes it in; the rod's own area sees the ambient pressure; each chamber's heat port exchanges heat with its gas (adiabatic when not connected)"
   GasPort port_a, port_b;
   Flange flange;
+  HeatPort heat_a, heat_b;
   parameter Real A_a(unit = "m2") = 8e-4 "Piston area (chamber A)";
   parameter Real A_b(unit = "m2") = 6e-4 "Annulus area (chamber B, the rod side)";
   parameter Real L(unit = "m") = 0.1 "Stroke: chamber B is empty but for V0 at s = L";
@@ -897,10 +959,12 @@ equation
   p_b = port_b.p;
   T_a = port_a.T;
   T_b = port_b.T;
+  T_a = heat_a.T;
+  T_b = heat_b.T;
   (der(p_a) * (V0 + A_a * s) + p_a * A_a * der(s)) / T_a - p_a * (V0 + A_a * s) * der(T_a) / T_a ^ 2 = R * port_a.mdot;
-  (cp - R) / R * (der(p_a) * (V0 + A_a * s) + p_a * A_a * der(s)) = port_a.H - p_a * A_a * der(s);
+  (cp - R) / R * (der(p_a) * (V0 + A_a * s) + p_a * A_a * der(s)) = port_a.H - p_a * A_a * der(s) + heat_a.Q;
   (der(p_b) * (V0 + A_b * (L - s)) - p_b * A_b * der(s)) / T_b - p_b * (V0 + A_b * (L - s)) * der(T_b) / T_b ^ 2 = R * port_b.mdot;
-  (cp - R) / R * (der(p_b) * (V0 + A_b * (L - s)) - p_b * A_b * der(s)) = port_b.H + p_b * A_b * der(s);
+  (cp - R) / R * (der(p_b) * (V0 + A_b * (L - s)) - p_b * A_b * der(s)) = port_b.H + p_b * A_b * der(s) + heat_b.Q;
   flange.f = p_b * A_b - p_a * A_a + p_amb * (A_a - A_b);
   annotation(icon = "gas_cylinder", label = A_a, domain = "pneumatic");
 end GasCylinder;
