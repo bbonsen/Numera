@@ -1,0 +1,21 @@
+{
+  "name": "heated_plate",
+  "dt": 0.01,
+  "t_end": 6,
+  "solver": "rodas4",
+  "init": "plate_model = createpde(); geometryFromEdges(plate_model, decsg([3 4 0 1 1 0 0 0 1 1]')); generateMesh(plate_model, \"Hmax\", 0.1, \"GeometricOrder\", \"linear\"); specifyCoefficients(plate_model, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", 0);",
+  "notes": [
+    { "text": "A unit square plate, d·u' = Δu, reduced to its 12 lowest modes", "pos": [20, -90], "size": "large" },
+    { "text": "Left edge held at 1; a flux into the right edge, switched on at t = 3", "pos": [20, -50] },
+    { "text": "u in the middle and the mean over the right edge", "pos": [420, 130] }
+  ],
+  "blocks": [
+    { "id": "held", "type": "constant", "value": 1, "pos": [20, 20] },
+    { "id": "flux", "type": "step", "time": 3, "before": 0, "after": 2, "pos": [20, 110] },
+    { "id": "mux", "type": "mux", "inputs": 2, "pos": [160, 60] },
+    { "id": "plate", "type": "pde2d", "pde": "plate_model", "value_inputs": [4], "flux_inputs": [2],
+      "output_points": [[0.5, 0.5]], "output_edges": [[2]], "modes": 12, "static_correction": true, "pos": [280, 60] },
+    { "id": "u", "type": "scope", "pos": [440, 60] }
+  ],
+  "connections": [["held", "mux:1"], ["flux", "mux:2"], ["mux", "plate"], ["plate", "u"]]
+}

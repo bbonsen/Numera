@@ -159,6 +159,8 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "assema" => 5,
         // the model, then the options "RealTime", "Duration", "Live" and "Record" with their values
         "simulate" => 9,
+        // a recording's file (or text)
+        "nrecread" => 1,
         // show(x), show(x, format), show(name, x, format)
         "show" => 3,
         "typeset" => 1,

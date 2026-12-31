@@ -21,6 +21,7 @@ pub mod live;
 pub mod model;
 pub mod physical;
 pub mod ode;
+mod pde2d;
 mod pdepe;
 pub mod realtime;
 pub mod record;
@@ -276,12 +277,14 @@ pub fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
                 }
                 continue;
             }
+            // a pde2d block's own keys are read by its rewrite; the others as a state_space's
+            let (ty, own): (&str, &[&str]) = if ty == "pde2d" { ("state_space", &pde2d::KEYS) } else { (ty, &[]) };
             let base = serde_json::json!({ "id": id, "type": ty });
             let outcome = |m: &J| serde_json::from_value::<Block>(m.clone()).map_err(|e| e.to_string());
             let plain = outcome(&base);
             // a connection port's side is read by `flatten` and the editor, not by its kind
             let side = |k: &str| ty == "connection_port" && k == "side";
-            for k in obj.keys().filter(|k| !matches!(k.as_str(), "id" | "type") && !EDITOR_KEYS.contains(&k.as_str()) && !side(k)) {
+            for k in obj.keys().filter(|k| !matches!(k.as_str(), "id" | "type") && !EDITOR_KEYS.contains(&k.as_str()) && !side(k) && !own.contains(&k.as_str())) {
                 let mut m = base.clone();
                 m[k.as_str()] = probe.clone();
                 if outcome(&m) == plain {
@@ -516,6 +519,16 @@ impl Resolver<'_> {
                 continue;
             }
             let Some(obj) = b.as_object_mut() else { continue };
+            if ty == "pde2d" {
+                // becomes the state_space block of its reduced model (structurally: of its size)
+                let it = if self.structural {
+                    self.guessed.push(format!("{id}: pde"));
+                    None
+                } else {
+                    Some(self.interp())
+                };
+                pde2d::rewrite(obj, it).map_err(|e| format!("{id} (pde2d): {e}"))?;
+            }
             for (k, val) in obj.iter_mut() {
                 let key = k.as_str();
                 let names = matches!(key, "inputs" | "outputs") && val.is_array();
@@ -780,6 +793,40 @@ pub fn register(it: &mut Interpreter) {
                 it.print(&format!("fmuexport: {n}\n"));
             }
             Ok(vec![])
+        },
+    );
+    it.register(
+        "nrecread",
+        "rec = nrecread(\"run.nrec\") — a recording of a real-time run (simulate(…, \"Record\", file)) as data: rec.t the time of every\n  step and one column per recorded input, named as its block (block_signal for each signal of a CAN or serial block,\n  block_1, block_2, … for a vector), its values as the steps used them (held between messages; NaN before the first,\n  a control's starting setting). For simfit(model, rec, params) and iddata. [rec, info] = nrecread(…): info has\n  model, dt, steps, events, updates and complete.",
+        |_, a, nargout| {
+            if a.len() != 1 {
+                return Err(Error::msg("nrecread takes the recording's file name (or its text)"));
+            }
+            let src = a[0].as_str()?.to_string();
+            let rec = if src.trim_start().starts_with('{') { record::Recording::from_text(src) } else { record::Recording::open(&src) }.map_err(Error::msg)?;
+            let d = record::read_data(rec).map_err(Error::msg)?;
+            let mut fields = vec![("t".to_string(), Value::Num(Matrix::col_vec(d.t.clone())))];
+            for (name, v) in &d.columns {
+                // a struct field needs a name: other characters become _
+                let mut f: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+                if !f.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    f = format!("x{f}");
+                }
+                fields.push((f, Value::Num(Matrix::col_vec(v.clone()))));
+            }
+            let mut out = vec![Value::Struct(std::rc::Rc::new(numera_core::containers::StructArray::scalar(fields)))];
+            if nargout >= 2 {
+                let f = |k: &str, v: f64| (k.to_string(), Value::scalar(v));
+                out.push(Value::Struct(std::rc::Rc::new(numera_core::containers::StructArray::scalar(vec![
+                    ("model".to_string(), Value::Str(d.header.model.clone())),
+                    f("dt", d.header.dt),
+                    f("steps", d.t.len().saturating_sub(1) as f64),
+                    f("events", d.events as f64),
+                    f("updates", d.updates as f64),
+                    ("complete".to_string(), Value::Bool(Matrix::scalar(d.complete as u8 as f64))),
+                ]))));
+            }
+            Ok(out)
         },
     );
     it.register(

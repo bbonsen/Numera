@@ -49,7 +49,7 @@
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat calyears calquarters calmonths calweeks caldays calendarDuration iscalendarduration between caldiff now date clock etime"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac symsum harmonic pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred iddata arx oe armax bj ar tfest compare predict resid hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
-    ["Simulation", "simulate findop trim linearize frestimate simfit"],
+    ["Simulation", "simulate findop trim linearize frestimate simfit nrecread"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
   const isMac = navigator.platform.toUpperCase().includes("MAC");
@@ -1732,6 +1732,16 @@ spacing) and says so when it is too large; use <code>rodas4</code>, fewer nodes 
 <code>examples/heat_rod.nsim</code>. A <b>State space</b> block is checked the same way: under <code>euler</code> or <code>rk4</code>, a step
 too large for its fastest decaying mode (an eigenvalue of A) is refused with the largest step that works, as happens with a
 reduced PDE model of many modes.</p>
+<p><b>A 2-D PDE as a block.</b> A <b>PDE 2-D</b> block (<code>pde2d</code>) runs a linear, time-dependent 2-D model of the PDE
+functions (built by the model's <code>init</code> code with <code>createpde</code>, its geometry, mesh and constant coefficients)
+reduced to its lowest modes by <code>pdeReduce</code>. <b>pde</b> names the model; <b>value inputs</b> (edges held at the input),
+<b>flux inputs</b> (a flux into edges) and <b>source inputs</b> (a source on faces) are lists of sets, each a list of edge or face
+numbers (<code>[[4], [1, 3]]</code>: two inputs), or an expression of a vector (one set) or a cell (several); <b>output points</b>
+are [x, y] pairs (or a 2×n matrix), <b>output edges</b> and <b>output faces</b> give the mean of u over each set. The block has one
+vector input, in the order value, flux, source, and one vector output, in the order points, edges, faces. <b>modes</b> (20,
+at most 200 states) sets the size; with <b>static correction</b> (on) the steady state is exact, through a direct feedthrough.
+When the model runs, the block becomes the state-space block of the reduced model, so it simulates, linearizes and generates
+C like one (and a fixed step too large for its fastest mode is refused the same way). See <code>examples/heated_plate.nsim</code>.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
 inputs and parameters, such as <code>temp &gt; hot</code>), decisions in columns with T, F or – (either) per condition (click a cell
 to change it), and per decision the numbered actions it runs (<code>speed = 2;</code>). Each run the first decision whose column
@@ -1820,7 +1830,9 @@ recording in <code>info.recording</code>). <code>simulate("m.nsim", "Replay", "r
 same model on the recording as fast as possible, without opening a connection or sending anything, and gives the signals of the
 live run. A recording holds values, never a connection's address or passwords. It is written as the run goes (a <code>.nrec</code>
 file is JSON Lines), so a long run does not fill the memory; one in <code>info.recording</code> stops at 64 MB. A replay of a model whose
-live blocks changed is refused; one whose parameters changed runs, with a note.</p>
+live blocks changed is refused; one whose parameters changed runs, with a note. <code>rec = nrecread("run.nrec")</code> reads a
+recording as data: <code>rec.t</code> and one column per recorded input, held between its messages, for <code>simfit</code> or
+<code>iddata</code>.</p>
 <p><b>Units on signals.</b> Any block can say what its output is: <b>unit</b> in its properties (<code>"V"</code>, <code>"m/s"</code>,
 <code>"°C"</code>, written as for <code>unit("km/h")</code>; for a block with several outputs a list, <code>["V", "A"]</code>). Units go along
 the connections: a sum, switch, saturation, delay and the ports of subsystems pass theirs on, an integrator multiplies by s, a
