@@ -242,7 +242,7 @@ fn read_opts(v: Option<&Value>, n: usize) -> Result<Opts> {
         o.rtol = r.max(100.0 * f64::EPSILON);
     }
     if let Some(a) = get("AbsTol") {
-        let a = a.to_matrix()?.data;
+        let a = a.to_matrix()?.data.into_vec();
         if a.len() != 1 && a.len() != n {
             return Err(Error::msg(format!("AbsTol must be a scalar or have one value per state ({n}), got {}", a.len())));
         }
@@ -371,8 +371,8 @@ impl Sys<'_> {
             return Err(Error::msg(format!("odefun(t, y) returned {} values but the state has {n}", d.numel())).hint("return a column with one derivative per element of y0"));
         }
         match self.mass_at(t, y)? {
-            None => Ok(d.data),
-            Some(m) => Ok(m.solve(&Matrix::col_vec(d.data)).map_err(|_| mass_singular())?.data),
+            None => Ok(d.data.into_vec()),
+            Some(m) => Ok(m.solve(&Matrix::col_vec(d.data.into_vec())).map_err(|_| mass_singular())?.data.into_vec()),
         }
     }
 
@@ -497,11 +497,11 @@ fn events_at(it: &mut Interpreter, ev: &Function, t: f64, y: &[f64]) -> Result<(
     if r.len() < 3 {
         return Err(Error::msg("the Events function must return [value, isterminal, direction]"));
     }
-    let v = r[0].to_matrix()?.data;
+    let v = r[0].to_matrix()?.data.into_vec();
     let spread = |m: Matrix, what: &str| -> Result<Vec<f64>> {
         match m.numel() {
             1 => Ok(vec![m.data[0]; v.len()]),
-            k if k == v.len() => Ok(m.data),
+            k if k == v.len() => Ok(m.data.into_vec()),
             k => Err(Error::msg(format!("the Events function returned {} values but {k} {what}", v.len()))),
         }
     };
@@ -514,8 +514,8 @@ fn run(it: &mut Interpreter, solver: Solver, a: Vec<Value>, nargout: usize) -> R
     let name = solver.name();
     let fun = func_of(a.first().ok_or_else(|| Error::msg(format!("{name} needs a function, a time span and an initial state")))?, "the first argument")
         .map_err(|e| e.hint("for example @(t, y) -y"))?;
-    let tspan = a.get(1).ok_or_else(|| Error::msg("missing tspan, e.g. [0 10]"))?.to_matrix()?.data;
-    let y0 = a.get(2).ok_or_else(|| Error::msg("missing the initial state y0"))?.to_matrix()?.data;
+    let tspan = a.get(1).ok_or_else(|| Error::msg("missing tspan, e.g. [0 10]"))?.to_matrix()?.data.into_vec();
+    let y0 = a.get(2).ok_or_else(|| Error::msg("missing the initial state y0"))?.to_matrix()?.data.into_vec();
     if a.len() > 4 {
         return Err(Error::msg(format!("{name} takes (odefun, tspan, y0, options); extra parameters are not supported")).hint("capture them in the function instead: @(t, y) f(t, y, p)"));
     }

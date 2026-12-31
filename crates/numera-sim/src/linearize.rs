@@ -1277,7 +1277,7 @@ fn col(v: &[f64]) -> Value {
 
 fn values(v: &Value, what: &str) -> NResult<Vec<f64>> {
     let m = v.to_matrix().map_err(|_| Error::msg(format!("{what}: expected numbers, got {}", v.type_name())))?;
-    Ok(m.data.clone())
+    Ok(m.data.to_vec())
 }
 
 fn field_map(v: &Value, what: &str) -> NResult<BTreeMap<String, Vec<f64>>> {
@@ -1398,7 +1398,7 @@ fn sweep_args(args: &[Value]) -> NResult<(Sweep, Vec<Value>)> {
                 };
                 let mut params = Vec::new();
                 for (name, v) in s.fields.iter().zip(&s.elems[0]) {
-                    let vals = v.to_matrix().map_err(|_| Error::msg(format!("linearize: the values of parameter `{name}` must be numbers")))?.data.clone();
+                    let vals = v.to_matrix().map_err(|_| Error::msg(format!("linearize: the values of parameter `{name}` must be numbers")))?.data.to_vec();
                     if vals.is_empty() {
                         return Err(Error::msg(format!("linearize: parameter `{name}` has no values")));
                     }

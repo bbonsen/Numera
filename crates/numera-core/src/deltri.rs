@@ -103,7 +103,7 @@ fn xyz_args(a: &[Value], name: &str) -> Result<Vec<Vec<f64>>> {
         if first.numel() != y.numel() || first.numel() != z.numel() {
             return Err(Error::msg(format!("{name}: x, y and z must have the same number of elements")));
         }
-        return Ok(vec![first.data, y.data, z.data]);
+        return Ok(vec![first.data.to_vec(), y.data.to_vec(), z.data.into_vec()]);
     }
     if first.cols != 3 {
         return Err(Error::msg(format!("{name} needs x, y and z, or an n×3 matrix of points")));
@@ -373,8 +373,8 @@ fn delaunay_triangulation(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Resul
             return Err(Error::msg(format!("{name}: x and y must have the same number of elements")));
         }
         match mats.get(2) {
-            Some(z) if vector(z) && z.numel() == x.numel() && z.cols != 2 => (vec![x.data.clone(), y.data.clone(), z.data.clone()], None),
-            c => (vec![x.data.clone(), y.data.clone()], c),
+            Some(z) if vector(z) && z.numel() == x.numel() && z.cols != 2 => (vec![x.data.to_vec(), y.data.to_vec(), z.data.to_vec()], None),
+            c => (vec![x.data.to_vec(), y.data.to_vec()], c),
         }
     } else {
         return Err(Error::msg(format!("{name}(P), (P, C), (x, y), (x, y, C) or (x, y, z)")));
@@ -603,7 +603,7 @@ fn circumcenter(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Ve
             }
             rhs.set(i, 0, s);
         }
-        let u = m.solve(&rhs).map(|u| u.data).unwrap_or_else(|_| vec![f64::NAN; d]);
+        let u = m.solve(&rhs).map(|u| u.data).unwrap_or_else(|_| vec![f64::NAN; d].into());
         c.push((0..d).map(|j| p[0][j] + u[j]).collect::<Vec<f64>>());
         r.push(u.iter().map(|v| v * v).sum::<f64>().sqrt());
     }

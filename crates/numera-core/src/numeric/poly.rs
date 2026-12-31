@@ -101,7 +101,7 @@ fn polyfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
         mu = Some((mean, std));
     }
     let v = vander(&xs, n);
-    let yc = Matrix::col_vec(y.data.clone());
+    let yc = Matrix::col_vec(y.data.to_vec());
     let (q, r) = v.qr()?;
     let k = n + 1;
     // R is k×k when there are at least k points; back-substitute unless it is (near) singular
@@ -117,7 +117,7 @@ fn polyfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
         } else {
             "warning: polyfit: the polynomial is badly conditioned; add points with distinct x, reduce the degree, or center and scale with [p, S, mu] = polyfit(x, y, n)\n"
         });
-        v.pinv()?.matmul(&yc)?.data
+        v.pinv()?.matmul(&yc)?.data.to_vec()
     };
     let mut out = vec![Value::Num(Matrix::row_vec(p.clone()))];
     if nargout >= 2 {

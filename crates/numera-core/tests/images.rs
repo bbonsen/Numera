@@ -12,7 +12,7 @@ fn num(it: &Interpreter, name: &str) -> (usize, usize, Vec<f64>) {
     match it.get_var(name) {
         Some(v) => {
             let m = v.to_matrix().unwrap();
-            (m.rows, m.cols, m.data)
+            (m.rows, m.cols, m.data.into_vec())
         }
         None => panic!("no variable {name}"),
     }

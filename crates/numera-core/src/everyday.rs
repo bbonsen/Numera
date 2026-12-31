@@ -181,7 +181,7 @@ fn flip_matrix(p: &Matrix, dim: usize) -> Matrix {
         let src = k - i * stride + (n - 1 - i) * stride;
         *x = p.data[src];
     }
-    p.same_shape(out)
+    p.same_shape(out.to_vec())
 }
 
 /// A dimension argument (1-based) as 0-based.
@@ -335,7 +335,7 @@ fn mat2cell(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>>
     let r = mat(&a, 1)?.data;
     let c = match a.get(2) {
         Some(c) => c.to_matrix()?.data,
-        None => vec![cols as f64],
+        None => vec![cols as f64].into(),
     };
     let sum = |x: &[f64]| x.iter().sum::<f64>() as usize;
     if sum(&r) != rows || sum(&c) != cols || r.iter().chain(&c).any(|x| *x < 0.0 || x.fract() != 0.0) {

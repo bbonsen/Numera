@@ -85,13 +85,13 @@ pub(crate) fn register(it: &mut Interpreter) {
         |it, a, nargout| {
             let r = match a.first() {
                 Some(v) => v.to_matrix()?.data,
-                None => vec![1.0, 1.0],
+                None => vec![1.0, 1.0].into(),
             };
             if r.is_empty() || r.iter().any(|v| !v.is_finite()) {
                 return Err(Error::msg("the radii of cylinder must be finite numbers"));
             }
             // one radius is a straight cylinder
-            let r = if r.len() == 1 { vec![r[0], r[0]] } else { r };
+            let r = if r.len() == 1 { vec![r[0], r[0]] } else { r.to_vec() };
             let n = faces_of(a.get(1))?;
             give(it, cylinder(&r, n), nargout)
         },

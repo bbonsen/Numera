@@ -97,7 +97,7 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Value::Strs(a) => Column::Str(a.data.clone()),
         // table columns hold clock times: a zoned datetime keeps its local time
         Value::Time(tm) if tm.secs.is_scalar() && t.ncols() > 0 => Column::Time(tm.kind, vec![tm.local().data[0]; t.nrows()]),
-        Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.local().data),
+        Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.local().data.to_vec()),
         Value::Time(tm) => return Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", tm.secs.rows, tm.secs.cols, tm.kind.name()))),
         Value::Complex(z) if z.re.is_scalar() && t.ncols() > 0 => Column::Complex(vec![z.re.data[0]; t.nrows()], vec![z.im.data[0]; t.nrows()]),
         Value::Complex(_) => complex_column(&v)?,
@@ -106,7 +106,7 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
             if m.is_scalar() && t.ncols() > 0 {
                 Column::Num(vec![m.data[0]; t.nrows()])
             } else if m.is_vector() || m.is_empty() {
-                Column::Num(m.data.clone())
+                Column::Num(m.data.to_vec())
             } else {
                 return Err(Error::msg(format!("a column must be a vector, got a {}×{} matrix", m.rows, m.cols)));
             }
@@ -145,7 +145,7 @@ fn complex_column(v: &Value) -> Result<Column> {
     if !z.re.is_vector() && !z.re.is_empty() {
         return Err(Error::msg(format!("a column must be a vector, got a {}×{} complex matrix", z.re.rows, z.re.cols)));
     }
-    Ok(Column::Complex(z.re.data.clone(), z.im.data.clone()))
+    Ok(Column::Complex(z.re.data.to_vec(), z.im.data.to_vec()))
 }
 
 fn split_list(s: &str) -> Vec<String> {
@@ -162,7 +162,7 @@ fn to_column(v: &Value) -> Result<Column> {
         Value::Str(s) => Ok(Column::Str(split_list(s))),
         Value::Strs(a) if a.rows == 1 || a.cols == 1 => Ok(Column::Str(a.data.clone())),
         Value::Strs(a) => Err(Error::msg(format!("a column must be a vector, got a {}×{} string array", a.rows, a.cols))),
-        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.local().data)),
+        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.local().data.to_vec())),
         Value::Time(t) => Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", t.secs.rows, t.secs.cols, t.kind.name()))),
         Value::Complex(_) => complex_column(v),
         _ => {
@@ -170,7 +170,7 @@ fn to_column(v: &Value) -> Result<Column> {
             if !m.is_vector() && !m.is_empty() {
                 return Err(Error::msg(format!("a column must be a vector, got a {}×{} matrix", m.rows, m.cols)).hint("use array2table(M) to turn each matrix column into a table column"));
             }
-            Ok(Column::Num(m.data.clone()))
+            Ok(Column::Num(m.data.to_vec()))
         }
     }
 }

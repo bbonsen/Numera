@@ -11,7 +11,7 @@ fn run(src: &str) -> Interpreter {
     it
 }
 fn num(it: &Interpreter, n: &str) -> Vec<f64> {
-    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data
+    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data.into_vec()
 }
 #[allow(dead_code)]
 fn text(it: &Interpreter, n: &str) -> String {
@@ -19,11 +19,11 @@ fn text(it: &Interpreter, n: &str) -> String {
 }
 fn cparts(it: &Interpreter, n: &str) -> (Vec<f64>, Vec<f64>) {
     match it.get_var(n) {
-        Some(Value::Complex(z)) => (z.re.data.clone(), z.im.data.clone()),
+        Some(Value::Complex(z)) => (z.re.data.to_vec(), z.im.data.to_vec()),
         Some(v) => {
             let m = v.to_matrix().unwrap();
             let z = vec![0.0; m.numel()];
-            (m.data, z)
+            (m.data.into_vec(), z)
         }
         None => panic!("no variable {n}"),
     }

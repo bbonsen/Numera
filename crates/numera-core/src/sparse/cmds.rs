@@ -121,7 +121,7 @@ pub fn register(it: &mut Interpreter) {
             return Err(Error::msg("spfun: the function must return one value per non-zero").hint("use an element-wise function, e.g. @(x) x.^2"));
         }
         let mut t = (*s).clone();
-        t.vals = v.data;
+        t.vals = v.data.to_vec();
         let trip = t.triplets();
         one(value(SparseMatrix::from_triplets(s.rows, s.cols, &trip)))
     });

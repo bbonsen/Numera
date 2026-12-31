@@ -464,7 +464,7 @@ fn xy_args(a: &[Value], name: &str) -> Result<(Vec<f64>, Vec<f64>, usize)> {
     if first.numel() != y.numel() {
         return Err(Error::msg(format!("{name}: x and y must have the same number of elements")));
     }
-    Ok((first.data, y.data, 2))
+    Ok((first.data.to_vec(), y.data.to_vec(), 2))
 }
 
 fn delaunay(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
@@ -537,7 +537,7 @@ type Xyzv = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, usize);
 fn xyz_v_args(a: &[Value]) -> Result<Option<Xyzv>> {
     let numeric = |i: usize| a.get(i).is_some_and(|v| v.text().is_none());
     if numeric(3) {
-        let m: Vec<Vec<f64>> = (0..4).map(|i| mat(a, i).map(|m| m.data)).collect::<Result<_>>()?;
+        let m: Vec<Vec<f64>> = (0..4).map(|i| mat(a, i).map(|m| m.data.into_vec())).collect::<Result<_>>()?;
         let n = m[0].len();
         if m[1].len() != n || m[2].len() != n {
             return Err(Error::msg("scatteredInterpolant: x, y and z must have the same number of elements"));
@@ -552,12 +552,12 @@ fn xyz_v_args(a: &[Value]) -> Result<Option<Xyzv>> {
     let first = mat(a, 0)?;
     if first.cols == 3 && numeric(1) && !numeric(2) {
         let n = first.rows;
-        let v = mat(a, 1)?.data;
+        let v = mat(a, 1)?.data.into_vec();
         if v.len() != n {
             return Err(Error::msg(format!("scatteredInterpolant: there are {n} points but {} values", v.len())));
         }
         let c = |k: usize| first.data[k * n..(k + 1) * n].to_vec();
-        return Ok(Some((c(0), c(1), c(2), v, 2)));
+        return Ok(Some((c(0), c(1), c(2), v.to_vec(), 2)));
     }
     Ok(None)
 }
@@ -570,7 +570,7 @@ fn scattered_interpolant(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result
         (vec![], vec![], None, vec![], 0)
     } else {
         let (x, y, used) = xy_args(&a, "scatteredInterpolant")?;
-        let v = mat(&a, used).map_err(|_| Error::msg("scatteredInterpolant needs the values v"))?.data;
+        let v = mat(&a, used).map_err(|_| Error::msg("scatteredInterpolant needs the values v"))?.data.into_vec();
         if v.len() != x.len() {
             return Err(Error::msg(format!("scatteredInterpolant: there are {} points but {} values", x.len(), v.len())));
         }
@@ -659,7 +659,7 @@ impl Scattered {
                 }
                 let q: Vec<[f64; 3]> = (0..x.numel()).map(|i| [x.data[i], y.data[i], z.data[i]]).collect();
                 let mut out = x.clone();
-                out.data = self.eval3(&q);
+                out.data = self.eval3(&q).into();
                 Ok(num(out))
             }
             _ => Err(Error::msg("use F(xq, yq, zq), F(Pq) or F({xg, yg, zg})")),
@@ -727,7 +727,7 @@ impl Object for Scattered {
                     if m.numel() != d.x.len() {
                         return Err(Error::msg(format!("Values must have one value per point ({})", d.x.len())));
                     }
-                    d.v = m.data;
+                    d.v = m.data.to_vec();
                     d.grads = None;
                 }
                 "Method" => {
@@ -768,7 +768,7 @@ impl Object for Scattered {
                         return Err(Error::msg("F(xq, yq) needs xq and yq of the same size"));
                     }
                     let mut out = x.clone();
-                    out.data = self.eval(&x.data, &y.data);
+                    out.data = self.eval(&x.data, &y.data).into();
                     Ok(num(out))
                 }
                 _ => Err(Error::msg("use F(xq, yq), F(Pq) or F({xg, yg})")),

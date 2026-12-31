@@ -334,11 +334,11 @@ fn matrix(d: &[u8], le: bool) -> Result<(String, Read_)> {
 fn column_of(v: &Value) -> Option<Column> {
     let vector = |r: usize, c: usize| r <= 1 || c <= 1;
     match v {
-        Value::Num(m) | Value::Bool(m) if vector(m.rows, m.cols) => Some(Column::Num(m.data.clone())),
+        Value::Num(m) | Value::Bool(m) if vector(m.rows, m.cols) => Some(Column::Num(m.data.to_vec())),
         Value::Strs(s) if vector(s.rows, s.cols) => Some(Column::Str(s.data.clone())),
         Value::Str(s) => Some(Column::Str(vec![s.clone()])),
-        Value::Time(t) if vector(t.secs.rows, t.secs.cols) => Some(Column::Time(t.kind, t.secs.data.clone())),
-        Value::Complex(z) if vector(z.re.rows, z.re.cols) => Some(Column::Complex(z.re.data.clone(), z.im.data.clone())),
+        Value::Time(t) if vector(t.secs.rows, t.secs.cols) => Some(Column::Time(t.kind, t.secs.data.to_vec())),
+        Value::Complex(z) if vector(z.re.rows, z.re.cols) => Some(Column::Complex(z.re.data.to_vec(), z.im.data.to_vec())),
         _ => None,
     }
 }

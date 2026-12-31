@@ -201,7 +201,7 @@ fn grid_vector(g: &Matrix, along: usize, len: usize) -> Result<Vec<f64>> {
         if g.numel() != len {
             return Err(Error::msg(format!("a grid vector has {} points but V has {len} along that dimension", g.numel())));
         }
-        return Ok(g.data.clone());
+        return Ok(g.data.to_vec());
     }
     let d = g.dims();
     if d.get(along).copied().unwrap_or(1) != len {
@@ -216,7 +216,7 @@ fn grid_vector(g: &Matrix, along: usize, len: usize) -> Result<Vec<f64>> {
 fn query(q: &[Matrix]) -> Result<(Vec<Vec<f64>>, Vec<usize>)> {
     let same = q.iter().all(|m| m.dims() == q[0].dims());
     if same {
-        return Ok((q.iter().map(|m| m.data.clone()).collect(), q[0].dims()));
+        return Ok((q.iter().map(|m| m.data.to_vec()).collect(), q[0].dims()));
     }
     if !q.iter().all(|m| m.rows == 1 || m.cols == 1) {
         return Err(Error::msg("the query points must be arrays of one size, or grid vectors"));

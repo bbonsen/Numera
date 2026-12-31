@@ -15,7 +15,7 @@ pub(crate) fn convert(v: &[f64], from: &Unit, to: &Unit, name: &str) -> Result<V
         return Ok(v.to_vec());
     }
     let q = Quantity { value: Matrix::col_vec(v.to_vec()), unit: from.clone() };
-    q.in_unit(to).map(|m| m.data).map_err(|e| Error { message: format!("column `{name}`: {}", e.message), ..e })
+    q.in_unit(to).map(|m| m.data.into_vec()).map_err(|e| Error { message: format!("column `{name}`: {}", e.message), ..e })
 }
 
 /// Column `name` of two tables either both have a unit or neither has.

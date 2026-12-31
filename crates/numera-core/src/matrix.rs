@@ -20,8 +20,9 @@ pub(crate) type PencilEigen = (Matrix, Vec<(f64, f64, f64)>);
 pub struct Matrix {
     pub rows: usize,
     pub cols: usize,
-    /// Column-major storage: element (r, c) lives at `c * rows + r`.
-    pub data: Vec<f64>,
+    /// Column-major storage: element (r, c) lives at `c * rows + r`. Shared between
+    /// copies of the matrix until one of them changes it ([`crate::cow::Data`]).
+    pub data: crate::cow::Data,
     /// The full shape of an array with more than two dimensions (empty for a matrix).
     /// `cols` is then the product of the sizes after the first, so `rows`/`cols`/`data`
     /// are the 2-D view MATLAB gives with `[r, c] = size(A)`.
@@ -30,6 +31,10 @@ pub struct Matrix {
 
 impl Matrix {
     pub fn new(rows: usize, cols: usize, data: Vec<f64>) -> Self {
+        Matrix::shared(rows, cols, data.into())
+    }
+    /// A matrix over elements that may be shared with other matrices (no copy).
+    pub fn shared(rows: usize, cols: usize, data: crate::cow::Data) -> Self {
         debug_assert_eq!(rows * cols, data.len());
         Matrix { rows, cols, data, nd: Vec::new() }
     }
@@ -125,7 +130,7 @@ impl Matrix {
             _ => {
                 let cols = d[1..].iter().product();
                 debug_assert_eq!(d[0] * cols, data.len());
-                Matrix { rows: d[0], cols, data, nd: d }
+                Matrix { rows: d[0], cols, data: data.into(), nd: d }
             }
         }
     }
@@ -151,12 +156,12 @@ impl Matrix {
     }
     /// The same elements in a new shape (same number of elements).
     pub fn with_dims(self, dims: &[usize]) -> Matrix {
-        Matrix::nd(dims, self.data)
+        Matrix::nd(dims, self.data.to_vec())
     }
     /// New data in the shape of `self`.
     pub fn same_shape(&self, data: Vec<f64>) -> Matrix {
         debug_assert_eq!(data.len(), self.data.len());
-        Matrix { rows: self.rows, cols: self.cols, data, nd: self.nd.clone() }
+        Matrix { rows: self.rows, cols: self.cols, data: data.into(), nd: self.nd.clone() }
     }
 
     /// Element-wise binary op with scalar broadcasting (and row/column broadcasting,

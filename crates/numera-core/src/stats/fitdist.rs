@@ -768,7 +768,7 @@ fn sample_coded(x: &[f64], upper: Option<&[f64]>, cens: Option<&Value>, freq: Op
                 } else if m.numel() != x.len() {
                     Err(Error::msg(format!("{fname}: the {what} must have one value for each data value")))
                 } else {
-                    Ok(Some(m.data))
+                    Ok(Some(m.data.to_vec()))
                 }
             }
         }

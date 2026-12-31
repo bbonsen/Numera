@@ -280,7 +280,7 @@ pub fn keys(eigs: &[(c64, c64)], sel: &crate::value::Value) -> Result<Vec<f64>> 
     if s.numel() != n {
         return Err(Error::msg(format!("select must have one entry per eigenvalue ({n}), got {}", s.numel())));
     }
-    Ok(s.data)
+    Ok(s.data.to_vec())
 }
 
 /// Reorder: blocks with higher keys first, the order within equal keys kept.

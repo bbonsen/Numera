@@ -214,7 +214,7 @@ fn shapes_figure(s: &crate::containers::StructArray, rest: &[Value]) -> Result<F
             if m.numel() != s.numel() {
                 return Err(Error::msg(format!("ColorData has {} values for {} shapes", m.numel(), s.numel())).hint("give one value per shape, or the name of a property: \"ColorData\", \"pop_est\""));
             }
-            Some(m.data)
+            Some(m.data.to_vec())
         }
     };
     if let (Some(d), Some(Value::Str(name) | Value::Char(name))) = (&data, &o.color_data) {
@@ -234,12 +234,12 @@ fn shapes_figure(s: &crate::containers::StructArray, rest: &[Value]) -> Result<F
         }
         let ty = s.get(k, "Type").and_then(text).unwrap_or_default();
         if ty.ends_with("Polygon") {
-            shapes.push((lon.data, lat.data));
+            shapes.push((lon.data.into_vec(), lat.data.into_vec()));
             values.push(data.as_ref().map_or(f64::NAN, |d| d[k]));
             continue;
         }
         let kind = if ty.ends_with("Point") { PlotKind::Scatter } else { PlotKind::Line };
-        fig.series.push(Series { x: lon.data, y: lat.data, label: None, kind });
+        fig.series.push(Series { x: lon.data.to_vec(), y: lat.data.to_vec(), label: None, kind });
         fig.styles.push(Style { color: Some(colour.clone()), ..Default::default() });
     }
     if !shapes.is_empty() {
@@ -335,10 +335,10 @@ pub fn register(it: &mut Interpreter) {
                         if w.numel() == 1 {
                             vec![w.data[0]; lat.numel()]
                         } else if w.numel() == lat.numel() {
-                            w.data
+                            w.data.into_vec()
                         } else {
                             return Err(Error::msg("the weights must be one per point"));
-                        }
+                        }.to_vec().to_vec()
                     }
                     _ => vec![1.0; lat.numel()],
                 };

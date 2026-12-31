@@ -190,7 +190,7 @@ fn signrank(a: &[Value]) -> Result<Vec<Value>> {
             };
             (d, &a[2..])
         }
-        _ => (x.data.clone(), &a[1.min(a.len())..]),
+        _ => (x.data.to_vec(), &a[1.min(a.len())..]),
     };
     let o = options(rest)?;
     let d: Vec<f64> = d.into_iter().filter(|v| !v.is_nan() && *v != 0.0).collect();

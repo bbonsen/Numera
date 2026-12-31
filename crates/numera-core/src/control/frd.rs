@@ -394,7 +394,7 @@ pub fn tfest(g: &Lti, np: usize, nz: usize) -> Result<(Lti, f64)> {
     let solve_ls = |rows: Vec<Vec<f64>>, rhs: Vec<f64>, ncol: usize| -> Result<Vec<f64>> {
         let a = Matrix::new(rows.len(), ncol, (0..ncol).flat_map(|j| rows.iter().map(move |r| r[j])).collect::<Vec<f64>>());
         let b = Matrix::new(rhs.len(), 1, rhs);
-        Ok(a.solve(&b).map_err(|_| Error::msg("tfest: the frequency data do not determine a model of this order").hint("use fewer poles or zeros, or more frequencies"))?.data)
+        Ok(a.solve(&b).map_err(|_| Error::msg("tfest: the frequency data do not determine a model of this order").hint("use fewer poles or zeros, or more frequencies"))?.data.to_vec())
     };
     // SK iterations: minimize Σ |B(x) - H (A(x) - x^np) - H x^np|² / |A_prev(x)|²
     let mut a = vec![0.0; np];

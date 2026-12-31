@@ -40,8 +40,8 @@ fn colour_of(c: &Value, faces: usize, verts: usize) -> Result<Colour> {
         return Ok(Colour::One(color_arg(c, "the patch")?));
     }
     match m.numel() {
-        n if n == faces => Ok(Colour::PerFace(m.data)),
-        n if n == verts => Ok(Colour::PerVertex(m.data)),
+        n if n == faces => Ok(Colour::PerFace(m.data.to_vec())),
+        n if n == verts => Ok(Colour::PerVertex(m.data.to_vec())),
         1 => Ok(Colour::PerFace(vec![m.data[0]; faces])),
         n => Err(Error::msg(format!("the patch's colour values: give one per face ({faces}) or per vertex ({verts}), got {n}"))),
     }

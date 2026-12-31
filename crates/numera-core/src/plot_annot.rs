@@ -22,12 +22,12 @@ fn target(it: &mut Interpreter) -> Result<&mut Figure> {
 /// quantities (in the axis's unit).
 fn positions(v: &Value, unit: &Option<Unit>, axis: &str) -> Result<Vec<f64>> {
     Ok(match (v, unit) {
-        (Value::Time(t), _) => t.local().data,
-        (Value::Quantity(q), Some(u)) => q.in_unit(u)?.data,
+        (Value::Time(t), _) => t.local().data.to_vec(),
+        (Value::Quantity(q), Some(u)) => q.in_unit(u)?.data.to_vec(),
         (Value::Quantity(q), None) => {
             return Err(Error::msg(format!("the {axis} axis has no unit; give the positions as plain numbers, not {}", crate::units::what(&q.unit))));
         }
-        (v, _) => v.to_matrix()?.data,
+        (v, _) => v.to_matrix()?.data.into_vec(),
     })
 }
 
@@ -240,7 +240,7 @@ fn annotation(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
         if m.numel() != n || m.data.iter().any(|x| !x.is_finite()) {
             return Err(Error::msg(format!("{what} needs {n} finite numbers, got {}", m.numel())));
         }
-        Ok(m.data)
+        Ok(m.data.to_vec())
     };
     let mut k = 1;
     let at = if kind.is_line() {

@@ -30,6 +30,11 @@ const CASES: &[(&str, usize, &str, &str)] = &[
     ("struct field", 100_000, "p.count = 0;", "for k = 1:N, p.count = p.count + 1; end"),
     ("compound assignment", 200_000, "x = zeros(1, 10);", "s = 0; for k = 1:N, s += k; x(mod(k, 10) + 1) += 1; end"),
     ("matrix element 2-D", 50_000, "A = zeros(100, 100);", "for k = 1:N, A(mod(k, 100) + 1, 7) = k; end"),
+    // a large matrix passed to functions: the cost is copying it, unless values are shared
+    ("large matrix to function", 2_000, "A = ones(500, 500);\nfunction y = first(M)\n  y = M(1);\nend", "s = 0; for k = 1:N, s = s + first(A); end"),
+    ("large matrix to anonymous", 2_000, "A = ones(500, 500); f = @(M) M(end);", "s = 0; for k = 1:N, s = s + f(A); end"),
+    ("large matrix copied", 2_000, "A = ones(500, 500);", "for k = 1:N, B = A; s = B(1); end"),
+    ("copy then change one", 1_000, "A = ones(500, 500);", "for k = 1:N, B = A; B(1) = k; end"),
 ];
 
 fn time(src: &str, setup: &str) -> Duration {

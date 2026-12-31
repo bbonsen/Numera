@@ -33,7 +33,7 @@ fn eval(it: &mut Interpreter, src: &str) -> String {
 }
 
 fn num(it: &Interpreter, n: &str) -> Vec<f64> {
-    it.get_var(n).unwrap_or_else(|| panic!("no {n}")).to_matrix().unwrap().data
+    it.get_var(n).unwrap_or_else(|| panic!("no {n}")).to_matrix().unwrap().data.into_vec()
 }
 
 fn text(it: &Interpreter, n: &str) -> String {

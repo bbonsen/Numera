@@ -239,7 +239,7 @@ fn integrand<'a>(it: &'a mut Interpreter, f: &'a Function, array_valued: bool, s
                 } else if (v.rows, v.cols) != *shape {
                     return Err(Error::msg("the integrand returned arrays of different sizes"));
                 }
-                out.push(v.data);
+                out.push(v.data.to_vec());
             }
             return Ok(out);
         }
@@ -312,7 +312,7 @@ pub fn register(it: &mut Interpreter) {
             let av = nv.flag("ArrayValued", false);
             let wp = match nv.get("Waypoints") {
                 Some(v) => v.to_matrix()?.data,
-                None => vec![],
+                None => vec![].into(),
             };
             let mut shape = (1, 1);
             let r = {
@@ -333,7 +333,7 @@ pub fn register(it: &mut Interpreter) {
             let o = opts_from(&nv)?;
             let wp = match nv.get("Waypoints") {
                 Some(v) => v.to_matrix()?.data,
-                None => vec![],
+                None => vec![].into(),
             };
             let mut shape = (1, 1);
             let r = {
@@ -462,12 +462,12 @@ fn trapz_args(a: &[Value]) -> Result<(Spacing, Matrix, Option<usize>)> {
             } else if p.is_scalar() {
                 Ok((Spacing::Step(p.data[0]), q, None))
             } else {
-                Ok((Spacing::Points(p.data), q, None))
+                Ok((Spacing::Points(p.data.to_vec()), q, None))
             }
         }
         3 => {
             let p = mat(a, 0)?;
-            let s = if p.is_scalar() { Spacing::Step(p.data[0]) } else { Spacing::Points(p.data) };
+            let s = if p.is_scalar() { Spacing::Step(p.data[0]) } else { Spacing::Points(p.data.to_vec()) };
             Ok((s, mat(a, 1)?, Some(dim_of(&a[2])?)))
         }
         _ => Err(Error::msg("expected (y), (x, y), (y, dim) or (x, y, dim)")),

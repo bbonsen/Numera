@@ -17,7 +17,7 @@ fn setup() -> (Interpreter, std::path::PathBuf) {
 
 fn num(it: &mut Interpreter, expr: &str) -> Vec<f64> {
     it.eval(&format!("__v = {expr};")).unwrap_or_else(|e| panic!("{expr}: {e}"));
-    it.get_var("__v").unwrap().to_matrix().unwrap().data
+    it.get_var("__v").unwrap().to_matrix().unwrap().data.into_vec()
 }
 
 #[test]

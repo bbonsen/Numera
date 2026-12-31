@@ -39,7 +39,7 @@ impl LangRes<'_> {
             if r.numel() != n {
                 return Err(Error::msg(format!("odefun(t, y, yp) returned {} values but y has {n}", r.numel())).hint("return one residual per element of y0, as a column"));
             }
-            return Ok(r.data);
+            return Ok(r.data.into_vec());
         };
         let r = self.it.call_function(&self.fun, vec![Value::scalar(t), col(y)], 1)?;
         let f = r.into_iter().next().ok_or_else(|| Error::msg("odefun(t, y) returned nothing"))?.to_matrix()?;
@@ -145,11 +145,11 @@ fn events_at(it: &mut Interpreter, ev: &Function, with_yp: bool, t: f64, y: &[f6
     if r.len() < 3 {
         return Err(Error::msg("the Events function must return [value, isterminal, direction]"));
     }
-    let v = r[0].to_matrix()?.data;
+    let v = r[0].to_matrix()?.data.into_vec();
     let spread = |m: Matrix| -> Result<Vec<f64>> {
         match m.numel() {
             1 => Ok(vec![m.data[0]; v.len()]),
-            k if k == v.len() => Ok(m.data),
+            k if k == v.len() => Ok(m.data.into_vec()),
             k => Err(Error::msg(format!("the Events function returned {} values but {k} flags", v.len()))),
         }
     };
@@ -296,7 +296,7 @@ fn integrate(res: &mut LangRes, name: &str, tspan: &[f64], y0: &[f64], yp0: &[f6
 }
 
 fn tspan_of(v: Option<&Value>) -> Result<Vec<f64>> {
-    let tspan = v.ok_or_else(|| Error::msg("missing tspan, e.g. [0 10]"))?.to_matrix()?.data;
+    let tspan = v.ok_or_else(|| Error::msg("missing tspan, e.g. [0 10]"))?.to_matrix()?.data.into_vec();
     if tspan.len() < 2 {
         return Err(Error::msg("tspan must have at least two values, [t0 tf]"));
     }
@@ -316,8 +316,8 @@ fn inconsistency(r: &[f64], y: &[f64], yp: &[f64]) -> f64 {
 fn ode15i(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
     let fun = func_of(a.first().ok_or_else(|| Error::msg("ode15i needs odefun(t, y, yp), tspan, y0 and yp0"))?, "the first argument").map_err(|e| e.hint("for example @(t, y, yp) yp + y"))?;
     let tspan = tspan_of(a.get(1))?;
-    let y0 = a.get(2).ok_or_else(|| Error::msg("missing the initial state y0"))?.to_matrix()?.data;
-    let yp0 = a.get(3).ok_or_else(|| Error::msg("missing the initial slope yp0").hint("[y0, yp0] = decic(odefun, t0, y0, fixed_y0, yp0, fixed_yp0) finds consistent ones"))?.to_matrix()?.data;
+    let y0 = a.get(2).ok_or_else(|| Error::msg("missing the initial state y0"))?.to_matrix()?.data.into_vec();
+    let yp0 = a.get(3).ok_or_else(|| Error::msg("missing the initial slope yp0").hint("[y0, yp0] = decic(odefun, t0, y0, fixed_y0, yp0, fixed_yp0) finds consistent ones"))?.to_matrix()?.data.into_vec();
     if a.len() > 5 {
         return Err(Error::msg("ode15i takes (odefun, tspan, y0, yp0, options)").hint("capture extra parameters in the function: @(t, y, yp) f(t, y, yp, p)"));
     }
@@ -374,10 +374,10 @@ fn decic_fn(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<V
     }
     let fun = func_of(&a[0], "the first argument")?;
     let t0 = a[1].as_scalar()?;
-    let y0 = a[2].to_matrix()?.data;
+    let y0 = a[2].to_matrix()?.data.into_vec();
     let n = y0.len();
     let fy = flags(a.get(3), n, "fixed_y0")?;
-    let yp0 = a[4].to_matrix()?.data;
+    let yp0 = a[4].to_matrix()?.data.into_vec();
     if yp0.len() != n {
         return Err(Error::msg(format!("yp0 must have {n} values like y0, got {}", yp0.len())));
     }

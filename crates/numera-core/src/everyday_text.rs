@@ -182,7 +182,7 @@ enum Where {
 
 fn where_arg(v: &Value, what: &str) -> Result<Where> {
     match v {
-        Value::Num(m) if !m.is_empty() => Ok(Where::Pos(m.data.clone())),
+        Value::Num(m) if !m.is_empty() => Ok(Where::Pos(m.data.to_vec())),
         _ => {
             let pats = texts(v, what)?.data;
             if pats.iter().any(String::is_empty) {

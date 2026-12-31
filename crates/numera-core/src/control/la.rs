@@ -119,10 +119,10 @@ pub fn sylvester(a: &Matrix, b: &Matrix, c: &Matrix) -> Result<Matrix> {
         return Err(Error::msg(format!("the equation is too large for this solver ({n}×{m})")).hint("systems up to 40 states are supported"));
     }
     let k = add(&kron(&eye(m), a), &kron(&b.transpose(), &eye(n)));
-    let x = solve(&k, &Matrix::col_vec(c.data.clone())).map_err(|_| {
+    let x = solve(&k, &Matrix::col_vec(c.data.to_vec())).map_err(|_| {
         Error::msg("the Sylvester/Lyapunov equation has no unique solution").hint("this happens when A and -B share an eigenvalue")
     })?;
-    Ok(Matrix::new(n, m, x.data))
+    Ok(Matrix::new(n, m, x.data.to_vec()))
 }
 
 /// Continuous Lyapunov equation A X + X A' + Q = 0.

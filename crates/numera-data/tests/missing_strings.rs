@@ -17,7 +17,7 @@ fn run(it: &mut Interpreter, src: &str) -> String {
 }
 
 fn nums(it: &Interpreter, n: &str) -> Vec<f64> {
-    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data
+    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data.into_vec()
 }
 
 /// A new empty folder for one test, with forward slashes so it can go inside a

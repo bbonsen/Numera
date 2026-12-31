@@ -174,7 +174,7 @@ fn ordschur(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> 
                 if s.numel() != n {
                     return Err(Error::msg(format!("select must have one entry per eigenvalue ({n}), got {}", s.numel())));
                 }
-                Ok(s.data)
+                Ok(s.data.to_vec())
             }
         }
     };

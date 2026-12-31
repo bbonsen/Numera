@@ -220,7 +220,7 @@ fn lsqcurvefit(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<V
     if let Some(m) = check_bounds(&lb, &ub) {
         return Ok(inconsistent(&mut c, &m, 7));
     }
-    c.shift = Some(ydata.data.clone());
+    c.shift = Some(ydata.data.to_vec());
     let r = levenberg_marquardt(&mut c, &x0.data, &lb, &ub)?;
     c.output(&r.x, r.iters, sumsq(&r.f), "done")?;
     Ok(lsq_outputs(&mut c, r, &lb, &ub))
@@ -303,7 +303,7 @@ fn dogleg(c: &mut Ctx, x0: &[f64]) -> Result<LsqResult> {
         let neg_f: Vec<f64> = f.iter().map(|v| -v).collect();
         let pgn = match j.solve(&Matrix::col_vec(neg_f.clone())) {
             Ok(p) if p.data.iter().all(|v| v.is_finite()) => p.data,
-            _ => lm_step(&j, &f, 1e-8 * norm_inf(&g).max(1e-300))?,
+            _ => lm_step(&j, &f, 1e-8 * norm_inf(&g).max(1e-300))?.into(),
         };
         let p = if norm2(&pgn) <= delta {
             pgn

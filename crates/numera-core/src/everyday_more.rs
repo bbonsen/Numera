@@ -239,7 +239,7 @@ fn convhull(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
         if a.get(2).is_some_and(|v| v.text().is_none()) {
             return Err(Error::msg("convhull: only two dimensions are supported"));
         }
-        (first.data, y.data)
+        (first.data.into_vec(), y.data.into_vec())
     };
     let mut idx: Vec<usize> = (0..x.len()).filter(|&i| x[i].is_finite() && y[i].is_finite()).collect();
     idx.sort_by(|&i, &j| x[i].total_cmp(&x[j]).then(y[i].total_cmp(&y[j])).then(i.cmp(&j)));
@@ -529,7 +529,7 @@ fn sg_matrices(order: &Value, frame: &Value, weights: Option<&Value>, fname: &st
             if w.numel() != f || w.data.iter().any(|&x| x.is_nan() || x <= 0.0) {
                 return Err(Error::msg(format!("{fname}: the weights must be {f} positive numbers")));
             }
-            w.data
+            w.data.to_vec()
         }
         _ => vec![1.0; f],
     };

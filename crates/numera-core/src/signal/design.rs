@@ -469,7 +469,7 @@ fn freqs_arg(v: Option<&Value>, default: usize) -> Result<Freqs> {
             if m.is_scalar() {
                 Ok(Freqs::Count(super::count(v, "the number of points")?.max(1)))
             } else {
-                Ok(Freqs::Values(m.data))
+                Ok(Freqs::Values(m.data.to_vec()))
             }
         }
     }

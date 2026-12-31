@@ -526,7 +526,7 @@ pub fn lsqnonneg(c: &Matrix, d: &Matrix) -> Result<Matrix> {
     let mut passive = vec![false; n];
     let grad = |x: &[f64]| -> Result<Vec<f64>> {
         let r = d.zip(&c.matmul(&Matrix::col_vec(x.to_vec()))?, "-", |p, q| p - q)?;
-        Ok(c.transpose().matmul(&r)?.data)
+        Ok(c.transpose().matmul(&r)?.data.to_vec())
     };
     let solve_passive = |passive: &[bool]| -> Result<Vec<f64>> {
         let idx: Vec<usize> = (0..n).filter(|&j| passive[j]).collect();

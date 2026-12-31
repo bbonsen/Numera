@@ -167,7 +167,7 @@ fn parse(a: &[Value], from: usize, f: &str, sync: bool) -> Result<(Times, Opts)>
                 return Err(Error::msg(format!("{f}: the new times must be sorted and unique")).hint("use unique(t), which sorts too"));
             }
             v.retain(|x| x.is_finite());
-            Times::At(v, tm.zone.clone())
+            Times::At(v.to_vec(), tm.zone.clone())
         }
         Some(v) => {
             let s = v.as_str().map_err(|_| Error::msg(format!("{f}: the new times are a datetime or duration vector or a step name, got a {}", v.type_name())))?.trim().to_lowercase();

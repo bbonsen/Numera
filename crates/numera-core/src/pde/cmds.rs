@@ -162,7 +162,7 @@ fn coef_of(v: &Value, name: &str) -> Result<Coef> {
             if m.data.is_empty() {
                 return Ok(Coef::zero());
             }
-            Ok(Coef::Const(m.data))
+            Ok(Coef::Const(m.data.to_vec()))
         }
     }
 }
@@ -547,7 +547,7 @@ pub fn register(it: &mut Interpreter) {
                 ("NodalSolution".into(), arr(un)),
                 ("XGradients".into(), arr(gxs)),
                 ("YGradients".into(), arr(gys)),
-                ("SolutionTimes".into(), mat(1, nt, tlist)),
+                ("SolutionTimes".into(), mat(1, nt, tlist.to_vec())),
                 ("Mesh".into(), mesh_value(&mesh)),
             ])))
         },
@@ -598,7 +598,7 @@ pub fn register(it: &mut Interpreter) {
             let mut guess: Option<Vec<f64>> = match &init_v {
                 None => None,
                 Some(m) if m.numel() == 1 || m.numel() == neq => Some((0..neq).flat_map(|k| std::iter::repeat_n(m.data[k.min(m.numel() - 1)], np0)).collect()),
-                Some(m) if m.numel() == np0 * neq => Some(m.data.clone()),
+                Some(m) if m.numel() == np0 * neq => Some(m.data.to_vec()),
                 Some(m) => return Err(Error::msg(format!("adaptmesh: Init has {} values; give 1, {neq} or one per node ({})", m.numel(), np0 * neq))),
             };
             loop {
@@ -871,7 +871,7 @@ fn query_args<'a>(a: &'a [Value], fname: &str) -> Result<Query<'a>> {
         }
     }
     let dims = if neq > 1 && nsol > 1 { vec![xs.len(), us.len(), ts.len()] } else { vec![xs.len(), us.len() * ts.len()] };
-    Ok(Query { res, data: sol.data, np, xs, ys, slices, dims })
+    Ok(Query { res, data: sol.data.to_vec(), np, xs: xs.to_vec(), ys: ys.to_vec(), slices, dims })
 }
 
 /// Nodal gradients of every component (Np×N each, column-major).
@@ -911,7 +911,7 @@ fn initial(it: &mut Interpreter, mesh: &Mesh, ic: Option<&(Coef, Option<Coef>)>,
                         // N×Np, a column per node
                         Ok((0..neq).flat_map(|c| (0..np).map(move |j| (c, j))).map(|(c, j)| r.data[j * neq + c]).collect())
                     }
-                    n if n == dim && r.rows == np => Ok(r.data),
+                    n if n == dim && r.rows == np => Ok(r.data.to_vec()),
                     n => Err(Error::msg(format!("the initial {what} function returned {n} values for {np} nodes and {neq} equation{}", if neq == 1 { "" } else { "s" })).hint("return an N×M matrix: one column per point")),
                 }
             }
@@ -1188,7 +1188,7 @@ fn nodal_data(v: &Value, m: &Mesh, what: &str) -> Result<Vec<f64>> {
     let d = v.to_matrix()?;
     let np = m.p.len();
     if d.data.len() == np {
-        return Ok(d.data);
+        return Ok(d.data.to_vec());
     }
     if d.data.len() == m.nv && m.order == 2 {
         return Err(Error::msg(format!("{what} has a value per corner node but the mesh is quadratic")));
@@ -1278,7 +1278,7 @@ fn register_plots(it: &mut Interpreter) {
                             let n = d[0].max(1.0) as usize;
                             (1..=n).map(|k| lo + (hi - lo) * k as f64 / (n + 1) as f64).collect()
                         } else {
-                            d
+                            d.to_vec()
                         }
                     }
                     None => (1..=10).map(|k| lo + (hi - lo) * k as f64 / 11.0).collect(),

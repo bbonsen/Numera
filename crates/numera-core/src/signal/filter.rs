@@ -104,7 +104,7 @@ fn steady_state(b: &[f64], a: &[f64]) -> Result<Vec<f64>> {
         }
         rhs.set(i, 0, b[i + 1] - a[i + 1] * b[0]);
     }
-    Ok(m.solve(&rhs)?.data)
+    Ok(m.solve(&rhs)?.data.to_vec())
 }
 
 /// Zero-phase filtering of one real signal: reflected ends, steady-state start, forward

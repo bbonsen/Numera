@@ -515,7 +515,7 @@ fn one_way(a: &[Value], y: &Matrix) -> Result<(Vec<Vec<f64>>, Vec<String>, bool,
     let group = a.get(1).filter(|g| !g.to_matrix().is_ok_and(|m| m.numel() == 0));
     let (data, names, columns): (Vec<Vec<f64>>, Vec<String>, bool) = match group {
         None => {
-            let cols: Vec<Vec<f64>> = if y.rows == 1 { vec![y.data.clone()] } else { (0..y.cols).map(|c| y.data[c * y.rows..(c + 1) * y.rows].to_vec()).collect() };
+            let cols: Vec<Vec<f64>> = if y.rows == 1 { vec![y.data.to_vec()] } else { (0..y.cols).map(|c| y.data[c * y.rows..(c + 1) * y.rows].to_vec()).collect() };
             let names = (1..=cols.len()).map(|i| i.to_string()).collect();
             (cols, names, true)
         }

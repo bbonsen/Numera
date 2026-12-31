@@ -84,10 +84,10 @@ pub fn eval(it: &mut Interpreter, c: &Coef, at: &At, what: &str) -> Result<(usiz
                 return Ok((1, vec![m.data[0]; npts]));
             }
             if m.cols == npts {
-                return Ok((m.rows, m.data));
+                return Ok((m.rows, m.data.to_vec()));
             }
             if m.rows == npts && m.cols == 1 {
-                return Ok((1, m.data));
+                return Ok((1, m.data.to_vec()));
             }
             Err(Error::msg(format!("the {what} function returned a {}×{} matrix for {npts} points", m.rows, m.cols)).hint("return one column per point: a row vector the size of location.x"))
         }

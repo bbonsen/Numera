@@ -64,7 +64,7 @@ fn func_of(v: &Value, what: &str) -> Result<Rc<Function>> {
 
 fn vec_arg(v: &Value, what: &str) -> Result<Vec<f64>> {
     let m = v.to_matrix().map_err(|_| Error::msg(format!("pdepe: {what} must be a numeric vector")))?;
-    Ok(m.data)
+    Ok(m.data.into_vec())
 }
 
 struct Opts {
@@ -184,7 +184,7 @@ impl Mol<'_> {
         if m.numel() != self.npde {
             return Err(Error::msg(format!("pdepe: pdefun returned {} values of {what} for {} equations", m.numel(), self.npde)));
         }
-        Ok(m.data)
+        Ok(m.data.into_vec())
     }
 
     /// c, f, s on interval i at time t.
@@ -213,7 +213,7 @@ impl Mol<'_> {
         let mut r: [Vec<f64>; 4] = Default::default();
         for (k, v) in out.into_iter().take(4).enumerate() {
             let m = v.to_matrix()?;
-            r[k] = if m.numel() == 1 && n > 1 { vec![m.data[0]; n] } else { m.data };
+            r[k] = if m.numel() == 1 && n > 1 { vec![m.data[0]; n] } else { m.data.into_vec() };
             if r[k].len() != n {
                 return Err(Error::msg(format!("pdepe: bcfun returned {} values for {} equations", r[k].len(), n)));
             }
@@ -602,11 +602,11 @@ impl Events {
     fn call(&self, it: &mut Interpreter, t: f64, y: &[f64]) -> Result<(Vec<f64>, Vec<bool>, Vec<f64>)> {
         let out = it.call_function(&self.f, vec![Value::scalar(self.m as f64), Value::scalar(t), self.xmesh.clone(), col(y)], 3)?;
         let mut o = out.into_iter();
-        let v = o.next().ok_or_else(|| Error::msg("pdepe: the Events function returned nothing")).and_then(|v| v.to_matrix())?.data;
+        let v = o.next().ok_or_else(|| Error::msg("pdepe: the Events function returned nothing")).and_then(|v| v.to_matrix())?.data.into_vec();
         let k = v.len();
         let get = |x: Option<Value>, what: &str| -> Result<Vec<f64>> {
             let d = match x {
-                Some(x) => x.to_matrix()?.data,
+                Some(x) => x.to_matrix()?.data.into_vec(),
                 None => vec![0.0; k],
             };
             match d.len() {

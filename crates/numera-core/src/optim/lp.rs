@@ -54,7 +54,7 @@ pub(crate) fn read_problem(a: &[Value], first: usize, n: usize) -> Result<Proble
         if r.len() != m.rows {
             return Err(Error::msg(format!("{what} has {} rows but its right-hand side has {} values", m.rows, r.len())));
         }
-        Ok((m, r))
+        Ok((m, r.to_vec()))
     };
     let (am, b) = mat(first, first + 1, "A")?;
     let (aeq, beq) = mat(first + 2, first + 3, "Aeq")?;
@@ -423,7 +423,7 @@ pub(crate) fn active_set(h: &Matrix, f: &[f64], p: &Problem, x0: Option<&[f64]>,
         let mut rhs: Vec<f64> = g.iter().map(|v| -v).collect();
         rhs.extend(std::iter::repeat_n(0.0, k));
         let sol = match kkt.solve(&Matrix::col_vec(rhs.clone())) {
-            Ok(s) if s.data.iter().all(|v| v.is_finite()) => s.data,
+            Ok(s) if s.data.iter().all(|v| v.is_finite()) => s.data.into_vec(),
             _ => {
                 // singular: regularize the curvature a little
                 for i in 0..n {
@@ -503,7 +503,7 @@ fn quadprog(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<
         return Err(Error::msg(format!("H must be square, got {}×{}", h.rows, h.cols)));
     }
     let n = h.rows;
-    let f = opt_mat(&a, 1)?.map(|m| m.data).unwrap_or_else(|| vec![0.0; n]);
+    let f = opt_mat(&a, 1)?.map(|m| m.data).unwrap_or_else(|| vec![0.0; n].into());
     if f.len() != n {
         return Err(Error::msg(format!("f has {} values but H is {n}×{n}", f.len())));
     }
@@ -538,7 +538,7 @@ fn quadprog(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<
             let lam = &v[4];
             let get = |k: &str| match lam {
                 Value::Struct(l) => l.get(0, k).and_then(|v| v.to_matrix().ok()).map(|m| m.data).unwrap_or_default(),
-                _ => vec![],
+                _ => vec![].into(),
             };
             let mut g: Vec<f64> = mv(&hs, &xm.data).iter().zip(&f).map(|(a, b)| a + b).collect();
             for (gi, v) in g.iter_mut().zip(mtv(&p.a, &get("ineqlin"))) {

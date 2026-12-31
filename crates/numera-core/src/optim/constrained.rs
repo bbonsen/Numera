@@ -30,7 +30,7 @@ struct Nonlin {
 fn flat(v: Option<&Value>, what: &str) -> Result<Vec<f64>> {
     match v {
         None => Ok(vec![]),
-        Some(v) => Ok(to_matrix(v, what)?.data),
+        Some(v) => Ok(to_matrix(v, what)?.data.to_vec()),
     }
 }
 
@@ -233,7 +233,7 @@ fn fmincon(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<V
         Some(_) => Some(func_arg(&a, 8, "nonlcon")?),
     };
     let opts = read_opts(a.get(9), "fmincon", n)?;
-    sqp(it, f, (x0.rows, x0.cols), x0.data, p, nonlcon, opts, "fmincon", None)
+    sqp(it, f, (x0.rows, x0.cols), x0.data.to_vec(), p, nonlcon, opts, "fmincon", None)
 }
 
 /// The SQP iterations from x0; gives fmincon's outputs.

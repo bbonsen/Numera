@@ -1139,7 +1139,7 @@ pub fn register(it: &mut Interpreter) {
                     for _ in 0..k.min(v.len()) {
                         v = v.windows(2).map(|w| w[1] - w[0]).collect();
                     }
-                    return Ok(vec![Value::Num(if m.rows == 1 { Matrix::row_vec(v) } else { Matrix::col_vec(v) })]);
+                    return Ok(vec![Value::Num(if m.rows == 1 { Matrix::row_vec(v.to_vec()) } else { Matrix::col_vec(v.to_vec()) })]);
                 }
                 sym_diff(&a)
             },
