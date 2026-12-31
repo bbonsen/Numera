@@ -1,6 +1,6 @@
 //! Categorical and calendar-duration columns through files: Parquet and Arrow (dictionary
-//! columns, ordered when ordinal), MAT (writetable, save in v5 and v7.3) and CSV (text, made
-//! categorical again with convertvars).
+//! columns, ordered when ordinal), MAT (writetable, save in v5 and v7.3), Excel (text, with the
+//! types on a hidden sheet) and CSV (text, made categorical again with convertvars).
 
 use numera_core::Interpreter;
 
@@ -38,12 +38,47 @@ const EXPECTED: &str = "categorical\nS,M,L\n1\n   0   0   0   1\n0\na,b\ncalenda
 #[test]
 fn table_files_keep_categories_and_calendar_durations() {
     let d = temp_dir("tables");
-    for ext in ["parquet", "arrow", "mat"] {
+    for ext in ["parquet", "arrow", "mat", "xlsx"] {
         let mut it = interp();
         let p = path(&d, &format!("t.{ext}"));
         run(&mut it, &format!("{T}\nwritetable(T, \"{p}\"); B = readtable(\"{p}\");"));
         assert_eq!(run(&mut it, CHECK), EXPECTED, "{ext}");
     }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// In Excel the values are plain text on the first sheet, a list check offers the categories,
+/// and the hidden NumeraTypes sheet holds the kinds and categories; text that looks like a
+/// number stays a category.
+#[test]
+fn excel_keeps_text_readable_and_the_types_on_a_hidden_sheet() {
+    use std::io::Read;
+    let d = temp_dir("xlsx");
+    let mut it = interp();
+    let p = path(&d, "t.xlsx");
+    run(&mut it, &format!("{T}\nT.grade = categorical([\"3\"; \"1\"; \"3\"; \"1\"], [\"3\" \"1\"]);\nwritetable(T, \"{p}\"); B = readtable(\"{p}\");"));
+    assert_eq!(run(&mut it, CHECK), EXPECTED);
+    let out = run(&mut it, "disp(class(B.grade)); disp(strjoin(string(categories(B.grade))', \",\")); disp(isequal(B.grade, T.grade))");
+    assert_eq!(out, "categorical\n3,1\n1\n");
+    let mut z = zip::ZipArchive::new(std::fs::File::open(d.join("t.xlsx")).unwrap()).unwrap();
+    let mut read = |name: &str| {
+        let mut s = String::new();
+        z.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    };
+    let sheet = read("xl/worksheets/sheet1.xml");
+    assert!(sheet.contains(r#"t="inlineStr"><is><t xml:space="preserve">M</t>"#), "{sheet}");
+    assert!(sheet.contains(r#"<dataValidation type="list""#) && sheet.contains("NumeraTypes!"), "{sheet}");
+    let book = read("xl/workbook.xml");
+    assert!(book.contains(r#"name="NumeraTypes""#) && book.contains(r#"state="hidden""#), "{book}");
+    let types = read("xl/worksheets/sheet2.xml");
+    for word in ["ordinal", "categorical", "calendarDuration"] {
+        assert!(types.contains(word), "{word}: {types}");
+    }
+    // a table with no such columns writes no types sheet
+    run(&mut it, &format!("writetable(table([1; 2]), \"{p}\");"));
+    let mut z = zip::ZipArchive::new(std::fs::File::open(d.join("t.xlsx")).unwrap()).unwrap();
+    assert!(z.by_name("xl/worksheets/sheet2.xml").is_err());
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -96,5 +131,30 @@ fn foreign_dictionary_columns_read_as_categorical() {
     // written elsewhere gives the categories that occur, in that order; the ordered flag stays
     let cats = run(&mut it, "disp(strjoin(string(categories(B.level))', \",\")); disp(isordinal(B.level))");
     assert_eq!(cats, "high,low\n1\n");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// A lazy table over a file with categorical columns: gathering, filtering (equality, and
+/// order for an ordinal column), grouping (the groups in category order, undefined last),
+/// joining and writing keep the categories, and sorting goes by category order.
+#[test]
+fn lazy_tables_keep_categoricals() {
+    let d = temp_dir("lazy");
+    let mut it = interp();
+    let p = path(&d, "t.parquet");
+    let q = path(&d, "out.parquet");
+    run(&mut it, &format!("{T}\nT.price = [12; 8; 15; 9]; writetable(T, \"{p}\"); L = lazytable(\"{p}\");"));
+    run(&mut it, "B = gather(L);");
+    assert_eq!(run(&mut it, CHECK), EXPECTED);
+    let out = run(&mut it, "W = gather(where(L, @(T) T.size == \"M\")); disp(W.price'); V = gather(where(L, @(T) T.size > \"S\")); disp(V.price'); disp(isordinal(V.size))");
+    assert_eq!(out, "   12   15\n   12   15\n1\n");
+    let out = run(&mut it, "G = gather(groupsummary(L, \"size\", \"mean\", \"price\")); disp(class(G.size)); disp(isequal(string(G.size(1:2)), [\"S\"; \"M\"])); disp(isundefined(G.size)'); disp(G.mean_price' * 2)");
+    assert_eq!(out, "categorical\n1\n   0   0   1\n   16   27   18\n");
+    let out = run(&mut it, "K = table(\"c\", categorical([\"b\"; \"a\"]), \"w\", [20; 10]); J = gather(innerjoin(L, K)); disp(class(J.c)); disp(sortrows(J, \"price\").w')");
+    assert_eq!(out, "categorical\n   20   20   10   10\n");
+    run(&mut it, &format!("writetable(L, \"{q}\"); B = readtable(\"{q}\");"));
+    assert_eq!(run(&mut it, CHECK), EXPECTED);
+    let out = run(&mut it, "S = gather(head(sortrows(L, \"size\", \"descend\"), 2)); disp(S.price')");
+    assert_eq!(out, "    9   12\n");
     std::fs::remove_dir_all(&d).ok();
 }

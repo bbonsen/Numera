@@ -191,8 +191,11 @@ impl OdtWriter {
             }
             None => String::new(),
         };
+        // a figure stays on the page of its caption; one without a caption ends the run of
+        // paragraphs that keep together (code, output, figure), so that run stays short
+        let style = if caption.is_empty() { "Numera_20_Figure" } else { "Numera_20_Figure_20_Captioned" };
         format!(
-            r#"<text:p text:style-name="Numera_20_Figure"><draw:frame draw:style-name="fr_figure" draw:name="Figure {n}" text:anchor-type="as-char" svg:width="{wcm:.3}cm" svg:height="{hcm:.3}cm" draw:z-index="0"><draw:image xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="{}"/><svg:title>{}</svg:title></draw:frame></text:p>{caption}"#,
+            r#"<text:p text:style-name="{style}"><draw:frame draw:style-name="fr_figure" draw:name="Figure {n}" text:anchor-type="as-char" svg:width="{wcm:.3}cm" svg:height="{hcm:.3}cm" draw:z-index="0"><draw:image xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="{}"/><svg:title>{}</svg:title></draw:frame></text:p>{caption}"#,
             f.format.mime(),
             xml_esc(&f.alt)
         )
@@ -396,10 +399,11 @@ fn styles() -> String {
 <style:style style:name="Heading_20_6" style:display-name="Heading 6" style:family="paragraph" style:parent-style-name="Heading" style:default-outline-level="6" style:class="text"><style:text-properties fo:font-size="10pt"/></style:style>
 <style:style style:name="List_20_Contents" style:display-name="List Contents" style:family="paragraph" style:parent-style-name="Text_20_body" style:class="list"><style:paragraph-properties fo:margin-bottom="0.1cm" fo:text-align="start"/></style:style>
 <style:style style:name="Quotations" style:family="paragraph" style:parent-style-name="Text_20_body" style:class="html"><style:paragraph-properties fo:margin-left="1cm" fo:margin-right="1cm"/><style:text-properties fo:font-style="italic"/></style:style>
-<style:style style:name="Numera_20_Code" style:display-name="Numera Code" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-top="0.1cm" fo:margin-bottom="0.25cm" style:contextual-spacing="true" fo:background-color="#f3f4f6" fo:padding-left="0.2cm" fo:padding-right="0.2cm" style:join-border="true"/><style:text-properties style:font-name="Liberation Mono" fo:font-size="9pt"/></style:style>
-<style:style style:name="Numera_20_Output" style:display-name="Numera Output" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-top="0.1cm" fo:margin-bottom="0.25cm" style:contextual-spacing="true" fo:padding-left="0.25cm" fo:border-left="0.06cm solid #2563eb" style:join-border="true"/><style:text-properties style:font-name="Liberation Mono" fo:font-size="9pt"/></style:style>
+<style:style style:name="Numera_20_Code" style:display-name="Numera Code" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-top="0.1cm" fo:margin-bottom="0.25cm" style:contextual-spacing="true" fo:keep-with-next="always" fo:background-color="#f3f4f6" fo:padding-left="0.2cm" fo:padding-right="0.2cm" style:join-border="true"/><style:text-properties style:font-name="Liberation Mono" fo:font-size="9pt"/></style:style>
+<style:style style:name="Numera_20_Output" style:display-name="Numera Output" style:family="paragraph" style:parent-style-name="Standard" style:class="html"><style:paragraph-properties fo:margin-top="0.1cm" fo:margin-bottom="0.25cm" style:contextual-spacing="true" fo:keep-with-next="always" fo:padding-left="0.25cm" fo:border-left="0.06cm solid #2563eb" style:join-border="true"/><style:text-properties style:font-name="Liberation Mono" fo:font-size="9pt"/></style:style>
 <style:style style:name="Numera_20_Error" style:display-name="Numera Error" style:family="paragraph" style:parent-style-name="Numera_20_Output"><style:paragraph-properties fo:border-left="0.06cm solid #dc2626"/><style:text-properties fo:color="#b91c1c"/></style:style>
-<style:style style:name="Numera_20_Figure" style:display-name="Numera Figure" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.2cm" fo:margin-bottom="0.3cm" fo:keep-with-next="always"/></style:style>
+<style:style style:name="Numera_20_Figure" style:display-name="Numera Figure" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center" fo:margin-top="0.2cm" fo:margin-bottom="0.3cm"/></style:style>
+<style:style style:name="Numera_20_Figure_20_Captioned" style:display-name="Numera Figure Captioned" style:family="paragraph" style:parent-style-name="Numera_20_Figure"><style:paragraph-properties fo:keep-with-next="always"/></style:style>
 <style:style style:name="Caption" style:family="paragraph" style:parent-style-name="Standard" style:class="extra"><style:paragraph-properties fo:text-align="center" fo:margin-top="0cm" fo:margin-bottom="0.35cm"/><style:text-properties fo:font-size="10pt"/></style:style>
 <style:style style:name="Figure" style:family="paragraph" style:parent-style-name="Caption" style:class="extra"/>
 <style:style style:name="Table" style:family="paragraph" style:parent-style-name="Caption" style:class="extra"><style:paragraph-properties fo:margin-top="0.3cm" fo:margin-bottom="0.15cm" fo:keep-with-next="always"/></style:style>
@@ -471,6 +475,15 @@ mod tests {
         assert!(content.contains("Strong_20_Emphasis") && content.contains("<text:list "));
         assert!(content.contains(r#"<text:p text:style-name="Numera_20_Code"><text:s/> indented</text:p>"#));
         assert!(content.contains("Pictures/figure1.svg"));
+        // code and output keep with what follows; a figure without a caption ends that run
+        assert!(content.contains(r#"<text:p text:style-name="Numera_20_Figure"><draw:frame"#), "{content}");
+        let styles = get("styles.xml");
+        for name in ["Numera_20_Code", "Numera_20_Output", "Numera_20_Figure_20_Captioned"] {
+            let at = styles.find(&format!(r#"style:name="{name}""#)).unwrap();
+            assert!(styles[at..].split("</style:style>").next().unwrap().contains(r#"fo:keep-with-next="always""#), "{name}");
+        }
+        let at = styles.find(r#"style:name="Numera_20_Figure""#).unwrap();
+        assert!(!styles[at..].split("</style:style>").next().unwrap().contains("keep-with-next"));
         // one inline formula (x^2) and one display formula (show), as MathML objects
         assert!(get("Object 1/content.xml").contains("<msup><mrow><mi>x</mi></mrow><mrow><mn>2</mn></mrow></msup>"));
         assert!(get("Object 2/content.xml").contains("<mfrac>"));
@@ -493,6 +506,8 @@ mod tests {
         assert!(content.contains(r#"<text:p text:style-name="Numera_20_Equation"><text:bookmark text:name="eq:newton"/><text:tab/>"#), "{content}");
         assert!(content.contains("<text:tab/>(3)</text:p>"), "{content}");
         assert!(content.contains(r#"<text:p text:style-name="Figure"><text:bookmark text:name="fig:step"/>Figure 1: Step response of "#), "{content}");
+        // a figure with a caption stays on the page of its caption
+        assert!(content.contains(r#"<text:p text:style-name="Numera_20_Figure_20_Captioned"><draw:frame draw:style-name="fr_figure" draw:name="Figure 1""#), "{content}");
         assert!(content.contains(r#"<text:p text:style-name="Figure">Figure 2: A Bode plot</text:p>"#), "{content}");
         assert!(content.contains(r#"<text:p text:style-name="Table"><text:bookmark text:name="tbl:gains"/>Table 2: Controller <text:span"#), "{content}");
         let cap = content.find(r#"<text:bookmark text:name="tbl:last"/>Table 3: Measured</text:p>"#).expect("caption");

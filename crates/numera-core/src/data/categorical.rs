@@ -390,6 +390,22 @@ pub(crate) fn overload(it: &mut Interpreter, name: &str, a: &[Value]) -> Option<
         "string" => one(Value::Strs(Rc::new(crate::strings::StrArray { rows: c.codes.rows, cols: c.codes.cols, data: (0..c.len()).map(|k| if c.codes.data[k] == 0.0 { crate::strings::MISSING.to_string() } else { c.text(k).to_string() }).collect() }))),
         "cellstr" => one(cell(c.codes.rows, c.codes.cols, (0..c.len()).map(|k| Value::Char(if c.codes.data[k] == 0.0 { String::new() } else { c.text(k).to_string() })).collect())),
         "char" if c.len() == 1 => one(Value::Char(c.text(0).to_string())),
+        "sort" => {
+            // in category order, undefined last; "descend" reverses it; [s, i] gives the order
+            let desc = a.get(1).and_then(|v| v.text()).is_some_and(|d| d.eq_ignore_ascii_case("descend"));
+            let rank = |v: f64| if v == 0.0 { f64::INFINITY } else { v };
+            let mut idx: Vec<usize> = (0..c.len()).collect();
+            idx.sort_by(|&p, &q| {
+                let o = rank(c.codes.data[p]).total_cmp(&rank(c.codes.data[q]));
+                if desc { o.reverse() } else { o }
+            });
+            let (rows, cols) = (c.codes.rows, c.codes.cols);
+            if rows > 1 && cols > 1 {
+                return Some(Err(Error::msg("sort takes a categorical vector")));
+            }
+            let codes = Matrix::new(rows, cols, idx.iter().map(|&i| c.codes.data[i]).collect());
+            Ok(vec![val(c.with_codes(codes)), Value::Num(Matrix::new(rows, cols, idx.iter().map(|&i| (i + 1) as f64).collect()))])
+        }
         "double" => one(Value::Num(c.codes.map(|v| if v == 0.0 { f64::NAN } else { v }))),
         "unique" => {
             // the categories that occur, in category order

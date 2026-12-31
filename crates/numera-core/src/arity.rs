@@ -76,6 +76,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "lag" => 2,
         "calyears" | "calquarters" | "calmonths" | "calweeks" | "caldays" | "iscalendarduration" => 1,
         "between" => 3,
+        "time" => 1,
         "caldiff" => 2,
         "calendarDuration" => 6,
         "categorical" => return Some(None),

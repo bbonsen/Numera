@@ -8,7 +8,9 @@
 //! writes it), or a unit in the header itself, `v (km/h)`, gives a numeric column a unit.
 //! Writing makes one sheet named after the file, with a bold header row (and an italic
 //! row of units under it when a column has one), inline strings, and date and duration
-//! formats on time columns.
+//! formats on time columns. Categorical columns are text with a drop-down list of their
+//! categories; the categories, ordinal ones and calendar-duration columns are kept in a
+//! hidden sheet (`NumeraTypes`) that `readtable` reads back.
 //!
 //! The format is a zip of XML parts; this reads it with `zip` and `quick-xml` instead of a
 //! spreadsheet crate, since tables need only cell values (see ARCHITECTURE.md §7).
@@ -285,7 +287,54 @@ pub fn read(path: &Path, opts: &[(String, String)]) -> Result<Table> {
     let xml = part(&mut z, &sheet_path)?.ok_or_else(|| bad(format!("the sheet part {sheet_path} is missing")))?;
     let epoch = if date1904 { 24_107.0 } else { 25_569.0 };
     let grid = read_cells(&xml, &strings, &styles, epoch)?;
-    to_table(grid)
+    let mut t = to_table(grid)?;
+    // the column types `writetable` keeps in a hidden sheet: categories and calendar durations
+    if let Some((_, types_path)) = list.iter().find(|(n, _)| n == TYPES_SHEET) {
+        let types_path = types_path.clone();
+        if let Some(x) = part(&mut z, &types_path)? {
+            apply_types(&mut t, &read_cells(&x, &strings, &styles, epoch)?);
+        }
+    }
+    Ok(t)
+}
+
+/// The hidden sheet that keeps column types Excel has no cell type for: one row per column,
+/// its name, its kind (`categorical`, `ordinal` or `calendarDuration`) and the categories.
+/// Excel shows the cells as text, with the categories as a drop-down list.
+const TYPES_SHEET: &str = "NumeraTypes";
+
+/// A number as categorical text: `3`, `2.5`.
+fn num_text(x: f64) -> String {
+    if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") }
+}
+
+fn apply_types(t: &mut Table, rows: &[Vec<Cell>]) {
+    let text = |c: Option<&Cell>| match c {
+        Some(Cell::Text(s)) => Some(s.clone()),
+        Some(Cell::Num(x)) => Some(num_text(*x)),
+        _ => None,
+    };
+    for row in rows {
+        let (Some(name), Some(kind)) = (text(row.first()), text(row.get(1))) else { continue };
+        let Some(k) = t.names.iter().position(|n| *n == name) else { continue };
+        // categories that look like numbers read back as a numeric column
+        if let Column::Num(v) = &t.cols[k] {
+            t.cols[k] = Column::Str(v.iter().map(|&x| if x.is_nan() { String::new() } else { num_text(x) }).collect());
+        }
+        if !matches!(t.cols[k], Column::Str(_)) {
+            continue;
+        }
+        match kind.as_str() {
+            "calendarDuration" => {
+                t.caldurs.insert(name);
+            }
+            "categorical" | "ordinal" => {
+                let names: Vec<String> = row[2..].iter().filter_map(|c| text(Some(c))).collect();
+                t.categories.insert(name, std::rc::Rc::new(numera_core::data::categorical::Cats { names, ordinal: kind == "ordinal" }));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Rows of cells (only rows that have something), each row indexed by column.
@@ -565,14 +614,49 @@ pub fn write(t: &Table, path: &Path) -> Result<()> {
         }
         sheet.push_str("</row>");
     }
-    sheet.push_str("</sheetData></worksheet>");
+    sheet.push_str("</sheetData>");
+    // categorical columns: a drop-down list of the categories (kept in the hidden types sheet),
+    // and the types sheet itself
+    let mut types = String::new();
+    let mut lists = Vec::new();
+    let typed: Vec<usize> = (0..t.ncols()).filter(|&c| t.categories.contains_key(&t.names[c]) || t.caldurs.contains(&t.names[c])).collect();
+    for (i, &c) in typed.iter().enumerate() {
+        let name = &t.names[c];
+        let row = i + 1;
+        let cell = |col: usize, text: &str| format!(r#"<c r="{}{row}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, col_letters(col), esc(text));
+        types.push_str(&format!("<row r=\"{row}\">{}", cell(0, name)));
+        match t.categories.get(name) {
+            Some(cats) => {
+                types.push_str(&cell(1, if cats.ordinal { "ordinal" } else { "categorical" }));
+                for (j, n) in cats.names.iter().enumerate() {
+                    types.push_str(&cell(j + 2, n));
+                }
+                if !cats.names.is_empty() && t.nrows() > 0 {
+                    let col = col_letters(c);
+                    lists.push(format!(
+                        r#"<dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="{col}{first}:{col}{}"><formula1>{TYPES_SHEET}!$C${row}:${}${row}</formula1></dataValidation>"#,
+                        first + t.nrows() - 1,
+                        col_letters(cats.names.len() + 1)
+                    ));
+                }
+            }
+            None => types.push_str(&cell(1, "calendarDuration")),
+        }
+        types.push_str("</row>");
+    }
+    if !lists.is_empty() {
+        sheet.push_str(&format!(r#"<dataValidations count="{}">{}</dataValidations>"#, lists.len(), lists.concat()));
+    }
+    sheet.push_str("</worksheet>");
+    let with_types = !typed.is_empty();
 
     let parts: [(&str, String); 6] = [
         (
             "[Content_Types].xml",
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#
-                .into(),
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>{}</Types>"#
+                .to_string()
+                .replace("{}", if with_types { r#"<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"# } else { "" }),
         ),
         (
             "_rels/.rels",
@@ -584,23 +668,32 @@ pub fn write(t: &Table, path: &Path) -> Result<()> {
             "xl/workbook.xml",
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-                esc(&sheet_name)
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/>{}</sheets></workbook>"#,
+                esc(&sheet_name),
+                if with_types { format!(r#"<sheet name="{TYPES_SHEET}" sheetId="2" state="hidden" r:id="rId3"/>"#) } else { String::new() }
             ),
         ),
         (
             "xl/_rels/workbook.xml.rels",
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#
-                .into(),
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>{}</Relationships>"#
+                .to_string()
+                .replace("{}", if with_types { r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>"# } else { "" }),
         ),
         ("xl/styles.xml", STYLES.into()),
         ("xl/worksheets/sheet1.xml", sheet),
     ];
+    let types_part = with_types.then(|| {
+        (
+            "xl/worksheets/sheet2.xml",
+            format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{types}</sheetData></worksheet>"#),
+        )
+    });
     let file = std::fs::File::create(path).map_err(|e| werr(&e))?;
     let mut z = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for (name, body) in parts {
+    for (name, body) in parts.into_iter().chain(types_part) {
         z.start_file(name, opts).map_err(|e| werr(&e))?;
         z.write_all(body.as_bytes()).map_err(|e| werr(&e))?;
     }
