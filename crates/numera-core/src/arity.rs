@@ -126,7 +126,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
         "hankelsv" | "hinfnorm" | "colormap" | "theme" | "im2double" | "rgb2gray" | "imread" | "viridis" | "plasma" | "inferno" | "magma" | "cividis" | "gray" | "hot" | "cool" | "jet" | "robstab" | "wcgain" | "frdata" => 1,
         "findop" | "trim" => 2,
-        "yyaxis" | "xticks" | "yticks" | "sphere" | "ginput" => 1,
+        "yyaxis" | "xticks" | "yticks" | "sphere" | "ginput" | "drawnow" => 1,
         "cylinder" => 2,
         "ellipsoid" => 7,
         // sparse matrices and iterative solvers (phase 8)

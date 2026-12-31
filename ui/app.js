@@ -52,8 +52,9 @@ function stopRun() {
 // One request at a time, in order, so cells and console never interleave.
 let queue = Promise.resolve();
 // `console`: typed at the prompt, so `hold` and `subplot` go on with the last plot.
-// `onOutput(text)`: the text printed so far, a few times a second while the code runs
-// (`eval_progress` is answered at once, like `interrupt`); the reply has all of it.
+// `onOutput(text, svg)`: the text printed so far, a few times a second while the code runs
+// (`eval_progress` is answered at once, like `interrupt`); the reply has all of it. `svg`: the
+// figure `drawnow` (or `pause`) showed since the last call, or null.
 function run(code, console = false, onOutput = null) {
   const p = queue.then(async () => {
     setBusy(1);
@@ -63,7 +64,7 @@ function run(code, console = false, onOutput = null) {
       while (polling) {
         await new Promise((ok) => setTimeout(ok, 250));
         const r = polling ? await call("eval_progress").catch(() => null) : null;
-        if (polling && r && r.output) onOutput((live += r.output));
+        if (polling && r && (r.output || r.figure)) onOutput((live += r.output || ""), r.figure ? r.figure.svg : null);
         // ginput and gtext: the code waits for clicks in the figure shown
         if (polling && r && r.click) Figures.askClicks(r.click, call, stopRun);
       }
@@ -610,11 +611,22 @@ async function runCell(cell, all = false) {
   const doc = nb; // the tab may change while it runs
   if (!(await allowRun(doc))) return false;
   cell.el.classList.add("running");
-  // what the cell prints shows while it runs; its outputs are drawn again at the end
-  const showLive = (text) => {
-    const pre = document.createElement("pre");
-    pre.textContent = text.replace(/\n+$/, "");
-    $(".outputs", cell.el).replaceChildren(pre);
+  // what the cell prints, and the figure drawnow shows, while it runs; its outputs are drawn
+  // again at the end
+  let liveFigure = null;
+  const showLive = (text, svg) => {
+    const shown = [];
+    if (text) {
+      const pre = document.createElement("pre");
+      pre.textContent = text.replace(/\n+$/, "");
+      shown.push(pre);
+    }
+    if (svg) {
+      liveFigure = liveFigure || Object.assign(document.createElement("div"), { className: "nm-live-figure" });
+      liveFigure.innerHTML = svg;
+    }
+    if (liveFigure) shown.push(liveFigure);
+    $(".outputs", cell.el).replaceChildren(...shown);
   };
   try {
     const r = await run(code, false, showLive);
@@ -1305,15 +1317,23 @@ async function consoleRunNow(code) {
   logConsole("in", code);
   // what the code prints shows while it runs, in one entry that the reply completes
   let live = null;
-  const showLive = (text) => {
-    live = live || logConsole("out", "");
-    live.textContent = text.replace(/\n+$/, "");
+  let liveFigure = null; // the figure drawnow shows while the code runs
+  const showLive = (text, svg) => {
+    if (text) {
+      live = live || logConsole("out", "");
+      live.textContent = text.replace(/\n+$/, "");
+    }
+    if (svg) {
+      liveFigure = liveFigure || $("#consoleLog").appendChild(Object.assign(document.createElement("div"), { className: "nm-live-figure" }));
+      liveFigure.innerHTML = svg;
+    }
     $("#consoleLog").scrollTop = $("#consoleLog").scrollHeight;
   };
   try {
     const r = await run(code, true, showLive);
     consoleRunNow.last = r;
     if (live) live.remove();
+    if (liveFigure) liveFigure.remove();
     if (r.output) logConsole("out", r.output.replace(/\n+$/, ""));
     if (r.error) logConsole("err", r.error.message);
     refreshValueCells(); // text cells still waiting for a value

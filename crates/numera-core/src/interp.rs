@@ -106,6 +106,8 @@ pub struct Interpreter {
     /// Who answers `ginput` and `gtext`: a window that shows the figure and waits for clicks
     /// (see [`Interpreter::set_click_source`]); None where there is no window.
     pub(crate) clicks: Option<crate::plot_clicks::ClickSource>,
+    /// Who shows the current figure while code runs (`drawnow`, `pause`); None: nobody.
+    pub(crate) figure_sink: Option<crate::plot_clicks::FigureSink>,
     /// Figures produced by plot commands since the last `take_figures`.
     pub figures: Vec<Figure>,
     /// The code comes line by line from a prompt: `hold` and `subplot` then go on with a plot
@@ -175,6 +177,7 @@ impl Interpreter {
             output: String::new(),
             sink: None,
             clicks: None,
+            figure_sink: None,
             figures: Vec::new(),
             interactive: false,
             end_ctx: Vec::new(),
@@ -425,6 +428,17 @@ impl Interpreter {
     /// and waits. Without one (the command line, scripts, the MCP server) they fail at once.
     pub fn set_click_source(&mut self, source: impl FnMut(&crate::plot_clicks::ClickAsk) -> std::result::Result<Vec<crate::plot_clicks::Click>, String> + 'static) {
         self.clicks = Some(Box::new(source));
+    }
+
+    /// Let `drawnow` (and `pause`) show the current figure while the code runs: `sink` gets it
+    /// each time (the app keeps the latest and draws it when it next asks).
+    pub fn set_figure_sink(&mut self, sink: impl FnMut(&crate::plot::Figure) + 'static) {
+        self.figure_sink = Some(Box::new(sink));
+    }
+
+    /// Nobody shows figures while code runs: `drawnow` does nothing.
+    pub fn clear_figure_sink(&mut self) {
+        self.figure_sink = None;
     }
 
     /// No more clicks: `ginput` fails again.

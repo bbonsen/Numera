@@ -110,3 +110,39 @@ fn an_animation_is_not_clicked_or_edited() {
         assert!(e.contains("animation"), "{cmd}: {e}");
     }
 }
+
+/// Poll as the app does until the code asks for clicks; the figures drawnow showed meanwhile.
+fn figures_until_ask(live: &LiveHandle) -> Vec<String> {
+    let (t, mut seen) = (Instant::now(), Vec::new());
+    while t.elapsed() < Duration::from_secs(60) {
+        let p = eval_progress(live);
+        if let Some(svg) = p["figure"]["svg"].as_str() {
+            seen.push(svg.to_string());
+        }
+        if !p["click"].is_null() {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the code never asked for clicks");
+}
+
+#[test]
+fn drawnow_shows_the_figure_while_the_code_runs() {
+    // drawnow, then pause: the app gets the newest figure when it asks; ginput holds the run
+    let (live, stop, done) = start("figure(1); plot(1:3); title(\"first\"); drawnow; pause(0.3); title(\"second\"); pause(0.01); ginput(1)");
+    let seen = figures_until_ask(&live);
+    assert!(!seen.is_empty() && seen.iter().any(|s| s.contains("first")), "{}", seen.len());
+    assert!(seen.last().unwrap().contains("second"));
+    assert!(eval_progress(&live)["figure"].is_null(), "each figure is sent once");
+    stop.store(true, Ordering::SeqCst);
+    let r = done.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(r["error"]["interrupted"].as_bool().unwrap_or(false), "{r}");
+    // where nobody shows figures while the code runs, drawnow does nothing
+    let mut k = Kernel::new();
+    let r = k.handle("eval", &json!({ "code": "plot(1:3); drawnow; drawnow limitrate; x = 1" })).unwrap();
+    assert!(r["error"].is_null(), "{r}");
+    assert!(eval_progress(&k.live_output())["figure"].is_null());
+    let r = k.handle("eval", &json!({ "code": "drawnow wobble" })).unwrap();
+    assert!(r["error"]["message"].as_str().unwrap().contains("unknown drawnow option"));
+}
