@@ -56,7 +56,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // image colour scales and files, maps (imaging.rs, geo_cmds.rs, numera-data)
         "imfinfo" | "readgeojson" | "geobasemap" => 1,
         "geolimits" => 2,
-        "colorbar" => 4,
+        "colorbar" => 16,
         "georasterinfo" => 1,
         "geotiffwrite" => 3,
         "fill" | "patch" | "addCustomBasemap" => return Some(None),
@@ -123,7 +123,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
         "hankelsv" | "hinfnorm" | "colormap" | "theme" | "im2double" | "rgb2gray" | "imread" | "viridis" | "plasma" | "inferno" | "magma" | "cividis" | "gray" | "hot" | "cool" | "jet" | "robstab" | "wcgain" | "frdata" => 1,
         "findop" | "trim" => 2,
-        "yyaxis" | "xticks" | "yticks" | "sphere" => 1,
+        "yyaxis" | "xticks" | "yticks" | "sphere" | "ginput" => 1,
         "cylinder" => 2,
         "ellipsoid" => 7,
         // sparse matrices and iterative solvers (phase 8)
@@ -214,7 +214,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "horzcat" | "sprintf" | "fprintf" | "printf" | "error" | "feval" | "clear" | "struct" | "cellfun" | "arrayfun" | "isequal" | "deal" | "strcat" |
         "addpath" | "rmpath" | "datetime" | "duration" | "save" | "load" | "readtable" | "writetable" | "table" | "plot" | "scatter" | "bar" | "stairs" |
         "area" | "stem" | "semilogx" | "semilogy" | "loglog" | "polarplot" | "histogram" | "errorbar" | "pie" | "boxplot" | "contour" | "contourf" | "imagesc"
-        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "tetramesh" | "pdeplot3D" | "xline" | "yline" | "xregion" | "yregion" | "text" | "annotation" | "title" | "xlabel" | "ylabel" | "zlabel" | "subtitle" | "sgtitle" | "plotyy" | "xticklabels" | "yticklabels" | "triangulation" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
+        | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "tetramesh" | "pdeplot3D" | "xline" | "yline" | "xregion" | "yregion" | "text" | "gtext" | "annotation" | "title" | "xlabel" | "ylabel" | "zlabel" | "subtitle" | "sgtitle" | "plotyy" | "xticklabels" | "yticklabels" | "triangulation" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
         "arx" | "iddata" | "tfest" | "oe" | "armax" | "compare" | "predict" | "resid" | "wcdiskmargin" => return Some(None),

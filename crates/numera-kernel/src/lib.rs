@@ -55,6 +55,12 @@ pub struct LiveOutput {
     /// How much of `text` an `eval_progress` has given already.
     sent: usize,
     running: bool,
+    /// The running code waits for clicks in a figure (`ginput`, `gtext`): what the app shows.
+    click: Option<Json>,
+    /// Numbers the requests for clicks, so an answer goes to the one it was for.
+    click_seq: u64,
+    /// The app's answer to request `click_seq`: the clicks, in data units.
+    clicks: Option<(u64, Vec<numera_core::plot_clicks::Click>)>,
 }
 
 pub type LiveHandle = Arc<Mutex<LiveOutput>>;
@@ -65,7 +71,61 @@ pub fn eval_progress(live: &LiveHandle) -> Json {
     let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
     let new = l.text.get(l.sent..).unwrap_or("").to_string();
     l.sent = l.text.len();
-    json!({ "output": new, "running": l.running })
+    json!({ "output": new, "running": l.running, "click": l.click.clone().unwrap_or(Json::Null) })
+}
+
+/// `figure_click`: the app's answer to a request for clicks (`click` of `eval_progress`):
+/// `{ seq, points: [{ x, y, path, button }] }` in data units, fewer points than asked when
+/// the user pressed Enter. Answered on the front end's own thread, like `eval_progress`,
+/// while the kernel's thread waits in `ginput`. Stopping goes through `interrupt`.
+pub fn figure_click(live: &LiveHandle, args: &Json) -> Result<Json, String> {
+    let seq = args.get("seq").and_then(Json::as_u64).ok_or("missing seq")?;
+    let points = args.get("points").and_then(Json::as_array).ok_or("missing points")?;
+    let mut clicks = Vec::with_capacity(points.len());
+    for p in points {
+        let num = |k: &str| p.get(k).and_then(Json::as_f64).ok_or(format!("a point needs a number {k}"));
+        clicks.push(numera_core::plot_clicks::Click {
+            x: num("x")?,
+            y: num("y")?,
+            button: p.get("button").and_then(Json::as_u64).unwrap_or(1).min(u32::MAX as u64) as u32,
+            path: p.get("path").and_then(Json::as_str).unwrap_or("").to_string(),
+        });
+    }
+    let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+    if l.click.is_none() || l.click_seq != seq {
+        return Err("the code is no longer waiting for these clicks".into());
+    }
+    l.click = None;
+    l.clicks = Some((seq, clicks));
+    Ok(json!({}))
+}
+
+/// The click source of an `eval` run from the app: show the figure (through
+/// `eval_progress`) and wait for `figure_click`, or for Stop.
+fn wait_for_clicks(live: &LiveHandle, stop: &AtomicBool, ask: &numera_core::plot_clicks::ClickAsk) -> Result<Vec<numera_core::plot_clicks::Click>, String> {
+    let seq = {
+        let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+        l.click_seq += 1;
+        l.clicks = None;
+        l.click = Some(json!({ "seq": l.click_seq, "svg": figures::screen_svg(&ask.figure), "n": ask.count, "prompt": ask.prompt }));
+        l.click_seq
+    };
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            live.lock().unwrap_or_else(|e| e.into_inner()).click = None;
+            // the interpreter turns this into "Interrupted"
+            return Ok(vec![]);
+        }
+        {
+            let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((s, c)) = l.clicks.take() {
+                if s == seq {
+                    return Ok(c);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 /// A simulation running on its own thread; `simulate_model_poll` reads its progress.
@@ -1438,16 +1498,24 @@ impl Kernel {
                 // printed text is readable with eval_progress while the code runs
                 {
                     let mut l = self.live.lock().unwrap_or_else(|e| e.into_inner());
-                    *l = LiveOutput { running: true, ..Default::default() };
+                    // request numbers go on rising, so a late answer never fits a new request
+                    *l = LiveOutput { running: true, click_seq: l.click_seq, ..Default::default() };
                 }
                 let live = self.live.clone();
                 self.interp.set_output_sink(move |s| live.lock().unwrap_or_else(|e| e.into_inner()).text.push_str(s));
+                // a front end that shows figures while the code runs answers ginput and gtext
+                if args.get("clicks").and_then(Json::as_bool).unwrap_or(false) {
+                    let (live, stop) = (self.live.clone(), self.interp.interrupt_flag());
+                    self.interp.set_click_source(move |ask| wait_for_clicks(&live, &stop, ask));
+                }
                 let (rest, err) = self.interp.run(code);
                 self.interp.clear_output_sink();
+                self.interp.clear_click_source();
                 let output = {
                     let mut l = self.live.lock().unwrap_or_else(|e| e.into_inner());
                     l.running = false;
                     l.sent = 0;
+                    l.click = None;
                     std::mem::take(&mut l.text) + &rest
                 };
                 let figs = self.interp.take_figures();

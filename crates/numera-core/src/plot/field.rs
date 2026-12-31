@@ -7,7 +7,8 @@
 
 use super::colormap::Colormap;
 use super::layer::{cell_edges, Field, FieldKind};
-use super::{fmt_tick, ticks, Axes};
+use super::{fmt_tick, ticks, Axes, CbarLoc, CbarStyle};
+use crate::tex::Anchor;
 use std::fmt::Write;
 
 pub(crate) struct Colorbar {
@@ -184,49 +185,91 @@ fn fmt_value(v: f64) -> String {
     }
 }
 
-/// Draw a vertical colorbar at x, from `top` down `h` pixels.
-pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, h: f64, id: u64, cmap: &Colormap) {
+/// The ticks of a colorbar and their labels: `Ticks` within the range, or round numbers;
+/// `TickLabels` in order (ticks past the last label get none).
+fn colorbar_ticks(cb: &Colorbar, style: &CbarStyle) -> Vec<(f64, String)> {
+    let (lo, hi) = (cb.lo.min(cb.hi), cb.lo.max(cb.hi));
+    let at: Vec<f64> = match &style.ticks {
+        Some(t) => t.iter().copied().filter(|v| *v >= lo - 1e-9 * (hi - lo) && *v <= hi + 1e-9 * (hi - lo)).collect(),
+        None => ticks(cb.lo, cb.hi, 6),
+    };
+    at.into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let l = match &style.labels {
+                Some(ls) => ls.get(i).cloned().unwrap_or_default(),
+                None => fmt_tick(t),
+            };
+            (t, l)
+        })
+        .collect()
+}
+
+/// Draw a colorbar: upright at x from `top` down `len` pixels (east, west: the ticks on the
+/// side away from the plot), or lying at y = `top` from x across `len` (north, south).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn colorbar(s: &mut String, cb: &Colorbar, x: f64, top: f64, len: f64, id: u64, cmap: &Colormap, style: &CbarStyle) {
     let w = 14.0;
     let (lo, hi) = (cb.lo, cb.hi);
-    let y_of = |v: f64| top + h - (v - lo) / (hi - lo) * h;
+    let flat = matches!(style.loc, CbarLoc::North | CbarLoc::South);
+    // the position along the bar of a value
+    let at = |v: f64| if flat { x + (v - lo) / (hi - lo) * len } else { top + len - (v - lo) / (hi - lo) * len };
     let norm = |v: f64| (v - lo) / (hi - lo);
+    // the frame's width and height as written before lying bars came (the help's pictures stay alike)
+    let (bw, bh) = if flat { (format!("{len:.1}"), format!("{w}")) } else { (format!("{w}"), format!("{len:.1}")) };
     match &cb.bands {
         Some(levels) => {
             let mut edges = vec![lo];
             edges.extend(levels.iter().copied().filter(|l| *l > lo && *l < hi));
             edges.push(hi);
             for b in 0..edges.len() - 1 {
-                let (ya, yb) = (y_of(edges[b + 1]), y_of(edges[b]));
-                let _ = write!(s, r#"<rect x="{x:.1}" y="{ya:.2}" width="{w}" height="{:.2}" fill="{}"/>"#, yb - ya, cmap.hex(norm((edges[b] + edges[b + 1]) / 2.0)));
+                let fill = cmap.hex(norm((edges[b] + edges[b + 1]) / 2.0));
+                if flat {
+                    let (xa, xb) = (at(edges[b]), at(edges[b + 1]));
+                    let _ = write!(s, r#"<rect x="{xa:.2}" y="{top:.1}" width="{:.2}" height="{w}" fill="{fill}"/>"#, xb - xa);
+                } else {
+                    let (ya, yb) = (at(edges[b + 1]), at(edges[b]));
+                    let _ = write!(s, r#"<rect x="{x:.1}" y="{ya:.2}" width="{w}" height="{:.2}" fill="{fill}"/>"#, yb - ya);
+                }
             }
         }
         None => {
-            let _ = write!(s, r#"<linearGradient id="g{id:x}" x1="0" y1="1" x2="0" y2="0">"#);
+            let dir = if flat { r#"x1="0" y1="0" x2="1" y2="0""# } else { r#"x1="0" y1="1" x2="0" y2="0""# };
+            let _ = write!(s, r#"<linearGradient id="g{id:x}" {dir}>"#);
             for k in 0..=20 {
                 let t = k as f64 / 20.0;
                 let _ = write!(s, r#"<stop offset="{t:.2}" stop-color="{}"/>"#, cmap.hex(t));
             }
-            let _ = write!(s, r#"</linearGradient><rect x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="url(#g{id:x})"/>"#);
+            let _ = write!(s, r#"</linearGradient><rect x="{x:.1}" y="{top:.1}" width="{bw}" height="{bh}" fill="url(#g{id:x})"/>"#);
         }
     }
-    let _ = write!(s, r##"<rect class="colorbar" x="{x:.1}" y="{top:.1}" width="{w}" height="{h:.1}" fill="none" stroke="nm:frame"/>"##);
-    for t in ticks(lo, hi, 6) {
-        let y = y_of(t);
-        let _ = write!(
-            s,
-            r##"<line x1="{:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="nm:sub"/><text x="{:.1}" y="{:.1}" fill="nm:sub">{}</text>"##,
-            x + w,
-            x + w + 3.0,
-            x + w + 6.0,
-            y + 4.0,
-            fmt_tick(t)
-        );
+    let _ = write!(s, r##"<rect class="colorbar" x="{x:.1}" y="{top:.1}" width="{bw}" height="{bh}" fill="none" stroke="nm:frame"/>"##);
+    for (t, label) in colorbar_ticks(cb, style) {
+        let p = at(t);
+        let (x1, y1, x2, y2, tx, ty, anchor) = match style.loc {
+            CbarLoc::East => (x + w, p, x + w + 3.0, p, x + w + 6.0, p + 4.0, Anchor::Start),
+            CbarLoc::West => (x - 3.0, p, x, p, x - 6.0, p + 4.0, Anchor::End),
+            CbarLoc::South => (p, top + w, p, top + w + 3.0, p, top + w + 15.0, Anchor::Middle),
+            CbarLoc::North => (p, top - 3.0, p, top, p, top - 6.0, Anchor::Middle),
+        };
+        let _ = write!(s, r##"<line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="nm:sub"/>"##);
+        if style.loc == CbarLoc::East && style.labels.is_none() {
+            // numbers on the right, as they always were
+            let _ = write!(s, r##"<text x="{tx:.1}" y="{ty:.1}" fill="nm:sub">{label}</text>"##);
+        } else if !label.is_empty() {
+            super::tick_label(s, tx, ty, anchor, &label, "nm:sub");
+        }
     }
 }
 
-/// The colorbar's label, turned to run upwards along its right side.
-pub(crate) fn colorbar_label(s: &mut String, label: &str, x: f64, top: f64, h: f64) {
-    let t = format!("translate({:.1} {:.1}) rotate(-90)", x + 62.0, top + h / 2.0);
+/// The colorbar's label: turned to run upwards beside an upright bar, under or over a lying one.
+pub(crate) fn colorbar_label(s: &mut String, label: &str, x: f64, top: f64, len: f64, loc: CbarLoc) {
+    let t = match loc {
+        CbarLoc::East => format!("translate({:.1} {:.1}) rotate(-90)", x + 62.0, top + len / 2.0),
+        CbarLoc::West => format!("translate({:.1} {:.1}) rotate(-90)", x - 48.0, top + len / 2.0),
+        CbarLoc::South => format!("translate({:.1} {:.1})", x + len / 2.0, top + 14.0 + 34.0),
+        CbarLoc::North => format!("translate({:.1} {:.1})", x + len / 2.0, top - 24.0),
+    };
     s.push_str(&crate::tex::svg_label(label, &t, 12.0, crate::tex::Anchor::Middle, "nm:ink", ""));
 }
 

@@ -90,6 +90,26 @@ impl LegendLoc {
     }
 }
 
+/// Which side of the plot the colorbar goes on (`colorbar("southoutside")`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CbarLoc {
+    #[default]
+    East,
+    West,
+    North,
+    South,
+}
+
+/// The colorbar's place and ticks; the default is beside the plot on the right, round numbers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CbarStyle {
+    pub loc: CbarLoc,
+    /// `Ticks`: the values marked on the colorbar.
+    pub ticks: Option<Vec<f64>>,
+    /// `TickLabels`: what the ticks say, in order.
+    pub labels: Option<Vec<String>>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Figure {
     /// The number the interpreter gave it (1, 2, …); 0 for panels and other loose figures.
@@ -135,6 +155,8 @@ pub struct Figure {
     pub clabel: Option<String>,
     /// `colorbar off` on a 3-D plot.
     pub colorbar_off: bool,
+    /// Where the colorbar goes and what its ticks say (`colorbar("Location", …, "Ticks", …)`).
+    pub cbar: CbarStyle,
     /// Equal scaling: one unit is as long on the x axis as on the y axis.
     pub axis_equal: bool,
     pub legend_loc: LegendLoc,
@@ -536,6 +558,9 @@ impl Figure {
         self.zlim = self.zlim.or(other.zlim);
         self.clim = self.clim.or(other.clim);
         self.clabel = self.clabel.take().or(other.clabel);
+        if self.cbar == CbarStyle::default() {
+            self.cbar = other.cbar;
+        }
         self.zlabel = self.zlabel.take().or(other.zlabel);
         self.xtime = self.xtime.or(other.xtime);
         if self.colormap == Colormap::default() {
@@ -917,7 +942,10 @@ impl Figure {
         // left margin: room for the widest y tick label and the y-axis label
         let probe = self.make_axes(64.0, top, 100.0, 100.0);
         let ylab_chars = self.axis_ticks(false, probe.y0, probe.y1).2.iter().map(|l| crate::tex::visible_len(l)).max().unwrap_or(0);
-        let ml = if self.axes_off { 12.0 } else { 64f64.max(36.0 + 6.8 * ylab_chars as f64) };
+        // the colorbar's side and the room it takes there (more with a label)
+        let cloc = cbar.as_ref().map(|_| self.cbar.loc);
+        let croom = |side: CbarLoc, deep: f64| if cloc == Some(side) { deep + if self.clabel.is_some() { 18.0 } else { 0.0 } } else { 0.0 };
+        let ml = if self.axes_off { 12.0 } else { 64f64.max(36.0 + 6.8 * ylab_chars as f64) } + croom(CbarLoc::West, 70.0);
         // the right y axis: its tick labels, and its label beside them
         let rprobe = right.map(|r| r.make_axes(64.0, top, 100.0, 100.0));
         let rr = match (right, &rprobe) {
@@ -927,8 +955,11 @@ impl Figure {
             }
             _ => 0.0,
         };
-        let mr = rr + if self.axes_off { 12.0 } else { 20.0 } + if cbar.is_some() { 70.0 } else { 0.0 } + if cbar.is_some() && self.clabel.is_some() { 18.0 } else { 0.0 } + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
-        let (mt, mb) = (top + if self.has_heading() { 40.0 + self.subtitle_room() } else if self.axes_off { 12.0 } else { 20.0 }, if self.axes_off { 12.0 } else { 52.0 });
+        let mr = rr + if self.axes_off { 12.0 } else { 20.0 } + croom(CbarLoc::East, 70.0) + if outside { legend_width(&entries) + 14.0 } else { 0.0 };
+        let (mt, mb) = (
+            top + if self.has_heading() { 40.0 + self.subtitle_room() } else if self.axes_off { 12.0 } else { 20.0 } + croom(CbarLoc::North, 40.0),
+            if self.axes_off { 12.0 } else { 52.0 } + croom(CbarLoc::South, 40.0),
+        );
         let pw = (w - ml - mr).max(10.0);
         let ph = (h - (mt - top) - mb).max(10.0);
         let mut ax = self.make_axes(ml, mt, pw, ph);
@@ -1068,13 +1099,22 @@ impl Figure {
             }
         }
         if let Some(cb) = &cbar {
-            field::colorbar(s, cb, ml + pw + rr + 16.0, mt, ph, id, &self.colormap);
+            let lab = if self.clabel.is_some() { 18.0 } else { 0.0 };
+            // east: right of the plot (and of a right y axis); west: left of the y labels;
+            // south: under the x label; north: between the title and the plot
+            let (x, y, len) = match self.cbar.loc {
+                CbarLoc::East => (ml + pw + rr + 16.0, mt, ph),
+                CbarLoc::West => (lab + 52.0, mt, ph),
+                CbarLoc::South => (ml, mt + ph + 50.0, pw),
+                CbarLoc::North => (ml, mt - 26.0, pw),
+            };
+            field::colorbar(s, cb, x, y, len, id, &self.colormap, &self.cbar);
             if let Some(l) = &self.clabel {
-                field::colorbar_label(s, l, ml + pw + rr + 16.0, mt, ph);
+                field::colorbar_label(s, l, x, y, len, self.cbar.loc);
             }
         }
-        // an outside legend goes to the right of the colorbar
-        let lpw = rr + if outside && cbar.is_some() { pw + 70.0 + if self.clabel.is_some() { 18.0 } else { 0.0 } } else { pw };
+        // an outside legend goes to the right of a colorbar on the right
+        let lpw = rr + if outside && cloc == Some(CbarLoc::East) { pw + croom(CbarLoc::East, 70.0) } else { pw };
         self.draw_legend_of(s, &entries, ml, mt, if outside { lpw } else { pw }, ph);
         self.draw_heading(s, ml + pw / 2.0, top + 24.0);
         if let Some(t) = self.axis_text(true).filter(|_| !self.axes_off) {
