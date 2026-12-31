@@ -86,6 +86,10 @@ pub struct Pick {
     /// A point on the right y axis (`yyaxis`): its height in values of the left axis, which
     /// the app maps to the screen.
     pub at_y: Option<f64>,
+    /// The tick label at the point's x (a category, `xticklabels`), shown in place of the number.
+    pub xname: Option<String>,
+    /// The same for y.
+    pub yname: Option<String>,
 }
 
 impl Figure {
@@ -216,6 +220,16 @@ impl Figure {
     /// so that both axes count alike. Points farther than `max` (a fraction of the span)
     /// are ignored.
     pub fn pick(&self, path: &str, x: f64, y: f64, xspan: f64, yspan: f64, max: f64) -> Option<Pick> {
+        let mut pk = self.pick_point(path, x, y, xspan, yspan, max)?;
+        // a point on a labelled tick (a category of bar(C, y), plot(C, y)) reads by its name
+        let p = self.panel(path)?;
+        let name = |ticks: &[(f64, String)], v: f64| ticks.iter().find(|t| (t.0 - v).abs() <= 1e-9 * v.abs().max(1.0)).map(|t| crate::tex::plain_text(&t.1));
+        pk.xname = name(&p.xticklabels, pk.x);
+        pk.yname = name(&p.yticklabels, pk.y);
+        Some(pk)
+    }
+
+    fn pick_point(&self, path: &str, x: f64, y: f64, xspan: f64, yspan: f64, max: f64) -> Option<Pick> {
         let p = self.panel(path)?;
         if let (Some((left, right)), Some((l, r))) = (p.side_views(), p.side_ranges()) {
             // two y axes: (x, y) and the span are in values of the left one
@@ -259,7 +273,7 @@ impl Figure {
             let line = matches!(ser.kind, PlotKind::Line | PlotKind::Area | PlotKind::Stairs);
             let consider = |best: &mut Option<(f64, Pick)>, px: f64, py: f64, d: f64| {
                 if d.is_finite() && d <= max && best.as_ref().is_none_or(|b| d < b.0) {
-                    *best = Some((d, Pick { x: px, y: py, label: ser.label.as_deref().map(crate::tex::plain_text), series: i, color: p.series_color(i), at_y: None }));
+                    *best = Some((d, Pick { x: px, y: py, label: ser.label.as_deref().map(crate::tex::plain_text), series: i, color: p.series_color(i), at_y: None, xname: None, yname: None }));
                 }
             };
             for (k, (&px, &py)) in ser.x.iter().zip(&ser.y).enumerate() {

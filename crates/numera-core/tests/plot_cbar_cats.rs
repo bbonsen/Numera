@@ -190,3 +190,40 @@ fn colorbar_handles_read_and_change_it() {
     assert!(err("imagesc(eye(2)); c = colorbar; x = c.Wobble").contains("no property"));
     assert!(err("imagesc(eye(2)); c = colorbar; c.Ticks = [2 1]").contains("rise"));
 }
+
+#[test]
+fn categorical_axes_for_plot_and_scatter() {
+    let it = it_after(r#"d = categorical(["Tue" "Mon" "Fri"], ["Mon" "Tue" "Wed" "Thu" "Fri"]); plot(d, [3 5 6], "o-")"#);
+    let f = &it.figures[0];
+    assert_eq!(names(f), ["Mon", "Tue", "Wed", "Thu", "Fri"], "all categories, in order");
+    assert_eq!(f.series[0].x, vec![2.0, 1.0, 5.0]);
+    assert_eq!(f.xlim, Some((0.5, 5.5)));
+    // y categorical; an undefined value leaves a gap
+    let it = it_after(r#"c = categorical(["lo" "zz" "mid"], ["lo" "mid" "hi"]); scatter(1:3, c)"#);
+    let f = &it.figures[0];
+    let y: Vec<String> = f.yticklabels.iter().map(|t| t.1.trim_start_matches('\u{e000}').to_string()).collect();
+    assert_eq!(y, ["lo", "mid", "hi"]);
+    let ys = &f.series[0].y;
+    assert_eq!(ys[0], 1.0);
+    assert!(ys[1].is_nan() && ys[2] == 2.0);
+    // plot(C) alone puts the categories on y; limits given win
+    let f = &it_after(r#"plot(categorical(["a" "b"]), "ylim", [0 3])"#).figures[0];
+    assert_eq!(f.yticklabels.len(), 2);
+    assert_eq!(f.ylim, Some((0.0, 3.0)));
+    assert!(err(r#"plot(1:2, 1:2, categorical(["a" "b"]))"#).contains("goes first"));
+}
+
+#[test]
+fn hovering_a_category_reads_its_name() {
+    for src in [r#"bar(categorical(["b" "a" "c"]), [2 5 3])"#, r#"histogram(categorical(["x" "y" "y"]))"#] {
+        let f = &it_after(src).figures[0];
+        let (px, py) = (f.series[0].x[1], f.series[0].y[1]);
+        let p = f.pick("", px, py, 4.0, 6.0, 0.08).expect(src);
+        let want = labels(f).into_iter().find(|l| l.0 == px).unwrap().1;
+        assert_eq!(p.xname.as_deref(), Some(want.as_str()), "{src}");
+        assert_eq!(p.yname, None);
+    }
+    // a plain plot has no names
+    let f = &it_after("plot(1:3, [2 4 3])").figures[0];
+    assert_eq!(f.pick("", 2.0, 4.0, 3.0, 3.0, 0.08).unwrap().xname, None);
+}

@@ -1605,7 +1605,7 @@ impl Kernel {
                 let (_, _, cur) = self.figures.iter().find(|f| f.0 == id).ok_or("this figure is no longer interactive; run the cell again")?;
                 let p = cur.pick(path, num("x")?, num("y")?, num("xspan")?, num("yspan")?, 0.08);
                 Ok(match p {
-                    Some(p) => json!({ "x": p.x, "y": p.y, "label": p.label, "series": p.series, "color": p.color, "at_y": p.at_y }),
+                    Some(p) => json!({ "x": p.x, "y": p.y, "label": p.label, "series": p.series, "color": p.color, "at_y": p.at_y, "xname": p.xname, "yname": p.yname }),
                     None => Json::Null,
                 })
             }

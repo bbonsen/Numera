@@ -1328,6 +1328,41 @@ fn categorical_bar(mut a: Vec<Value>) -> Result<(Vec<Value>, TickLabels)> {
     Ok((a, labels))
 }
 
+/// `plot(C, y)`, `plot(x, C)`, `scatter(C, y)`, `plot(C)`: a categorical x or y becomes its
+/// category numbers 1…n (undefined: a gap), with all the category names on that axis, in
+/// category order, and half a step of room at the ends.
+struct CategoricalAxes {
+    args: Vec<Value>,
+    x: TickLabels,
+    y: TickLabels,
+    xlim: Option<(f64, f64)>,
+    ylim: Option<(f64, f64)>,
+}
+
+fn categorical_xy(mut a: Vec<Value>, what: &str) -> Result<CategoricalAxes> {
+    let positional = a.iter().take_while(|v| !is_text(v)).count();
+    let mut out = CategoricalAxes { args: vec![], x: vec![], y: vec![], xlim: None, ylim: None };
+    for (k, v) in a.iter_mut().enumerate().take(positional) {
+        let Some(c) = crate::data::categorical::of(v) else { continue };
+        // plot(C) alone: the values are y; else the first is x and the second y
+        let is_y = positional == 1 || k == 1;
+        if k > 1 {
+            return Err(Error::msg(format!("{what}: a categorical goes first (x) or second (y)")).hint(format!("{what}(C, y) or {what}(x, C)")));
+        }
+        let n = c.cats.names.len();
+        let labels: TickLabels = c.cats.names.iter().enumerate().map(|(i, name)| ((i + 1) as f64, as_typed(name))).collect();
+        *v = Value::Num(c.codes.map(|code| if code == 0.0 { f64::NAN } else { code }));
+        let lim = Some((0.5, n.max(1) as f64 + 0.5));
+        if is_y {
+            (out.y, out.ylim) = (labels, lim);
+        } else {
+            (out.x, out.xlim) = (labels, lim);
+        }
+    }
+    out.args = a;
+    Ok(out)
+}
+
 fn histogram(a: Vec<Value>) -> Result<Figure> {
     if let Some(c) = a.first().and_then(crate::data::categorical::of) {
         return categorical_histogram(c, &a[1..]);
@@ -2709,6 +2744,11 @@ pub fn register(it: &mut Interpreter) {
             } else if kind == PlotKind::Bar && a.first().and_then(crate::data::categorical::of).is_some() {
                 let (a, labels) = categorical_bar(a)?;
                 Figure { xticklabels: labels, ..xy_figure(a, kind)? }
+            } else if matches!(kind, PlotKind::Line | PlotKind::Scatter) && a.iter().take_while(|v| !is_text(v)).any(|v| crate::data::categorical::of(v).is_some()) {
+                let c = categorical_xy(strip_filled(a, kind), name)?;
+                let f = xy_figure(c.args, kind)?;
+                // limits given as options win
+                Figure { xticklabels: c.x, yticklabels: c.y, xlim: f.xlim.or(c.xlim), ylim: f.ylim.or(c.ylim), ..f }
             } else {
                 xy_figure(strip_filled(a, kind), kind)?
             };

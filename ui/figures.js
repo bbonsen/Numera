@@ -102,9 +102,11 @@ const Figures = (() => {
     return `${v < 0 ? "-" : ""}${pad(h)}:${pad(m)}:${r % 1 ? r.toFixed(1).padStart(4, "0") : pad(r)}`;
   };
 
-  // "x = …   y = …", or "lat, lon" on a map
-  const readout = (ax, x, y) =>
-    ax.xtime === "lon" ? `${fmtAs(ax.ytime, y)}, ${fmtAs("lon", x)}` : `x = ${fmtAs(ax.xtime, x)}   y = ${fmtAs(ax.ytime, y)}`;
+  // "x = …   y = …", or "lat, lon" on a map; a category's name in place of its position
+  const readout = (ax, x, y, xname, yname) =>
+    ax.xtime === "lon"
+      ? `${fmtAs(ax.ytime, y)}, ${fmtAs("lon", x)}`
+      : `${xname ?? `x = ${fmtAs(ax.xtime, x)}`}   ${yname ?? `y = ${fmtAs(ax.ytime, y)}`}`;
 
   // the axes under a client point, if any
   function axesAt(root, cx, cy) {
@@ -564,7 +566,7 @@ const Figures = (() => {
         if (p && !drag && host.matches(":hover")) {
           // a point on a right y axis (yyaxis) comes with its height on the left one
           const at = toClient(ax, axisX(ax, p.x), axisY(ax, p.at_y ?? p.y));
-          showTip(`${p.label ? p.label + ":  " : ""}${readout(ax, p.x, p.y)}`, at.cx, at.cy, p.color);
+          showTip(`${p.label ? p.label + ":  " : ""}${readout(ax, p.x, p.y, p.xname, p.yname)}`, at.cx, at.cy, p.color);
           tip.classList.remove("free");
         }
       } catch (_) {
