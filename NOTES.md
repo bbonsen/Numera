@@ -548,6 +548,27 @@ SocketCAN interfaces already. Kvaser needs CANlib (`canlib32.dll`, `libcanlib.so
 `Device` like the others, loading the library with `LoadLibrary`/`dlopen` so Numera needs no
 build-time dependency, and both need the user to install the maker's driver and library.
 
+A recorded real-time run (`.nrec`) replays through the model's own C, made as for its board, and
+every step is compared with the simulator: `numera replay model.nsim run.nrec [-o dir]
+[--tolerance x]` (needs a C compiler on this computer; exits with an error when an output differs
+by more than 1e-9, or 1e-3 on a single-precision board, of the larger of 1 and its value). The C's
+inputs are what the simulator's blocks gave at each step, so this checks the firmware's arithmetic,
+not its drivers.
+
+Measured on this computer (Apple silicon, `-O2`; a Cortex-M4F is far slower, and computes
+`double` in software), the model's C alone:
+
+| Model | Format | Time per step | Code | Static data | Largest error vs simulator |
+|---|---|---|---|---|---|
+| pneumatic example, ROS2, dt 1e-4 | float | 2.6 µs | 6.8 KB | 860 B | 1.5e-4 |
+| pneumatic example | double | 2.6 µs | 6.5 KB | 1.7 KB | bit for bit |
+| 2-D plate, `pdeReduce` 10 modes, RK4 | float | 0.09 µs | 4.6 KB | 56 B | 2.3e-5 |
+| 2-D plate | double | 0.02 µs | 2.2 KB | 96 B | bit for bit |
+
+In `float` many expressions still go through `double` (`-Wdouble-promotion` counts 406 places in the
+pneumatic example and 65 in the plate: constants written as double literals, `sqrt` and `pow`), so
+on a board the pneumatic example at dt = 1e-4 is unlikely to keep up; not measured on hardware.
+
 `--lockstep` makes the board's timer the only clock: the bench (run with `--lockstep`) takes a step
 whenever the board's outputs of a step have arrived, and answers at once, so the board's next step
 has its numbers. Then the delay is exactly one step, on the subsystem's inputs, and `expected.nsim`

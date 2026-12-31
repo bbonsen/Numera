@@ -259,7 +259,7 @@ fn esp32_projects_build() {
 }
 
 #[test]
-fn the_esp32_takes_the_count_at_the_index_pulse() {
+fn the_esp32_takes_the_index_at_the_next_step() {
     let m = model(
         r#"{"id":"e","type":"encoder","pin":"GPIO32","pin_b":"GPIO33","index":"GPIO25","index_mode":"first","counts":400,"pull":"up"},
         {"id":"a","type":"outport"},{"id":"h","type":"outport"}"#,
@@ -274,7 +274,7 @@ fn the_esp32_takes_the_count_at_the_index_pulse() {
     printf("%.6f %g\n", (double)m_U.e__angle, (double)m_U.e__homed);
     fake_count[0] = 25; fake_gpio_interrupt(25);      /* the index at 25 */
     fake_count[0] = 30;
-    model_tick();
+    model_tick();                                      /* taken where the count is at the step: 30 */
     printf("%.6f %g\n", (double)m_U.e__angle, (double)m_U.e__homed);
     fake_count[0] = 425; fake_gpio_interrupt(25);     /* the next one: no longer 0 there */
     model_tick();
@@ -287,7 +287,9 @@ fn the_esp32_takes_the_count_at_the_index_pulse() {
     has("isr service 0");
     let q = std::f64::consts::TAU / 400.0;
     let n = lines.len();
-    assert_eq!(&lines[n - 3..], [format!("{:.6} 0", 10.0 * q), format!("{:.6} 1", 5.0 * q), format!("{:.6}", 400.0 * q)]);
+    assert_eq!(&lines[n - 3..], [format!("{:.6} 0", 10.0 * q), format!("{:.6} 1", 0.0), format!("{:.6}", 395.0 * q)]);
+    // the interrupt does not read the pulse counter (ESP-IDF may not allow it there)
+    assert!(!out.contains("pcnt read in an interrupt"), "{out}");
 }
 
 #[test]

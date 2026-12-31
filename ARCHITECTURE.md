@@ -2284,8 +2284,10 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   function, `board_read_counts_index(k, &at, &index)`: the counts since the last read and those
   before the pulse, read together; the reset or latch is the same generated C for all boards. The
   STM32 reads the timer in an EXTI interrupt (one line per pin number, so index pins with equal
-  numbers are refused), the Pico in its edge interrupt, the ESP32 in a GPIO interrupt that reads
-  the PCNT unit, the Pi among the encoder's edge events. In simulation a sampled script block
+  numbers are refused), the Pico in its edge interrupt, the Pi among the encoder's edge events.
+  The ESP32's GPIO interrupt only notes the pulse and the step takes the PCNT count then (`*at`
+  = the counts of that step): nothing found on this machine says that ESP-IDF allows
+  `pcnt_unit_get_count` in an interrupt, so the index there is up to one step's counts late. In simulation a sampled script block
   counts like the board and makes the pulse where the angle passes a whole turn.
 - **A second serial port** (STM32, Pico, ESP32, Pi): with serial blocks and live tuning both on,
   live tuning gets a port of its own (`tuning_pins`, `tuning_baud`; by default the board's first
@@ -2326,6 +2328,25 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   again after a restart, polls the state and fetches the samples in windows sized to the line,
   repeating what got lost; `tune_capture` and `capture_figures` give the Live tab its plot. Tested
   behind the pseudo terminal with characters missing.
+- **Recordings through the firmware's C** (`firmware/replay.rs`, `numera replay MODEL RUN.nrec`):
+  the model's C made as `generate_project` makes it (`lower` for firmware, `FixedCodegen`,
+  `generate_versioned_with`; controls and `live_in` become inports, `live_out` an outport first),
+  built with the computer's C compiler (`-ffp-contract=off`, `-DREAL_T=float` on single-precision
+  boards) with a small `replay_main.c` that reads a line of inputs per step and prints the outputs.
+  The inputs come from `record::replay` of the model with an extra outport on every signal the C
+  takes (an `Io` port's block output, or the inport's own block) or gives (the source of a hardware
+  output's input or a `live_out`'s), so the C gets exactly what the simulator's blocks gave and
+  is compared step by step with what they put out. Recordings with parameter changes are refused.
+  A double-precision model agrees bit for bit (test `tests/replay.rs`).
+- **Single precision** (`tests/single_precision.rs`): the pneumatic example (ROS2), a hydraulic
+  network solved by Newton's method and a `pdeReduce` state-space model in `float` stay within
+  1.5e-4, 1e-4 and 2.3e-5 of their largest values. Two constants were sized for double: the ROS2
+  Jacobian's difference step (`codegen.rs`; in float the step vanished and the matrix was singular)
+  and the Newton convergence test (`physical/network/c.rs`, 1e-12, which float cannot reach); both
+  now depend on `sizeof(real_t)` and are unchanged in double. Still open: the generated C writes
+  constants as `double` literals and calls `sqrt`/`pow` in double, so a `float` build promotes to
+  double in many places (`-Wdouble-promotion`: 406 in the pneumatic example, 65 in the reduced
+  plate), which a Cortex-M4F computes in software.
 - **Test benches** (`firmware/hil.rs`, `numera hil MODEL --dut SUB`): `split` makes three models from one.
   The board's is `from_bench` (serial receive) → the subsystem as it is (fixed point, nesting and
   its hardware blocks kept) → `to_bench` (serial transmit). The bench's is the rest of the model for

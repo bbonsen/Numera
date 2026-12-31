@@ -309,7 +309,8 @@ fn steps_c(s: &mut String, name: &str, helper: &str, steps: &[Step]) {
                 let _ = writeln!(body, "                alpha *= 0.5;\n            }}");
                 let _ = writeln!(body, "            if (!isfinite(fy)) break;");
                 let _ = writeln!(body, "            if (fx == 0.0) {{ ok = 1; break; }}");
-                let _ = writeln!(body, "            conv = 1;\n            for (k = 0; k < {n}; ++k) if (!(fabs(alpha * r[k]) <= 1e-12 * (1.0 + fabs(v[s[k]])))) conv = 0;");
+                // converged: a step below the number format's resolution (float cannot reach 1e-12)
+                let _ = writeln!(body, "            conv = 1;\n            for (k = 0; k < {n}; ++k) if (!(fabs(alpha * r[k]) <= (sizeof(real_t) == sizeof(float) ? 1e-5 : 1e-12) * (1.0 + fabs(v[s[k]])))) conv = 0;");
                 let _ = writeln!(body, "            if (conv) {{ ok = 1; break; }}\n        }}");
                 let _ = writeln!(body, "        if (!ok) {{\n            for (k = 0; k < {n}; ++k) v[s[k]] = NAN;\n#ifdef NM_FAIL\n            NM_FAIL(3);  /* the fault state of the model */\n#endif\n        }}\n    }}");
             }

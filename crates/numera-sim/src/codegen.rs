@@ -1879,7 +1879,14 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             let _ = writeln!(s, "    {{  /* ROS2: linearly implicit, L-stable */");
             let _ = writeln!(s, "        static real_t J[NX * NX], W[NX * NX], Wc[NX * NX];\n        real_t xt[NX_ALLOC], fp[NX_ALLOC], r1[NX_ALLOC], r2[NX_ALLOC];\n        int c, r;");
             let _ = writeln!(s, "        for (c = 0; c < NX; ++c) {{");
-            let _ = writeln!(s, "            const real_t d = {} * fmax(fabs(X[c]), 1e-3);", c_num(f64::EPSILON.sqrt()));
+            // the difference step: the square root of the number format's epsilon (in float the
+            // double's step would vanish, leave the Jacobian zero and the matrix singular)
+            let _ = writeln!(
+                s,
+                "            const real_t d = (sizeof(real_t) == sizeof(float) ? {} : {}) * fmax(fabs(X[c]), 1e-3);",
+                c_num((f32::EPSILON as f64).sqrt()),
+                c_num(f64::EPSILON.sqrt())
+            );
             let _ = writeln!(s, "            real_t dp;\n            for (r = 0; r < NX; ++r) xt[r] = X[r];\n            xt[c] = X[c] + d;\n            dp = xt[c] - X[c];");
             let _ = writeln!(s, "            outputs(t, xt, y, 0); derivatives(xt, y, fp);");
             let _ = writeln!(s, "            for (r = 0; r < NX; ++r) J[r * NX + c] = (fp[r] - k1[r]) / dp;\n        }}");
