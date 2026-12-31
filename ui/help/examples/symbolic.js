@@ -101,6 +101,11 @@ symsum(nchoosek(n, k)/(k + 1), k, 0, n)
 symsum(nchoosek(2*n, k), k, 0, n)</pre>
 <pre class="out">ans = (2*2^n - 1)/(n + 1)
 ans = nchoosek(2*n, n)/2 + 4^n/2</pre>
+<pre class="ex" data-fn="symsum">syms k n
+symsum((-1)^k*nchoosek(n, k), k, 0, n)
+symsum(nchoosek(2*n, 2*k), k, 0, n)</pre>
+<pre class="out">ans = kroneckerDelta(n)
+ans = 4^n/2 + kroneckerDelta(n)/2</pre>
 <pre class="ex" data-fn="int">syms x
 F = int(1/(x*(x^2 + 1)^(1/3)), x)
 abs(double(subs(diff(F, x) - 1/(x*(x^2 + 1)^(1/3)), x, 2))) &lt; 1e-12</pre>
@@ -111,6 +116,13 @@ F = int(x*(x^3 + 1)^(1/3), x)
 abs(double(subs(diff(F, x) - x*(x^3 + 1)^(1/3), x, 2))) &lt; 1e-12</pre>
 <pre class="out">F = x^2*(x^3 + 1)^(1/3)/3 - log((x^3 + 1)^(1/3) - x)/9 + log(x^2 + x*(x^3 + 1)^(1/3) + (x^3 + 1)^(2/3))/18 + sqrt(3)*atan(sqrt(3)*(x^3 + 1)^(1/3)/(2*x + (x^3 + 1)^(1/3)))/9
 ans = 1</pre>
+<pre class="ex" data-fn="int">syms x
+int(1/(x*sqrt(x^3 + 2)), x)
+int(sqrt(exp(x) + 1), x)
+int(exp(x^(1/3)), x)</pre>
+<pre class="out">ans = sqrt(2)*log((sqrt(2)*sqrt(x^3 + 2) - 2)/(sqrt(2)*sqrt(x^3 + 2) + 2))/6
+ans = -log(sqrt(exp(x) + 1) + 1) + log(sqrt(exp(x) + 1) - 1) + 2*sqrt(exp(x) + 1)
+ans = exp(x^(1/3))*(3*x^(2/3) - 6*x^(1/3) + 6)</pre>
 <pre class="ex" data-fn="harmonic">syms k n
 harmonic(sym(10))
 h = symsum(1/k, k, 1, n)

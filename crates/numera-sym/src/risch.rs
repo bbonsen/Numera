@@ -2871,7 +2871,133 @@ fn dispatch(e: &Expr, x: &Expr, depth: usize) -> Verdict {
             return v;
         }
     }
+    if let Some(s) = root_subst(e, x) {
+        let v = s.verdict(e, x, depth);
+        if !matches!(v, Verdict::Unknown) {
+            return v;
+        }
+    }
     algebraic::algebraic(e, x, depth)
+}
+
+/// A mixed tower with one radical: `t = b^(1/n)` when the integrand has exponentials,
+/// logarithms or trigonometric functions and one radical base `b` that is linear
+/// fractional in `w`, `tⁿ = (α·w + β)/(γ·w + δ)`, with `w = x` or `w = e^(c·x)`.
+/// Then `w` is a rational function `W(t)`, and `x = W(t)` or `x = log(W(t))/c` with
+/// `e^(j·c·x) = W(t)ʲ`: the integrand becomes one in the transcendental tower over `ℚ(t)`
+/// (`log(√(x + 1) + 1)`, `exp(x^(1/3))`, `√(eˣ + 1)`). The fields `ℚ(x, b^(1/n))` (and
+/// with `e^(c·x)`) and `ℚ(t)` are the same, so a proof in `t` holds for `x`.
+fn root_subst(f: &Expr, x: &Expr) -> Option<Subst> {
+    use crate::algebra::{cancel, numden, subs};
+    fn radical(e: &Expr, x: &Expr, base: &mut Option<Expr>, n: &mut i128) -> Option<()> {
+        if e.free_of(x) {
+            return Some(());
+        }
+        if let Node::Pow(b, k) = e.node() {
+            if k.free_of(x) && !k.is_integer() && !matches!(b.node(), Node::Const(Const::E)) {
+                let q = k.as_num().filter(|q| q.is_exact())?;
+                if base.as_ref().is_some_and(|b0| b0 != b) {
+                    return None;
+                }
+                *base = Some(b.clone());
+                *n = Num::int(*n).lcm(q.denom()).as_integer()?;
+                return (*n <= 12).then_some(());
+            }
+        }
+        e.args().iter().try_for_each(|a| radical(a, x, base, n))
+    }
+    fn transcendental(e: &Expr) -> bool {
+        matches!(e.node(), Node::Fun(..)) || matches!(e.node(), Node::Pow(b, _) if matches!(b.node(), Node::Const(Const::E))) || e.args().iter().any(transcendental)
+    }
+    if !transcendental(f) {
+        return None;
+    }
+    let (mut base, mut n) = (None, 1i128);
+    radical(f, x, &mut base, &mut n)?;
+    let b = base?;
+    fn function(e: &Expr) -> bool {
+        matches!(e.node(), Node::Fun(..)) || e.args().iter().any(function)
+    }
+    if n < 2 || function(&b) {
+        return None;
+    }
+    let t = Expr::sym("%risch_t");
+    let tn = t.clone().powi(n);
+    // the radical's powers as powers of t
+    fn powers(e: &Expr, b: &Expr, t: &Expr, n: i128) -> Option<Expr> {
+        if let Node::Pow(b0, k) = e.node() {
+            if b0 == b && !k.is_integer() {
+                let m = k.as_num()?.mul(Num::int(n)).as_integer()?;
+                return Some(Expr::pow(t.clone(), Expr::int(m)));
+            }
+        }
+        let a = e.args();
+        if a.is_empty() {
+            return Some(e.clone());
+        }
+        Some(e.with_args(a.iter().map(|y| powers(y, b, t, n)).collect::<Option<_>>()?))
+    }
+    // e^(j·c·x) as wʲ, with w a symbol
+    fn exps(e: &Expr, x: &Expr, c: &Expr, w: &Expr) -> Expr {
+        if let Node::Pow(b0, u) = e.node() {
+            if matches!(b0.node(), Node::Const(Const::E)) {
+                if let Some(j) = crate::algebra::cancel(&(u.clone() / (c.clone() * x.clone()))).as_num().filter(|j| j.is_integer()).and_then(|j| j.as_integer()) {
+                    return Expr::pow(w.clone(), Expr::int(j));
+                }
+            }
+        }
+        let a = e.args();
+        if a.is_empty() {
+            return e.clone();
+        }
+        e.with_args(a.iter().map(|y| exps(y, x, c, w)).collect())
+    }
+    // w = x, or w = e^(c·x) for the first exponential in b
+    fn first_exp(e: &Expr, x: &Expr) -> Option<Expr> {
+        if let Node::Pow(b0, u) = e.node() {
+            if matches!(b0.node(), Node::Const(Const::E)) && !u.free_of(x) {
+                let c = crate::algebra::cancel(&(u.clone() / x.clone()));
+                return c.free_of(x).then_some(c);
+            }
+        }
+        e.args().iter().find_map(|a| first_exp(a, x))
+    }
+    let w = Expr::sym("%risch_w");
+    let (c, bw) = match first_exp(&b, x) {
+        Some(c) => (Some(c.clone()), exps(&b, x, &c, &w)),
+        None => (None, subs(&b, x, &w)),
+    };
+    if !bw.free_of(x) {
+        return None;
+    }
+    // tⁿ = (α·w + β)/(γ·w + δ)  ⇒  w = (δ·tⁿ − β)/(α − γ·tⁿ)
+    let (num, den) = numden(&cancel(&bw));
+    let (pn, pd) = (crate::poly::UPoly::from_expr(&crate::algebra::expand(&num), &w)?, crate::poly::UPoly::from_expr(&crate::algebra::expand(&den), &w)?);
+    if pn.deg() > 1 || pd.deg() > 1 || (pn.deg() < 1 && pd.deg() < 1) {
+        return None;
+    }
+    let co = |p: &crate::poly::UPoly, i: usize| Expr::num(p.0.get(i).cloned().unwrap_or(Num::ZERO));
+    let (al, be, ga, de) = (co(&pn, 1), co(&pn, 0), co(&pd, 1), co(&pd, 0));
+    if cancel(&(al.clone() * de.clone() - be.clone() * ga.clone())).is_zero() {
+        return None;
+    }
+    let big_w = cancel(&((de * tn.clone() - be) / (al - ga * tn)));
+    let g = powers(f, &b, &t, n)?;
+    let (g, big_x) = match &c {
+        None => (subs(&g, x, &big_w), big_w.clone()),
+        Some(c) => {
+            let g = subs(&exps(&g, x, c, &w), &w, &big_w);
+            let lx = big_w.clone().log() / c.clone();
+            (subs(&g, x, &lx), lx)
+        }
+    };
+    if !g.free_of(x) || !g.free_of(&w) {
+        return None;
+    }
+    let g = g * crate::calculus::diff(&big_x, &t);
+    let root = Expr::pow(b.clone(), Expr::num(Num::rat(1, n)));
+    trace("a radical in a mixed tower: t = b^(1/n)");
+    Some(Subst { g, var: t, back: vec![(Expr::sym("%risch_t"), root)], expand: false })
 }
 
 fn has_fun(e: &Expr, fun: Func) -> bool {
@@ -3595,6 +3721,21 @@ mod tests {
         found(Expr::one() / (x() * r(Expr::int(7) * x() + Expr::one(), 3)) - Expr::one() / ((x() - Expr::one()) * r(Expr::int(7) * x() + Expr::one(), 3)));
         none(r(c3.clone(), 3) / x() + r(c3.clone(), 3));
         none(x() * r(c3, 3).powi(2));
+        // residues in a number field: ±1/√2 at x = 0, through Y = √2·Y'
+        let two = Expr::int(2);
+        let three = Expr::int(3);
+        let sq = |e: Expr| e.sqrt();
+        found(Expr::one() / (x() * sq(x().powi(3) + two.clone())));
+        found(Expr::one() / (x() * r(x().powi(3) + two.clone(), 3)));
+        found(Expr::one() / (x() * r(x().powi(3) - two.clone(), 3)));
+        found(Expr::one() / (x() * sq(x().powi(4) + three.clone())));
+        found(Expr::one() / (x() * r(x().powi(4) + three.clone(), 4)));
+        // at irrational places: x³ = 2 (G = 3 there), x² = 3 (residues ±√10/40)
+        found(x().powi(2) / ((x().powi(3) - two.clone()) * sq(x().powi(3) + Expr::one())));
+        found(x() / ((x().powi(2) - three) * sq(x().powi(4) + Expr::one())));
+        // a logarithm over ℚ(√2), and an elliptic integral left over
+        none((Expr::one() / x() + Expr::one()) / sq(x().powi(3) + two.clone()));
+        none((Expr::one() / x() + x()) / r(x().powi(3) + two, 3));
     }
 
     #[test]
@@ -3637,6 +3778,27 @@ mod tests {
             }
         }
         assert!(unknown <= 2, "{unknown} undecided");
+    }
+
+    /// One radical of a linear fractional function of `x` or of `e^(c·x)`, together with
+    /// exponentials and logarithms: `t = b^(1/n)` puts it in the tower over `ℚ(t)`.
+    #[test]
+    fn radical_in_mixed_tower() {
+        set_time_scale(0);
+        let one = Expr::one();
+        let r = |e: Expr, k: i128| Expr::pow(e, Expr::num(Num::rat(1, k)));
+        found(((x() + one.clone()).sqrt() + one.clone()).log());
+        found(r(x(), 3).exp());
+        found((x().powi(2) + one.clone()).log() / x().sqrt());
+        found((x().exp() + one.clone()).sqrt());
+        found(one.clone() / (one.clone() + (x().exp() - one.clone()).sqrt()));
+        found(x().sqrt().exp() * (x().log() / x().sqrt() + Expr::int(2) / x()));
+        // erfi, Ei and dilogarithms
+        none(x().sqrt().exp() * x().log() / x().sqrt());
+        none(x().sqrt() * x().exp());
+        none(x().sqrt().exp() / x());
+        none(x() * (x().exp() + one.clone()).sqrt());
+        none((x() + one.clone()).sqrt().exp() / ((x() + one.clone()).sqrt() + one));
     }
 
     /// Random elementary functions: their derivatives are never reported non-elementary.
