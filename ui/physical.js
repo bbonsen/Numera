@@ -77,7 +77,15 @@
     signal_current: { w: 40, h: 60, ports: upright(40, 60), ins: [[0, 30, L]], body: path(`M0,30 H6`) + roundUpright(40, 60) + path(`M20,20 V39 M15,34 L20,40 L25,34`) },
     voltmeter: { w: 40, h: 60, ports: upright(40, 60), outs: [[40, 30, R]], body: roundUpright(40, 60, 13) + path(`M33,30 H40`), texts: [[20, 30, "V"]] },
     ammeter: { w: 80, h: 40, ports: pins(80, 40), outs: [[40, 40, B]], body: roundOnLine(80, 40, 13) + path(`M40,33 V40`), texts: [[40, 20, "A"]] },
+    potential_sensor: { w: 40, h: 60, ports: { p: [20, 0, T] }, outs: [[40, 30, R]], body: path(`M20,0 V17`) + circle(20, 30, 13, "fill") + path(`M33,30 H40`), texts: [[20, 30, "φ"]] },
+    // the current path left to right, the voltage path to the pins above and below it
+    power_sensor: {
+      w: 80, h: 60, ports: { pc: [0, 30, L], nc: [80, 30, R], pv: [40, 0, T], nv: [40, 60, B] }, outs: [[80, 50, R]],
+      body: path(`M0,30 H27 M53,30 H80 M40,0 V17 M40,43 V60 M50,39 L60,50 H80`) + circle(40, 30, 13, "fill"), texts: [[40, 30, "W"]],
+    },
     diode: { w: 70, h: 30, ports: pins(70, 30), body: path(`M0,15 H25 M45,15 H70`) + `<path class="sym solid" d="M25,5 L45,15 L25,25 Z"/>` + path(`M45,4 V26`, "thick") },
+    // a diode whose bar has the bent ends of a Zener
+    zener: { w: 70, h: 30, ports: pins(70, 30), body: path(`M0,15 H25 M45,15 H70`) + `<path class="sym solid" d="M25,5 L45,15 L25,25 Z"/>` + path(`M39,0 L45,4 V26 L51,30`, "thick") },
     // the control signal comes in from above
     switch: {
       w: 80, h: 40, ports: { p: [0, 30, L], n: [80, 30, R] }, ins: [[40, 0, T]],
@@ -128,6 +136,15 @@
     inertia: { w: 70, h: 50, ports: flanges(70, 50), body: path(`M0,25 H24 M46,25 H70`, "thick") + `<rect class="sym fill" x="24" y="4" width="22" height="42" rx="3"/>` },
     torsion_spring: { w: 80, h: 30, ports: flanges(80, 30), body: path(`M0,17 H16`, "thick") + path(coil(16, 64, 17)) + path(`M64,17 H80`, "thick") },
     rotational_damper: { w: 80, h: 30, ports: flanges(80, 30), body: path(dashpot(0, 80, 15)) },
+    rotational_spring_damper: {
+      w: 80, h: 56, ports: flanges(80, 56),
+      body: path(`M0,28 H14 M66,28 H80`, "thick") + path(`M14,10 V46 M66,10 V46`) + path(`M14,14 H22`) + path(coil(22, 58, 14, 4, 6)) + path(`M58,14 H66`) + path(dashpot(14, 66, 42, 7)),
+    },
+    // two discs pressed together
+    rotational_friction: {
+      w: 80, h: 50, ports: flanges(80, 50),
+      body: path(`M0,25 H30 M50,25 H80`, "thick") + `<rect class="sym fill" x="30" y="5" width="9" height="40"/><rect class="sym fill" x="41" y="5" width="9" height="40"/>`,
+    },
     angular_speed_source: {
       w: 60, h: 40, ports: { flange: [60, 20, R] }, ins: [[0, 20, L]],
       body: path(`M0,20 H14`) + `<rect class="sym fill" x="14" y="6" width="30" height="28" rx="2"/>` + path(`M44,20 H60`, "thick"), texts: [[29, 20, "ω"]],
@@ -135,6 +152,11 @@
     torque: {
       w: 60, h: 40, ports: { flange: [60, 20, R] }, ins: [[0, 20, L]],
       body: path(`M0,20 H14`) + path(`M20,29 A11,11 0 1 1 40,29`) + `<path class="sym solid" d="M35,26 L43,33 L44,23 Z"/>` + path(`M46,20 H60`, "thick"),
+    },
+    // a torque that follows the speed: a fan's blades
+    speed_torque: {
+      w: 60, h: 40, ports: { flange: [60, 20, R] },
+      body: path(`M14,20 L6,8 M14,20 L6,32 M14,20 H44`) + circle(14, 20, 3, "fill") + path(`M44,20 H60`, "thick"), texts: [[34, 10, "ω"]],
     },
     angle_sensor: { w: 60, h: 30, ports: { flange: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "φ"]] },
     angular_speed_sensor: { w: 60, h: 30, ports: { flange: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "ω"]] },
@@ -208,9 +230,17 @@
       body: path(`M0,30 H10`) + `<rect class="sym fill" x="10" y="14" width="80" height="32"/>` + path(`M50,14 V46 M40,0 V14 M60,0 V14 M30,46 V60 M50,46 V60 M70,46 V60`) +
         path(`M18,44 L26,16 M42,44 L34,16 M58,16 L82,44 M62,44 L86,16`, "thin"),
     },
+    // the heat ports of the two chambers on top, the air ports below
     gas_cylinder: {
-      w: 90, h: 40, ports: { port_a: [20, 40, B], port_b: [50, 40, B], flange: [90, 20, R] },
-      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M35,6 V34`, "thick") + path(`M35,20 H90`, "thick") + path(`M20,34 V40 M50,34 V40`) + `<path class="sym" d="M12,12 L17,20 L12,28"/>`,
+      w: 90, h: 40, ports: { port_a: [20, 40, B], port_b: [50, 40, B], flange: [90, 20, R], heat_a: [20, 0, T], heat_b: [50, 0, T] },
+      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M35,6 V34`, "thick") + path(`M35,20 H90`, "thick") + path(`M20,34 V40 M50,34 V40`) +
+        path(`M20,0 V6 M50,0 V6`, "thin") + `<path class="sym" d="M12,12 L17,20 L12,28"/>`,
+    },
+    // three cells of a spool: crossed (u < 0), closed centre, parallel (u > 0), with open triangles for air
+    valve43: {
+      w: 100, h: 60, ports: { A: [40, 0, T], B: [60, 0, T], P: [40, 60, B], E: [60, 60, B] }, ins: [[0, 30, L]],
+      body: path(`M0,30 H8`) + `<rect class="sym fill" x="8" y="14" width="84" height="32"/>` + path(`M36,14 V46 M64,14 V46 M40,0 V14 M60,0 V14 M40,46 V60 M60,46 V60`) +
+        path(`M14,44 L30,16 M30,44 L14,16 M70,44 V16 M86,16 V44 M44,22 H56 M44,38 H56`, "thin"),
     },
     gas_pressure_sensor: { w: 50, h: 50, ports: { port: [20, 50, B] }, outs: [[50, 10, R], [50, 30, R]], body: circle(20, 20, 12, "fill") + path(`M20,32 V50 M30,13 L36,10 H50 M30,27 L36,30 H50`), texts: [[20, 20, "p"]] },
     gas_flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "ṁ"]] },
@@ -232,11 +262,13 @@
     fixed_temperature: { w: 50, h: 40, ports: { port: [50, 20, R] }, body: `<rect class="sym fill" x="4" y="6" width="30" height="28"/>` + path(`M34,20 H50`), texts: [[19, 20, "T"]] },
     prescribed_temperature: { w: 60, h: 40, ports: { port: [60, 20, R] }, ins: [[0, 20, L]], body: path(`M0,20 H12`) + `<rect class="sym fill" x="12" y="6" width="30" height="28"/>` + path(`M42,20 H60`), texts: [[27, 20, "T"]] },
     heater: { w: 60, h: 40, ports: { port: [60, 20, R] }, ins: [[0, 20, L]], body: path(`M0,20 H10`) + `<rect class="sym fill" x="10" y="6" width="32" height="28"/>` + path(zigzag(14, 38, 20, 3, 6)) + path(`M42,20 H60`) },
+    fixed_heat_flow: { w: 60, h: 40, ports: { port: [60, 20, R] }, body: `<rect class="sym fill" x="6" y="6" width="36" height="28"/>` + path(`M42,20 H60`) + path(`M14,20 H34 M28,14 L34,20 L28,26`), texts: [[24, 12, "Q"]] },
     heating_resistor: {
       w: 80, h: 45, ports: { p: [0, 15, L], n: [80, 15, R], heat: [40, 45, B] },
       body: path(`M0,15 H18`) + path(zigzag(18, 62, 15, 3, 8)) + path(`M62,15 H80`) + path(`M40,27 V45 M34,30 q3,3 0,6 M46,30 q3,3 0,6`),
     },
     temperature_sensor: { w: 60, h: 30, ports: { port: [0, 15, L] }, outs: [[60, 15, R]], body: sensorBody(60, 30), texts: [[30, 15, "T"]] },
+    relative_temperature_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "ΔT"]] },
     heat_flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "Q"]] },
     // ---- planar mechanics: frames are small circles on the links
     planar_fixed: { w: 34, h: 50, ports: { frame: [34, 25, R] }, body: path(wall(16, 5, 45)) + path(`M16,25 H30`, "thick") + circle(30, 25, 3, "fill") },

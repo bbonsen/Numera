@@ -1995,14 +1995,19 @@ reduces them and solves them while the simulation runs, next to the ordinary blo
 <p><b>Components.</b> The palette has a group per domain:</p>
 <ul>
 <li><b>Electrical</b>: Ground, Resistor, Capacitor, Inductor, ConstantVoltage, ConstantCurrent, SignalVoltage, SignalCurrent,
-VoltageSensor, CurrentSensor, EMF (an ideal DC machine between a circuit and a shaft), Diode, IdealSwitch (closed while its
+Conductor (<code>i = G v</code>), VoltageSensor, CurrentSensor, PotentialSensor (a pin's voltage to ground), PowerSensor (the current
+from <code>pc</code> to <code>nc</code> times the voltage between <code>pv</code> and <code>nv</code>), EMF (an ideal DC machine between a circuit and a shaft), Diode,
+ZDiode (a Zener diode: it also conducts backwards once the reverse voltage reaches <code>Vz</code>), IdealSwitch (closed while its
 control signal is above 0.5), VariableResistor (its resistance a signal), IdealOpAmp (no input current or voltage; use it with
 feedback, as in an inverting amplifier or an integrator) and IdealTransformer (<code>v1 = n v2</code>, no losses).</li>
 <li><b>Translational</b>: Fixed, Mass, Spring, Damper, SpringDamper, Force, Position, SpeedSource (follows its speed signal
 through a first-order filter of cut-off <code>f_crit</code>), PositionSensor, SpeedSensor, ForceSensor,
 HardStop (end stops between <code>s_min</code> and <code>s_max</code>) and Friction (sticks until the force reaches <code>F_s</code>,
-then slides against <code>F_c</code>).</li>
-<li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, Torque, AngularSpeedSource (as SpeedSource), AngleSensor, AngularSpeedSensor, TorqueSensor,
+then slides against <code>F_c</code>; one that starts moving slides from the start).</li>
+<li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, RotationalSpringDamper (a flexible shaft or coupling),
+RotationalFriction (a bearing or a brake held on: sticks until the torque reaches <code>tau_s</code>, then slips against <code>tau_c</code>),
+Torque, LinearSpeedDependentTorque and QuadraticSpeedDependentTorque (<code>tau_nominal</code> at <code>w_nominal</code>, with the speed or its
+square; negative is a load, such as a fan), AngularSpeedSource (as SpeedSource), AngleSensor, AngularSpeedSensor, TorqueSensor,
 IdealGear (<code>ratio</code>) and RackPinion (a shaft driving a rack, radius <code>r</code>).</li>
 <li><b>Hydraulic</b> (pressures in Pa above the tank, flows in m³/s, the liquid incompressible): Tank (the reference),
 SignalPressure, SignalFlow, Pump (a shaft turns it: <code>D</code> m³ per radian), Pipe (laminar, <code>dp = R q</code>), Orifice
@@ -2017,14 +2022,16 @@ energy flow of the gas): GasReservoir (the atmosphere or a supply at <code>p0</c
 from a signal), GasMassFlowSource, GasVolume (a rigid tank holding mass and energy; its heat port exchanges heat with the thermal
 library, and it is adiabatic when left open), GasOrifice (compressible flow, choked below the critical pressure ratio 0.528, laminar near
 equal pressures below <code>pr_lam</code>), GasValve (an orifice opened by a signal 0…1), GasValve52 (a 5/2 valve: <code>u</code> = 1
-connects P to A and B to the exhaust EB, <code>u</code> = 0 P to B and A to EA), GasCylinder (double-acting, each chamber with its own
-pressure and temperature; the rod's area sees the ambient pressure), GasPressureSensor (pressure and temperature) and GasFlowSensor.
+connects P to A and B to the exhaust EB, <code>u</code> = 0 P to B and A to EA), GasValve43 (a 4/3 valve, closed centre: <code>u</code> from 0
+to 1 connects P to A and B to the exhaust E, from 0 to −1 P to B and A to E), GasCylinder (double-acting, each chamber with its own
+pressure and temperature; the rod's area sees the ambient pressure; the heat ports <code>heat_a</code> and <code>heat_b</code> exchange heat
+with each chamber's gas, adiabatic when left open), GasPressureSensor (pressure and temperature) and GasFlowSensor.
 Put a volume, a reservoir or a source at every node: a node of orifices alone has no temperature while nothing flows. A port left open
 is sealed.</li>
 <li><b>Thermal</b> (temperatures in kelvin, heat flows in W): HeatCapacitor (a thermal mass, starting at <code>T0</code>),
-ThermalConductor, Convection (<code>h A</code>), Radiation (<code>σ ε A (T_a⁴ − T_b⁴)</code>), FixedTemperature (the surroundings),
-PrescribedTemperature, Heater (a heat flow from a signal), HeatingResistor (an electrical resistor whose power heats its heat port),
-TemperatureSensor and HeatFlowSensor. For °C, subtract 273.15 from a sensor's output.</li>
+ThermalConductor, ThermalResistor (<code>dT = R Q</code>), Convection (<code>h A</code>), Radiation (<code>σ ε A (T_a⁴ − T_b⁴)</code>), FixedTemperature (the surroundings),
+PrescribedTemperature, Heater (a heat flow from a signal), FixedHeatFlow (a constant one), HeatingResistor (an electrical resistor whose
+power heats its heat port), TemperatureSensor, RelativeTemperatureSensor (<code>port_a.T − port_b.T</code>) and HeatFlowSensor. For °C, subtract 273.15 from a sensor's output.</li>
 <li><b>Planar mechanics</b> (bodies moving in the x–y plane, gravity along −y): a <b>frame</b> port carries a point's position
 <code>x</code>, <code>y</code> and angle <code>phi</code>, and the forces <code>fx</code>, <code>fy</code> (in the world's axes) and torque
 <code>tau</code> there. PlanarFixed (the world), Body (mass <code>m</code> and inertia <code>J</code> at its centre of mass, its frame;
@@ -2088,7 +2095,14 @@ table with <code>t</code> and a column per measured signal, named as the model's
 <code>[t v]</code>. It minimizes the misfit with <code>lsqnonlin</code> and reports <code>info.fit</code> (the fit percentage of
 <code>compare</code>), <code>info.std</code> and <code>info.ci95</code> (from the Jacobian and the residual), <code>info.correlation</code>,
 and <code>info.determined</code> with <code>info.notes</code> saying which parameters the data cannot determine (two inertias on one
-shaft, a parameter the outputs do not depend on) or determine poorly.</p>
+shaft, a parameter the outputs do not depend on) or determine poorly. <b>Several experiments</b> are a cell array of data, each with its
+own inputs in a field <code>vars</code> (for example <code>vars.Vin = [t v]</code>, set for that run only); a parameter given as
+<code>struct("start", 0, "lower", -10, "upper", 10, "each", true)</code> has one value per experiment, which is how an initial condition
+(a model parameter such as an inertia's <code>w0</code>) is fitted. <code>opts.outputs</code> names the signals to fit, or maps a model
+signal to the data column measuring it (<code>struct("w", "speed")</code>); <code>opts.weights</code> weighs them; other fields go to
+<code>lsqnonlin</code>; an <code>OutputFcn</code> is called every iteration with the parameters in their own units (in the order of
+<code>info.names</code>) and <code>optimValues.fval</code> the residual, and returning true stops with the values so far. A recorded live run read with <code>nrecread</code> is data like any other (a vector point's element
+<code>block_2</code> matches the model's <code>block[2]</code>). <code>info.notes</code> is a cell array of strings.</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are
@@ -2104,7 +2118,7 @@ out of the firmware.</p>
 in a subsystem is one of its physical ports: link the components inside to it, and outside link to the port of that name on the
 subsystem's block (its <b>side</b> puts it on the left or right). What is linked to it inside and outside is one node, so a network
 can spread over several levels and is simulated, linearized and generated to C as one. <b>Make subsystem</b> adds the connection
-ports itself. A network in an enabled or action subsystem pauses while the subsystem is off and holds its states, or starts again from its start values when the subsystem resets its states; all of the network must be in that one subsystem, and a triggered subsystem refuses one. A library block made from a subsystem with connection ports has them as its physical ports too. In the file a subsystem has its own
+ports itself. A network in an enabled or action subsystem pauses while the subsystem is off and holds its states, or starts again from its start values when the subsystem resets its states; all of the network must be in that one subsystem. In a triggered subsystem a network is a continuous system sampled at the triggers, like an integrator there: it runs all the time with its inputs held from the latest trigger (switching modes when it must), and its outputs are taken at the triggers. A library block made from a subsystem with connection ports has them as its physical ports too. In the file a subsystem has its own
 <code>"links"</code>, and outside its ports are <code>"plant.p"</code>.</p>
 <p><b>From Modelica.</b> <code>importmodelica("circuit.mo", "circuit.nsim")</code> (or <code>numera modelica circuit.mo</code>)
 reads a Modelica model built from Standard Library components that Numera has — resistors, capacitors, sources and sensors,

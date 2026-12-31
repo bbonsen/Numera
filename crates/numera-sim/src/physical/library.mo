@@ -56,6 +56,13 @@ equation
   v = R * i;
   annotation(icon = "resistor", label = R, domain = "electrical");
 end Resistor;
+model Conductor "Linear conductor: i = G v"
+  extends OnePort;
+  parameter Real G(unit = "S") = 1 "Conductance";
+equation
+  i = G * v;
+  annotation(icon = "resistor", label = G, domain = "electrical");
+end Conductor;
 
 model Capacitor "Ideal capacitor"
   extends OnePort(v(start = v0));
@@ -132,6 +139,25 @@ equation
   n.i = -i;
   annotation(icon = "ammeter", domain = "electrical");
 end CurrentSensor;
+model PotentialSensor "Measures the potential of a pin (its voltage to ground)"
+  Pin p;
+  output Real phi(unit = "V") "Potential";
+equation
+  p.i = 0;
+  phi = p.v;
+  annotation(icon = "potential_sensor", domain = "electrical");
+end PotentialSensor;
+model PowerSensor "Measures the power v i: the current from pc to nc, the voltage between pv and nv"
+  Pin pc, nc, pv, nv;
+  output Real power(unit = "W") "Power";
+equation
+  pc.v = nc.v;
+  0 = pc.i + nc.i;
+  pv.i = 0;
+  nv.i = 0;
+  power = (pv.v - nv.v) * pc.i;
+  annotation(icon = "power_sensor", domain = "electrical");
+end PowerSensor;
 
 model Diode "Ideal diode: conducts from p to n, blocks the other way"
   extends OnePort;
@@ -146,6 +172,22 @@ equation
   i = s * (if off then Goff else 1) + Goff * Vf;
   annotation(icon = "diode", domain = "electrical");
 end Diode;
+model ZDiode "Zener diode: conducts from p to n, blocks the other way until the reverse voltage reaches Vz, then conducts backwards (a voltage reference, a clamp)"
+  extends OnePort;
+  parameter Real Ron(unit = "Ohm") = 1e-5 "Resistance when conducting (forward and in breakdown)";
+  parameter Real Goff(unit = "S") = 1e-5 "Conductance when blocking";
+  parameter Real Vf(unit = "V") = 0 "Forward voltage";
+  parameter Real Vz(unit = "V") = 5.1 "Breakdown (Zener) voltage, positive";
+  Boolean off(start = true) "Blocking (outside breakdown)";
+  Integer zmode(start = 0) "0 forward or blocking, 1 in breakdown";
+  Real s "Curve parameter: the current when conducting forward, the voltage while blocking, the current beyond the knee in breakdown (0 at the knee, negative)";
+equation
+  off = s < 0;
+  zmode = if pre(zmode) == 0 then (if s < -(Vz + Vf) then 1 else 0) else (if s > 0 then 0 else 1);
+  v = if zmode == 1 then -Vz + s * Ron elseif off then s + Vf else s * Ron + Vf;
+  i = if zmode == 1 then -Goff * Vz + s elseif off then Goff * (s + Vf) else s + Goff * Vf;
+  annotation(icon = "zener", domain = "electrical");
+end ZDiode;
 
 model IdealSwitch "Ideal switch, closed while its control signal is above 0.5 (a transistor in a converter)"
   extends OnePort;
@@ -326,6 +368,7 @@ model Friction "Dry friction between two flanges: they stick until the force exc
   parameter Real F_s(unit = "N") = 10 "Static friction (break-away force)";
   parameter Real F_c(unit = "N") = 8 "Sliding (Coulomb) friction";
   parameter Real d(unit = "N.s/m") = 0 "Viscous friction";
+  parameter Real v_small(unit = "m/s") = 1e-6 "Sliding speed above which it slides from the start (it starts stuck below)";
   Real v_rel(unit = "m/s") "Sliding speed";
   Real a_rel(unit = "m/s2") "Sliding acceleration";
   Real sa "Curve parameter: f / F_s while stuck, a_rel + 1 or a_rel - 1 while sliding";
@@ -333,7 +376,7 @@ model Friction "Dry friction between two flanges: they stick until the force exc
 equation
   v_rel = der(s_rel);
   a_rel = der(v_rel);
-  mode = if pre(mode) == 0 then (if sa > 1 then 2 elseif sa < -1 then -2 else 0)
+  mode = if pre(mode) == 0 then (if v_rel > v_small then 1 elseif v_rel < -v_small then -1 elseif sa > 1 then 2 elseif sa < -1 then -2 else 0)
     elseif pre(mode) == 2 then (if v_rel > 0 then 1 elseif sa < 1 then 0 else 2)
     elseif pre(mode) == -2 then (if v_rel < 0 then -1 elseif sa > -1 then 0 else -2)
     elseif pre(mode) == 1 then (if v_rel < 0 then 0 else 1)
@@ -422,6 +465,37 @@ equation
   tau = d * (der(flange_b.phi) - der(flange_a.phi));
   annotation(icon = "rotational_damper", label = d, domain = "rotational");
 end RotationalDamper;
+model RotationalSpringDamper "Torsion spring and rotational damper in parallel (a flexible shaft, a coupling)"
+  extends PartialRotCompliant;
+  parameter Real c(unit = "N.m/rad") = 100 "Stiffness";
+  parameter Real d(unit = "N.m.s/rad") = 0.1 "Damping";
+  parameter Real phi_rel0(unit = "rad") = 0 "Unstretched twist";
+equation
+  tau = c * (phi_rel - phi_rel0) + d * der(phi_rel);
+  annotation(icon = "rotational_spring_damper", label = c, domain = "rotational");
+end RotationalSpringDamper;
+model RotationalFriction "Dry friction between two flanges (a bearing, a brake held on): they stick until the torque exceeds tau_s, then slip against tau_c"
+  extends PartialRotCompliant;
+  parameter Real tau_s(unit = "N.m") = 1 "Static friction (break-away torque)";
+  parameter Real tau_c(unit = "N.m") = 0.8 "Sliding (Coulomb) friction";
+  parameter Real d(unit = "N.m.s/rad") = 0 "Viscous friction";
+  parameter Real w_small(unit = "rad/s") = 1e-6 "Slip speed above which it slips from the start (it starts stuck below)";
+  Real w_rel(unit = "rad/s") "Slip speed";
+  Real a_rel(unit = "rad/s2") "Slip acceleration";
+  Real sa "Curve parameter: tau / tau_s while stuck, a_rel + 1 or a_rel - 1 while slipping";
+  Integer mode(start = 0) "0 stuck, 1 forward, -1 backward, 2 and -2 starting";
+equation
+  w_rel = der(phi_rel);
+  a_rel = der(w_rel);
+  mode = if pre(mode) == 0 then (if w_rel > w_small then 1 elseif w_rel < -w_small then -1 elseif sa > 1 then 2 elseif sa < -1 then -2 else 0)
+    elseif pre(mode) == 2 then (if w_rel > 0 then 1 elseif sa < 1 then 0 else 2)
+    elseif pre(mode) == -2 then (if w_rel < 0 then -1 elseif sa > -1 then 0 else -2)
+    elseif pre(mode) == 1 then (if w_rel < 0 then 0 else 1)
+    else (if w_rel > 0 then 0 else -1);
+  a_rel = if mode == 0 then 0 elseif mode > 0 then sa - 1 else sa + 1;
+  tau = if mode == 0 then tau_s * sa elseif mode > 0 then tau_c + d * w_rel else -tau_c + d * w_rel;
+  annotation(icon = "rotational_friction", label = tau_s, domain = "rotational");
+end RotationalFriction;
 
 model AngularSpeedSource "Turns a flange at the angular speed of a signal, followed through a first-order filter of cut-off f_crit (an ideal speed-controlled motor)"
   RotFlange flange;
@@ -445,6 +519,26 @@ equation
   flange.tau = -tau;
   annotation(icon = "torque", domain = "rotational");
 end Torque;
+model LinearSpeedDependentTorque "Torque in proportion to the speed: tau = tau_nominal w / w_nominal (a negative tau_nominal is a load, a generator, a fan at low speed)"
+  RotFlange flange;
+  parameter Real tau_nominal(unit = "N.m") = -1 "Torque at the nominal speed (negative: a load)";
+  parameter Real w_nominal(unit = "rad/s") = 100 "Nominal speed";
+  Real w(unit = "rad/s") "Speed";
+equation
+  w = der(flange.phi);
+  flange.tau = -tau_nominal * w / w_nominal;
+  annotation(icon = "speed_torque", label = tau_nominal, domain = "rotational");
+end LinearSpeedDependentTorque;
+model QuadraticSpeedDependentTorque "Torque with the square of the speed, against the motion for a negative tau_nominal: tau = tau_nominal (w / w_nominal) |w / w_nominal| (a fan, a pump, a propeller)"
+  RotFlange flange;
+  parameter Real tau_nominal(unit = "N.m") = -1 "Torque at the nominal speed (negative: a load)";
+  parameter Real w_nominal(unit = "rad/s") = 100 "Nominal speed";
+  Real w(unit = "rad/s") "Speed";
+equation
+  w = der(flange.phi);
+  flange.tau = -tau_nominal * (w / w_nominal) * abs(w / w_nominal);
+  annotation(icon = "speed_torque", label = tau_nominal, domain = "rotational");
+end QuadraticSpeedDependentTorque;
 
 model AngleSensor "Measures the angle of a flange"
   RotFlange flange;
@@ -873,9 +967,71 @@ equation
   annotation(icon = "valve52", domain = "pneumatic");
 end GasValve52;
 
-model GasCylinder "Double-acting pneumatic cylinder: chamber A pushes the rod (flange) out, chamber B on the rod side pushes it in; the rod's own area sees the ambient pressure"
+model GasValve43 "4/3 directional valve for a gas, closed centre: u from 0 to 1 connects P to A and B to the exhaust E, from 0 to -1 P to B and A to E"
+  GasPort P, A, B, E;
+  input Real u "Spool position, -1 to 1";
+  parameter Real A_max(unit = "m2") = 1e-5 "Area of each path when fully open";
+  parameter Real A_leak(unit = "m2") = 1e-10 "Area of each path when closed";
+  parameter Real Cd = 0.8 "Discharge coefficient";
+  parameter Real pr_lam = 0.999 "Pressure ratio above which the flow is laminar (linear in the pressure drop)";
+  parameter Real R(unit = "J/(kg.K)") = 287.05 "Specific gas constant (air)";
+  parameter Real cp(unit = "J/(kg.K)") = 1004.5 "Specific heat at constant pressure (air)";
+  Real pu_pa(unit = "Pa") "Upstream pressure, P to A";
+  Real pr_pa "Pressure ratio (downstream / upstream, at least the critical ratio), P to A";
+  Real F_pa "Flow function of the pressure ratio, P to A";
+  Real T_pa(unit = "K") "Upstream temperature, P to A";
+  Real m_pa(unit = "kg/s") "Mass flow, P to A";
+  Real pu_br(unit = "Pa") "Upstream pressure, B to R";
+  Real pr_br "Pressure ratio (downstream / upstream, at least the critical ratio), B to R";
+  Real F_br "Flow function of the pressure ratio, B to R";
+  Real T_br(unit = "K") "Upstream temperature, B to R";
+  Real m_br(unit = "kg/s") "Mass flow, B to R";
+  Real pu_pb(unit = "Pa") "Upstream pressure, P to B";
+  Real pr_pb "Pressure ratio (downstream / upstream, at least the critical ratio), P to B";
+  Real F_pb "Flow function of the pressure ratio, P to B";
+  Real T_pb(unit = "K") "Upstream temperature, P to B";
+  Real m_pb(unit = "kg/s") "Mass flow, P to B";
+  Real pu_ar(unit = "Pa") "Upstream pressure, A to R";
+  Real pr_ar "Pressure ratio (downstream / upstream, at least the critical ratio), A to R";
+  Real F_ar "Flow function of the pressure ratio, A to R";
+  Real T_ar(unit = "K") "Upstream temperature, A to R";
+  Real m_ar(unit = "kg/s") "Mass flow, A to R";
+equation
+  pu_pa = (P.p + A.p + abs(P.p - A.p)) / 2;
+  pr_pa = (((P.p + A.p - abs(P.p - A.p)) / (2 * pu_pa)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((P.p + A.p - abs(P.p - A.p)) / (2 * pu_pa)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_pa = pr_pa ^ (2 * (cp - R) / cp) - pr_pa ^ ((2 * cp - R) / cp);
+  T_pa = (P.T + A.T) / 2 + sign((P.p - A.p) / pu_pa) * (P.T - A.T) / 2;
+  m_pa = Cd * (A_max * (u + abs(u)) / 2 + A_leak) * sign((P.p - A.p) / pu_pa) * pu_pa * sqrt(2 * cp / (R ^ 2 * T_pa)) * F_pa / (F_pa ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_br = (B.p + E.p + abs(B.p - E.p)) / 2;
+  pr_br = (((B.p + E.p - abs(B.p - E.p)) / (2 * pu_br)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((B.p + E.p - abs(B.p - E.p)) / (2 * pu_br)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_br = pr_br ^ (2 * (cp - R) / cp) - pr_br ^ ((2 * cp - R) / cp);
+  T_br = (B.T + E.T) / 2 + sign((B.p - E.p) / pu_br) * (B.T - E.T) / 2;
+  m_br = Cd * (A_max * (u + abs(u)) / 2 + A_leak) * sign((B.p - E.p) / pu_br) * pu_br * sqrt(2 * cp / (R ^ 2 * T_br)) * F_br / (F_br ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_pb = (P.p + B.p + abs(P.p - B.p)) / 2;
+  pr_pb = (((P.p + B.p - abs(P.p - B.p)) / (2 * pu_pb)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((P.p + B.p - abs(P.p - B.p)) / (2 * pu_pb)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_pb = pr_pb ^ (2 * (cp - R) / cp) - pr_pb ^ ((2 * cp - R) / cp);
+  T_pb = (P.T + B.T) / 2 + sign((P.p - B.p) / pu_pb) * (P.T - B.T) / 2;
+  m_pb = Cd * (A_max * (abs(u) - u) / 2 + A_leak) * sign((P.p - B.p) / pu_pb) * pu_pb * sqrt(2 * cp / (R ^ 2 * T_pb)) * F_pb / (F_pb ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_ar = (A.p + E.p + abs(A.p - E.p)) / 2;
+  pr_ar = (((A.p + E.p - abs(A.p - E.p)) / (2 * pu_ar)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((A.p + E.p - abs(A.p - E.p)) / (2 * pu_ar)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_ar = pr_ar ^ (2 * (cp - R) / cp) - pr_ar ^ ((2 * cp - R) / cp);
+  T_ar = (A.T + E.T) / 2 + sign((A.p - E.p) / pu_ar) * (A.T - E.T) / 2;
+  m_ar = Cd * (A_max * (abs(u) - u) / 2 + A_leak) * sign((A.p - E.p) / pu_ar) * pu_ar * sqrt(2 * cp / (R ^ 2 * T_ar)) * F_ar / (F_ar ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  P.mdot = m_pa + m_pb;
+  P.H = cp * (T_pa * m_pa + T_pb * m_pb);
+  A.mdot = m_ar - m_pa;
+  A.H = cp * (T_ar * m_ar - T_pa * m_pa);
+  B.mdot = m_br - m_pb;
+  B.H = cp * (T_br * m_br - T_pb * m_pb);
+  E.mdot = -(m_br + m_ar);
+  E.H = -cp * (T_br * m_br + T_ar * m_ar);
+  annotation(icon = "valve43", domain = "pneumatic");
+end GasValve43;
+
+model GasCylinder "Double-acting pneumatic cylinder: chamber A pushes the rod (flange) out, chamber B on the rod side pushes it in; the rod's own area sees the ambient pressure; each chamber's heat port exchanges heat with its gas (adiabatic when not connected)"
   GasPort port_a, port_b;
   Flange flange;
+  HeatPort heat_a, heat_b;
   parameter Real A_a(unit = "m2") = 8e-4 "Piston area (chamber A)";
   parameter Real A_b(unit = "m2") = 6e-4 "Annulus area (chamber B, the rod side)";
   parameter Real L(unit = "m") = 0.1 "Stroke: chamber B is empty but for V0 at s = L";
@@ -897,10 +1053,12 @@ equation
   p_b = port_b.p;
   T_a = port_a.T;
   T_b = port_b.T;
+  T_a = heat_a.T;
+  T_b = heat_b.T;
   (der(p_a) * (V0 + A_a * s) + p_a * A_a * der(s)) / T_a - p_a * (V0 + A_a * s) * der(T_a) / T_a ^ 2 = R * port_a.mdot;
-  (cp - R) / R * (der(p_a) * (V0 + A_a * s) + p_a * A_a * der(s)) = port_a.H - p_a * A_a * der(s);
+  (cp - R) / R * (der(p_a) * (V0 + A_a * s) + p_a * A_a * der(s)) = port_a.H - p_a * A_a * der(s) + heat_a.Q;
   (der(p_b) * (V0 + A_b * (L - s)) - p_b * A_b * der(s)) / T_b - p_b * (V0 + A_b * (L - s)) * der(T_b) / T_b ^ 2 = R * port_b.mdot;
-  (cp - R) / R * (der(p_b) * (V0 + A_b * (L - s)) - p_b * A_b * der(s)) = port_b.H + p_b * A_b * der(s);
+  (cp - R) / R * (der(p_b) * (V0 + A_b * (L - s)) - p_b * A_b * der(s)) = port_b.H + p_b * A_b * der(s) + heat_b.Q;
   flange.f = p_b * A_b - p_a * A_a + p_amb * (A_a - A_b);
   annotation(icon = "gas_cylinder", label = A_a, domain = "pneumatic");
 end GasCylinder;
@@ -960,6 +1118,13 @@ equation
   Q = G * dT;
   annotation(icon = "thermal_conductor", label = G, domain = "thermal");
 end ThermalConductor;
+model ThermalResistor "Thermal resistance: dT = R Q"
+  extends ThermalTwoPort;
+  parameter Real R(unit = "K/W") = 1 "Thermal resistance";
+equation
+  dT = R * Q;
+  annotation(icon = "thermal_conductor", label = R, domain = "thermal");
+end ThermalResistor;
 
 model Convection "Convection from a surface (port_a) to a fluid (port_b): Q = h A dT"
   extends ThermalTwoPort;
@@ -1003,6 +1168,13 @@ equation
   port.Q = -P;
   annotation(icon = "heater", domain = "thermal");
 end Heater;
+model FixedHeatFlow "Constant heat flow into a node"
+  HeatPort port;
+  parameter Real Q_flow(unit = "W") = 0 "Heat flow into the node";
+equation
+  port.Q = -Q_flow;
+  annotation(icon = "fixed_heat_flow", label = Q_flow, domain = "thermal");
+end FixedHeatFlow;
 
 model HeatingResistor "Resistor that heats: its electrical power flows out of its heat port"
   extends OnePort;
@@ -1024,6 +1196,15 @@ equation
   T = port.T;
   annotation(icon = "temperature_sensor", domain = "thermal");
 end TemperatureSensor;
+model RelativeTemperatureSensor "Measures the temperature difference port_a - port_b"
+  HeatPort port_a, port_b;
+  output Real dT(unit = "K") "port_a.T - port_b.T";
+equation
+  port_a.Q = 0;
+  port_b.Q = 0;
+  dT = port_a.T - port_b.T;
+  annotation(icon = "relative_temperature_sensor", domain = "thermal");
+end RelativeTemperatureSensor;
 
 model HeatFlowSensor "Measures the heat flow from port_a to port_b"
   HeatPort port_a, port_b;

@@ -1021,6 +1021,62 @@ in the repository.
     against a spring (0.08 m), and a 4/3 valve driving one out at the orifice limit
     (≈ 0.107 m/s), back in, and stopping at the closed centre.
 
+### Round 15 as built: simfit for real use, pneumatic heat and 4/3 valve, triggered networks, more MSL
+
+- **`simfit` with several experiments** (`fit.rs`): `data` may be a cell array; each experiment
+  is a struct or table with `t` and its measured columns, and a struct's field `vars` holds
+  workspace values set for that run only and restored afterwards (the input a From Workspace
+  block reads, say). A parameter is `[start lower upper]` or a struct with `start`, `lower`,
+  `upper` and `each`; with `each` it has one entry per experiment in the optimizer's vector, which
+  fits initial conditions (any model parameter, such as an Inertia's `w0`). `opts.outputs` maps
+  model signals to data columns (`struct("w", "speed")`), `opts.weights` weighs signals. The
+  residual is the experiments' normalized errors one after the other, so the sum of squares is
+  still Σ w² (1 − fit/100)² with `compare`'s fit. `info.fit` has a row per signal over the
+  experiments, `info.sim` a cell per experiment, and `std`, `ci95` and `determined` a value per
+  experiment for an `each` parameter; notes name them `w0(2)`. The single-experiment call is
+  unchanged. Checked: two runs of the motor with different voltages, the second starting at
+  100 rad/s, give J, b and both initial speeds.
+- **simfit's uncertainty from its own Jacobian**: lsqnonlin's Jacobian (forward differences
+  of about 1e-8) is swamped by an adaptive solver's error, and the UI session found that two
+  inertias on one shaft were told apart or not depending on the start value. At the optimum
+  simfit now takes central differences of 1e-4 in the optimizer's units (one-sided at a bound),
+  adaptive solvers at tolerances 100 times tighter. A parameter whose column moves the outputs
+  by less than 1% of their variation is undetermined; so are those in a direction where the
+  Gram matrix of the unit-normalized columns has an eigenvalue below 1e-6 (a correlation of
+  their effects independent of their scales); the covariance is the pseudo-inverse over the
+  rest. `info.notes` is always a cell array. Recordings read with the sim session's `nrecread`
+  are data as they are; a column `block_j` matches the model's `block[j]`.
+- **Pneumatics**: GasCylinder has heat ports `heat_a` and `heat_b` (the chambers' energy
+  balances get `+ heat.Q`; open ports keep them adiabatic). Checked: a clamped cylinder's chamber
+  A cools through a wall as `300 + 50 e^(−t/τ)` with `τ = cv m / G` and its pressure follows,
+  while B (open port) stays put. **GasValve43**: a closed-centre 4/3 valve with four orifice paths
+  (P–A, B–E for u > 0; P–B, A–E for u < 0; each `A_max |u|` plus `A_leak`). The exhaust port is
+  `E`, as `R` is the gas constant. Checked: choked filling at the textbook mass flow, the venting
+  chamber expanding isentropically (`p/p0 = (T/T0)^(γ/(γ−1))` to 1e-6), the reverse direction,
+  and only leakage at u = 0. Both in generated C (SIL, a sine-driven valve and a heated chamber).
+- **Networks in triggered subsystems**: the refusals in `physical/mod.rs` and `engine.rs` are
+  gone. The engine already treats continuous states in a triggered subsystem as integrating all
+  the time with inputs held from the latest trigger and outputs taken at the triggers (as for
+  integrators and Model Exchange FMUs); a network's inputs come from held signals there, so it
+  follows. Checked: an RC driven by a ramp equals the same RC as a transfer function in the same
+  subsystem, and (adaptive solvers) the exact zero-order-hold discretization `v(k+1) = u(k) +
+  (v(k) − u(k)) e^(−T/τ)` to 1e-8; in generated C with a rectifier whose diode switches between
+  triggers. No codegen change.
+- **More of the MSL** (chosen as the most used components still missing that need no new
+  language feature): Electrical **ZDiode** (three regions with a mode, as Friction; the curve
+  parameter is the current beyond the knee in breakdown), **Conductor**, **PotentialSensor**,
+  **PowerSensor** (MSL's four pins). Mechanical **RotationalSpringDamper**,
+  **RotationalFriction** (MSL BearingFriction between two flanges, Friction's stick/slip modes),
+  **LinearSpeedDependentTorque** and **QuadraticSpeedDependentTorque** (MSL sign convention:
+  `tau_nominal < 0` is a load). Thermal **ThermalResistor**, **FixedHeatFlow**,
+  **RelativeTemperatureSensor** (PrescribedHeatFlow is the existing Heater). Each against a hand
+  calculation (`tests/msl.rs`) and all together in generated C. Friction and RotationalFriction
+  now leave the stuck mode when the slip speed exceeds `v_small`/`w_small` (1e-6): they started
+  stuck before, so an inertia set spinning against friction never slowed. Not done: SineVoltage
+  and StepVoltage (component equations cannot use `time` yet; a signal block driving
+  SignalVoltage does it) and Brake (friction scaled by a normal-force signal, singular at zero
+  force with this stick/slip formulation).
+
 ### Round 14 as built: pneumatics and fitting parameters
 
 - **The gas port** (`GasPort`, domain `pneumatic`): across variables the absolute pressure `p` and
@@ -1077,8 +1133,8 @@ in the repository.
   while the subsystem is off the network's states are frozen and its outputs held; on enable
   they continue, or with `reset_states` start again from their start values (the network's
   `x0`, consistent with them). Generated C gates the network the same way. No engine or
-  codegen changes were needed. A triggered subsystem refuses a network, naming a component and
-  the subsystem: it runs only at its triggers, while a network's states move between them.
+  codegen changes were needed. (Round 15: a triggered subsystem takes a network too, sampled at
+  its triggers; see "Round 15 as built".)
 - **Connection ports on library blocks**: the editor reads a library block's ports from its
   copy (`portDiagram`), so connection ports in the definition are drawn as square ports on the
   symbol, in the domain colour of what they reach, and links attach to `inst.port`. *Save as
