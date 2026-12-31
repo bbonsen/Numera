@@ -1,0 +1,15 @@
+{
+  "name": "live_io_loop",
+  "dt": 0.01,
+  "t_end": 20,
+  "blocks": [
+    { "id": "wave", "pos": [40, 40], "type": "sine", "amplitude": 10, "frequency": 0.2 },
+    { "id": "send_line", "pos": [240, 40], "type": "serial_transmit", "period": 0.1, "signals": [ { "name": "wave" } ], "safe": [-7] },
+    { "id": "read_line", "pos": [40, 160], "type": "serial_receive", "status": true, "timeout": 0.5, "signals": [ { "name": "wave", "value": 99 } ] },
+    { "id": "send_frame", "pos": [240, 280], "type": "can_transmit", "message": 512, "period": 0.1, "signals": [ { "name": "wave", "start": 0, "length": 16, "signed": true, "scale": 0.01 } ], "safe": [0] },
+    { "id": "read_frame", "pos": [40, 400], "type": "can_receive", "message": 512, "status": true, "timeout": 0.5, "signals": [ { "name": "wave", "start": 0, "length": 16, "signed": true, "scale": 0.01, "value": 99 } ] },
+    { "id": "serial_back", "pos": [400, 160], "type": "scope" },
+    { "id": "can_back", "pos": [400, 400], "type": "scope" }
+  ],
+  "connections": [ ["wave", "send_line"], ["wave", "send_frame"], ["read_line:1", "serial_back"], ["read_frame:1", "can_back"] ]
+}

@@ -6,7 +6,23 @@ real board yet. This page lets you go through the boards in one sitting (about t
 them) and write down what you see. Each step names what to connect, what to run and what should
 happen. Do the boards in any order and skip the ones you don't have.
 
+The parts are in order of risk: **part A** connects the app to serial ports and CAN buses and needs
+no board at all; **part B** flashes boards and only blinks LEDs and reads knobs; **part C** checks
+the newest firmware features (encoder index pulses, a second serial port) and, last, lets the app
+send to a board over CAN. Do them in that order.
+
 Nothing here flashes a board for you: you run every command yourself.
+
+What has **never run on real hardware** (only on fakes, pseudo-terminals and UDP):
+
+| Feature | Tested on a computer with | Not checked |
+| --- | --- | --- |
+| Live serial from the app (macOS, Linux) | pseudo-terminals, UDP | a real USB serial adapter or board |
+| Live serial from the app (Windows) | a type check of the code only | **anything at all**: it has never run on Windows |
+| Live CAN through an slcan adapter | a pseudo-terminal playing the adapter | a real adapter on a real bus |
+| Live CAN through SocketCAN (Linux) | a virtual interface (`vcan0`), when there is one | a real `can0` |
+| Encoder index pulses (STM32, Pico, ESP32, Pi) | fake registers, drivers and GPIO events | a real encoder on any board |
+| Second serial port for live tuning (STM32, Pico, ESP32, Pi) | fake registers and drivers | any board |
 
 ## Before you start
 
@@ -26,6 +42,87 @@ Make a folder for the projects and run everything from the repository:
 ```bash
 mkdir -p hw
 ```
+
+# Part A: the app's live serial and CAN, without a board
+
+These checks use `examples/live_io_loop.nsim`: a sine wave goes out as a serial line and as CAN
+message 0x200, and the receive blocks show what comes back. Open it in the app, press **Real time**,
+set the end to **until Stop**, and choose the connections in the two pickers that appear next to it
+(**Connections…** adds one). Before every run the app asks **Connect for this run?**: **Allow
+reading** is on, **Allow writing** is off until you tick it.
+
+The safe values: when a run ends, is stopped or fails, `send_line` sends `-7` once and `send_frame`
+sends 0 once, then the port closes. Nothing is sent without **Allow writing**, not even these.
+
+## A1. UDP to itself (nothing to connect)
+
+In **Connections for live data**, add two connections of the kind **UDP**: one with host
+`127.0.0.1`, port `17001` and local port `17001`, the other the same with `17002`. Each sends to
+itself. Choose the first for the serial picker and the second for the CAN picker.
+
+- [ ] With only **Allow reading**: both scopes stay at 99 (nothing arrives).
+- [ ] With **Allow writing** too: both scopes follow the sine wave (±10, in steps of 0.01 for CAN).
+- [ ] Press **Stop**: the run ends at once, with no error.
+
+To see what is sent, change the first connection's port to `17003` and run `nc -u -l 17003` in a
+terminal (now the serial scope stays at 99): the terminal shows a line every 0.1 s, and `-7` after **Stop**.
+
+## A2. A USB serial adapter with its TX joined to its RX
+
+**Connect:** a 3.3 V USB serial adapter alone, with a jumper wire from its **TX** to its **RX**.
+Add it as a connection of the kind **Serial port** (its port, 115200 bit/s) and choose it for the
+serial picker; no CAN connection.
+
+- [ ] **Test** in the Connections dialog says it opened the port.
+- [ ] With **Allow writing**: the serial scope follows the sine wave, a line every 0.1 s.
+- [ ] Pull the jumper: the scope holds its last value. Put it back: it follows again.
+- [ ] Unplug the adapter while it runs: the run stops with an error that names the port, within a second.
+
+## A3. The same on Windows
+
+**This has never run on Windows.** Repeat A2 with the adapter on a `COM` port (`COM3` or the like;
+Device Manager shows it).
+
+- [ ] The port appears in the Connections dialog, and **Test** opens it.
+- [ ] The scope follows the sine wave; unplugging stops the run with an error.
+- [ ] After **Stop**, another program (PuTTY) can open the port: Numera closed it.
+
+## A4. An slcan USB CAN adapter on a bench bus
+
+**Connect:** the adapter to a bench bus that you made yourself: a second CAN node (another adapter,
+a board from part B or a Linux computer with SocketCAN) and 120 Ω at both ends. **Not a vehicle or a
+machine**: the adapter acknowledges every frame on the bus as soon as it opens, also when the run
+only reads. Add it as a connection of the kind **CAN bus** with the adapter's serial port and the
+bus's bit rate (no interface), and choose it for the CAN picker.
+
+- [ ] **Test** says the adapter answered.
+- [ ] With only **Allow reading**: send message 0x200 from the other node (two bytes, `E8 03` is
+      10.00): the CAN scope shows 10.
+- [ ] With **Allow writing**: the other node sees 0x200 every 0.1 s, and after **Stop** one last
+      frame `00 00`.
+
+## A5. SocketCAN on Linux
+
+First a virtual interface, which is safe:
+
+```bash
+sudo modprobe vcan
+sudo ip link add vcan0 type vcan
+sudo ip link set vcan0 mtu 72 up
+NUMERA_REQUIRE_VCAN=1 cargo test -p numera-kernel frames_on_a_virtual_can_interface
+candump vcan0
+```
+
+- [ ] The test passes (it sends classic, extended and CAN FD frames, and runs a model on `vcan0`).
+- [ ] In the app, a **CAN bus** connection with the interface `vcan0`, with **Allow writing**: `candump`
+      shows 0x200 every 0.1 s and `00 00` after **Stop**; `cansend vcan0 200#E803` makes the scope show 10.
+
+Then a real interface on the bench bus of A4: `sudo ip link set can0 up type can bitrate 500000`,
+the connection on `can0`, and the same two checks.
+
+- [ ] The same as on `vcan0`.
+
+# Part B: the boards
 
 ## 1. STM32F4DISCOVERY: pins and the timer (`examples/blink.nsim`)
 
@@ -188,6 +285,81 @@ ssh pi@raspberrypi.local 'cd pi_lamp && cmake -B build && cmake --build build &&
 - [ ] The LED on GPIO18 "breathes": brighter and dimmer twice a second.
 - [ ] The LED on GPIO27 is on while you hold the button.
 - [ ] Ctrl+C stops it; it prints how many steps came late (a few at most).
+
+# Part C: encoder index pulses, a second serial port, and the app on a board
+
+## 7. Encoder index pulses, on every board
+
+The encoder pins are for 3.3 V. **Most industrial encoders run on 5 V or 24 V**: use one for 3.3 V,
+or a level shifter, or you may damage the board (the Pico, the ESP32 and the Pi take 3.3 V at most;
+check the STM32's datasheet for the pins you use). Start with push buttons instead of an encoder:
+they cannot break anything.
+
+Make a model per board from `examples/nucleo_encoder.nsim`: change `board`, the pins as in the
+table, and set `tuning` to false (step 8 is about live tuning). On the Nucleo you can also use the
+example as it is:
+
+| Board | A | B | Index | `homed` LED | serial lines |
+| --- | --- | --- | --- | --- | --- |
+| Nucleo-F446RE | PB6 | PB7 | PC4 | PA5 (the green LED) | the USB cable, 115200 bit/s |
+| Pico | GP2 | GP3 | GP4 | GP25 | an adapter on GP0/GP1 |
+| ESP32-DevKitC | GPIO32 | GPIO33 | GPIO25 | GPIO2 | the USB cable |
+| Raspberry Pi 4 | GPIO5 | GPIO6 | GPIO13 | GPIO27 with an LED | `/dev/serial0` or `--serial` |
+
+**With buttons first:** three buttons from A, B and the index pin to GND (the pins pull up). Press
+A, then B, release A, release B: that is one cycle, four counts. Open the serial port in a terminal:
+a line every 0.1 s with the angle in degrees and `homed`.
+
+- [ ] Each cycle moves the angle by 0.6° (4 of 2400 counts); the cycle with B first moves it back.
+      (A bouncing button may add a count and take it back at once; the result stays right.)
+- [ ] `homed` is 0 and the LED off until you press the index button; then the angle reads 0 and
+      the LED is on. A second press of the index button changes nothing (`index_mode` is `first`).
+- [ ] Set `index_mode` to `reset`, rebuild: every press of the index button sets the angle to 0.
+      Set it to `latch` and connect `wheel:4`: the angle goes on, and `at_index` holds the angle of the last press.
+
+**Then with an encoder** (3.3 V, with an index output; set `counts` to 4 × its lines):
+
+- [ ] Turning slowly forward: the angle reaches 0 at the same place on every turn (in `reset` mode),
+      within a count. Turning backward through the index: just below 0 there.
+- [ ] Turning fast (as fast as you can by hand, or on a motor): no lost counts on the STM32 and the ESP32
+      (the hardware counts); on the Pico and the Pi a turn may come back a few counts off at high speed.
+
+## 8. A second serial port for live tuning (`examples/nucleo_encoder.nsim`)
+
+The serial blocks use the USB cable (PA3/PA2) and live tuning a USB serial adapter on **PA10/PA9**.
+
+**Connect:** the USB cable, and the adapter's RX to **PA9 (D8)**, its TX to **PA10 (D2)**, GND to GND.
+
+```bash
+numera codegen examples/nucleo_encoder.nsim -o hw/nucleo_encoder
+cmake -S hw/nucleo_encoder -B hw/nucleo_encoder/build
+cmake --build hw/nucleo_encoder/build --target flash
+numera tune examples/nucleo_encoder.nsim --port /dev/cu.usbserial-XXXX
+```
+
+Give `--port` the **adapter's** port, not the board's (in the app: choose the adapter's port when
+you connect live tuning).
+
+- [ ] The board's USB port shows the lines of `report` (in a terminal) while live tuning runs on the adapter.
+- [ ] Change `degrees.k` to 1 in live tuning: the lines show radians from then on.
+- [ ] Set `tuning_pins` to `PA3/PA2` as well and generate again: Numera refuses, saying both would use PA3/PA2.
+
+On the Pico, the ESP32 and the Pi: the same with the pins of the table in step 7 (the Pico needs
+two adapters; on the Pi start the program with `--tuning /dev/ttyUSB0`).
+
+- [ ] Each board answers live tuning on the second port while its serial lines keep coming on the first.
+
+## 9. The app sends to a board over CAN (`examples/esp32_fan.nsim`)
+
+The only step where the app drives a board's output. Do step 5 first, with its CAN transceiver.
+
+Make a model in the app with a **CAN transmit** of message 0x200, one 8-bit signal from a constant
+of 40, and `safe` 35; connect the computer to the ESP32's bus with the adapter of A4 (or `can0`
+of A5), choose it for the CAN picker, and run in **Real time** with **Allow writing**.
+
+- [ ] The ESP32's alarm goes off, and its fan starts only above about 0.40 V on the knob.
+- [ ] **Stop**: the last frame sets 35, and 1 s later the alarm comes back (no more messages).
+- [ ] Pull the adapter out while it runs: the app stops with an error; the ESP32 raises its alarm after 1 s.
 
 ## What to report back
 

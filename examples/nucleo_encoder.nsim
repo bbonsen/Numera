@@ -1,0 +1,15 @@
+{
+  "name": "nucleo_encoder",
+  "dt": 0.001,
+  "t_end": 4,
+  "target": { "board": "nucleo_f446re", "tuning": true, "tuning_pins": "PA10/PA9" },
+  "blocks": [
+    { "id": "shaft", "pos": [40, 40], "type": "sine", "amplitude": 10, "frequency": 0.25 },
+    { "id": "wheel", "pos": [200, 40], "type": "encoder", "pin": "PB6", "pin_b": "PB7", "index": "PC4", "index_mode": "first", "counts": 2400, "pull": "up", "sim_input": true },
+    { "id": "degrees", "pos": [360, 40], "type": "gain", "k": 57.29577951308232 },
+    { "id": "report", "pos": [520, 40], "type": "serial_transmit", "period": 0.1, "signals": [ { "name": "degrees" }, { "name": "homed" } ] },
+    { "id": "led", "pos": [520, 160], "type": "digital_out", "pin": "PA5" },
+    { "id": "view", "pos": [520, 260], "type": "scope" }
+  ],
+  "connections": [ ["shaft", "wheel"], ["wheel:1", "degrees"], ["degrees", "report:1"], ["wheel:3", "report:2"], ["wheel:3", "led"], ["degrees", "view"] ]
+}
