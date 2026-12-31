@@ -1086,6 +1086,8 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 "bus_elements": bus_elements,
                 // parameters not evaluated (taken as 1): the counts above are estimates
                 "estimated": guessed,
+                // the unit of each output port, by block (flattened ids), for blocks that have one
+                "units": numera_sim::units::of_model(&model)?,
             }))
         }
         // an FMU block's ports and parameters, for the editor (relative files: from the model's folder)

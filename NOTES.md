@@ -573,6 +573,15 @@ network: `examples/live_dashboard.nsim` runs a room's thermostat whose sensor re
 e.g. `simulate("live_dashboard.nsim", "RealTime", 1, "Duration", 60)`. For programs around the
 simulator: implement `numera_sim::live::LiveIo` and run `realtime::simulate_realtime_live`.
 
+**Recording and replay.** `simulate(m, "RealTime", 1, "Record", "run.nrec")` records what the live points
+gave the steps (and the parameter changes made while running); `simulate(m, "Replay", "run.nrec")` runs
+the model on it as fast as possible, with no connection, and gives the same signals. The file is JSON
+Lines, written as the run goes; it never holds addresses or passwords.
+
+**Units on signals.** A block's `unit` (`"V"`, `"m/s"`, or a list per output port) is carried along the
+connections and checked: units that do not fit stop the model with a message naming the connection, and
+km into m asks for a gain of 1000 instead of converting. Models without units are not checked.
+
 **Connections** for live data are stored on the computer (Connections for live data, in the command
 palette): MQTT (`mqtt://`, or `mqtts://` with TLS) and HTTP (`http://`, `https://`) with a user name and
 password or a token, and serial, UDP and CAN. A real-time run started from the editor shows first what

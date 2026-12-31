@@ -23,6 +23,7 @@ pub mod ode;
 mod pdepe;
 pub mod realtime;
 pub mod record;
+pub mod units;
 pub mod script;
 pub mod lookup;
 pub mod rate;
@@ -383,7 +384,7 @@ pub fn prepare_model_setting(v: &serde_json::Value, it: &mut Interpreter, base: 
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
     "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs", "style", "colors",
-    "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side", "actions", "decisions", "bus_type", "interface", "left", "right", "connection", "topic", "field", "method",
+    "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side", "actions", "decisions", "bus_type", "interface", "left", "right", "connection", "topic", "field", "method", "unit",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
 const SKIP_KEYS: &[&str] = &["blocks", "mask", "format", "linearization", "connections", "pos", "states", "transitions", "junctions", "functions", "events", "size", "target", "signals", "shape", "second_in", "rotation", "notes", "links", "format_version", "bus_types", "grid", "dashboard"];
@@ -781,7 +782,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "simulate",
-        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.\n  Live data: knobs and live_in/live_out blocks take the program's live connections (\"Live\", false: none),\n  or the connection \"loopback\"; info also has live_points, live_received, live_overwritten, live_timeouts\n  and live_sent.\n  \"Record\", \"run.nrec\" records what the live points gave the steps (and parameter changes) to a file;\n  \"Record\", true into info.recording. simulate(\"model.nsim\", \"Replay\", \"run.nrec\") (or info.recording) runs the\n  model on a recording as fast as possible, without connections, and gives the live run's signals.",
+        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.\n  Live data: knobs and live_in/live_out blocks take the program's live connections (\"Live\", false: none),\n  or the connection \"loopback\"; info also has live_points, live_received, live_overwritten, live_timeouts\n  and live_sent.\n  \"Record\", \"run.nrec\" records what the live points gave the steps (and parameter changes) to a file;\n  \"Record\", true into info.recording. simulate(\"model.nsim\", \"Replay\", \"run.nrec\") (or info.recording) runs the\n  model on a recording as fast as possible, without connections, and gives the live run's signals.\n  info.units has the unit of each signal whose block has a `unit` (or gets one along the connections).",
         |it, a, nargout| {
             let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?.to_string();
             let o = sim_options(&a[1..])?;
@@ -822,6 +823,9 @@ pub fn register(it: &mut Interpreter) {
                     y.set(row, c, *x);
                 }
             }
+            // the unit of each logged signal that has one
+            let units = units::of_model(&model).unwrap_or_default();
+            let signal_units: Vec<(String, Value)> = r.signals.keys().filter_map(|k| units.get(k).and_then(|u| u.first().cloned().flatten()).map(|u| (k.clone(), Value::Str(u)))).collect();
             let mut out = vec![Value::Num(Matrix::col_vec(r.t)), Value::Num(y)];
             if nargout >= 3 {
                 out.push(Value::Str(r.signals.keys().cloned().collect::<Vec<_>>().join(",")));
@@ -847,6 +851,7 @@ pub fn register(it: &mut Interpreter) {
                     ("recording_note".to_string(), Value::Str(s.recording.as_ref().and_then(|r| r.note.clone()).unwrap_or_default())),
                     f("replay_events", s.replay_events as f64),
                     f("replay_updates", s.replay_updates as f64),
+                    ("units".to_string(), Value::Struct(std::rc::Rc::new(numera_core::containers::StructArray::scalar(signal_units)))),
                 ]))));
             }
             Ok(out)
