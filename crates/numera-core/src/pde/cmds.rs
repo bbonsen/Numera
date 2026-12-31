@@ -286,7 +286,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "decsg",
-        "dl = decsg(gd, sf, ns) — decomposed geometry from shapes: gd has one column per shape, [1 xc yc r]' circle,\n  [2 n x1..xn y1..yn]' polygon, [3 4 x1..x4 y1..y4]' rectangle, [4 xc yc a b phi]' ellipse (pad with zeros);\n  sf a set formula over the names in ns (char(\"R1\", \"C1\")'): + union, − difference, * intersection, parentheses.\n  decsg(gd): all shapes, keeping the borders between nested shapes as edges between faces.\n  Shapes may be nested or apart; boundaries that cross are not supported yet. Circles and ellipses give four arcs.",
+        "dl = decsg(gd, sf, ns) — decomposed geometry from shapes: gd has one column per shape, [1 xc yc r]' circle,\n  [2 n x1..xn y1..yn]' polygon, [3 4 x1..x4 y1..y4]' rectangle, [4 xc yc a b phi]' ellipse (pad with zeros);\n  sf a set formula over the names in ns (char(\"R1\", \"C1\")'): + union, − difference, * intersection, parentheses.\n  decsg(gd): all shapes, keeping the borders between nested shapes as edges between faces.\n  Boundaries that cross or touch are cut where they meet: every minimal region is a face, and the borders between faces\n  stay as edges (csgdel removes them). Circles and ellipses give four arcs (cut further where other shapes meet them).",
         |_, a, _| {
             let gd = a.first().ok_or_else(|| Error::msg("decsg needs a geometry description matrix"))?.to_matrix()?;
             let shapes = geom::shapes_of(gd.rows, gd.cols, &gd.data)?;
@@ -309,6 +309,21 @@ pub fn register(it: &mut Interpreter) {
                 return Err(Error::msg(format!("decsg: {} names for {} shapes", names.len(), shapes.len())));
             }
             let g = geom::decsg(&shapes, sf.as_deref(), &names)?;
+            let (r, c, data) = g.to_dl();
+            one(mat(r, c, data))
+        },
+    );
+    it.register(
+        "csgdel",
+        "dl1 = csgdel(dl) — the borders between faces of a decomposed geometry removed: faces that touch merge into one.\n  csgdel(dl, bt, bl) removes only the borders bl (edge numbers, columns of dl); bt (decsg's Boolean table) is not used.",
+        |_, a, _| {
+            let dl = a.first().ok_or_else(|| Error::msg("csgdel needs a decomposed geometry matrix"))?.to_matrix()?;
+            let g = Geometry::from_dl(dl.rows, dl.cols, &dl.data)?;
+            let bl: Option<Vec<usize>> = match a.get(2) {
+                Some(v) => Some(v.to_matrix()?.data.iter().map(|&x| if x >= 1.0 && x.fract() == 0.0 { x as usize } else { 0 }).collect()),
+                None => None,
+            };
+            let g = geom::csgdel(&g, bl.as_deref())?;
             let (r, c, data) = g.to_dl();
             one(mat(r, c, data))
         },

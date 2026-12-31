@@ -333,3 +333,42 @@ fn polygon_with_holes_meshes_to_its_area() {
     assert!(scalar(&it, "smallest") > 0.0);
     assert_eq!(scalar(&it, "inhole"), 0.0);
 }
+
+#[test]
+fn crossing_shapes_solve_with_coefficients_per_face() {
+    // two rectangles overlapping in the middle: three stripes [0,1], [1,2], [2,3] across 0 ≤ y ≤ 1,
+    // with c = 1, 2, 4. u = 0 at x = 0, u = 1/1 + 1/2 + 1/4 at x = 3, insulated top and bottom:
+    // u is piecewise linear with slope 1/cₖ (the flux is 1 throughout), exact for linear elements
+    let it = run(r#"
+        R1 = [3 4 0 2 2 0 0 0 1 1]'; R2 = [3 4 1 3 3 1 0 0 1 1]';
+        dl = decsg([R1 R2], "R1 + R2", char("R1", "R2")');
+        nf = max(max(dl(6:7, :)));
+        % the face of each stripe: the face above its bottom edge (bottom edges run +x, face on the left)
+        bottom = find(dl(4, :) == 0 & dl(5, :) == 0);
+        mx = (dl(2, bottom) + dl(3, bottom))/2;
+        f = zeros(1, 3); for k = 1:3, f(k) = dl(6, bottom(mx > k-1 & mx < k)); end
+        % the ends x = 0 and x = 3
+        e0 = find(dl(2, :) == 0 & dl(3, :) == 0); e3 = find(dl(2, :) == 3 & dl(3, :) == 3);
+        model = createpde();
+        geometryFromEdges(model, dl);
+        generateMesh(model, "Hmax", 0.2);
+        applyBoundaryCondition(model, "dirichlet", "Edge", e0, "u", 0);
+        applyBoundaryCondition(model, "dirichlet", "Edge", e3, "u", 1.75);
+        c = [1 2 4];
+        for k = 1:3, specifyCoefficients(model, "m", 0, "d", 0, "c", c(k), "a", 0, "f", 0, "Face", f(k)); end
+        r = solvepde(model);
+        x = r.Mesh.Nodes(1, :)';
+        exact = min(x, 1) + max(min(x, 2) - 1, 0)/2 + max(x - 2, 0)/4;
+        err = max(abs(r.NodalSolution - exact));
+        % csgdel joins the three stripes into one face
+        one = csgdel(dl); nf1 = max(max(one(6:7, :))); inner1 = sum(one(6, :) > 0 & one(7, :) > 0);
+    "#);
+    assert_eq!(scalar(&it, "nf"), 3.0);
+    let f = num(&it, "f");
+    let mut sorted = f.clone();
+    sorted.sort_by(f64::total_cmp);
+    assert_eq!(sorted, vec![1.0, 2.0, 3.0], "faces of the stripes {f:?}");
+    assert!(scalar(&it, "err") < 1e-10, "err {}", scalar(&it, "err"));
+    assert_eq!(scalar(&it, "nf1"), 1.0);
+    assert_eq!(scalar(&it, "inner1"), 0.0);
+}

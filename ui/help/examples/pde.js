@@ -210,6 +210,21 @@ model.Geometry.NumEdges</pre>
 gd = [3 4 -1 1 1 -1 -1 -1 1 1; 1 0 0 0.4 0 0 0 0 0 0]';
 dl = decsg(gd, "R1-C1", ["R1"; "C1"]');
 size(dl)                    % one column per edge</pre>
+<pre class="ex" data-fig="fn-decsg">% a square and a circle that cross: three faces (square only, both, circle only)
+gd = [3 4 0 1 1 0 0 0 1 1; 1 1 1 0.5 0 0 0 0 0 0]';
+dl = decsg(gd, "R1+C1", ["R1"; "C1"]');
+pdegplot(dl, "FaceLabels", "on", "EdgeLabels", "on"); axis equal</pre>
+<pre class="ex" data-fig="fn-csgdel">% the same union with the borders inside removed: one face
+gd = [3 4 0 1 1 0 0 0 1 1; 1 1 1 0.5 0 0 0 0 0 0]';
+dl = csgdel(decsg(gd, "R1+C1", ["R1"; "C1"]'));
+pdegplot(dl, "FaceLabels", "on"); axis equal</pre>
+<pre class="ex" data-fn="csgdel">% two overlapping rectangles: remove only the border at x = 1
+gd = [3 4 0 2 2 0 0 0 1 1; 3 4 1 3 3 1 0 0 1 1]';
+dl = decsg(gd);
+inner = find(dl(6, :) &gt; 0 &amp; dl(7, :) &gt; 0);    % the borders x = 1 and x = 2
+at1 = inner(dl(2, inner) == 1);
+dl1 = csgdel(dl, [], at1);
+max(max(dl1(6:7, :)))      % two faces left</pre>
 <pre class="ex" data-fn="geometryFromEdges">model = createpde();
 gd = [2 3 0 1 0 0 0 1]';     % a triangle (polygon with 3 corners)
 gm = geometryFromEdges(model, decsg(gd));
