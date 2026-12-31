@@ -1906,7 +1906,19 @@ for example: choose it in the block's properties (<b>Connections…</b>); during
 (green), not live in this run (gray: it runs as in a simulation, for example when reading or writing was not allowed) or failed (red);
 its properties say why. CAN and serial blocks use the connection chosen for real-time runs next to the speed (<b>CAN:</b> and
 <b>serial:</b>, shown when the model has such blocks); kept on this computer, not in the model. With <b>simulated</b> they run as in a
-simulation.</p>`,
+simulation.</p>
+<p><b>Record and replay.</b> With Real time on, press <b>● Record</b> before Simulate and choose a file (<code>.nrec</code>): the run then
+records what it takes in, step by step (the dashboard's controls, live inputs, CAN and serial messages, parameter changes), never
+addresses or passwords. While it runs the button shows <b>REC</b> and how many values it has; the bar above the plots names the file. Each
+press records one run. <b>Replay…</b> opens a recording, shows what it holds (model, length, values, the blocks it fed) and runs the
+model again with exactly those inputs, as fast as possible, with no connections and nothing sent; the model must have the same live
+points. In code: <code>simulate(m, "RealTime", 1, "Record", "run.nrec")</code> and <code>simulate(m, "Replay", "run.nrec")</code>.</p>
+<p><b>Units.</b> Any block can give the unit of its output in its properties (<b>Unit</b>: <code>V</code>, <code>m/s</code>,
+<code>°C</code>; for several outputs one per output, separated by commas). Units are carried along the wires (through sums, delays,
+switches and subsystems; an integrator multiplies by s, a product multiplies units) and checked when the model runs: units that do not
+fit are an error with the blocks named, and km into m is one too (put a gain between them that declares the new unit). An empty Unit
+field shows, greyed, the unit carried to that block; a selected wire shows its unit; a dashboard widget without a unit of its own shows
+its signal's.</p>`,
     },
     {
       id: "physical",

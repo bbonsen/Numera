@@ -995,6 +995,15 @@
       if (phase === "end") { setDirty(true); if (st.mode !== "dash") render(); }
     },
     select(id) { dashSel = id; if (st.mode === "dash") renderProps(); },
+    /** The unit of a widget's signal (or control block) in the model, from the last check. */
+    unitOf(w) {
+      if (!st.units) return null;
+      if (w.signal) {
+        const m = /^(.*?)(?::(\d+))?$/.exec(w.signal);
+        return st.units[m[1]]?.[(Number(m[2]) || 1) - 1] || null;
+      }
+      return w.block && !w.param ? st.units[w.block]?.[0] || null : null;
+    },
     name(w) {
       if (w.type === "scope") return w.scope ? (w.scope === "outports" ? "Outports" : w.scope.replaceAll("__", " › ")) : "";
       const ref = w.signal || (w.block && (w.param ? `${w.block}.${w.param}` : w.block));
@@ -1136,7 +1145,8 @@
     }
     if (["knob", "slider", "entry"].includes(w.type)) field(box, "Step", w.step, setNum("step"), { placeholder: "any", hint: "The value moves in steps of this size (arrow keys too)." });
     if (w.type !== "scope" && w.type !== "button" && w.type !== "switch") {
-      field(box, "Unit", w.unit, setText("unit"), { placeholder: "none" });
+      const mu = dashApi.unitOf(w);
+      field(box, "Unit", w.unit, setText("unit"), { placeholder: mu ? `${mu} (from the model)` : "none" });
       field(box, "Digits", w.digits, (v) => { const n = numOrNone(v); if (n !== undefined && !(Number.isInteger(n) && n >= 0 && n <= 12)) throw new Error("a whole number from 0 to 12"); setNum("digits")(v); }, { placeholder: "as needed", hint: "Decimals after the point." });
     }
     if (["dial", "bar", "number", "led"].includes(w.type)) {
@@ -1501,6 +1511,8 @@
           <select class="me-rt-end" aria-label="End of real-time runs"><option value="t_end">to t_end</option><option value="stop">until Stop</option></select>
           <select class="me-rt-bus hidden" data-bus="can" aria-label="CAN connection of real-time runs" title="The CAN bus (or UDP) the CAN blocks use in a real-time run"></select>
           <select class="me-rt-bus hidden" data-bus="serial" aria-label="Serial connection of real-time runs" title="The serial port (or UDP) the serial blocks use in a real-time run"></select>
+          <button type="button" class="me-rt-rec" data-act="record" aria-pressed="false" title="Record what the next real-time run reads from its controls and live inputs to a file (.nrec), to replay it later">● Record</button>
+          <button type="button" class="me-rt-replay" data-act="replay" title="Replay a recording (.nrec) of a real-time run of this model, as fast as possible, with no connections">Replay…</button>
         </span>
         ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
         ${barButton("linearize", "Linearize", "The linear model between the linearization points marked on wires (select a wire to mark one)")}
@@ -1777,17 +1789,28 @@
     checkBuses();
   }
 
-  // Which wires carry buses (drawn thick): asked of the kernel after each change.
+  // Which wires carry buses (drawn thick), and the units of the signals: asked of the kernel
+  // after each change, only when the model has buses or units.
   let busTimer = null;
   function checkBuses() {
     clearTimeout(busTimer);
     const model = st.model;
     busTimer = setTimeout(() => {
-      if (st.model !== model || !JSON.stringify(model).includes('"bus_')) {
+      if (st.model !== model) return;
+      const text = JSON.stringify({ ...model, dashboard: undefined }); // a widget's unit is the dashboard's own
+      const hasUnits = text.includes('"unit"');
+      if (!hasUnits && (st.units || st.unitError)) { st.units = null; st.unitError = null; if (st.sel) renderProps(); }
+      if (!text.includes('"bus_')) {
         if (st.buses?.size) { st.buses = new Set(); st.busNames = []; renderDiagram(); }
-        return;
+        if (!hasUnits) return;
       }
       call("check_model", { model }).then((r) => {
+        if (hasUnits && st.model === model) {
+          const units = r.units || null, changed = JSON.stringify(units) !== JSON.stringify(st.units) || st.unitError;
+          st.units = units;
+          st.unitError = null;
+          if (changed) { renderDiagram(); renderProps(); if (st.mode === "dash") dash?.render(); }
+        }
         const next = new Set(r.buses || []);
         const same = st.buses && next.size === st.buses.size && [...next].every((x) => st.buses.has(x));
         st.busNames = r.bus_elements || [];
@@ -1795,8 +1818,36 @@
         const kinds = new Map((r.buses || []).map((s, k) => [s, r.bus_kinds?.[k] || {}]));
         const kindsSame = st.busKinds && JSON.stringify([...kinds]) === JSON.stringify([...st.busKinds]);
         if ((!same || !kindsSame) && st.model === model) { st.buses = next; st.busKinds = kinds; renderDiagram(); }
-      }, () => {});
+      }, (e) => {
+        // a unit that does not fit is a model error: shown at the unit fields until it is fixed
+        if (!hasUnits || st.model !== model) return;
+        const msg = String(e?.message || e).replace(/^Error:\s*/, "");
+        if (!/unit|dimension|scale|does not fit/i.test(msg)) return;
+        if (msg !== st.unitError) { st.unitError = msg; st.units = null; renderProps(); }
+      });
     }, 250);
+  }
+  /** The units at the outputs of block b of the open diagram, from the last check: [unit|null]. */
+  const unitsOf = (b) => st.units?.[[...st.stack, b.id].join("__")] || null;
+  /** A unit as written in the model, one or one per output port. */
+  const unitText = (u) => (Array.isArray(u) ? u.join(", ") : u || "");
+  function parseUnit(text, n) {
+    const t = text.trim();
+    if (!t) return undefined;
+    if (!t.includes(",")) return t;
+    const parts = t.split(",").map((x) => x.trim());
+    if (parts.length !== n) throw new Error(`one unit per output: ${n}, not ${parts.length} (leave one empty for none)`);
+    return parts;
+  }
+  function unitField(box, b, d, before) {
+    const n = nOutputs(b), carried = unitsOf(b);
+    const shown = carried && carried.some(Boolean) ? carried.map((u) => u || "–").join(", ") : "";
+    field(box, "Unit", unitText(b.unit), (v) => { const u = parseUnit(v, n); mutate(() => { setOrDelete(b, "unit", u); prune(d); }); }, {
+      placeholder: shown ? `${shown} (carried from its inputs)` : "none",
+      hint: n > 1 ? "The unit of its outputs, such as V or m/s; one per output separated by commas (V, A). Checked when the model runs: units that do not fit are an error." : "The unit of its output, such as V, m/s or °C. Checked when the model runs: units that do not fit are an error, km into m too (put a gain between them).",
+    });
+    if (st.unitError && st.unitError.includes(b.id)) el("div", { class: "err" }, box, st.unitError);
+    box.appendChild(before); // the block's buttons stay last
   }
   /** The flattened name of the signal at output `port` of block `sb` in the open diagram. */
   function wireSig(sb, port) {
@@ -3136,7 +3187,7 @@
       const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", "fixed_point", ...COND_KEYS,
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : []),
-        ...(LIVE_BLOCKS.has(b.type) ? LIVE_KEYS : []), ...(b.type === "can_transmit" || b.type === "serial_transmit" ? ["safe"] : [])]);
+        ...(LIVE_BLOCKS.has(b.type) ? LIVE_KEYS : []), ...(b.type === "can_transmit" || b.type === "serial_transmit" ? ["safe"] : []), "unit"]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
       if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "ts_offset", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
@@ -3231,6 +3282,7 @@
       }
       if (b.type === "chart") el("button", { onclick: () => enterChart(b.id) }, row, "Open chart");
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete block");
+      if (!st.chart && !isComp(b) && nOutputs(b) > 0) unitField(box, b, d, row);
       if (!st.chart && !isComp(b)) toDashboard(box, b, null);
       return;
     }
@@ -3251,6 +3303,8 @@
       if (wireData(c)?.points) el("button", { onclick: () => mutate(() => setWireData(c, "points", undefined)), title: "Forget the dragged route and route the wire automatically again" }, row, "Automatic route");
       row.appendChild(el("button", { onclick: () => deleteSelection() }, null, "Delete connection"));
       const src = parseEnd(c[0]), sb = blockById(src.id);
+      const u = sb && unitsOf(sb)?.[(src.port || 1) - 1];
+      if (u) el("div", { class: "hint" }, box, `Unit: ${u}`);
       if (sb && !st.chart) toDashboard(box, sb, src.port);
       return;
     }
@@ -3331,9 +3385,10 @@
           : `${r.blocks} blocks after flattening · ${r.states} continuous + ${r.discrete_states} discrete states · ${r.zero_crossings} zero crossings`;
         if (r.estimated?.length) el("div", { class: "muted" }, info, `${r.states === undefined ? "States" : "Counts are estimates"}: init code and parameter expressions run only when you simulate.`);
         if (r.target) el("div", {}, info, r.target);
+        if (r.units && Object.values(r.units).some((us) => us.some(Boolean))) el("div", { class: "muted" }, info, "Units fit.");
         for (const line of (r.target_error || "").split("\n").filter(Boolean)) el("div", { class: "err" }, info, `Firmware: ${line}`);
       },
-      (e) => { info.className = "err"; info.textContent = String(e); },
+      (e) => { info.className = "err"; info.textContent = String(e?.message || e).replace(/^Error:\s*/, ""); },
     );
     const help = el("div", { class: "help" }, box);
     help.innerHTML = `<b>How to</b><br>Drag blocks from the palette (or click them). Drag from an output port (right) to an input port (left) to connect. Click a block to edit it, and drag a corner to resize it; double-click a subsystem to open it.<br>Drag a segment of a wire to route it; click a wire to give it a label. Double-click the background to add a text label.<br>
@@ -5222,6 +5277,8 @@
       case "props": return setPropsCollapsed(!st.root.classList.contains("props-collapsed"));
       case "simulate": return simulate();
       case "realtime": realtime.on = !realtime.on; saveRealtime(); return realtimeButton();
+      case "record": recordNext = !recordNext; return recordButton();
+      case "replay": return replay();
       case "codegen": return codegen();
       case "linearize": return linearizeModel();
       case "tune": return openTuning();
@@ -5269,7 +5326,59 @@
 
   // Simulations run in the kernel's background; the plots are refreshed from snapshots
   // while they run (live scopes), and the button stops them.
-  async function simulate() {
+  // Recording and replay of real-time runs (sim's .nrec: what the run took in from its controls,
+  // live inputs and parameter changes, step by step). Recording is asked for each run.
+  let recordNext = false;
+  function recordButton(rec) {
+    const b = barEl?.querySelector(".me-rt-rec");
+    if (!b) return;
+    b.setAttribute("aria-pressed", String(recordNext || !!rec));
+    b.classList.toggle("on-air", !!rec);
+    b.textContent = rec ? `● REC ${rec.events ?? 0}` : "● Record";
+    b.title = rec ? `Recording to ${rec.path}${rec.note ? ` — ${rec.note}` : ""}` : "Record what the next real-time run reads from its controls and live inputs to a file (.nrec), to replay it later";
+  }
+  const REC_FILTERS = [{ name: "Recording of a live run", extensions: ["nrec"] }];
+  async function pickRecording() {
+    if (window.__TAURI__?.dialog) return window.__TAURI__.dialog.open({ multiple: false, directory: false, filters: REC_FILTERS });
+    return prompt("Recording to replay (path of a .nrec file):", "");
+  }
+  async function replay() {
+    if (st.job) return toast("Stop the run first.");
+    const path = await pickRecording();
+    if (!path) return;
+    let info;
+    try { info = await call("recording_info", { path }); } catch (e) { return toast(String(e?.message || e).replace(/^Error:\s*/, ""), true); }
+    if (!(await confirmReplay(path, info))) return;
+    return simulate({ replay: path });
+  }
+  /** What a recording holds, before it is replayed: true to replay. */
+  function confirmReplay(path, info) {
+    return new Promise((resolve) => {
+      const d = document.createElement("dialog");
+      d.className = "nm-dialog me-replay-dialog";
+      d.setAttribute("aria-labelledby", "meReplayTitle");
+      const served = (info.points || []).filter((x) => x.served);
+      const other = info.model && st.model?.name && info.model !== st.model.name;
+      d.innerHTML = `<form method="dialog"><h3 id="meReplayTitle">Replay a recording</h3>
+        <p class="me-replay-file"></p><ul class="me-replay-facts"></ul><p class="me-replay-warn err hidden"></p>
+        <p class="hint">It runs as fast as possible with what the run took in, step by step; nothing connects and nothing is sent. The model must have the same live points.</p>
+        <div class="nm-dialog-buttons"><button value="no">Cancel</button><button value="yes" class="primary">Replay</button></div></form>`;
+      d.querySelector(".me-replay-file").textContent = String(path).split(/[\\/]/).pop();
+      const facts = d.querySelector(".me-replay-facts");
+      const li = (t) => { const x = document.createElement("li"); x.textContent = t; facts.appendChild(x); };
+      li(`Model: ${info.model || "?"}`);
+      if (Number.isFinite(info.duration)) li(`${fmt(info.duration)} s, ${info.steps ?? "?"} steps of ${fmt(info.dt)} s`);
+      li(`${info.events ?? 0} values taken${info.updates ? `, ${info.updates} parameter change${info.updates === 1 ? "" : "s"}` : ""}`);
+      if (served.length) li(`From: ${served.map((x) => x.block).join(", ")}`);
+      if (other) { const w = d.querySelector(".me-replay-warn"); w.textContent = `It was recorded with the model “${info.model}”, not “${st.model.name}”: the replay stops at the first live point that differs.`; w.classList.remove("hidden"); }
+      d.addEventListener("close", () => { d.remove(); resolve(d.returnValue === "yes"); });
+      document.body.appendChild(d);
+      d.showModal();
+      d.querySelector('button[value="yes"]').focus();
+    });
+  }
+
+  async function simulate(opts = {}) {
     if (st.job) {
       // second press: stop the running simulation
       try { await call("simulate_model_stop", { job: st.job }); } catch (e) { /* already finished */ }
@@ -5278,7 +5387,16 @@
     if (!(await allowRun(st))) return;
     let job;
     const model = st.model;
-    const rt = realtime.on ? { speed: realtime.speed, until_stopped: realtime.forever } : null;
+    const replaying = opts.replay || null;
+    const rt = realtime.on && !replaying ? { speed: realtime.speed, until_stopped: realtime.forever } : null;
+    // a recording of this run: asked where, each time (cancel: no run)
+    let record;
+    if (rt && recordNext) {
+      const stem = (st.path ? fileName().replace(/\.[^.]+$/, "") : model.name || "run") + "-" + new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+      record = await pickSavePath(`${stem}.nrec`, REC_FILTERS);
+      if (!record) return;
+      if (!/\.nrec$/i.test(record)) record += ".nrec";
+    }
     // another tab shown while the run starts: the run belongs to the diagram it started from
     const elsewhere = () => (st.model === model ? null : tabs.find((t) => t.s?.model === model)?.s);
     // the signals the dashboard shows are read by hidden display blocks, or by name
@@ -5295,7 +5413,7 @@
       }
     }
     try {
-      job = (await call("simulate_model_start", { model: probe.model, path: st.path || undefined, realtime: rt || undefined, live: grant, connections: buses })).job;
+      job = (await call("simulate_model_start", { model: probe.model, path: st.path || undefined, realtime: rt || undefined, live: grant, connections: buses, record, replay: replaying || undefined })).job;
     } catch (e) {
       const other = elsewhere();
       if (other) { Object.assign(other, { result: null, live: null, error: String(e), resultsShown: true }); return; }
@@ -5307,8 +5425,9 @@
       return;
     }
     const other = elsewhere();
-    const live = { time: 0, t_end: rt?.until_stopped ? null : model.t_end, figures: [], realtime: rt && { speed: rt.speed } };
-    const rtState = { jobRealtime: !!rt, rtSent: rt ? JSON.stringify(model) : "", rtError: null, dashWhere: probe.where, dashVals: null };
+    const live = { time: 0, t_end: rt?.until_stopped || replaying ? null : model.t_end, figures: [], realtime: rt && { speed: rt.speed }, replay: replaying };
+    const rtState = { jobRealtime: !!rt, rtSent: rt ? JSON.stringify(model) : "", rtError: null, dashWhere: probe.where, dashVals: null, replayPath: replaying };
+    if (record) { recordNext = false; recordButton({ path: record, events: 0 }); } // one recording per press
     if (other) { Object.assign(other, { job, result: null, values: null, error: null, live, resultsShown: true, ...rtState }); return; }
     if (st.model !== model) { call("simulate_model_stop", { job }).catch(() => {}); return; } // closed meanwhile
     st.result = null;
@@ -5410,6 +5529,8 @@
         st.poll = call("simulate_model_poll", names.length ? { job, signals: names } : { job });
         const p = await st.poll;
         if (gone()) return;
+        const rec = p.realtime?.recording || p.rt?.recording;
+        if (rec) recordButton(rec);
         const liveNow = JSON.stringify(p.realtime?.live || null);
         if ((p.values && Object.keys(p.values).length) || liveNow !== st.liveSeen) {
           if (p.values && Object.keys(p.values).length) st.values = p.values;
@@ -5449,6 +5570,8 @@
       if (st.job === job) {
         st.job = null;
         st.jobRealtime = false;
+        st.replayPath = null;
+        recordButton();
         simulateButton();
       }
     }
@@ -5607,7 +5730,13 @@
   function realtimeText(rt) {
     const n = rt.overruns || 0;
     const late = n ? ` (latest ${fmt(1000 * rt.max_late)} ms)` : "";
-    return `${n} overrun${n === 1 ? "" : "s"}${late} · load ${(100 * (rt.load || 0)).toFixed(0)}%, most ${(100 * (rt.max_load || 0)).toFixed(0)}%${rt.updates ? ` · ${rt.updates} change${rt.updates === 1 ? "" : "s"} taken` : ""}`;
+    const rec = rt.recording;
+    const recText = rec ? ` · recorded ${rec.events ?? 0} values (${fmtBytes(rec.bytes || 0)}) to ${String(rec.path || "").split(/[\\/]/).pop()}${rec.note ? ` — ${rec.note}` : ""}` : "";
+    return `${n} overrun${n === 1 ? "" : "s"}${late} · load ${(100 * (rt.load || 0)).toFixed(0)}%, most ${(100 * (rt.max_load || 0)).toFixed(0)}%${rt.updates ? ` · ${rt.updates} change${rt.updates === 1 ? "" : "s"} taken` : ""}${recText}`;
+  }
+  const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} kB` : `${(n / 1048576).toFixed(1)} MB`);
+  function replayText(p) {
+    return p ? `replaying ${String(p).split(/[\\/]/).pop()}` : "";
   }
 
   function renderResults() {
@@ -5622,7 +5751,7 @@
         const pct = st.live.t_end > 0 ? Math.min(100, (100 * st.live.time) / st.live.t_end) : 0;
         const rt = st.live.realtime;
         const when = st.live.t_end == null ? `t = ${fmt(st.live.time)} s` : `t = ${fmt(st.live.time)} s of ${fmt(st.live.t_end)} s (${pct.toFixed(0)}%)`;
-        meta.textContent = `${st.live.stopped ? "stopped" : "running"}${rt ? ` in real time ×${rt.speed}` : ""} · ${when}${rt?.steps ? ` · ${realtimeText(rt)}` : ""}`;
+        meta.textContent = `${st.live.stopped ? "stopped" : "running"}${rt ? ` in real time ×${rt.speed}` : ""}${st.replayPath ? ` · ${replayText(st.replayPath)}` : ""} · ${when}${rt?.steps ? ` · ${realtimeText(rt)}` : ""}`;
         meta.title = meta.textContent;
         if (rt) {
           const note = st.rtError || (rt.note ? `Not taken while running: ${rt.note}` : "");

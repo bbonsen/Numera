@@ -2000,6 +2000,15 @@ marked `numera-widgets` beside the blocks' `numera-blocks`. *Show on dashboard* 
 wire's properties adds the matching widget (`dashChoices`). Pure helpers (layout, zones, pages,
 paste) are tested in `ui/tests/dashboard.test.mjs`.
 
+**Record, replay and units in the editor.** With Real time on, *● Record* asks for a `.nrec` path
+and passes `record` to `simulate_model_start` for one run (the poll's `realtime.recording` drives
+the REC count and the summary); *Replay…* shows `recording_info` in a dialog and starts with
+`replay` (no real time, no grant). Every block with outputs has a *Unit* field (`unit`: text, or
+one per output); when blocks have units, the check after each change (`checkBuses`, which asks
+`check_model`) keeps the carried `units` per output for placeholders, wire properties and
+dashboard widgets, and a unit error from the check is shown at the block it names. Format and
+checks: the simulator's (sim's notes, `record-units-design.md`).
+
 ---
 
 ## 9. Code generation / model-based design

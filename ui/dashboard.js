@@ -490,10 +490,12 @@
       list.forEach((w, i) => {
         seen.add(w.id);
         let n = st.nodes.get(w.id);
-        const sig = JSON.stringify(w);
+        // a widget with no unit of its own shows the unit its signal has in the model
+        const unit = w.unit ? "" : api.unitOf?.(w) || "";
+        const sig = JSON.stringify(w) + unit;
         if (!n || n.sig !== sig) {
           n?.el.remove();
-          n = build(w);
+          n = build(unit ? { ...w, unit } : w);
           n.sig = sig;
           st.nodes.set(w.id, n);
         }
