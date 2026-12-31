@@ -337,6 +337,18 @@ window.NUMERA_HELP_FIGURES = {
  "fn-pdepe": [
   "fn-pdepe.svg"
  ],
+ "fn-decsg": [
+  "fn-decsg.svg"
+ ],
+ "fn-csgdel": [
+  "fn-csgdel.svg"
+ ],
+ "fn-movie": [
+  "fn-movie.svg"
+ ],
+ "fn-pdeReduce": [
+  "fn-pdeReduce.svg"
+ ],
  "fn-adaptmesh": [
   "fn-adaptmesh.svg"
  ],
@@ -424,6 +436,15 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-colorbar": [
   "fn-colorbar.svg"
+ ],
+ "fn-colorbar-2": [
+  "fn-colorbar-2.svg"
+ ],
+ "fn-histogram-2": [
+  "fn-histogram-2.svg"
+ ],
+ "fn-bar-2": [
+  "fn-bar-2.svg"
  ],
  "fn-clim": [
   "fn-clim.svg"
@@ -605,6 +626,15 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-hankelsv": [
   "fn-hankelsv.svg"
+ ],
+ "fn-compare": [
+  "fn-compare.svg"
+ ],
+ "fn-predict": [
+  "fn-predict.svg"
+ ],
+ "fn-resid": [
+  "fn-resid.svg"
  ],
  "fn-simulate": [
   "fn-simulate.svg"
