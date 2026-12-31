@@ -109,6 +109,7 @@
       transport_delay: { delay: 0.1, initial: 0 },
       variable_delay: { max_delay: 1, initial: 0 },
       heat1d: { length: 1, nodes: 11, k: 1, rho: 1, cp: 1, left: "temperature", right: "temperature", source: false, t0: 0, points: [] },
+      pde2d: { pde: "", value_inputs: [], flux_inputs: [], source_inputs: [], output_points: [], output_edges: [], output_faces: [], modes: 20, static_correction: true, x0: 0 },
     }],
     ["Discrete", {
       unit_delay: { x0: 0 },
@@ -179,7 +180,7 @@
     saturation: "Saturation", switch: "Switch", relay: "Relay",
     integrator: "Integrator", limited_integrator: "Limited integrator", derivative: "Derivative", variable_delay: "Variable delay",
     signal_builder: "Signal builder", random_number: "Random number", xy_scope: "XY scope", terminator: "Terminator",
-    to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", heat1d: "Heat 1-D", pid: "PID", transport_delay: "Transport delay",
+    to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", heat1d: "Heat 1-D", pde2d: "PDE 2-D", pid: "PID", transport_delay: "Transport delay",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
     scope: "Scope", outport: "Outport", connection_port: "Connection port", probe: "Probe", subsystem: "Subsystem", library_block: "Library block", display: "Display", led: "LED",
     multiport_switch: "Multiport switch",
@@ -241,6 +242,7 @@
     transfer_fn: "ratio of polynomials in s",
     state_space: "matrices A, B, C and D",
     heat1d: "heat conduction in a rod (1-D PDE): temperatures or heat fluxes at its ends in, temperatures out",
+    pde2d: "a 2-D PDE model from the init code, reduced to its lowest modes: values, fluxes or sources on edges and faces in (one vector), values at points or means over edges and faces out",
     pid: "controller with a filtered derivative",
     unit_delay: "1/z: the previous sample, memory",
     discrete_integrator: "sums its samples, accumulator",
@@ -461,6 +463,16 @@
     "heat1d.source": "a third input q: heat generated in the rod, W/m³",
     "heat1d.t0": "initial temperature: one value, or one per node",
     "heat1d.points": "positions (m) to put out temperatures at, e.g. 0 0.5 1; empty: every node",
+    "pde2d.pde": "the PDE model, a workspace variable the init code builds (createpde, geometry, mesh, coefficients)",
+    "pde2d.value_inputs": "edges whose value is an input, one input per set: 4; 1 3 is two inputs, edge 4 and edges 1 and 3 together",
+    "pde2d.flux_inputs": "edges with a flux in as an input, one input per set (4; 1 3)",
+    "pde2d.source_inputs": "faces with a source as an input, one input per set (1; 2 3)",
+    "pde2d.output_points": "points to put out the value at, x y per row: 0.5 0.5; 0.2 0.8",
+    "pde2d.output_edges": "edges to put out the mean value over, one output per set (2; 1 3)",
+    "pde2d.output_faces": "faces to put out the mean value over, one output per set",
+    "pde2d.modes": "how many of the lowest modes the reduced model keeps",
+    "pde2d.static_correction": "keep the steady-state (DC) response exact, with the modes left out",
+    "pde2d.x0": "initial state of the reduced model: one value, or one per state",
     n: "derivative filter coefficient",
     threshold: "pass input 1 when input 2 ≥ threshold, else input 3",
     "led.threshold": "on at or above this value (on/off style)",
@@ -770,6 +782,7 @@
       case "discrete_tf": return `${poly(b.num, "z")} / ${poly(b.den, "z")}`;
       case "state_space": return `ẋ = Ax + Bu`;
       case "heat1d": return `ρc·Tₜ = (kTₓ)ₓ, ${b.points?.length ? `${b.points.length} points` : `${b.nodes ?? 11} nodes`}`;
+      case "pde2d": return `${b.pde || "no model"}, ${b.modes ?? 20} modes`;
       case "pid": return `P${fmt(b.kp ?? 0)} I${fmt(b.ki ?? 0)} D${fmt(b.kd ?? 0)}`;
       case "unit_delay": return "1/z";
       case "discrete_integrator": return "K·T/(z−1)";
@@ -1208,7 +1221,7 @@
   function widgetButtons(box, w) {
     const row = el("div", { class: "row" }, box);
     el("button", { onclick: () => dash?.duplicate(w.id), title: "Ctrl/⌘ D" }, row, "Duplicate");
-    el("button", { onclick: () => { const c = dash?.copySel(); if (c) { keepClip(c); toast("Copied: paste it on any page or another dashboard with Ctrl/⌘ V."); } }, title: "Ctrl/⌘ C" }, row, "Copy");
+    el("button", { onclick: () => { const c = dash?.copySel(); if (c) { toClipboard(c); toast("Copied: paste it on any page or another dashboard with Ctrl/⌘ V."); } }, title: "Ctrl/⌘ C" }, row, "Copy");
     const pages = DB().pagesOf(st.model.dashboard);
     if (pages.length > 1) {
       const here = DB().pageOf(st.model.dashboard, w.id);
@@ -1304,7 +1317,7 @@
   const rotOf = (b) => ((((b.rotation || 0) % 360) + 360) % 360) - ((((b.rotation || 0) % 360) + 360) % 90);
   const vertical = (b) => rotOf(b) % 180 !== 0;
   const isTri = (b) => b.type === "gain" && b.shape === "triangle";
-  const DEFAULT_W = { led: 60, library_block: 140, if: 110, bus_selector: 110 };
+  const DEFAULT_W = { led: 60, library_block: 140, if: 110, bus_selector: 110, pde2d: 140 };
   // Ports sit on the grid (GRID, 10): blocks are placed so that their first port is on a grid
   // point (snapPos), every port of a block is a whole number of grid steps from it, and sizes
   // are whole grid steps; sizes not set by hand are whole steps of 20 so that ports are centred.
@@ -1458,6 +1471,7 @@
     stop: '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>',
     realtime: '<circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4l2.6 2.2M9.5 3h5M12 3v3"/>',
     codegen: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/><path d="M13.5 10.2a2.4 2.4 0 1 0 0 3.6"/>',
+    fit: '<path d="M3 19c4-2 6-9 9-11s6-3 9-4"/><circle cx="5" cy="15" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="13" r="1.3" fill="currentColor" stroke="none"/><circle cx="13" cy="7" r="1.3" fill="currentColor" stroke="none"/><circle cx="18" cy="6.5" r="1.3" fill="currentColor" stroke="none"/>',
     linearize: '<path d="M3 19c3-1 5-4 7-8s4-6 7-7"/><path d="M4 17 20 6" stroke-dasharray="2 2.5"/><circle cx="12" cy="11.5" r="1.8" fill="currentColor" stroke="none"/>',
     tune: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
     popout: '<path d="M14 4h6v6M20 4l-8 8"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
@@ -1519,6 +1533,7 @@
         </span>
         ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
         ${barButton("linearize", "Linearize", "The linear model between the linearization points marked on wires (select a wire to mark one)")}
+        ${barButton("fit", "Fit", "Fit parameters of the model to measured data")}
         ${barButton("tune", "Live tuning", "Change parameters and watch signals while the program runs on the board", "hidden")}
         <span class="sep"></span>
         ${inOwnWindow
@@ -2057,7 +2072,7 @@
       for (let k = 0; k < nOutputs(b); k++) {
         const [x, y, side] = portAt(b, "out", k);
         svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
-        if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k], ROUTE_LABELS.has(b.type) ? Math.max(6, Math.round((blockW(b) - 30) / 5.7)) : 6);
+        if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k], ROUTE_LABELS.has(b.type) || nInputs(b) <= 1 ? Math.max(6, Math.round((blockW(b) - 30) / 5.7)) : 6);
       }
       if (isCport(b) || hasCports(b)) drawPports(g, b, d, linked);
       if (sel) {
@@ -2446,6 +2461,7 @@
   }
 
   // ------------------------------------------------------------ properties panel
+  const PDE2D_SETS = new Set(["value_inputs", "flux_inputs", "source_inputs", "output_edges", "output_faces"]);
   function vecText(v) { return Array.isArray(v) ? v.map((x) => (Array.isArray(x) ? x.join(" ") : x)).join(Array.isArray(v[0]) ? "; " : " ") : String(v ?? ""); }
   function parseVec(s) {
     const t = s.replace(/[[\],]/g, " ").trim();
@@ -2515,6 +2531,19 @@
     }
     return map;
   }
+  /** The pins the board's ports take (serial, live tuning, CAN, I²C, SPI), as in the board settings. */
+  function portPins(m, bd) {
+    const t = m.target || {}, map = new Map();
+    const uses = (kind, bs) => bs.some((x) => x.type.startsWith(kind) || (x.blocks && uses(kind, x.blocks)));
+    const take = (pair, what) => { if (pair) for (const p of pair.split("/")) if (!map.has(p)) map.set(p, what); };
+    const serial = uses("serial_", m.blocks), first = bd.serial_pins?.[0];
+    if (serial) take(t.serial_pins || first, "the serial blocks");
+    if (t.tuning && t.board !== "desktop") take(serial ? t.tuning_pins || first : t.serial_pins || first, "live tuning");
+    if (uses("can_", m.blocks)) take(t.can_pins || bd.can_pins?.[0], "CAN");
+    if (uses("i2c_", m.blocks)) take(t.i2c_pins || bd.i2c_pins?.[0], "I²C");
+    if (uses("spi_", m.blocks)) take(t.spi_pins || bd.spi_pins?.[0], "SPI");
+    return map;
+  }
   function pinField(box, b, key = "pin", label = "Pin", use = PIN_USE[b.type] || "digital", none = "choose a pin") {
     const bd = board();
     if (!bd) {
@@ -2522,10 +2551,12 @@
       return;
     }
     const users = pinUsers(st.model.blocks);
+    const ports = portPins(st.model, bd);
     const options = [["", none]];
     for (const p of bd.pins.filter((p) => p.can.includes(use))) {
       const other = (users.get(p.name) || []).find((x) => x !== b);
-      options.push([p.name, [p.name, p.label, other && `used by ${other.id}`].filter(Boolean).join(" · ")]);
+      const port = ports.get(p.name);
+      options.push([p.name, [p.name, p.label, other ? `used by ${other.id}` : port && `used by ${port}`].filter(Boolean).join(" · ")]);
     }
     if (b[key] && !options.some((o) => o[0] === b[key])) options.push([b[key], `${b[key]} · not possible on this board`]);
     field(box, label, b[key] || "", (v) => mutate(() => { if (v || key !== "index") b[key] = v; else { delete b.index; delete b.index_mode; } }), { options, hint: options.length === 1 ? `The ${bd.name} has no pins for this.` : undefined });
@@ -3225,13 +3256,24 @@
           field(box, k, vecText(val), (s) => {
             const v = orExpr((x) => { const r = parseVec(x); if (!r.length) throw new Error("not a number"); return r; })(s);
             mutate(() => (b[k] = Array.isArray(v) && v.length === 1 ? v[0] : v));
-          }, { hint: PARAM_HINT[k] || PARAM_HINT.expr });
+          }, { hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] || PARAM_HINT.expr });
         } else if (b.type === "signal_builder" && k === "values") {
           field(box, k, vecText(val), (s) => { const m = orExpr((x) => (x.includes(";") ? parseMat(x) : parseVec(x)))(s); mutate(() => (b[k] = m)); },
             { hint: PARAM_HINT[`${b.type}.${k}`] });
         } else if (b.type === "derivative" && k === "c") {
           field(box, k, val ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "c", v)); },
             { placeholder: "none", hint: PARAM_HINT["derivative.c"] });
+        } else if (b.type === "pde2d" && PDE2D_SETS.has(k)) {
+          // sets of edge or face numbers, one per input or output: "4; 1 3" (rows may differ in length)
+          field(box, k, Array.isArray(val) ? val.map((x) => [].concat(x).join(" ")).join("; ") : String(val ?? ""), (s) => {
+            const v = orExpr((x) => x.split(";").map((r) => r.trim()).filter(Boolean).map((r) => { const n = parseVec(r); if (!n.length || n.some((y) => !Number.isInteger(y) || y < 1)) throw new Error("edge and face numbers are whole numbers from 1"); return n; }))(s);
+            mutate(() => (b[k] = v));
+          }, { placeholder: "none", hint: PARAM_HINT[`pde2d.${k}`] });
+        } else if (b.type === "pde2d" && k === "output_points") {
+          field(box, k, vecText(val), (s) => {
+            const v = s.trim() === "" ? [] : orExpr((x) => { const m = parseMat(x.includes(";") ? x : x + ";"); if (m.some((r) => r.length !== 2)) throw new Error("x y per point"); return m; })(s);
+            mutate(() => (b[k] = v));
+          }, { placeholder: "none", hint: PARAM_HINT["pde2d.output_points"] });
         } else if (b.type === "state_space" && SS_MATS.has(k)) {
           // a number, a vector or rows separated by ;
           field(box, k, vecText(val), (s) => {
@@ -3251,7 +3293,7 @@
           if (val && !opts.some((o) => o[0] === val)) opts.push([val, `${val} (not in this diagram)`]);
           field(box, "Variable", val, (s) => mutate(() => (b.signal = s)), { options: opts, hint: "The probe gives this variable of a physical component as a signal, for a scope or a controller." });
         } else if (typeof def === "string" || (typeof val === "string" && typeof def !== "number")) {
-          field(box, k, val, (s) => { if (k === "signs" && !/^[+\-| ]+$/.test(s)) throw new Error("use + and -"); mutate(() => (b[k] = s.trim())); }, { hint: PARAM_HINT[k] });
+          field(box, k, val, (s) => { if (k === "signs" && !/^[+\-| ]+$/.test(s)) throw new Error("use + and -"); mutate(() => (b[k] = s.trim())); }, { hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] });
         } else {
           const structural = k === "inputs" || k === "outputs";
           field(box, k, val, (s) => {
@@ -3628,7 +3670,7 @@
         const key = `phys:${c.name}`;
         const b = el("button", { class: "item", draggable: "true", title: `${c.name}: ${c.doc}\nDrag it onto the canvas, or click to add it` }, det);
         b.innerHTML = `${PH.iconSvg(c)}<span></span>`;
-        b.querySelector("span").textContent = c.name.replace(/([a-z])([A-Z])/g, "$1 $2");
+        b.querySelector("span").textContent = physName(c.name);
         items.push({ b, text: `${c.name} ${c.doc} ${title} physical`.toLowerCase() });
         b.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", key); e.dataTransfer.effectAllowed = "copy"; });
         b.addEventListener("click", () => {
@@ -4061,11 +4103,16 @@
   // Moves a new block `b` (its `pos` is where it was asked for) to the nearest spot, on the
   // 10-unit grid, where it overlaps no other block or block name (the name is drawn under the
   // block). Rings of growing size are tried around the asked-for spot, nearest first.
+  /** A component's name as words: "GasValve52" is "Gas Valve 5/2". */
+  const physName = (n) => n.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/Valve(\d)(\d)$/, "Valve $1/$2").replace(/([a-z])(\d)/g, "$1 $2");
   function placeFree(d, b) {
     const GAP = 20, LABEL = 22;
-    const rects = d.blocks.filter((o) => o !== b && o.pos).map((o) => [o.pos[0], o.pos[1], o.pos[0] + blockW(o), o.pos[1] + blockH(o) + LABEL]);
-    const w = blockW(b), h = blockH(b) + LABEL;
-    const free = (x, y) => rects.every(([x0, y0, x1, y1]) => x + w + GAP <= x0 || x >= x1 + GAP || y + h + GAP <= y0 || y >= y1 + GAP);
+    // a physical component shows its value above its symbol and its name beside it
+    const pad = (o) => (phys?.has(o.type) ? [40, 20, 40] : [0, 0, 0]);
+    const rects = d.blocks.filter((o) => o !== b && o.pos).map((o) => { const [l, t, r] = pad(o); return [o.pos[0] - l, o.pos[1] - t, o.pos[0] + blockW(o) + r, o.pos[1] + blockH(o) + LABEL]; });
+    const [pl, pt, pr] = pad(b);
+    const w = blockW(b) + pl + pr, h = blockH(b) + LABEL + pt;
+    const free = (x, y) => rects.every(([x0, y0, x1, y1]) => x - pl + w + GAP <= x0 || x - pl >= x1 + GAP || y - pt + h + GAP <= y0 || y - pt >= y1 + GAP);
     const [x0, y0] = b.pos;
     if (free(x0, y0)) return;
     for (let r = 1; r <= 60; r++) {
@@ -4229,6 +4276,8 @@
   // text is selected. `clipOp` keeps the two from doing the same thing twice.
   let clipOp = null;
   const keepClip = (clip) => { try { localStorage.setItem("numera.blockClipboard", JSON.stringify(clip)); } catch {} };
+  /** For a button (no copy event): the system clipboard too, so it pastes in another window or Numera. */
+  const toClipboard = (clip) => { keepClip(clip); navigator.clipboard?.writeText(JSON.stringify(clip, null, 1)).catch(() => {}); };
   const keptClip = () => { try { return JSON.parse(localStorage.getItem("numera.blockClipboard") || "null"); } catch { return null; } };
   function pasteClip(clip) {
     pasteCount += 1;
@@ -5303,6 +5352,7 @@
       case "replay": return replay();
       case "codegen": return codegen();
       case "linearize": return linearizeModel();
+      case "fit": return openFit();
       case "tune": return openTuning();
       case "close": return close();
       case "popout": return window.ModelView.popOut();
@@ -5399,6 +5449,225 @@
       d.showModal();
       d.querySelector('button[value="yes"]').focus();
     });
+  }
+
+  // ------------------------------------------------------------ parameter fitting (simfit)
+  // A dialog around physical's simfit: workspace parameters with start and bounds, measured data
+  // (a struct or table in the workspace) matched to signals the model records, the fit, and the
+  // values written back. The kernel's fit job is used when it has one; until then the fit runs
+  // as Numera code through `eval`, with its answer as JSON.
+  const FIT = () => window.NumeraSimFit;
+  const FIT_TMP = ["numera_fit_d_", "numera_fit_p_", "numera_fit_i_", "numera_fit_out_"];
+  /** Runs simfit through eval (blocking); `onTick(text)` while it runs, from its output function's lines. */
+  async function runFit(req, onTick, stopper) {
+    const t0 = performance.now();
+    let polling = true, last = null;
+    const secs = () => `${Math.round((performance.now() - t0) / 1000)} s`;
+    (async () => {
+      while (polling) {
+        await new Promise((r) => setTimeout(r, 400));
+        const r = polling ? await call("eval_progress", {}).catch(() => null) : null;
+        const p = FIT().fitProgress(r?.output).filter((x) => x.state === "iter").pop();
+        if (p) last = p;
+        if (polling) onTick(last ? `iteration ${last.iteration} · residual ${fmt(fitNum(last.resnorm))} · ${secs()}` : secs());
+      }
+    })();
+    stopper.stop = () => call("interrupt", {}).catch(() => {});
+    try {
+      const r = await call("eval", { code: FIT().fitCode(req, FIT_TMP) });
+      const out = String(r.output ?? "");
+      if (r.error) throw new Error(r.error.interrupted || /interrupt/i.test(String(r.error.message || r.error)) ? (last ? `interrupted at iteration ${last.iteration}` : "interrupted") : String(r.error.message || r.error).replace(/^error:\s*/, ""));
+      const line = out.split("\n").reverse().find((l) => l.trim().startsWith("{"));
+      if (!line) throw new Error(out.trim().replace(/^error:\s*/, "") || "simfit gave no answer");
+      const j = JSON.parse(line);
+      return { ...j.info, p: j.p, data: j.data, done: true };
+    } finally {
+      polling = false;
+      call("eval", { code: `clear ${FIT_TMP.slice(0, 3).join(" ")}` }).catch(() => {});
+    }
+  }
+  const fitNum = (x) => (Number.isFinite(x) ? +x.toPrecision(6) : x);
+  /** A small plot of measured and simulated values. */
+  function fitPlot(t, meas, simv, name) {
+    const W = 300, H = 110, P = 6;
+    const all = [...meas, ...simv].filter(Number.isFinite);
+    if (!t?.length || !all.length) return "";
+    const lo = Math.min(...all), hi = Math.max(...all), t0 = t[0], t1 = t[t.length - 1] || 1;
+    const X = (v) => P + ((v - t0) / (t1 - t0 || 1)) * (W - 2 * P), Y = (v) => H - P - ((v - lo) / (hi - lo || 1)) * (H - 2 * P);
+    const line = (ys) => ys.map((y, k) => `${k ? "L" : "M"}${X(t[k]).toFixed(1)},${Y(y).toFixed(1)}`).join("");
+    return `<svg viewBox="0 0 ${W} ${H}" class="me-fit-plot" role="img" aria-label="${String(`${name}: measured and fitted`).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`)}"><path class="meas" d="${line(meas)}"/><path class="sim" d="${line(simv)}"/></svg>`;
+  }
+  async function openFit() {
+    if (!st.model) return;
+    if (st.job) return toast("Stop the running simulation first", true);
+    const vars = await call("variables", {}).catch(() => []);
+    const varVal = Object.fromEntries((vars || []).filter((v) => v.size === "1×1" && Number.isFinite(Number(v.preview))).map((v) => [v.name, Number(v.preview)]));
+    const init = FIT().initValues(st.model.init);
+    // a name the workspace holds as more than one number (input data, a table) is not a parameter
+    const big = new Set((vars || []).filter((v) => v.size !== "1×1").map((v) => v.name));
+    const names = [...freeNames(st.model.blocks)].filter((n) => !n.includes("__") && !(big.has(n) && !(n in init))).sort();
+    const datas = (vars || []).filter((v) => /^(struct|table)$/i.test(v.type));
+    const signals = Object.keys(st.result?.signals || {});
+    const fs = (st.fitSettings ??= { params: {}, data: "", time: "t", outputs: {} });
+    const d = document.createElement("dialog");
+    d.className = "nm-dialog me-fit-dialog";
+    d.setAttribute("aria-labelledby", "meFitTitle");
+    d.innerHTML = `<form method="dialog"><h3 id="meFitTitle">Fit parameters to measurements</h3>
+      <p class="hint">Choose the workspace parameters to fit, with a start value and optional limits, and the measured data: a struct or table in the workspace with the sample times and one column per measured signal. Each try simulates the model (simfit).</p>
+      <fieldset><legend>Parameters</legend><table class="me-fit-params"><thead><tr><th scope="col">Fit</th><th scope="col">Name</th><th scope="col">Start</th><th scope="col">Lower</th><th scope="col">Upper</th></tr></thead><tbody></tbody></table></fieldset>
+      <fieldset><legend>Data</legend><div class="me-fit-data"></div></fieldset>
+      <div class="me-fit-run"><button type="button" class="primary" data-fit="run">Fit</button><button type="button" data-fit="stop" disabled>Stop</button><span class="me-fit-status" role="status"></span></div>
+      <div class="me-fit-result"></div>
+      <div class="nm-dialog-buttons"><button type="button" data-fit="write" disabled title="Set the fitted values in the workspace, and in the model's init code where it assigns them">Use these values</button><button value="close">Close</button></div></form>`;
+    const tbody = d.querySelector("tbody");
+    const rows = new Map();
+    for (const n of names) {
+      const tr = el("tr", {}, tbody);
+      const keep = fs.params[n] || {};
+      const start = keep.start ?? init[n] ?? varVal[n];
+      const on = el("input", { type: "checkbox", "aria-label": `Fit ${n}` }, el("td", {}, tr));
+      on.checked = !!keep.on;
+      el("td", {}, tr, n);
+      const inp = (v, label) => el("input", { type: "text", size: "8", value: v == null || v === "" ? "" : String(v), "aria-label": `${label} of ${n}`, placeholder: label === "Start" ? "value" : label === "Lower" ? "−∞" : "∞" }, el("td", {}, tr));
+      rows.set(n, { on, start: inp(start, "Start"), lo: inp(keep.lo ?? "", "Lower"), hi: inp(keep.hi ?? "", "Upper") });
+    }
+    if (!names.length) el("tr", {}, tbody).innerHTML = `<td colspan="5" class="muted">The model's blocks refer to no workspace variables: write a name (such as J) in a parameter to fit it.</td>`;
+    const dataBox = d.querySelector(".me-fit-data");
+    const status = d.querySelector(".me-fit-status");
+    const result = d.querySelector(".me-fit-result");
+    let columns = [];
+    const dataSel = el("select", { "aria-label": "Measured data" }, el("label", {}, dataBox, "Measured data "));
+    el("option", { value: "" }, dataSel, datas.length ? "choose a variable…" : "no struct or table in the workspace");
+    for (const v of datas) el("option", { value: v.name }, dataSel, `${v.name} (${v.type} ${v.size})`);
+    dataSel.value = datas.some((v) => v.name === fs.data) ? fs.data : "";
+    const colBox = el("div", { class: "me-fit-cols" }, dataBox);
+    if (!signals.length) el("p", { class: "hint" }, dataBox, "Simulate the model once, so the signals it records can be matched to the data's columns.");
+    async function loadColumns() {
+      colBox.textContent = "";
+      fs.data = dataSel.value;
+      if (!fs.data) return;
+      const v = datas.find((x) => x.name === fs.data);
+      const expr = /table/i.test(v?.type) ? `${fs.data}.Properties.VariableNames` : `fieldnames(${fs.data})`;
+      try {
+        const r = await call("eval", { code: `disp(jsonencode(${expr}))` });
+        columns = JSON.parse(String(r.output).trim().split("\n").pop());
+      } catch { columns = []; }
+      if (!columns.length) { el("p", { class: "err" }, colBox, `${fs.data} has no columns`); return; }
+      const tSel = el("select", { "aria-label": "Time column" }, el("label", {}, colBox, "Times "));
+      for (const c of columns) el("option", { value: c }, tSel, c);
+      tSel.value = columns.includes(fs.time) ? fs.time : columns.find((c) => /^(t|time)$/i.test(c)) || columns[0];
+      fs.time = tSel.value;
+      const tbl = el("table", { class: "me-fit-map" }, colBox);
+      tbl.innerHTML = `<thead><tr><th scope="col">Fit</th><th scope="col">Column</th><th scope="col">Model signal</th></tr></thead>`;
+      const tb = el("tbody", {}, tbl);
+      const draw = () => {
+        tb.textContent = "";
+        for (const c of columns.filter((c) => c !== tSel.value)) {
+          const tr = el("tr", {}, tb);
+          const keep = fs.outputs[c] || {};
+          const on = el("input", { type: "checkbox", "aria-label": `Fit column ${c}` }, el("td", {}, tr));
+          el("td", {}, tr, c);
+          const sel = el("select", { "aria-label": `Signal for ${c}` }, el("td", {}, tr));
+          for (const s of signals.length ? signals : [c]) el("option", { value: s }, sel, s);
+          sel.value = keep.signal && (signals.includes(keep.signal) || !signals.length) ? keep.signal : signals.includes(c) ? c : sel.options[0]?.value;
+          // ticked when its name is a signal's, or when the data has this one column
+          on.checked = keep.on ?? (signals.includes(c) || !signals.length || columns.length === 2);
+          const save = () => { fs.outputs[c] = { on: on.checked, signal: sel.value }; };
+          on.onchange = sel.onchange = save;
+          save();
+        }
+      };
+      tSel.onchange = () => { fs.time = tSel.value; draw(); };
+      draw();
+    }
+    dataSel.onchange = loadColumns;
+    await loadColumns();
+    const num = (s, dflt) => { const t = String(s).trim().replace(/^−/, "-"); if (t === "") return dflt; const x = parseNum(t); if (!Number.isFinite(x) && !/^-?inf$/i.test(t)) throw new Error(`“${s}” is not a number`); return /^-?inf$/i.test(t) ? (t.startsWith("-") ? -Infinity : Infinity) : x; };
+    const stopper = {};
+    let last = null;
+    const runBtn = d.querySelector('[data-fit="run"]'), stopBtn = d.querySelector('[data-fit="stop"]'), writeBtn = d.querySelector('[data-fit="write"]');
+    runBtn.onclick = async () => {
+      result.textContent = "";
+      let req;
+      try {
+        const params = {};
+        for (const [n, r] of rows) {
+          fs.params[n] = { on: r.on.checked, start: r.start.value, lo: r.lo.value, hi: r.hi.value };
+          if (!r.on.checked) continue;
+          const s = num(r.start.value, NaN);
+          if (!Number.isFinite(s)) throw new Error(`${n} needs a start value`);
+          const lo = num(r.lo.value, -Infinity), hi = num(r.hi.value, Infinity);
+          if (!(lo <= s && s <= hi)) throw new Error(`the start of ${n} must lie between its limits`);
+          params[n] = [s, lo, hi];
+        }
+        if (!Object.keys(params).length) throw new Error("Tick at least one parameter to fit");
+        if (!fs.data) throw new Error("Choose the measured data");
+        const outputs = Object.entries(fs.outputs).filter(([c, o]) => o.on && columns.includes(c) && c !== fs.time).map(([c, o]) => ({ column: c, signal: o.signal }));
+        if (!outputs.length) throw new Error("Tick at least one measured column");
+        if (new Set(outputs.map((o) => o.signal)).size < outputs.length) throw new Error("Each column needs a signal of its own");
+        req = { model: JSON.stringify(st.model), path: st.path || null, data: fs.data, time: fs.time, params, outputs };
+      } catch (e) {
+        status.textContent = "";
+        el("p", { class: "err" }, result, e.message);
+        return;
+      }
+      if (!(await allowRun(st))) return;
+      runBtn.disabled = true; stopBtn.disabled = false; writeBtn.disabled = true;
+      status.textContent = "Fitting…";
+      try {
+        last = await runFit(req, (t) => (status.textContent = `Fitting… ${t}`), stopper);
+        status.textContent = `Done: ${last.iterations ?? "?"} iteration${last.iterations === 1 ? "" : "s"}`;
+        showFit(last, req);
+        writeBtn.disabled = false;
+      } catch (e) {
+        status.textContent = "";
+        el("p", { class: "err" }, result, /interrupt/i.test(String(e)) ? `Stopped${(/at iteration \d+/.exec(String(e)) || [""])[0] ? ` ${/at iteration \d+/.exec(String(e))[0]}` : ""}: no values were kept.` : String(e.message || e));
+      } finally {
+        runBtn.disabled = false; stopBtn.disabled = true;
+      }
+    };
+    stopBtn.onclick = () => stopper.stop?.();
+    function showFit(r, req) {
+      result.textContent = "";
+      const names = r.names || Object.keys(r.p || {});
+      const tbl = el("table", { class: "me-fit-table" }, result);
+      tbl.innerHTML = `<caption>Fitted values</caption><thead><tr><th scope="col">Parameter</th><th scope="col">Value</th><th scope="col">± std</th><th scope="col">95 % interval</th><th scope="col"></th></tr></thead>`;
+      const tb = el("tbody", {}, tbl);
+      for (const n of names) {
+        const tr = el("tr", {}, tb);
+        const ci = r.ci95?.[n] || r.interval?.[n];
+        const det = r.determined?.[n] !== false;
+        el("th", { scope: "row" }, tr, n);
+        el("td", {}, tr, fmt(fitNum(r.p?.[n])));
+        el("td", {}, tr, Number.isFinite(r.std?.[n]) ? fmt(fitNum(r.std[n])) : "–");
+        el("td", {}, tr, ci && Number.isFinite(ci[0]) && Number.isFinite(ci[1]) ? `${fmt(fitNum(ci[0]))} … ${fmt(fitNum(ci[1]))}` : "–");
+        el("td", { class: det ? "muted" : "err" }, tr, det ? "" : "not determined");
+      }
+      const fits = el("p", { class: "me-fit-pct" }, result);
+      fits.textContent = "Fit: " + Object.entries(r.fit || {}).map(([s, f]) => `${s} ${fmt(+f.toFixed(1))} %`).join(", ");
+      for (const n of [].concat(r.notes || [])) if (n) el("p", { class: "me-fit-note" }, result, n);
+      const plots = el("div", { class: "me-fit-plots" }, result);
+      const st_ = r.sim || {}, dt = r.data || {};
+      for (const o of req.outputs) {
+        const fig = el("figure", {}, plots);
+        fig.innerHTML = fitPlot(dt.t || st_.t, [].concat(dt[FIT().fieldFor(o)] || []), [].concat(st_[o.signal] || []), o.signal);
+        el("figcaption", {}, fig, `${o.signal}: measured (${o.column}) and fitted`);
+      }
+    }
+    writeBtn.onclick = async () => {
+      if (!last?.p) return;
+      const entries = Object.entries(last.p).filter(([, v]) => Number.isFinite(v));
+      let init = st.model.init || "", inInit = [];
+      for (const [n, v] of entries) { const nx = FIT().setInitValue(init, n, String(fitNum(v))); if (nx != null) { init = nx; inInit.push(n); } }
+      if (inInit.length) mutate(() => { st.model.init = init; });
+      try { await call("eval", { code: entries.map(([n, v]) => `${n} = ${v};`).join(" ") }); } catch {}
+      window.NumeraApp?.refreshVariables?.();
+      toast(`${entries.map(([n]) => n).join(", ")} set in the workspace${inInit.length ? ` and in the init code (${inInit.join(", ")})` : ""}`);
+    };
+    d.addEventListener("close", () => { stopper.stop?.(); d.remove(); });
+    document.body.appendChild(d);
+    d.showModal();
+    (tbody.querySelector("input") || dataSel).focus();
   }
 
   async function simulate(opts = {}) {

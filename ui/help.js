@@ -1948,6 +1948,12 @@ slid, switched and pressed right in the diagram: drag a knob up or down, a slide
 <p><b>Edit layout</b> places the widgets on a grid of 12 columns: <b>Add</b> one, click it to set what it shows in the properties, drag it
 to move it and its corner to resize it. With the keyboard, Tab to a widget: the arrow keys move it, Shift with the arrow keys resizes it,
 Delete removes it. Press <b>Done</b> to use the widgets again.</p>
+<p><b>Keyboard and screen readers.</b> Outside edit mode, <b>Tab</b> reaches the controls: arrow keys turn a knob or move a slider,
+<b>Space</b> flips a switch or holds a button down. Dials and bars are read as meters, with their name, range and value. In edit mode,
+<b>Tab</b> goes from widget to widget; the arrow keys move the one in focus, <b>Shift</b> and the arrow keys resize it, <b>Delete</b>
+removes it, <b>Ctrl/⌘ D</b> duplicates it and <b>Escape</b> ends editing. A screen reader names each widget with its place and says
+what each key did. Copied widgets go to the system clipboard as text, so they paste into a dashboard in another window or another
+Numera too.</p>
 <p><b>Quicker to build.</b> Select a block or a wire in the diagram and choose in <b>Show on dashboard</b> in its properties: a dial,
 number, bar or LED for its output, a scope for a scope block, a knob, slider or number entry for a number parameter, and the matching
 widget for a control block. In edit mode, <b>Ctrl/⌘ C</b>, <b>X</b> and <b>V</b> copy, cut and paste widgets (also to another page or
@@ -2103,6 +2109,12 @@ signal to the data column measuring it (<code>struct("w", "speed")</code>); <cod
 <code>lsqnonlin</code>; an <code>OutputFcn</code> is called every iteration with the parameters in their own units (in the order of
 <code>info.names</code>) and <code>optimValues.fval</code> the residual, and returning true stops with the values so far. A recorded live run read with <code>nrecread</code> is data like any other (a vector point's element
 <code>block_2</code> matches the model's <code>block[2]</code>). <code>info.notes</code> is a cell array of strings.</p>
+<p><b>Fit in the block editor.</b> <b>Fit</b> in the toolbar opens the same fit as a dialog. Tick the parameters to fit (the names the
+blocks use; start values come from the init code or the workspace) and give limits if you like; choose the measured data, a struct or
+table in the workspace, its time column and, for each measured column, the model signal it matches (simulate once first so the dialog
+knows the signals). <b>Fit</b> runs it, showing each iteration and its residual (<b>Stop</b> ends it, keeping no values), and shows each value with its standard deviation and 95 % interval, the fit
+percentage per signal, a plot of measured and fitted, and which parameters the data cannot determine. <b>Use these values</b> sets
+them in the workspace and in the model's init code where it assigns them.</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are

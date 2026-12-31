@@ -2080,8 +2080,24 @@ over all pages. Values come from hidden `display` blocks added to the model sent
 (`probeModel`), or from the poll's `signals`; widgets redraw at screen rate, only when a value
 changed. Copy, cut and paste of widgets share the editor's clipboard path (events and keys),
 marked `numera-widgets` beside the blocks' `numera-blocks`. *Show on dashboard* in a block's or
-wire's properties adds the matching widget (`dashChoices`). Pure helpers (layout, zones, pages,
-paste) are tested in `ui/tests/dashboard.test.mjs`.
+wire's properties adds the matching widget (`dashChoices`); the panel's Copy button also writes
+the system clipboard (`navigator.clipboard`), as the copy event does. Keyboard and screen readers:
+dials and bars are `role="meter"`, controls are sliders, switches and buttons with their names; in
+edit mode each widget is focusable with its type and grid place as its label, its own controls are
+`inert`, and a hidden live region (`.db-live`) says what each key did. Pure helpers (layout,
+zones, pages, paste) are tested in `ui/tests/dashboard.test.mjs`.
+
+**Fit in the editor.** *Fit* (toolbar) opens a dialog around physical's `simfit`: the parameters
+are the free names of the blocks (`freeNames`, without names the workspace holds as more than one
+number), started from the init code's plain assignments or the workspace; the data is a struct or
+table variable whose columns are read with `eval`, each measured column matched to a recorded signal
+(from the last run's `signals`), passed as `opts.outputs` (signal → column). simfit runs as Numera
+code through `eval`, its answer printed as JSON (temporary variables cleared after; Stop is
+`interrupt`); an `OutputFcn` defined in that code prints a line per iteration, which the dialog
+reads with `eval_progress` while the call blocks. A fit job off the interpreter's thread waits for
+a kernel that can run the interpreter there. *Use these values* assigns the workspace variables and
+rewrites the init code's plain assignments. The code and init helpers are `ui/sim-fit.js`, tested in
+`ui/tests/sim-fit.test.mjs`.
 
 **Record, replay and units in the editor.** With Real time on, *● Record* asks for a `.nrec` path
 and passes `record` to `simulate_model_start` for one run (the poll's `realtime.recording` drives
