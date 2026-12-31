@@ -11,7 +11,7 @@
 
 use crate::algebra::subs;
 use crate::eval::{eval_complex, Complex};
-use crate::expr::{Expr, Node};
+use crate::expr::{Expr, Func, Node};
 use crate::num::Num;
 
 /// The most terms added up exactly.
@@ -199,7 +199,63 @@ pub fn closed_form(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
     let simple = crate::algebra::simplify(&g);
     let g = if simple.to_string().len() <= g.to_string().len() { simple } else { g };
     let g = if has_factorial(&g) { binomials(&tidy_factorials(&g)) } else { g };
-    checks(f, n, lo, hi, &g).then_some(g).or_else(|| if inf { gosper_inf(f, n, lo) } else { None })
+    if !checks(f, n, lo, hi, &g) {
+        return if inf { gosper_inf(f, n, lo) } else { None };
+    }
+    if inf { Some(g) } else { small_cases(f, n, lo, hi, &g) }
+}
+
+/// The closed form `g` at the first whole values of the symbol in the upper bound, where
+/// answers from recurrences can be wrong (`Σ (−1)^k·nchoosek(n, k)` is 0 except at
+/// `n = 0`). Each wrong value is mended with a `kroneckerDelta` term. None when `g` is
+/// also wrong further on, or when a value cannot be found.
+fn small_cases(f: &Expr, k: &Expr, lo: &Expr, hi: &Expr, g: &Expr) -> Option<Expr> {
+    const POINTS: i128 = 6;
+    const MENDED: i128 = 4;
+    let syms = hi.symbols();
+    let ([m], Some(l)) = (syms.as_slice(), lo.as_num().filter(|v| v.is_integer())) else { return Some(g.clone()) };
+    let at = |e: &Expr, v: i128| crate::algebra::simplify(&crate::algebra::subs(e, m, &Expr::int(v)));
+    let whole = |e: &Expr| e.as_num().filter(|v| v.is_integer()).and_then(|v| v.as_integer());
+    // the upper bound a·m + b with a whole a > 0
+    let (Some(b), Some(h1)) = (whole(&at(hi, 0)), whole(&at(hi, 1))) else { return Some(g.clone()) };
+    let a = h1 - b;
+    let linear = crate::algebra::simplify(&(hi.clone() - Expr::int(a) * m.clone() - Expr::int(b))).is_zero();
+    if a <= 0 || !linear {
+        return Some(g.clone());
+    }
+    // the first m ≥ 0 with an upper bound of lo − 1 or more (the empty sum is 0)
+    let l = l.as_integer()? - 1;
+    let start = (l - b).max(0).div_euclid(a) + i128::from((l - b).max(0).rem_euclid(a) != 0);
+    // nchoosek(n, n) and the like, when the tidier form still checks
+    let tidy = crate::algebra::simplify(&boundary_tidy(g, m));
+    let mut out = if tidy.to_string().len() < g.to_string().len() && checks(f, k, lo, hi, &tidy) { tidy } else { g.clone() };
+    let g = out.clone();
+    for j in 0..POINTS {
+        let v = start + j;
+        let (top, gv) = (at(hi, v), crate::algebra::simplify(&numeric_factorials(&at(&g, v))));
+        if checks(&at(f, v), k, lo, &top, &gv) {
+            continue;
+        }
+        if j >= MENDED {
+            return None;
+        }
+        let exact = value_at(f, k, lo, hi, m, v)?;
+        let d = crate::algebra::simplify(&(exact - gv));
+        if !is_finite_everywhere(&d) {
+            return None;
+        }
+        out = out + d * Expr::fun(Func::KroneckerDelta, m.clone() - Expr::int(v));
+    }
+    Some(out)
+}
+
+/// Whether `e` evaluates to a finite number at sample values of its symbols.
+fn is_finite_everywhere(e: &Expr) -> bool {
+    let syms: Vec<String> = e.symbols().iter().filter_map(|s| s.as_sym().map(str::to_string)).collect();
+    (0..3).all(|t| {
+        let env = |s: &str| syms.iter().position(|b| b == s).map(|i| Complex::real(0.37 + 0.11 * (i + t) as f64));
+        eval_complex(e, &env).is_ok_and(|z| z.re.is_finite() && z.im.is_finite())
+    })
 }
 
 /// The value at sample points: the symbols of the bounds at small integers, the others at
@@ -509,16 +565,21 @@ fn recurrence_sum(f: &Expr, k: &Expr, lo: &Expr, hi: &Expr, m: &Expr, c: i128, o
     }
     let s = terms.len();
     let at = |e: &Expr, v: i128| crate::algebra::cancel(&tidy(&crate::algebra::subs(e, m, &Expr::int(v))));
-    let values: Vec<Expr> = (0..s as i128 + 3).map(|i| value_at(f, k, lo, hi, m, m0 + i)).collect::<Option<_>>()?;
-    let mut rows: Vec<Vec<Expr>> = (0..s).map(|i| terms.iter().map(|t| at(t, m0 + i as i128)).chain([values[i].clone()]).collect()).collect();
-    let cs = crate::matrix::gauss_jordan(&mut rows, s).ok()?;
-    let g = Expr::add(cs.iter().zip(&terms).map(|(c, t)| binomials(&tidy(&(crate::algebra::cancel(c) * t.clone())))).collect());
-    for (i, value) in values.iter().enumerate().skip(s) {
-        if !crate::algebra::cancel(&(at(&g, m0 + i as i128) - value.clone())).is_zero() {
-            return None;
+    // fitted from m0, or from one or two later values when the first ones are exceptions
+    // (Σ nchoosek(2n, 2k) = 4ⁿ/2 only from n = 1), which `small_cases` then mends
+    let values: Vec<Expr> = (0..s as i128 + 5).map(|i| value_at(f, k, lo, hi, m, m0 + i)).collect::<Option<_>>()?;
+    (0..3).find_map(|shift| {
+        let mut rows: Vec<Vec<Expr>> =
+            (shift..shift + s).map(|i| terms.iter().map(|t| at(t, m0 + i as i128)).chain([values[i].clone()]).collect()).collect();
+        let cs = crate::matrix::gauss_jordan(&mut rows, s).ok()?;
+        let g = Expr::add(cs.iter().zip(&terms).map(|(c, t)| binomials(&tidy(&(crate::algebra::cancel(c) * t.clone())))).collect());
+        for (i, value) in values.iter().enumerate().skip(shift + s).take(3) {
+            if !crate::algebra::cancel(&(at(&g, m0 + i as i128) - value.clone())).is_zero() {
+                return None;
+            }
         }
-    }
-    checks(f, k, lo, hi, &g).then_some(g)
+        checks(f, k, lo, hi, &g).then_some(g)
+    })
 }
 
 /// In each product, `factorial(a)/(factorial(b)·factorial(a − b))` as `nchoosek(a, b)`.
@@ -969,5 +1030,68 @@ mod closed_tests {
             assert!(parts(&symsum(&f, &k(), &Expr::one(), &n).unwrap()).is_some() || f == k());
         }
         assert!(parts(&symsum(&k(), &k(), &Expr::one(), &inf).unwrap()).is_some());
+    }
+
+    /// Every closed form of a definite sum, at n = 0 to 7 (and x = 0.7), against the sum
+    /// added up: the first values are where answers from recurrences go wrong.
+    #[test]
+    fn small_values() {
+        let n = Expr::sym("n");
+        let x = Expr::sym("x");
+        let nn = |a: Expr, b: Expr| crate::special::nchoosek(&a, &b).unwrap();
+        let fact = |e: Expr| crate::special::factorial(&e).unwrap();
+        let sign = Expr::pow(Expr::int(-1), k());
+        let one = Expr::one();
+        let two = Expr::int(2);
+        let cases: Vec<(Expr, Expr, Expr)> = vec![
+            (sign.clone() * nn(n.clone(), k()), Expr::zero(), n.clone()),
+            (sign.clone() * k() * nn(n.clone(), k()), Expr::zero(), n.clone()),
+            (sign.clone() * k().powi(2) * nn(n.clone(), k()), Expr::zero(), n.clone()),
+            (sign.clone() * nn(n.clone(), k()) / (k() + one.clone()), Expr::zero(), n.clone()),
+            (sign.clone() * nn(n.clone(), k()), Expr::one(), n.clone()),
+            (nn(n.clone(), k()), Expr::zero(), n.clone()),
+            (k() * nn(n.clone(), k()), Expr::zero(), n.clone()),
+            (k().powi(2) * nn(n.clone(), k()), Expr::zero(), n.clone()),
+            (nn(n.clone(), k()).powi(2), Expr::zero(), n.clone()),
+            (nn(n.clone(), k()) / (k() + one.clone()), Expr::zero(), n.clone()),
+            (nn(n.clone(), k()) / (k() + two.clone()), Expr::zero(), n.clone()),
+            (nn(n.clone(), k()) / (k() + one.clone()), Expr::one(), n.clone()),
+            (nn(two.clone() * n.clone(), k()), Expr::zero(), n.clone()),
+            (nn(n.clone() + one.clone(), k()), Expr::zero(), n.clone()),
+            (nn(n.clone(), k()) * Expr::pow(x.clone(), k()), Expr::zero(), n.clone()),
+            (nn(n.clone(), k()) * Expr::pow(x.clone(), k()) / (k() + one.clone()), Expr::zero(), n.clone()),
+            (nn(n.clone(), k()) * nn(n.clone(), n.clone() - k()), Expr::zero(), n.clone()),
+            (nn(n.clone(), k()), Expr::zero(), n.clone() - one.clone()),
+            (sign.clone() * nn(n.clone(), k()), Expr::zero(), n.clone() - one.clone()),
+            (nn(n.clone() + k(), k()) / Expr::pow(two.clone(), k()), Expr::zero(), n.clone()),
+            (k() * fact(k()), Expr::zero(), n.clone()),
+            (sign.clone() * nn(two.clone() * n.clone(), k()), Expr::zero(), two.clone() * n.clone()),
+            (sign.clone() * nn(two.clone() * n.clone(), k()).powi(2), Expr::zero(), two.clone() * n.clone()),
+            (Expr::pow(two.clone(), k()), Expr::zero(), n.clone()),
+            (k().powi(3), Expr::one(), n.clone()),
+            (nn(two.clone() * n.clone(), two.clone() * k()), Expr::zero(), n.clone()),
+            (nn(n.clone(), two.clone() * k()), Expr::zero(), n.clone()),
+        ];
+        let mut closed_count = 0;
+        for (f, lo, hi) in &cases {
+            let s = symsum(f, &k(), lo, hi).unwrap();
+            if parts(&s).is_some() {
+                continue;
+            }
+            closed_count += 1;
+            for v in 0..8 {
+                let env = |name: &str| match name {
+                    "n" => Some(Complex::real(v as f64)),
+                    "x" => Some(Complex::real(0.7)),
+                    _ => None,
+                };
+                let want = eval_sum(&[f.clone(), k(), lo.clone(), hi.clone()], &env).unwrap();
+                let got = eval_complex(&s, &env).unwrap_or_else(|e| panic!("{f}: {s} at n = {v}: {e}"));
+                assert!(got.sub(want).re.hypot(got.sub(want).im) < 1e-9 * (1.0 + want.re.abs()), "{f} from {lo} to {hi}: {s} at n = {v} is {got:?}, not {want:?}");
+            }
+        }
+        assert!(closed_count >= 18, "only {closed_count} closed");
+        let s = symsum(&(sign * nn(n.clone(), k())), &k(), &Expr::zero(), &n).unwrap();
+        assert_eq!(s.to_string(), "kroneckerDelta(n)");
     }
 }
