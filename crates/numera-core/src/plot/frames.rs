@@ -12,6 +12,8 @@ use std::fmt::Write;
 
 /// The most frames an animation may have (each can be a few hundred KB of SVG).
 pub const MAX_FRAMES: usize = 300;
+/// The most SVG an animation may take in all, in bytes: the app gets figures inline.
+pub const MAX_BYTES: usize = 20_000_000;
 
 /// The animated SVG of `fig` (before the theme is applied).
 pub(super) fn render(fig: &Figure) -> String {
@@ -84,30 +86,21 @@ fn strip_marks(svg: &str) -> String {
     out
 }
 
-/// Every `id="x"` of frame k renamed `fk-x`, with its references `url(#x)` and `href="#x"`.
+/// Every `id="x"` of frame k renamed `fk-x`, with its references `url(#x)` and `href="#x"` (all
+/// references are to ids of the same frame), in one pass.
 fn prefix_ids(svg: &str, k: usize) -> String {
-    let mut ids: Vec<&str> = Vec::new();
+    let prefix = format!("f{k}-");
+    let marks = [" id=\"", "url(#", "href=\"#"];
+    let mut out = String::with_capacity(svg.len() + svg.len() / 50);
     let mut rest = svg;
-    while let Some(i) = rest.find(" id=\"") {
-        let after = &rest[i + 5..];
-        match after.find('"') {
-            Some(j) => {
-                ids.push(&after[..j]);
-                rest = &after[j..];
-            }
-            None => break,
-        }
+    loop {
+        let next = marks.iter().filter_map(|m| rest.find(m).map(|i| (i, m.len()))).min();
+        let Some((i, len)) = next else { break };
+        out.push_str(&rest[..i + len]);
+        out.push_str(&prefix);
+        rest = &rest[i + len..];
     }
-    if ids.is_empty() {
-        return svg.to_string();
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    let mut out = svg.to_string();
-    for id in ids {
-        let new = format!("f{k}-{id}");
-        out = out.replace(&format!(" id=\"{id}\""), &format!(" id=\"{new}\"")).replace(&format!("url(#{id})"), &format!("url(#{new})")).replace(&format!("href=\"#{id}\""), &format!("href=\"#{new}\""));
-    }
+    out.push_str(rest);
     out
 }
 

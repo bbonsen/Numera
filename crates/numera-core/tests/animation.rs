@@ -40,6 +40,14 @@ fn a_loop_of_plots_becomes_one_animated_figure() {
 }
 
 #[test]
+fn without_figure_n_the_loop_still_draws_into_one_figure() {
+    // getframe selects the figure it kept, as MATLAB's loop leaves one figure
+    let (_, figs) = figures("for k = 1:5, plot(1:3, (1:3)*k); F(k) = getframe; end; movie(F)");
+    assert_eq!(figs.len(), 1, "{:?}", figs.iter().map(|f| (f.number, f.frames.len())).collect::<Vec<_>>());
+    assert_eq!(figs[0].frames.len(), 5);
+}
+
+#[test]
 fn hold_does_not_merge_into_an_animation() {
     let (_, figs) = figures(
         r#"
@@ -63,6 +71,8 @@ fn what_movie_and_getframe_refuse() {
         ("plot(1:2); F = getframe; movie(F, 1.5)", "whole number"),
         ("plot(1:2); F = getframe; movie(repmat(F, 1, 301))", "301 frames is more than 300"),
         ("plot(1:2); F = getframe; movie(F); G = getframe;", "an animation already"),
+        // about 250 KB of SVG a frame: 100 of them are over the 20 MB budget
+        ("imagesc(rand(60)); colorbar; F = getframe; movie(repmat(F, 1, 100))", "more than 20 MB"),
     ] {
         let mut it = Interpreter::new();
         let e = it.eval(src).unwrap_err().to_string();
