@@ -40,6 +40,21 @@ pub(crate) fn strings_of(v: &Value) -> Result<(usize, usize, Vec<String>)> {
     if let Value::Num(m) = v {
         return Ok((m.rows, m.cols, m.data.iter().map(|&x| if x.is_nan() { MISSING.to_string() } else { short_num(x) }).collect()));
     }
+    // a cell of text and numbers ({"a", NaN, 2}): each element one string, NaN missing
+    if let Value::Cell(c) = v {
+        if c.data.iter().any(|x| x.text().is_none()) {
+            let data = c
+                .data
+                .iter()
+                .map(|x| match x {
+                    Value::Num(m) if m.data.len() == 1 => Ok(if m.data[0].is_nan() { MISSING.to_string() } else { short_num(m.data[0]) }),
+                    Value::Bool(b) if b.data.len() == 1 => Ok(if b.data[0] != 0.0 { "true" } else { "false" }.to_string()),
+                    x => x.text().map(str::to_string).ok_or_else(|| Error::msg(format!("Cannot turn a {} in a cell array into a string", x.type_name())).hint("each element must be text or one number")),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok((c.rows, c.cols, data));
+        }
+    }
     to_strings(v)
 }
 
