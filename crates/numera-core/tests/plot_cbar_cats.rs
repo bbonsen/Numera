@@ -60,6 +60,9 @@ fn colorbar_ticks_and_their_labels() {
     for t in [">low<", ">mid<", ">high<", ">amount<"] {
         assert!(svg.contains(t), "{t}");
     }
+    // a label stays with its tick when ticks outside the range are left out
+    let out = svg_of(r#"imagesc(magic(4)); colorbar("Ticks", [0 8 30], "TickLabels", ["none" "eight" "lots"])"#);
+    assert!(out.contains(">eight<") && !out.contains(">none<") && !out.contains(">lots<"));
     // only the ticks given: no round-number tick such as 10 on the bar
     let cb = &svg[svg.find(r#"class="colorbar""#).unwrap()..];
     assert!(!cb.contains(">10<"), "{cb}");
@@ -155,6 +158,10 @@ fn inside_places_keep_the_bar_in_the_plot() {
         let (x, y, w, h) = cbar_box(&svg);
         assert!(x >= px && x + w <= px + pw && y >= py && y + h <= py + ph, "{side}: bar inside the plot");
         let near = [px + pw - (x + w), x - px, y - py, py + ph - (y + h)][at];
+        // a lying bar starts in from the sides by half its widest label (at least 10 px)
+        if at >= 2 {
+            assert!(x - px >= 10.0 && (x - px - (px + pw - (x + w))).abs() < 0.5, "{side}: centred");
+        }
         assert!((near - 10.0).abs() < 0.5, "{side}: 10 px from its side, got {near}");
         assert!(svg.contains(r#"fill="nm:bg" fill-opacity="0.85""#) || svg.contains("fill-opacity=\"0.85\""), "{side}: a panel");
     }

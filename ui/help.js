@@ -40,7 +40,7 @@
     ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot pdeplot3D initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap medfilt1 sgolay sgolayfilt rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh sphere cylinder ellipsoid plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text gtext ginput xline yline xregion yregion annotation grid axis xlim ylim zlim xticks yticks xticklabels yticklabels yyaxis plotyy view set get gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh sphere cylinder ellipsoid plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text gtext ginput drawnow xline yline xregion yregion annotation grid axis xlim ylim zlim xticks yticks xticklabels yticklabels yyaxis plotyy view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -645,6 +645,21 @@ the Stop button or the dialog's Stop end the run as Stop does, and the variables
 <code>gtext("text", …)</code> waits for one click and writes the text there with <code>text</code>'s options; a click in a
 subplot makes that subplot current. On the command line, in scripts run from a terminal and through the MCP server there
 is no window to click in, so both stop at once with an error instead of waiting.</p>
+<h3>Watching a plot change: drawnow and animated GIFs</h3>
+<pre class="ex">figure(1)
+for k = 1:100
+    plot(x, u(:, k)); ylim([-1 1]); title(sprintf("t = %.2f", t(k)))
+    drawnow                      % or pause(0.05)
+    exportgraphics(gcf, "u.gif", "Append", true)
+end</pre>
+<p><code>drawnow</code> shows the current figure in the app while the code goes on, so a loop that changes a plot can be
+watched as it is computed; <code>pause(t)</code> does the same before it waits, as in MATLAB. The cell (or the console)
+shows the newest picture, and the usual figure comes when the code ends. On the command line, in scripts run from a
+terminal and through the MCP server <code>drawnow</code> does nothing, so code that uses it runs there too.
+<code>exportgraphics(gcf, "u.gif", "Append", true)</code> adds the figure to an animated GIF as one more frame (it makes
+the file if there is none; 12 frames a second, looping); every frame must have the same size, and
+<code>"Resolution", 48</code> makes a smaller GIF. To play the frames in the figure itself, keep them with
+<code>F(k) = getframe</code> and play them with <code>movie(F)</code>.</p>
 <h3>Lines and points in 3-D</h3>
 <pre class="ex" data-fig="plots-plot3">t = linspace(0, 6*pi, 300);
 plot3(sin(t), cos(t), t / (2*pi), "LineWidth", 2, "DisplayName", "helix")
@@ -685,8 +700,11 @@ contours, surfaces and points coloured by value; values outside take the end col
 <code>clim("auto")</code> goes back. <code>colorbar("Label", "T (°C)")</code> labels the scale and <code>colorbar off</code>
 hides it, in 3-D too. <code>colorbar("southoutside")</code> (or <code>"Location"</code>, with <code>"westoutside"</code>,
 <code>"northoutside"</code> and the default <code>"eastoutside"</code>) moves it to another side of a flat plot; a 3-D plot
-keeps it on the right. <code>"Ticks", [0 0.5 1]</code> chooses the values marked on it and <code>"TickLabels", ["low" "mid"
-"high"]</code> what they say. The Edit plot dialog has a <em>colour</em> row for these limits.</p>
+keeps it on the right; <code>"east"</code>, <code>"west"</code>, <code>"north"</code> and <code>"south"</code> put it inside the
+plot against that side, on a light panel. <code>"Ticks", [0 0.5 1]</code> chooses the values marked on it and
+<code>"TickLabels", ["low" "mid" "high"]</code> what they say. <code>c = colorbar</code> gives a handle to change it later:
+<code>c.Ticks</code>, <code>c.TickLabels</code>, <code>c.Location</code>, <code>c.Label.String</code>, <code>c.Limits</code>
+and <code>c.Visible</code> read what is drawn and set it (also with <code>get</code> and <code>set</code>). The Edit plot dialog has a <em>colour</em> row for these limits.</p>
 <p>The triangle plots also take a <code>delaunayTriangulation</code> (<code>triplot(DT)</code>, <code>trisurf(DT, z)</code>) or a
 <code>triangulation(T, P)</code>, whose points may lie in space (<code>trisurf(TR)</code>).</p>
 <h3>Meshes of tetrahedra</h3>

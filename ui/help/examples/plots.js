@@ -118,6 +118,32 @@ title("magic(8)")</pre>
 contourf(X, Y, X .* exp(-X.^2 - Y.^2), 10)
 colorbar("southoutside", "Ticks", [-0.4 0 0.4], "TickLabels", ["low" "zero" "high"], "Label", "height")</pre>
 
+<pre class="ex" data-fig="fn-colorbar-3">% a handle changes the colorbar afterwards; "east", "north", … put it inside the plot
+[X, Y] = meshgrid(linspace(-3, 3, 60));
+imagesc(sin(X) .* cos(Y)); clim([-1 1])
+c = colorbar("north");
+c.Ticks = [-1 0 1];
+c.TickLabels = ["cold" "mild" "warm"];
+c.Label.String = "temperature"</pre>
+
+<pre class="ex" data-fig="fn-plot-2">% a categorical x: the categories in order, all of them on the axis
+day = categorical(["Tue" "Mon" "Wed" "Fri"], ["Mon" "Tue" "Wed" "Thu" "Fri"]);
+plot(day, [5 3 2 6], "o-")
+ylabel("visits")</pre>
+
+<pre class="ex" data-fig="fn-scatter-2">% a categorical y
+level = categorical(["low" "high" "mid" "high" "low"], ["low" "mid" "high"]);
+scatter([1.2 2.5 3.1 4.8 5.0], level, "filled")
+xlabel("dose")</pre>
+
+<pre class="ex" data-fn="drawnow">% shows each step in the app while the loop runs (does nothing on the command line)
+x = linspace(0, 1, 100);
+figure(1)
+for k = 1:20
+    plot(x, sin(2*pi*(x - k/20))); ylim([-1 1])
+    drawnow
+end</pre>
+
 <pre class="ex" data-fig="fn-histogram-2">% a categorical array: one bar per category, in category order
 sizes = categorical(["M" "S" "L" "M" "M" "XL" "S" "M" "L"], ["S" "M" "L" "XL"]);
 histogram(sizes)
@@ -319,6 +345,13 @@ print("-dsvg", "noise.svg")</pre>
 
 <pre class="ex" data-fn="exportgraphics">bar([4 2 5])
 exportgraphics(gcf, "bars.png", "Resolution", 300)</pre>
+<pre class="ex" data-fn="exportgraphics">% an animated GIF, one frame per pass of the loop
+x = linspace(0, 1, 60);
+figure(1)
+for k = 1:8
+    plot(x, sin(2*pi*(x - k/8))); ylim([-1 1])
+    exportgraphics(gcf, "wave.gif", "Append", true, "Resolution", 48)
+end</pre>
 
 <pre class="ex" data-fn="imwrite">[X, Y] = meshgrid(1:128);
 RGB = uint8(cat(3, 2*X - 1, 2*Y - 1, 128 * ones(128)));

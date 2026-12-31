@@ -1150,6 +1150,9 @@ impl Figure {
             let lab = if self.clabel.is_some() { 18.0 } else { 0.0 };
             // east: right of the plot (and of a right y axis); west: left of the y labels;
             // south: under the x label; north: between the title and the plot
+            // the widest tick label; an inside lying bar starts half of it in from the plot's edge
+            let tw = field::colorbar_ticks(cb, &self.cbar).iter().map(|t| crate::tex::visible_len(&t.1)).max().unwrap_or(0) as f64 * 6.8;
+            let inset = (tw / 2.0 + 6.0).max(10.0);
             let (x, y, len) = match (self.cbar.loc, self.cbar.inside) {
                 (CbarLoc::East, false) => (ml + pw + rr + 16.0, mt, ph),
                 (CbarLoc::West, false) => (lab + 52.0, mt, ph),
@@ -1158,21 +1161,21 @@ impl Figure {
                 // inside: 10 px from the edges of the plot area
                 (CbarLoc::East, true) => (ml + pw - 24.0, mt + 10.0, ph - 20.0),
                 (CbarLoc::West, true) => (ml + 10.0, mt + 10.0, ph - 20.0),
-                (CbarLoc::South, true) => (ml + 10.0, mt + ph - 24.0, pw - 20.0),
-                (CbarLoc::North, true) => (ml + 10.0, mt + 10.0, pw - 20.0),
+                (CbarLoc::South, true) => (ml + inset, mt + ph - 24.0, pw - 2.0 * inset),
+                (CbarLoc::North, true) => (ml + inset, mt + 10.0, pw - 2.0 * inset),
             };
             // an inside bar has its ticks and label toward the middle: drawn as the opposite side
             let side = if self.cbar.inside { self.cbar.loc.opposite() } else { self.cbar.loc };
             let style = CbarStyle { loc: side, ..self.cbar.clone() };
             if self.cbar.inside {
                 // a light panel under the bar and its text, as under an inside legend
-                let tw = field::colorbar_ticks(cb, &style).iter().map(|t| crate::tex::visible_len(&t.1)).max().unwrap_or(0) as f64 * 6.8;
                 let labelled = self.clabel.is_some();
                 let (x0, y0, x1, y1) = match self.cbar.loc {
                     CbarLoc::East => ((x - 10.0 - tw).min(if labelled { x - 58.0 } else { f64::MAX }), y - 6.0, x + 20.0, y + len + 6.0),
                     CbarLoc::West => (x - 6.0, y - 6.0, (x + 24.0 + tw).max(if labelled { x + 72.0 } else { 0.0 }), y + len + 6.0),
-                    CbarLoc::North => (x - 8.0, y - 6.0, x + len + 8.0, y + if labelled { 54.0 } else { 36.0 }),
-                    CbarLoc::South => (x - 8.0, y - if labelled { 38.0 } else { 22.0 }, x + len + 8.0, y + 20.0),
+                    // the labels at the ends stand half out past the bar
+                    CbarLoc::North => (x - inset + 4.0, y - 6.0, x + len + inset - 4.0, y + if labelled { 54.0 } else { 36.0 }),
+                    CbarLoc::South => (x - inset + 4.0, y - if labelled { 38.0 } else { 22.0 }, x + len + inset - 4.0, y + 20.0),
                 };
                 let _ = write!(s, r##"<rect x="{x0:.1}" y="{y0:.1}" width="{:.1}" height="{:.1}" fill="nm:bg" fill-opacity="0.85" stroke="nm:grid" rx="3"/>"##, x1 - x0, y1 - y0);
             }
