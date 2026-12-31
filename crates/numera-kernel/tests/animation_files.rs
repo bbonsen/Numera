@@ -3,6 +3,29 @@
 use numera_kernel::Kernel;
 use serde_json::json;
 
+/// The pictures in a GIF, block by block: the bytes that start one can also occur in the
+/// compressed data of another.
+fn gif_frames(b: &[u8]) -> usize {
+    let table = |flags: u8| if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 };
+    let mut i = 13 + table(b[10]);
+    let mut frames = 0;
+    while b[i] != 0x3B {
+        match b[i] {
+            0x21 => i += 2,
+            0x2C => {
+                frames += 1;
+                i += 10 + table(b[i + 9]) + 1;
+            }
+            other => panic!("byte {i} starts no block: {other:#x}"),
+        }
+        while b[i] != 0 {
+            i += b[i] as usize + 1;
+        }
+        i += 1;
+    }
+    assert_eq!(i, b.len() - 1, "nothing follows the end mark");
+    frames
+}
 
 #[test]
 fn append_grows_one_gif_a_frame_at_a_time() {
@@ -17,7 +40,7 @@ fn append_grows_one_gif_a_frame_at_a_time() {
     assert!(r["error"].is_null(), "{r}");
     let gif = std::fs::read(&path).unwrap();
     assert!(gif.starts_with(b"GIF89a"));
-    assert_eq!(gif.windows(2).filter(|w| w == &[0x21, 0xF9]).count(), 4, "four frames");
+    assert_eq!(gif_frames(&gif), 4, "four frames");
     assert_eq!(gif.windows(11).filter(|w| w == b"NETSCAPE2.0").count(), 1, "loops, once");
     assert_eq!(*gif.last().unwrap(), 0x3B);
     // a different size is refused, and the file is left as it was
