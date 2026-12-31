@@ -109,6 +109,7 @@
       transport_delay: { delay: 0.1, initial: 0 },
       variable_delay: { max_delay: 1, initial: 0 },
       heat1d: { length: 1, nodes: 11, k: 1, rho: 1, cp: 1, left: "temperature", right: "temperature", source: false, t0: 0, points: [] },
+      pde2d: { pde: "", value_inputs: [], flux_inputs: [], source_inputs: [], output_points: [], output_edges: [], output_faces: [], modes: 20, static_correction: true, x0: 0 },
     }],
     ["Discrete", {
       unit_delay: { x0: 0 },
@@ -179,7 +180,7 @@
     saturation: "Saturation", switch: "Switch", relay: "Relay",
     integrator: "Integrator", limited_integrator: "Limited integrator", derivative: "Derivative", variable_delay: "Variable delay",
     signal_builder: "Signal builder", random_number: "Random number", xy_scope: "XY scope", terminator: "Terminator",
-    to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", heat1d: "Heat 1-D", pid: "PID", transport_delay: "Transport delay",
+    to_workspace: "To workspace", to_file: "To file", transfer_fn: "Transfer fn", state_space: "State space", heat1d: "Heat 1-D", pde2d: "PDE 2-D", pid: "PID", transport_delay: "Transport delay",
     unit_delay: "Unit delay", discrete_integrator: "Discrete integrator", zoh: "Zero-order hold", discrete_tf: "Discrete tf",
     scope: "Scope", outport: "Outport", connection_port: "Connection port", probe: "Probe", subsystem: "Subsystem", library_block: "Library block", display: "Display", led: "LED",
     multiport_switch: "Multiport switch",
@@ -241,6 +242,7 @@
     transfer_fn: "ratio of polynomials in s",
     state_space: "matrices A, B, C and D",
     heat1d: "heat conduction in a rod (1-D PDE): temperatures or heat fluxes at its ends in, temperatures out",
+    pde2d: "a 2-D PDE model from the init code, reduced to its lowest modes: values, fluxes or sources on edges and faces in (one vector), values at points or means over edges and faces out",
     pid: "controller with a filtered derivative",
     unit_delay: "1/z: the previous sample, memory",
     discrete_integrator: "sums its samples, accumulator",
@@ -461,6 +463,16 @@
     "heat1d.source": "a third input q: heat generated in the rod, W/m³",
     "heat1d.t0": "initial temperature: one value, or one per node",
     "heat1d.points": "positions (m) to put out temperatures at, e.g. 0 0.5 1; empty: every node",
+    "pde2d.pde": "the PDE model, a workspace variable the init code builds (createpde, geometry, mesh, coefficients)",
+    "pde2d.value_inputs": "edges whose value is an input, one input per set: 4; 1 3 is two inputs, edge 4 and edges 1 and 3 together",
+    "pde2d.flux_inputs": "edges with a flux in as an input, one input per set (4; 1 3)",
+    "pde2d.source_inputs": "faces with a source as an input, one input per set (1; 2 3)",
+    "pde2d.output_points": "points to put out the value at, x y per row: 0.5 0.5; 0.2 0.8",
+    "pde2d.output_edges": "edges to put out the mean value over, one output per set (2; 1 3)",
+    "pde2d.output_faces": "faces to put out the mean value over, one output per set",
+    "pde2d.modes": "how many of the lowest modes the reduced model keeps",
+    "pde2d.static_correction": "keep the steady-state (DC) response exact, with the modes left out",
+    "pde2d.x0": "initial state of the reduced model: one value, or one per state",
     n: "derivative filter coefficient",
     threshold: "pass input 1 when input 2 ≥ threshold, else input 3",
     "led.threshold": "on at or above this value (on/off style)",
@@ -770,6 +782,7 @@
       case "discrete_tf": return `${poly(b.num, "z")} / ${poly(b.den, "z")}`;
       case "state_space": return `ẋ = Ax + Bu`;
       case "heat1d": return `ρc·Tₜ = (kTₓ)ₓ, ${b.points?.length ? `${b.points.length} points` : `${b.nodes ?? 11} nodes`}`;
+      case "pde2d": return `${b.pde || "no model"}, ${b.modes ?? 20} modes`;
       case "pid": return `P${fmt(b.kp ?? 0)} I${fmt(b.ki ?? 0)} D${fmt(b.kd ?? 0)}`;
       case "unit_delay": return "1/z";
       case "discrete_integrator": return "K·T/(z−1)";
@@ -1304,7 +1317,7 @@
   const rotOf = (b) => ((((b.rotation || 0) % 360) + 360) % 360) - ((((b.rotation || 0) % 360) + 360) % 90);
   const vertical = (b) => rotOf(b) % 180 !== 0;
   const isTri = (b) => b.type === "gain" && b.shape === "triangle";
-  const DEFAULT_W = { led: 60, library_block: 140, if: 110, bus_selector: 110 };
+  const DEFAULT_W = { led: 60, library_block: 140, if: 110, bus_selector: 110, pde2d: 140 };
   // Ports sit on the grid (GRID, 10): blocks are placed so that their first port is on a grid
   // point (snapPos), every port of a block is a whole number of grid steps from it, and sizes
   // are whole grid steps; sizes not set by hand are whole steps of 20 so that ports are centred.
@@ -2448,6 +2461,7 @@
   }
 
   // ------------------------------------------------------------ properties panel
+  const PDE2D_SETS = new Set(["value_inputs", "flux_inputs", "source_inputs", "output_edges", "output_faces"]);
   function vecText(v) { return Array.isArray(v) ? v.map((x) => (Array.isArray(x) ? x.join(" ") : x)).join(Array.isArray(v[0]) ? "; " : " ") : String(v ?? ""); }
   function parseVec(s) {
     const t = s.replace(/[[\],]/g, " ").trim();
@@ -3242,13 +3256,24 @@
           field(box, k, vecText(val), (s) => {
             const v = orExpr((x) => { const r = parseVec(x); if (!r.length) throw new Error("not a number"); return r; })(s);
             mutate(() => (b[k] = Array.isArray(v) && v.length === 1 ? v[0] : v));
-          }, { hint: PARAM_HINT[k] || PARAM_HINT.expr });
+          }, { hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] || PARAM_HINT.expr });
         } else if (b.type === "signal_builder" && k === "values") {
           field(box, k, vecText(val), (s) => { const m = orExpr((x) => (x.includes(";") ? parseMat(x) : parseVec(x)))(s); mutate(() => (b[k] = m)); },
             { hint: PARAM_HINT[`${b.type}.${k}`] });
         } else if (b.type === "derivative" && k === "c") {
           field(box, k, val ?? "", (s) => { const v = s.trim() === "" ? undefined : parseNum(s); if (v !== undefined && !(v > 0)) throw new Error("must be > 0"); mutate(() => setOrDelete(b, "c", v)); },
             { placeholder: "none", hint: PARAM_HINT["derivative.c"] });
+        } else if (b.type === "pde2d" && PDE2D_SETS.has(k)) {
+          // sets of edge or face numbers, one per input or output: "4; 1 3" (rows may differ in length)
+          field(box, k, Array.isArray(val) ? val.map((x) => [].concat(x).join(" ")).join("; ") : String(val ?? ""), (s) => {
+            const v = orExpr((x) => x.split(";").map((r) => r.trim()).filter(Boolean).map((r) => { const n = parseVec(r); if (!n.length || n.some((y) => !Number.isInteger(y) || y < 1)) throw new Error("edge and face numbers are whole numbers from 1"); return n; }))(s);
+            mutate(() => (b[k] = v));
+          }, { placeholder: "none", hint: PARAM_HINT[`pde2d.${k}`] });
+        } else if (b.type === "pde2d" && k === "output_points") {
+          field(box, k, vecText(val), (s) => {
+            const v = s.trim() === "" ? [] : orExpr((x) => { const m = parseMat(x.includes(";") ? x : x + ";"); if (m.some((r) => r.length !== 2)) throw new Error("x y per point"); return m; })(s);
+            mutate(() => (b[k] = v));
+          }, { placeholder: "none", hint: PARAM_HINT["pde2d.output_points"] });
         } else if (b.type === "state_space" && SS_MATS.has(k)) {
           // a number, a vector or rows separated by ;
           field(box, k, vecText(val), (s) => {
@@ -3268,7 +3293,7 @@
           if (val && !opts.some((o) => o[0] === val)) opts.push([val, `${val} (not in this diagram)`]);
           field(box, "Variable", val, (s) => mutate(() => (b.signal = s)), { options: opts, hint: "The probe gives this variable of a physical component as a signal, for a scope or a controller." });
         } else if (typeof def === "string" || (typeof val === "string" && typeof def !== "number")) {
-          field(box, k, val, (s) => { if (k === "signs" && !/^[+\-| ]+$/.test(s)) throw new Error("use + and -"); mutate(() => (b[k] = s.trim())); }, { hint: PARAM_HINT[k] });
+          field(box, k, val, (s) => { if (k === "signs" && !/^[+\-| ]+$/.test(s)) throw new Error("use + and -"); mutate(() => (b[k] = s.trim())); }, { hint: PARAM_HINT[`${b.type}.${k}`] || PARAM_HINT[k] });
         } else {
           const structural = k === "inputs" || k === "outputs";
           field(box, k, val, (s) => {
