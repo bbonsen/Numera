@@ -1215,4 +1215,93 @@ mod tests {
         assert!(e.contains("disconnected"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(8), "it stopped early");
     }
+
+    /// A virtual CAN interface of Linux (`vcan`): `NUMERA_VCAN` names it, `vcan0` if unset.
+    /// Skipped when it is not there, unless `NUMERA_REQUIRE_VCAN=1` (CI, once it can make one).
+    /// Set up with `sudo modprobe vcan; sudo ip link add vcan0 type vcan; sudo ip link set vcan0 mtu 72 up`.
+    fn vcan() -> Option<String> {
+        let name = std::env::var("NUMERA_VCAN").unwrap_or_else(|_| "vcan0".into());
+        if std::path::Path::new("/sys/class/net").join(&name).exists() {
+            return Some(name);
+        }
+        assert!(std::env::var("NUMERA_REQUIRE_VCAN").as_deref() != Ok("1"), "NUMERA_REQUIRE_VCAN=1 but there is no CAN interface {name}");
+        eprintln!("skipped: no CAN interface {name} (see the comment on `vcan()`)");
+        None
+    }
+
+    #[test]
+    fn frames_on_a_virtual_can_interface() {
+        use numera_sim::realtime::{simulate_realtime_live, Control, RealTime};
+        let Some(name) = vcan() else { return };
+        let mut a = CanBus::socketcan(&name).unwrap();
+        let mut b = CanBus::socketcan(&name).unwrap();
+        // CAN FD frames need an interface with the MTU of `canfd_frame` (72)
+        let fd = std::fs::read_to_string(format!("/sys/class/net/{name}/mtu")).is_ok_and(|m| m.trim().parse::<u32>().is_ok_and(|m| m >= 72));
+        let mut sent = vec![
+            CanFrame { id: 0x123, extended: false, fd: false, data: vec![0xDE, 0xAD, 0xBE, 0xEF] },
+            CanFrame { id: 0x1ABC_DEF0, extended: true, fd: false, data: vec![] },
+            CanFrame { id: 0x7FF, extended: false, fd: false, data: (1..=8).collect() },
+        ];
+        if fd {
+            sent.push(CanFrame { id: 0x18FF_0001, extended: true, fd: true, data: (0..12).collect() });
+        }
+        let ours = |f: &CanFrame| sent.iter().any(|s| s.id == f.id);
+        for f in &sent {
+            a.send(f).unwrap();
+        }
+        // a raw socket does not hear its own frames, but every other socket on the interface does
+        let mut got = Vec::new();
+        assert!(until(|| {
+            got.extend(b.receive().into_iter().filter(ours));
+            got.len() >= sent.len()
+        }), "received {got:?}");
+        assert_eq!(got, sent);
+        b.send(&sent[0]).unwrap();
+        let mut back = Vec::new();
+        assert!(until(|| {
+            back.extend(a.receive().into_iter().filter(ours));
+            !back.is_empty()
+        }));
+        assert_eq!(back, [sent[0].clone()]);
+        assert_eq!(a.close(&[]), None);
+        assert_eq!(b.close(&[]), None);
+
+        // a real-time run on the interface: what arrives is decoded, what goes out ends with the safe value
+        let model = numera_sim::parse_model(
+            r#"{"name":"m","dt":0.01,"t_end":1,"blocks":[
+            {"id":"rx","type":"can_receive","message":801,"signals":[{"name":"v","start":0,"length":16,"scale":0.5}]},
+            {"id":"tx","type":"can_transmit","message":802,"signals":[{"name":"w","start":0,"length":16,"signed":true}],"safe":[-2]},
+            {"id":"o","type":"outport"}],
+            "connections":[["rx","tx"],["rx","o"]]}"#,
+        )
+        .unwrap();
+        let mut device = CanBus::socketcan(&name).unwrap();
+        let mut links = LiveLinks::new(None, Some(CanLink::SocketCan { interface: name.clone() }), true, true);
+        links.set_safe("tx", vec![-2.0]);
+        let run = RealTime { speed: 1.0, duration: Some(0.4), ..RealTime::default() };
+        let mut heard = Vec::new();
+        let mut told = false;
+        let (r, _) = simulate_realtime_live(
+            &model,
+            &run,
+            &mut |res, _| {
+                heard.extend(device.receive().into_iter().filter(|f| f.id == 802));
+                if !told && res.t.last().is_some_and(|t| *t >= 0.1) {
+                    // 21 / 0.5 = raw 42
+                    device.send(&CanFrame { id: 801, extended: false, fd: false, data: vec![42, 0] }).unwrap();
+                    told = true;
+                }
+                Control::Go
+            },
+            Some(&mut links),
+        )
+        .unwrap();
+        assert!(links.close_errors().is_empty(), "{:?}", links.close_errors());
+        assert_eq!(*r.signals["o"].last().unwrap(), 21.0);
+        assert!(until(|| {
+            heard.extend(device.receive().into_iter().filter(|f| f.id == 802));
+            heard.last().is_some_and(|f| f.data == [0xFE, 0xFF])
+        }), "last frames {:?}", &heard[heard.len().saturating_sub(3)..]);
+        assert!(heard.iter().any(|f| f.data == [21, 0]), "the value 21 went out");
+    }
 }

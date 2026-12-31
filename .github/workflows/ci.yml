@@ -59,6 +59,17 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: echo NUMERA_REQUIRE_CC=1 >> "$GITHUB_ENV"
+      - name: Virtual CAN interface (live CAN through SocketCAN)
+        # vcan0 for the kernel's frames_on_a_virtual_can_interface test. The runner's Azure kernel
+        # keeps the vcan module in linux-modules-extra-$(uname -r), which is not installed here:
+        # until it is, modprobe fails and the test skips itself.
+        if: runner.os == 'Linux'
+        run: |
+          if sudo modprobe vcan && sudo ip link add vcan0 type vcan && sudo ip link set vcan0 mtu 72 up; then
+            echo NUMERA_REQUIRE_VCAN=1 >> "$GITHUB_ENV"
+          else
+            echo "no vcan module: the SocketCAN test will skip"
+          fi
       - name: Tests
         # every failure at once, not only the first test binary's
         run: cargo test --workspace --exclude numera-app --no-fail-fast --locked
