@@ -56,6 +56,8 @@ struct Experiment {
     outputs: Vec<Output>,
     /// Workspace values for this run only.
     vars: Vec<(String, Value)>,
+    /// The model with tighter tolerances (an adaptive solver), for the Jacobian.
+    tight: Option<serde_json::Value>,
 }
 
 struct Problem {
@@ -114,6 +116,50 @@ impl Problem {
         ex.outputs.iter().map(|o| sample(&r, &o.signal, &ex.t)).collect()
     }
 
+/// The Jacobian of the residual at z (in the optimizer's units), by central differences with
+    /// a step of 1e-4 (one-sided at a bound), with the experiments' tightened tolerances.
+    fn jacobian(&self, it: &mut Interpreter, z: &[f64], lb: &[f64], ub: &[f64]) -> Result<Matrix> {
+        let tight = Problem {
+            base: self.base.clone(),
+            params: Vec::new(),
+            experiments: self.experiments.iter().map(|e| Experiment { json: e.tight.clone().unwrap_or_else(|| e.json.clone()), t: e.t.clone(), outputs: e.outputs.iter().map(|o| Output { signal: o.signal.clone(), column: o.column.clone(), y: o.y.clone(), norm: o.norm, weight: o.weight }).collect(), vars: e.vars.clone(), tight: None }).collect(),
+            entries: self.entries.clone(),
+            scale: self.scale.clone(),
+            last: RefCell::new(Vec::new()),
+        };
+        // labels and values need the parameters' names
+        let tight = Problem { params: self.params.iter().map(|p| Param { name: p.name.clone(), start: p.start, lower: p.lower, upper: p.upper, each: p.each }).collect(), ..tight };
+        let n = z.len();
+        let mut cols: Vec<Vec<f64>> = Vec::with_capacity(n);
+        let r0 = tight.residual(it, z)?;
+        for k in 0..n {
+            let h = 1e-4 * z[k].abs().max(1.0);
+            let (lo, hi) = (z[k] - h, z[k] + h);
+            let at = |it: &mut Interpreter, v: f64| -> Result<Vec<f64>> {
+                let mut zz = z.to_vec();
+                zz[k] = v;
+                tight.residual(it, &zz)
+            };
+            let col: Vec<f64> = if lo >= lb[k] && hi <= ub[k] {
+                let (a, b) = (at(it, hi)?, at(it, lo)?);
+                a.iter().zip(&b).map(|(a, b)| (a - b) / (2.0 * h)).collect()
+            } else if hi <= ub[k] {
+                at(it, hi)?.iter().zip(&r0).map(|(a, b)| (a - b) / h).collect()
+            } else {
+                r0.iter().zip(&at(it, lo)?).map(|(a, b)| (a - b) / h).collect()
+            };
+            cols.push(col);
+        }
+        let m = r0.len();
+        let mut j = Matrix::zeros(m, n);
+        for (k, c) in cols.iter().enumerate() {
+            for (i, v) in c.iter().enumerate() {
+                j.set(i, k, *v);
+            }
+        }
+        Ok(j)
+    }
+
     fn residual(&self, it: &mut Interpreter, z: &[f64]) -> Result<Vec<f64>> {
         let mut r = Vec::new();
         let mut all = Vec::with_capacity(self.experiments.len());
@@ -142,7 +188,10 @@ fn sig(x: f64, n: i32) -> String {
 /// A recorded signal at the times `t`, linearly interpolated (at an event, where a time
 /// appears twice, the value after it).
 fn sample(r: &SimResult, name: &str, t: &[f64]) -> Result<Vec<f64>> {
-    let y = r.signals.get(name).ok_or_else(|| {
+    // a recording read with nrecread names element j of a vector point `block_j`; the model's
+    // signal is `block[j]`
+    let element = name.rsplit_once('_').filter(|(b, j)| !b.is_empty() && !j.is_empty() && j.bytes().all(|c| c.is_ascii_digit())).map(|(b, j)| format!("{b}[{j}]"));
+    let y = r.signals.get(name).or_else(|| element.as_ref().and_then(|e| r.signals.get(e))).ok_or_else(|| {
         let names: Vec<&str> = r.signals.keys().map(|s| s.as_str()).collect();
         Error::msg(format!("simfit: the model records no signal `{name}` (it records {})", names.join(", "))).hint("name a scope, an outport or a To Workspace block's signal")
     })?;
@@ -170,7 +219,10 @@ fn numbers(v: &Value, what: &str) -> Result<Vec<f64>> {
 /// An experiment's columns and workspace values: a struct of column vectors (with `vars`, a
 /// struct of workspace values for the run) or a table, with `t` (or `time`) and one column
 /// per measured signal.
-fn columns(v: &Value, what: &str) -> Result<(Vec<(String, Vec<f64>)>, Vec<(String, Value)>)> {
+/// An experiment's named columns and its workspace values.
+type Columns = (Vec<(String, Vec<f64>)>, Vec<(String, Value)>);
+
+fn columns(v: &Value, what: &str) -> Result<Columns> {
     match v {
         Value::Struct(s) if s.numel() == 1 => {
             let mut cols = Vec::new();
@@ -312,7 +364,7 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
 
     // the experiments
     let runs: Vec<Value> = match data {
-        Value::Cell(c) => c.data.iter().cloned().collect(),
+        Value::Cell(c) => c.data.to_vec(),
         d => vec![d.clone()],
     };
     if runs.is_empty() {
@@ -374,7 +426,15 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
             }
             json["output_times"] = serde_json::json!(ot);
         }
-        experiments.push(Experiment { json, t, outputs, vars });
+        // the Jacobian's runs: an adaptive solver at tolerances 100 times tighter, at most 1e-10
+        let tight = (!probe.solver.is_fixed_step()).then(|| {
+            let (rt, at) = (json["rtol"].as_f64().unwrap_or(1e-6), json["atol"].as_f64().unwrap_or(1e-8));
+            let mut j = json.clone();
+            j["rtol"] = serde_json::json!((rt * 1e-2).max(1e-10).min(rt));
+            j["atol"] = serde_json::json!((at * 1e-2).max(1e-14).min(at));
+            j
+        });
+        experiments.push(Experiment { json, t, outputs, vars, tight });
     }
     let ne = experiments.len();
 
@@ -417,7 +477,7 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
     let z0: Vec<f64> = x0.iter().zip(&scale).map(|(x, s)| x / s).collect();
     let zl: Vec<f64> = lb.iter().zip(&scale).map(|(x, s)| x / s).collect();
     let zu: Vec<f64> = ub.iter().zip(&scale).map(|(x, s)| x / s).collect();
-    let mut args = vec![Value::Func(Rc::new(Function::Named(RESIDUAL.into()))), col(z0), col(zl), col(zu)];
+    let mut args = vec![Value::Func(Rc::new(Function::Named(RESIDUAL.into()))), col(z0), col(zl.clone()), col(zu.clone())];
     if !lsq_opts.is_empty() {
         args.push(Value::Struct(Rc::new(StructArray::scalar(lsq_opts))));
     }
@@ -428,10 +488,13 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
         Some(Value::Struct(s)) => s.get(0, "iterations").and_then(|v| v.to_matrix().ok()).map_or(0.0, |m| m.data[0]),
         _ => 0.0,
     };
-    let jac = out.get(6).map(|v| v.to_matrix()).transpose()?;
     // the residual and outputs at the optimum (the last try may have been a probe)
     let r = prob.residual(it, &z)?;
     let ys = prob.last.borrow().clone();
+    // the Jacobian at the optimum, by central differences of a size that the solver's error
+    // does not swamp (lsqnonlin's forward differences take steps of about 1e-8, comparable
+    // with an adaptive solver's error, which made the answer depend on where the fit stopped)
+    let jac = Some(prob.jacobian(it, &z, &zl, &zu)?);
 
     // uncertainty from the Jacobian (in z), as cov = σ² (JᵀJ)⁺
     let nk = prob.entries.len();
@@ -448,30 +511,40 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
     let mut determined = vec![true; nk];
     let mut notes: Vec<String> = Vec::new();
     if let Some(j) = jac {
-        if j.rows == r.len() && j.cols == nk {
-            let mut jtj = Matrix::zeros(nk, nk);
-            for a in 0..nk {
-                for b in 0..nk {
-                    jtj.set(a, b, (0..j.rows).map(|i| j.get(i, a) * j.get(i, b)).sum());
-                }
+        // a parameter whose own column barely moves the outputs: moving it by its whole size
+        // (the optimizer's units) changes them by less than 1% of their variation (the
+        // residual is normalized by it)
+        let norms: Vec<f64> = (0..nk).map(|k| (0..j.rows).map(|i| j.get(i, k).powi(2)).sum::<f64>().sqrt()).collect();
+        let live: Vec<usize> = (0..nk).filter(|&k| norms[k] >= 0.01).collect();
+        for k in 0..nk {
+            if norms[k] < 0.01 {
+                determined[k] = false;
+                notes.push(format!("the data cannot determine {}: the outputs do not change with it", prob.label(k)));
             }
-            let (vecs, vals) = jtj.eig_symmetric_vectors().map_err(|e| Error::msg(format!("simfit: {}", e.message)))?;
-            let lmax = vals.iter().cloned().fold(0.0, f64::max);
-            // directions the data does not see: moving the parameters along one by their whole
-            // size (the optimizer's units) changes the outputs by less than 1% of their
-            // variation (the residual is normalized by it, so ‖J v‖ = √λ < 0.01), or an
-            // eigenvalue at round-off next to the largest. (A finite-difference Jacobian
-            // through an adaptive solver carries the solver's error, so an exact zero shows up
-            // as a small number, not as 0.)
-            let small = |l: f64| l < 1e-4 || l <= 1e-10 * lmax || lmax == 0.0;
-            for (k, &l) in vals.iter().enumerate() {
+        }
+        // the others: the Gram matrix of their columns normalized to length 1 (a correlation
+        // matrix of their effects, independent of their scales). A small eigenvalue is a
+        // combination of them that the outputs do not see: they act only together, as two
+        // inertias on one shaft do through their sum
+        let nl = live.len();
+        let mut g = Matrix::zeros(nl, nl);
+        for (a, &ka) in live.iter().enumerate() {
+            for (b, &kb) in live.iter().enumerate() {
+                g.set(a, b, (0..j.rows).map(|i| j.get(i, ka) * j.get(i, kb)).sum::<f64>() / (norms[ka] * norms[kb]));
+            }
+        }
+        let mut cov = Matrix::zeros(nk, nk);
+        if nl > 0 {
+            let (vecs, vals) = g.eig_symmetric_vectors().map_err(|e| Error::msg(format!("simfit: {}", e.message)))?;
+            let small = |l: f64| l < 1e-6;
+            for (e, &l) in vals.iter().enumerate() {
                 if small(l) {
-                    let mut involved: Vec<usize> = (0..nk).filter(|&i| vecs.get(i, k).abs() > 0.3).collect();
-                    involved.sort_by(|&a, &b| vecs.get(b, k).abs().total_cmp(&vecs.get(a, k).abs()));
-                    for &i in &involved {
-                        determined[i] = false;
+                    let mut involved: Vec<usize> = (0..nl).filter(|&a| vecs.get(a, e).abs() > 0.3).collect();
+                    involved.sort_by(|&a, &b| vecs.get(b, e).abs().total_cmp(&vecs.get(a, e).abs()));
+                    for &a in &involved {
+                        determined[live[a]] = false;
                     }
-                    let list: Vec<String> = involved.iter().map(|&i| prob.label(i)).collect();
+                    let list: Vec<String> = involved.iter().map(|&a| prob.label(live[a])).collect();
                     notes.push(if list.len() == 1 {
                         format!("the data cannot determine {}: the outputs do not change with it", list[0])
                     } else {
@@ -479,38 +552,38 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
                     });
                 }
             }
-            // the covariance over the determined directions (a pseudo-inverse)
-            let mut cov = Matrix::zeros(nk, nk);
-            for (k, &l) in vals.iter().enumerate() {
+            // cov = D⁻¹ G⁺ D⁻¹ over the determined directions (a pseudo-inverse)
+            for (e, &l) in vals.iter().enumerate() {
                 if !small(l) {
-                    for a in 0..nk {
-                        for b in 0..nk {
-                            cov.set(a, b, cov.get(a, b) + vecs.get(a, k) * vecs.get(b, k) / l);
+                    for a in 0..nl {
+                        for b in 0..nl {
+                            let (ka, kb) = (live[a], live[b]);
+                            cov.set(ka, kb, cov.get(ka, kb) + vecs.get(a, e) * vecs.get(b, e) / (l * norms[ka] * norms[kb]));
                         }
                     }
                 }
             }
-            for a in 0..nk {
-                if determined[a] {
-                    std[a] = (sigma2 * cov.get(a, a)).sqrt() * scale[a];
+        }
+        for a in 0..nk {
+            if determined[a] {
+                std[a] = (sigma2 * cov.get(a, a)).sqrt() * scale[a];
+            }
+        }
+        for a in 0..nk {
+            for b in 0..nk {
+                if a != b && determined[a] && determined[b] {
+                    corr.set(a, b, cov.get(a, b) / (cov.get(a, a) * cov.get(b, b)).sqrt());
                 }
             }
-            for a in 0..nk {
-                for b in 0..nk {
-                    if a != b && determined[a] && determined[b] {
-                        corr.set(a, b, cov.get(a, b) / (cov.get(a, a) * cov.get(b, b)).sqrt());
-                    }
-                }
+        }
+        for a in 0..nk {
+            if determined[a] && std[a].is_finite() && std[a] > 0.5 * x[a].abs() {
+                notes.push(format!("{} is poorly determined: ±{} for {} (one standard deviation)", prob.label(a), sig(std[a], 2), sig(x[a], 4)));
             }
-            for a in 0..nk {
-                if determined[a] && std[a].is_finite() && std[a] > 0.5 * x[a].abs() {
-                    notes.push(format!("{} is poorly determined: ±{} for {} (one standard deviation)", prob.label(a), sig(std[a], 2), sig(x[a], 4)));
-                }
-                for b in a + 1..nk {
-                    let c = corr.get(a, b);
-                    if c.abs() > 0.99 && determined[a] && determined[b] {
-                        notes.push(format!("{} and {} are strongly correlated ({c:.3}): the data mostly fixes a combination of them", prob.label(a), prob.label(b)));
-                    }
+            for b in a + 1..nk {
+                let c = corr.get(a, b);
+                if c.abs() > 0.99 && determined[a] && determined[b] {
+                    notes.push(format!("{} and {} are strongly correlated ({c:.3}): the data mostly fixes a combination of them", prob.label(a), prob.label(b)));
                 }
             }
         }
@@ -606,7 +679,7 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
             ("names".into(), Value::Strs(Rc::new(StrArray { rows: 1, cols: nk, data: labels }))),
             ("columns".into(), Value::Strs(Rc::new(StrArray { rows: 1, cols: columns_used.len(), data: columns_used }))),
             ("correlation".into(), Value::Num(corr)),
-            ("notes".into(), strings::column(notes)),
+            ("notes".into(), Value::Cell(Rc::new(CellArray::column(notes.into_iter().map(|n| strings::column(vec![n])).collect())))),
             ("resnorm".into(), Value::scalar(resnorm)),
             ("exitflag".into(), Value::scalar(exitflag)),
             ("iterations".into(), Value::scalar(iterations)),

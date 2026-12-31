@@ -104,6 +104,33 @@ fn two_inertias_on_one_shaft_cannot_be_told_apart() {
     assert!(notes.contains("cannot determine J and J2 apart") || notes.contains("cannot determine J2 and J apart"), "{notes}");
 }
 
+/// The UI session's case: J and J2 fitted with b fixed by the model's init code, from two
+/// start values close together. With lsqnonlin's own Jacobian (forward differences of about
+/// 1e-8) one start reported J2 alone as undetermined and the other told them apart; now both
+/// say that only their sum is determined.
+#[test]
+fn two_inertias_are_not_told_apart_from_any_start() {
+    let (mut it, _) = setup(0.01);
+    let file = std::env::temp_dir().join(format!("numera_simfit_b_{}.nsim", std::process::id()));
+    std::fs::write(&file, MOTOR.replace("J = 1e-3; b = 1e-3;", "J = 1e-3; b = 4e-4;")).unwrap();
+    let path = file.display().to_string().replace('\\', "/");
+    for j0 in ["0.001999", "0.00199888", "1e-3"] {
+        it.eval(&format!(
+            r#"[p, info] = simfit("{path}", data, struct("J", [{j0} 1e-6 Inf], "J2", [1e-4 0 Inf]));
+               dJ = info.determined.J; dJ2 = info.determined.J2; total = p.J + p.J2; nn = numel(info.notes); notes = join(info.notes, " | ");"#
+        ))
+        .unwrap();
+        let notes = it.get_var("notes").unwrap().as_str().unwrap().to_string();
+        assert_eq!((num(&it, "dJ"), num(&it, "dJ2")), (0.0, 0.0), "start {j0}: {notes}");
+        assert!(notes.contains("cannot determine J and J2 apart") || notes.contains("cannot determine J2 and J apart"), "start {j0}: {notes}");
+        assert!(!notes.contains("do not change"), "start {j0}: {notes}");
+        assert!((num(&it, "total") / 2e-3 - 1.0).abs() < 1e-2, "start {j0}: sum {}", num(&it, "total"));
+    }
+    // the notes are a list even with one note
+    it.eval("c = iscell(info.notes);").unwrap();
+    assert_eq!(num(&it, "c"), 1.0);
+}
+
 #[test]
 fn simfit_explains_its_mistakes() {
     let (mut it, path) = setup(0.0);
