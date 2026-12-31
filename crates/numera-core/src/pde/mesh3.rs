@@ -435,6 +435,48 @@ mod tests {
         assert!(TriSurface::new(&tris).is_err());
     }
 
+    /// Parts that touch across a face are cells: two boxes stacked (the shared face in each, or
+    /// once) and three boxes in an L (edges where four triangles meet); each cell fills its
+    /// volume and the interface is made of tetrahedron faces. Touching along an edge only is refused.
+    #[test]
+    fn touching_parts_are_cells() {
+        let shift = |t: Vec<[P3; 3]>, d: P3| -> Vec<[P3; 3]> { t.into_iter().map(|tri| tri.map(|p| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])).collect() };
+        let vols = |s: &TriSurface, h: f64| -> Vec<f64> {
+            let m = mesh_surface(s, h).unwrap();
+            assert!(min_quality(&m) > 0.01, "{}", min_quality(&m));
+            (0..s.cells()).map(|c| (0..m.t.len()).filter(|&e| m.cell_of(e) == c).map(|e| m.volume(e)).sum::<f64>()).collect()
+        };
+        // a 1×1×1 box on top of a 1×1×2 one, the shared face in both
+        let mut tris = box_tris(1.0, 1.0, 2.0);
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), [0.0, 0.0, 2.0]));
+        let s = TriSurface::new(&tris).unwrap();
+        assert_eq!(s.cells(), 2);
+        assert!((s.volume() - 3.0).abs() < 1e-12 && (s.cell_volumes()[1] - 1.0).abs() < 1e-12, "{:?}", s.cell_volumes());
+        let v = vols(&s, 0.3);
+        assert!((v[0] - 2.0).abs() < 1e-9 && (v[1] - 1.0).abs() < 1e-9, "{v:?}");
+        // the shared face once: the same cells (box_tris's top of the lower box is the bottom of the upper)
+        let lower = box_tris(1.0, 1.0, 2.0);
+        let mut tris: Vec<[P3; 3]> = lower.clone();
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), [0.0, 0.0, 2.0]).into_iter().filter(|tri| tri.iter().any(|q| q[2] > 2.5)));
+        let s2 = TriSurface::new(&tris).unwrap();
+        assert_eq!((s2.cells(), s2.t.len()), (2, 22));
+        let v = vols(&s2, 0.3);
+        assert!((v[0] - 2.0).abs() < 1e-9 && (v[1] - 1.0).abs() < 1e-9, "{v:?}");
+        // three unit boxes side by side in an L: edges where four triangles meet on the inner corner
+        let mut tris = box_tris(1.0, 1.0, 1.0);
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), [1.0, 0.0, 0.0]));
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), [0.0, 1.0, 0.0]));
+        let s3 = TriSurface::new(&tris).unwrap();
+        assert_eq!(s3.cells(), 3);
+        let v = vols(&s3, 0.3);
+        assert!(v.iter().all(|x| (x - 1.0).abs() < 1e-9), "{v:?}");
+        // touching only along an edge, and separate parts, are refused with a reason
+        let mut tris = box_tris(1.0, 1.0, 1.0);
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), [1.0, 1.0, 0.0]));
+        let e = TriSurface::new(&tris).unwrap_err().message;
+        assert!(e.contains("not across faces"), "{e}");
+    }
+
     /// Smallest dihedral angle of a tetrahedron, in degrees.
     pub(super) fn min_dihedral(p: [P3; 4]) -> f64 {
         let sub = |a: P3, b: P3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];

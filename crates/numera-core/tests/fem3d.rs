@@ -212,6 +212,12 @@ mod stl {
         }
         t
     }
+    /// The 12 triangles of the box [x0, x0 + a]×[y0, y0 + b]×[z0, z0 + c], bottom and top first.
+    pub fn cuboid(o: P3, a: f64, b: f64, c: f64) -> Vec<[P3; 3]> {
+        let v = |i: usize| [o[0] + if i & 1 != 0 { a } else { 0.0 }, o[1] + if i & 2 != 0 { b } else { 0.0 }, o[2] + if i & 4 != 0 { c } else { 0.0 }];
+        let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        quads.iter().flat_map(|q| [[v(q[0]), v(q[1]), v(q[2])], [v(q[0]), v(q[2]), v(q[3])]]).collect()
+    }
     /// Writes a binary STL into a fresh temporary file and returns its path.
     pub fn file(name: &str, tris: &[[P3; 3]]) -> String {
         let dir = std::env::temp_dir().join(format!("numera-fem3d-{}-{name}", std::process::id()));
@@ -249,6 +255,35 @@ fn imported_l_prism_reproduces_linear_solutions() {
     assert!(scalar(&it, "e1") < 1e-10, "{}", scalar(&it, "e1"));
     assert!(scalar(&it, "e2") < 1e-10, "{}", scalar(&it, "e2"));
     assert!(scalar(&it, "out").is_nan(), "the notch is outside");
+}
+
+/// Two parts of an STL that touch across a face (a 1×1×1 box on a 1×1×2 one, the shared face in
+/// both) are two cells: with conductivities 1 and 4, u = 0 at the bottom and 1 at the top, u is
+/// linear in each layer (u(2) = 2/2.25), exact on the mesh; the same with the shared face once.
+#[test]
+fn imported_parts_that_touch_are_cells() {
+    let mut both = stl::cuboid([0.0, 0.0, 0.0], 1.0, 1.0, 2.0);
+    both.extend(stl::cuboid([0.0, 0.0, 2.0], 1.0, 1.0, 1.0));
+    // once: the upper box without its bottom (its first two triangles)
+    let mut once = stl::cuboid([0.0, 0.0, 0.0], 1.0, 1.0, 2.0);
+    once.extend(stl::cuboid([0.0, 0.0, 2.0], 1.0, 1.0, 1.0).into_iter().skip(2));
+    for (name, tris) in [("touch2", both), ("touch1", once)] {
+        let f = stl::file(name, &tris);
+        let it = run(&format!(r#"
+            model = createpde(); gm = importGeometry(model, "{f}");
+            nc = gm.NumCells; nf = gm.NumFaces;
+            generateMesh(model, "Hmax", 0.35);
+            specifyCoefficients(model, "m", 0, "d", 0, "c", 1, "a", 0, "f", 0, "Cell", 1);
+            specifyCoefficients(model, "m", 0, "d", 0, "c", 4, "a", 0, "f", 0, "Cell", 2);
+            applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);
+            applyBoundaryCondition(model, "dirichlet", "Face", 7, "u", 1);
+            r = solvepde(model); p = r.Mesh.Nodes; z = p(3, :)';
+            ex = (z <= 2) .* z / 2.25 + (z > 2) .* (2/2.25 + (z - 2) / 9);
+            err = max(abs(r.NodalSolution - ex));
+        "#));
+        assert_eq!((scalar(&it, "nc"), scalar(&it, "nf")), (2.0, 7.0), "{name}");
+        assert!(scalar(&it, "err") < 1e-10, "{name}: {}", scalar(&it, "err"));
+    }
 }
 
 /// −Δu = 1 in an imported ball (an icosphere STL, one face), u = 0 on the surface:

@@ -2,6 +2,9 @@
 //! feature angle, signed distance, and the surface sample the tetrahedral mesher starts
 //! from.
 //!
+//! Several closed parts are cells: nested ones, or ones that touch across shared faces (edges
+//! where three or more triangles meet; see `touching`).
+//!
 //! Faces: triangles that meet across an edge at less than [`FEATURE_ANGLE`] between their
 //! normals belong to the same face, numbered in order of first appearance, as MATLAB's
 //! `importGeometry` makes faces of an STL file. The signed distance is negative inside;
@@ -164,67 +167,73 @@ impl TriSurface {
             }
             t.push(v);
         }
-        // edges must each be shared by exactly two triangles
+        // a triangle given twice (a face two touching parts share, in each of them) is one triangle
+        let mut once: HashMap<[usize; 3], ()> = HashMap::new();
+        t.retain(|tri| {
+            let mut k = *tri;
+            k.sort_unstable();
+            once.insert(k, ()).is_none()
+        });
+        // every edge must join two triangles, or more where parts touch
         let mut edges: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
         for (i, tri) in t.iter().enumerate() {
             for k in 0..3 {
                 edges.entry(key(tri[k], tri[(k + 1) % 3])).or_default().push(i);
             }
         }
-        if let Some((e, ts)) = edges.iter().find(|(_, ts)| ts.len() != 2) {
+        if let Some((e, _)) = edges.iter().find(|(_, ts)| ts.len() < 2) {
             return Err(Error::msg(format!(
-                "the surface is not closed: the edge between ({:.4}, {:.4}, {:.4}) and ({:.4}, {:.4}, {:.4}) belongs to {} triangle{}",
-                p[e.0][0],
-                p[e.0][1],
-                p[e.0][2],
-                p[e.1][0],
-                p[e.1][1],
-                p[e.1][2],
-                ts.len(),
-                if ts.len() == 1 { "" } else { "s" }
+                "the surface is not closed: the edge between ({:.4}, {:.4}, {:.4}) and ({:.4}, {:.4}, {:.4}) belongs to 1 triangle",
+                p[e.0][0], p[e.0][1], p[e.0][2], p[e.1][0], p[e.1][1], p[e.1][2]
             ))
             .hint("the mesher needs a watertight surface in which every edge joins two triangles"));
         }
-        // consistent orientation by a walk across edges: a neighbour runs a shared edge the other way
-        let mut done = vec![false; t.len()];
-        let mut components = 0;
-        let mut comp = vec![0usize; t.len()];
-        for s in 0..t.len() {
-            if done[s] {
-                continue;
-            }
-            components += 1;
-            comp[s] = components - 1;
-            done[s] = true;
-            let mut stack = vec![s];
-            let mut members = vec![s];
-            while let Some(i) = stack.pop() {
-                for k in 0..3 {
-                    let (a, b) = (t[i][k], t[i][(k + 1) % 3]);
-                    for &j in &edges[&key(a, b)] {
-                        if j == i || done[j] {
-                            continue;
+        let (shells, parent) = if edges.values().any(|ts| ts.len() > 2) {
+            let (shells, parent, oriented) = touching(&p, &t, &edges)?;
+            t = oriented;
+            (shells, parent)
+        } else {
+            // consistent orientation by a walk across edges: a neighbour runs a shared edge the other way
+            let mut done = vec![false; t.len()];
+            let mut components = 0;
+            let mut comp = vec![0usize; t.len()];
+            for s in 0..t.len() {
+                if done[s] {
+                    continue;
+                }
+                components += 1;
+                comp[s] = components - 1;
+                done[s] = true;
+                let mut stack = vec![s];
+                let mut members = vec![s];
+                while let Some(i) = stack.pop() {
+                    for k in 0..3 {
+                        let (a, b) = (t[i][k], t[i][(k + 1) % 3]);
+                        for &j in &edges[&key(a, b)] {
+                            if j == i || done[j] {
+                                continue;
+                            }
+                            let same = (0..3).any(|m| t[j][m] == a && t[j][(m + 1) % 3] == b);
+                            if same {
+                                t[j].swap(0, 1);
+                            }
+                            done[j] = true;
+                            comp[j] = components - 1;
+                            stack.push(j);
+                            members.push(j);
                         }
-                        let same = (0..3).any(|m| t[j][m] == a && t[j][(m + 1) % 3] == b);
-                        if same {
-                            t[j].swap(0, 1);
-                        }
-                        done[j] = true;
-                        comp[j] = components - 1;
-                        stack.push(j);
-                        members.push(j);
+                    }
+                }
+                // outward: the enclosed volume (divergence theorem) is positive
+                let vol: f64 = members.iter().map(|&i| dot(p[t[i][0]], cross(p[t[i][1]], p[t[i][2]])) / 6.0).sum();
+                if vol < 0.0 {
+                    for &i in &members {
+                        t[i].swap(0, 1);
                     }
                 }
             }
-            // outward: the enclosed volume (divergence theorem) is positive
-            let vol: f64 = members.iter().map(|&i| dot(p[t[i][0]], cross(p[t[i][1]], p[t[i][2]])) / 6.0).sum();
-            if vol < 0.0 {
-                for &i in &members {
-                    t[i].swap(0, 1);
-                }
-            }
-        }
-        let (shells, parent) = if components > 1 { nest(&p, &t, &comp, components)? } else { (vec![], vec![]) };
+            if components > 1 { nest(&p, &t, &comp, components)? } else { (vec![], vec![]) }
+        };
         let normal: Vec<P3> = t.iter().map(|tri| unit(cross(sub(p[tri[1]], p[tri[0]]), sub(p[tri[2]], p[tri[0]])))).collect();
         // faces by the feature angle
         let cos_max = FEATURE_ANGLE.to_radians().cos();
@@ -564,6 +573,139 @@ impl Grid {
     }
 }
 
+/// Parts that touch: edges where three or more triangles meet, each face two parts share there
+/// once (a conforming surface). The closed shells are found by walking around those edges: from
+/// a triangle, seen from one side, across an edge to the triangle met first when turning about
+/// the edge into the space behind it. Each shell of positive volume bounds a cell; the most
+/// negative one is the outside (the boundary of the whole solid, reversed). Returns the shells as
+/// `nest` does (the outer boundary first, then the cells but cell 1 — the cell of the first
+/// outside triangle in file order —, in the order of their first triangle) and the triangles
+/// oriented outward from the lowest-numbered cell on their side.
+#[allow(clippy::type_complexity)]
+fn touching(p: &[P3], t: &[[usize; 3]], edges: &HashMap<(usize, usize), Vec<usize>>) -> Result<(Vec<TriSurface>, Vec<Option<usize>>, Vec<[usize; 3]>)> {
+    let nt = t.len();
+    // oriented triangle o: triangle o/2, as given (o even) or reversed
+    let verts = |o: usize| -> [usize; 3] {
+        let v = t[o / 2];
+        if o.is_multiple_of(2) { v } else { [v[1], v[0], v[2]] }
+    };
+    let mut shell_of = vec![usize::MAX; 2 * nt];
+    let mut members: Vec<Vec<usize>> = Vec::new();
+    for s0 in 0..2 * nt {
+        if shell_of[s0] != usize::MAX {
+            continue;
+        }
+        let id = members.len();
+        shell_of[s0] = id;
+        let mut list = vec![s0];
+        let mut stack = vec![s0];
+        while let Some(o) = stack.pop() {
+            let v = verts(o);
+            let behind = scale(unit(cross(sub(p[v[1]], p[v[0]]), sub(p[v[2]], p[v[0]]))), -1.0);
+            for k in 0..3 {
+                let (a, b, c) = (v[k], v[(k + 1) % 3], v[(k + 2) % 3]);
+                let e = unit(sub(p[b], p[a]));
+                let perp = |q: usize| {
+                    let d = sub(p[q], p[a]);
+                    unit(sub(d, scale(e, dot(d, e))))
+                };
+                let w0 = perp(c);
+                let mut best: Option<(f64, usize)> = None;
+                for &j in &edges[&key(a, b)] {
+                    if j == o / 2 {
+                        continue;
+                    }
+                    let tj = t[j];
+                    let third = tj.iter().copied().find(|&x| x != a && x != b).expect("a triangle on the edge has a third vertex");
+                    let wj = perp(third);
+                    let mut turn = dot(wj, behind).atan2(dot(wj, w0));
+                    if turn <= 0.0 {
+                        turn += std::f64::consts::TAU;
+                    }
+                    // the neighbour runs the edge the other way, b → a
+                    let forward = (0..3).any(|m| tj[m] == a && tj[(m + 1) % 3] == b);
+                    let oj = 2 * j + usize::from(forward);
+                    if best.is_none_or(|(bt, _)| turn < bt) {
+                        best = Some((turn, oj));
+                    }
+                }
+                let (_, oj) = best.expect("an edge of a closed surface has another triangle");
+                if shell_of[oj] == usize::MAX {
+                    shell_of[oj] = id;
+                    list.push(oj);
+                    stack.push(oj);
+                }
+            }
+        }
+        members.push(list);
+    }
+    let corners = |list: &[usize], flip: bool| -> Vec<[P3; 3]> { list.iter().map(|&o| verts(if flip { o ^ 1 } else { o }).map(|i| p[i])).collect() };
+    let vol: Vec<f64> = members.iter().map(|l| l.iter().map(|&o| { let v = verts(o); dot(p[v[0]], cross(p[v[1]], p[v[2]])) / 6.0 }).sum()).collect();
+    let outside = (0..vol.len()).min_by(|&a, &b| vol[a].total_cmp(&vol[b])).expect("a surface has shells");
+    // a shell that is not a closed manifold on its own: parts meeting along an edge or at a point
+    let manifold = |list: &[usize]| {
+        let mut count: HashMap<(usize, usize), usize> = HashMap::new();
+        for &o in list {
+            let v = verts(o);
+            for k in 0..3 {
+                *count.entry(key(v[k], v[(k + 1) % 3])).or_default() += 1;
+            }
+        }
+        count.values().all(|&c| c == 2)
+    };
+    if !members.iter().all(|l| manifold(l)) {
+        return Err(Error::msg("the parts of the surface touch, but not across faces").hint("touching parts must share whole faces, with the same triangles; parts that meet only along an edge or at a point are not supported"));
+    }
+    let union = TriSurface::new(&corners(&members[outside], true))?;
+    // cell 1: behind the first outside triangle in the file
+    let first_out = members[outside].iter().copied().min().expect("the outside has triangles");
+    let cell1 = shell_of[first_out ^ 1];
+    let mut cells: Vec<usize> = (0..vol.len()).filter(|&k| vol[k] > 0.0 && k != cell1).collect();
+    cells.sort_by_key(|&k| members[k].iter().min().copied());
+    let mut parts: Vec<TriSurface> = cells
+        .iter()
+        .map(|&k| TriSurface::new(&corners(&members[k], false)))
+        .collect::<Result<_>>()?;
+    // a point just inside each cell: off its largest triangle
+    let probe = |list: &[usize]| -> P3 {
+        let (o, n) = list
+            .iter()
+            .map(|&o| {
+                let v = verts(o);
+                (o, cross(sub(p[v[1]], p[v[0]]), sub(p[v[2]], p[v[0]])))
+            })
+            .max_by(|x, y| norm(x.1).total_cmp(&norm(y.1)))
+            .expect("a shell has triangles");
+        let v = verts(o);
+        let c = scale(add(add(p[v[0]], p[v[1]]), p[v[2]]), 1.0 / 3.0);
+        sub(c, scale(unit(n), 1e-3 * norm(n).sqrt()))
+    };
+    let probes: Vec<P3> = cells.iter().map(|&k| probe(&members[k])).collect();
+    for (i, &q) in probes.iter().enumerate() {
+        if union.distance(q).0 >= 0.0 {
+            return Err(Error::msg(format!("the surface has separate parts (cell {} is outside the others)", i + 2)).hint("several closed parts are cells of one solid; separate solids are not supported"));
+        }
+    }
+    // the cell each one lies directly inside (in a cavity of): the smallest around its probe
+    let pvol: Vec<f64> = parts.iter().map(|s| s.volume()).collect();
+    let mut parent: Vec<Option<usize>> = vec![None];
+    for (i, &q) in probes.iter().enumerate() {
+        let around = (0..parts.len()).filter(|&j| j != i && parts[j].distance(q).0 < 0.0).min_by(|&a, &b| pvol[a].total_cmp(&pvol[b]));
+        parent.push(Some(around.map_or(0, |j| j + 1)));
+    }
+    // triangles outward from the lowest-numbered cell on their side
+    let mut oriented: Vec<Option<[usize; 3]>> = vec![None; nt];
+    for &k in std::iter::once(&cell1).chain(&cells) {
+        for &o in &members[k] {
+            oriented[o / 2].get_or_insert(verts(o));
+        }
+    }
+    let oriented: Vec<[usize; 3]> = oriented.into_iter().enumerate().map(|(i, v)| v.unwrap_or(t[i])).collect();
+    let mut shells = vec![union];
+    shells.append(&mut parts);
+    Ok((shells, parent, oriented))
+}
+
 /// Shells of a surface with several closed parts: each one alone, ordered outermost first, and
 /// the shell each lies directly inside. They must nest (one outermost, no two crossing).
 fn nest(p: &[P3], t: &[[usize; 3]], comp: &[usize], n: usize) -> Result<(Vec<TriSurface>, Vec<Option<usize>>)> {
@@ -582,7 +724,7 @@ fn nest(p: &[P3], t: &[[usize; 3]], comp: &[usize], n: usize) -> Result<(Vec<Tri
             }
             let signs: Vec<bool> = parts[j].p.iter().map(|&q| parts[i].distance(q).0 < 0.0).collect();
             if signs.iter().any(|&a| a) && !signs.iter().all(|&a| a) {
-                return Err(Error::msg(format!("the surface has parts that cross each other (parts {} and {})", j + 1, i + 1)).hint("the closed parts of an STL must be nested, each cell inside another without touching"));
+                return Err(Error::msg(format!("the surface has parts that cross each other (parts {} and {})", j + 1, i + 1)).hint("the closed parts of an STL must be nested, or touch across shared faces made of the same triangles"));
             }
             inside[j][i] = signs[0];
         }
