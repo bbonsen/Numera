@@ -320,6 +320,9 @@ fn risch_proves_non_elementary() {
         "exp(x)*sin(x)/x",
         "sin(x)/x",
         "cos(x^2)",
+        // round 14: a radical in a mixed tower (t = sqrt(x); erfi, a log integral)
+        "exp(x)/sqrt(x)",
+        "1/log(x + sqrt(x))",
     ];
     let mut failed = Vec::new();
     for s in proved {
@@ -329,9 +332,8 @@ fn risch_proves_non_elementary() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
-    // outside the transcendental tower, or with a numeric constant whose relations are
-    // unknown (log(3)): no proof is claimed
-    for s in ["exp(x)/sqrt(x)", "exp(log(3)*x^2)", "1/log(x + sqrt(x))"] {
+    // with a numeric constant whose relations are unknown (log(3)): no proof is claimed
+    for s in ["exp(log(3)*x^2)"] {
         assert!(matches!(risch(&e(s), &x()), Verdict::Unknown), "{s}");
     }
     // with a symbolic parameter: a proof for generic values, with its condition
