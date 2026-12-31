@@ -28,6 +28,7 @@
     switch: { kind: "control", label: "Switch", w: 2, h: 1, about: "on or off" },
     button: { kind: "control", label: "Push button", w: 2, h: 1, about: "on while pressed" },
     entry: { kind: "control", label: "Number entry", w: 2, h: 1, about: "type a value" },
+    text: { kind: "text", label: "Text", w: 4, h: 1, about: "a heading or a note" },
   };
 
   const COLORS = { green: "#2f9e44", yellow: "#f2c94c", orange: "#f08c00", red: "#e03131", blue: "#3b5bdb", gray: "#868e96", grey: "#868e96" };
@@ -136,15 +137,91 @@
   const colsFor = (px) => (px >= 720 ? COLS : Math.max(2, Math.min(COLS, Math.floor((px + GAP) / 80))));
 
   /** A new widget of `type`, placed in a free spot. */
-  function newWidget(type, widgets, extra = {}) {
+  /** A new widget at a free spot of `widgets` (its page), with an id not used by `taken`
+   *  (all widgets of the dashboard, every page). */
+  function newWidget(type, widgets, extra = {}, taken = widgets) {
     const t = TYPES[type];
     if (!t) throw new Error(`no widget type ${type}`);
-    let n = 1;
-    while (widgets.some((w) => w.id === `w${n}`)) n++;
     const at = freeSpot(widgets, t.w, t.h);
-    const w = { id: `w${n}`, type, x: at.x, y: at.y, w: t.w, h: t.h, ...extra };
+    const w = { id: freeId(taken), type, x: at.x, y: at.y, w: t.w, h: t.h, ...extra };
     if (type === "switch" || type === "button") Object.assign(w, { on: 1, off: 0 }, extra);
+    if (type === "text") Object.assign(w, { text: "Heading", style: "heading" }, extra);
     return w;
+  }
+  function freeId(taken) {
+    let n = 1;
+    while (taken.some((w) => w.id === `w${n}`)) n++;
+    return `w${n}`;
+  }
+
+  // ---------------------------------------------------------------- pages
+  // One page: `{ widgets }`, as before pages existed (older files stay as they are). More:
+  // `{ pages: [{ name, widgets }] }`. Widget ids are unique over all pages.
+  /** The pages: `{ name, widgets }` each; the widgets arrays are the dashboard's own. */
+  function pagesOf(dash) {
+    if (Array.isArray(dash?.pages) && dash.pages.length) return dash.pages;
+    return [{ name: "", widgets: dash?.widgets || [] }];
+  }
+  const pageName = (dash, i) => pagesOf(dash)[i]?.name || `Page ${i + 1}`;
+  const allWidgets = (dash) => pagesOf(dash).flatMap((p) => p.widgets || []);
+  const pageIndex = (dash, i) => Math.max(0, Math.min(pagesOf(dash).length - 1, i | 0));
+  /** The widgets array of page i (to change in place). */
+  function pageWidgets(dash, i) {
+    if (!Array.isArray(dash.pages) || !dash.pages.length) return (dash.widgets ??= []);
+    const p = dash.pages[pageIndex(dash, i)];
+    return (p.widgets ??= []);
+  }
+  /** The page that has widget id, or -1. */
+  const pageOf = (dash, id) => pagesOf(dash).findIndex((p) => (p.widgets || []).some((w) => w.id === id));
+  /** Add a page at the end; returns its index. */
+  function addPage(dash, name) {
+    if (!Array.isArray(dash.pages) || !dash.pages.length) {
+      dash.pages = [{ name: "Page 1", widgets: dash.widgets || [] }];
+      delete dash.widgets;
+    }
+    dash.pages.push({ name: name || `Page ${dash.pages.length + 1}`, widgets: [] });
+    return dash.pages.length - 1;
+  }
+  /** Remove page i with its widgets; one page left with no name of its own: back to `{ widgets }`. */
+  function removePage(dash, i) {
+    if (!Array.isArray(dash.pages) || dash.pages.length < 2) return;
+    dash.pages.splice(pageIndex(dash, i), 1);
+    tidyPages(dash);
+  }
+  /** Move page i by d (-1 or 1). */
+  function movePage(dash, i, d) {
+    const j = i + d;
+    if (!Array.isArray(dash.pages) || j < 0 || j >= dash.pages.length) return i;
+    [dash.pages[i], dash.pages[j]] = [dash.pages[j], dash.pages[i]];
+    return j;
+  }
+  function tidyPages(dash) {
+    if (Array.isArray(dash.pages) && dash.pages.length === 1 && /^(Page 1)?$/.test(dash.pages[0].name || "")) {
+      dash.widgets = dash.pages[0].widgets || [];
+      delete dash.pages;
+    }
+  }
+  /** Does the dashboard hold nothing (no widgets, one page)? Then the model needs no key. */
+  const isEmpty = (dash) => !dash || (!allWidgets(dash).length && !(Array.isArray(dash.pages) && dash.pages.length > 1));
+
+  // ---------------------------------------------------------------- copy and paste
+  const CLIP_MARK = "numera-widgets";
+  /** The clipboard text for widgets (JSON, marked as ours). */
+  const clipOf = (list) => ({ [CLIP_MARK]: 1, widgets: JSON.parse(JSON.stringify(list)) });
+  /** Paste widgets onto page i: new ids, each at its own place if free, else at a free spot.
+   *  Returns the new widgets. */
+  function pasteWidgets(dash, i, list, cols = COLS) {
+    const page = pageWidgets(dash, i);
+    const made = [];
+    for (const src of list || []) {
+      if (!TYPES[src?.type]) continue;
+      const w = { ...JSON.parse(JSON.stringify(src)), id: freeId(allWidgets(dash)) };
+      const box = clampBox(w, cols);
+      Object.assign(w, page.some((o) => overlap(o, box)) ? { ...box, ...freeSpot(page, box.w, box.h, cols) } : box);
+      page.push(w);
+      made.push(w);
+    }
+    return made;
   }
 
   // ---------------------------------------------------------------- signals in a run
@@ -180,7 +257,7 @@
    *  `outputsOf(block)` gives a block's number of outputs. Returns `{ model, where }`, with
    *  `where[widget id] = { key } | { name }`; the model is the same object when nothing is added. */
   function probeModel(model, outputsOf = () => 1) {
-    const widgets = (model.dashboard?.widgets || []).filter((w) => w.signal && TYPES[w.type]?.kind === "show" && w.type !== "scope");
+    const widgets = allWidgets(model.dashboard).filter((w) => w.signal && TYPES[w.type]?.kind === "show" && w.type !== "scope");
     const where = {};
     if (!widgets.length) return { model, where };
     if (!hasSinks(model)) {
@@ -233,7 +310,7 @@
 
   /** A dashboard's references after block `oldId` (flattened) is renamed `newId`. */
   function renameRefs(dash, oldId, newId) {
-    if (!dash?.widgets) return;
+    if (!dash) return;
     const re = (s) => {
       if (typeof s !== "string") return s;
       if (s === oldId) return newId;
@@ -241,7 +318,7 @@
       if (s.startsWith(`${oldId}__`)) return newId + s.slice(oldId.length);
       return s;
     };
-    for (const w of dash.widgets) for (const k of ["signal", "block", "scope"]) if (w[k]) w[k] = re(w[k]);
+    for (const w of allWidgets(dash)) for (const k of ["signal", "block", "scope"]) if (w[k]) w[k] = re(w[k]);
   }
 
   // ---------------------------------------------------------------- drawing
@@ -306,7 +383,10 @@
         <label class="db-add-wrap hidden">Add <select class="db-add" aria-label="Add a widget"><option value="">widget…</option>
           <optgroup label="Show a signal">${Object.entries(TYPES).filter(([, t]) => t.kind === "show").map(([k, t]) => `<option value="${k}">${t.label}</option>`).join("")}</optgroup>
           <optgroup label="Control">${Object.entries(TYPES).filter(([, t]) => t.kind === "control").map(([k, t]) => `<option value="${k}">${t.label}</option>`).join("")}</optgroup>
+          <optgroup label="Other"><option value="text">Text or heading</option></optgroup>
         </select></label>
+        <div class="db-pages" role="tablist" aria-label="Dashboard pages"></div>
+        <button type="button" class="db-page-add hidden" title="Add a page to the dashboard">+ Page</button>
         <span class="db-note"></span>
         <span class="grow"></span>
         <button type="button" class="db-full-btn" title="Show only the dashboard (Esc to leave)">Full screen</button>
@@ -316,7 +396,28 @@
     const editBtn = host.querySelector(".db-edit-btn");
     const add = host.querySelector(".db-add");
     const note = host.querySelector(".db-note");
-    const widgets = () => api.dashboard()?.widgets || [];
+    const dashOf = () => api.dashboard() || { widgets: [] };
+    // the page shown: the editor keeps it per tab (api.page), else here
+    const page = () => pageIndex(dashOf(), api.page ? api.page() : st.page || 0);
+    const setPage = (i) => { if (api.setPage) api.setPage(i); else st.page = i; select(null); render(); };
+    const widgets = () => pagesOf(dashOf())[page()]?.widgets || [];
+    /** Change the dashboard; `fn(page widgets, dashboard)`. */
+    const editPage = (fn) => api.edit((d) => fn(pageWidgets(d, page()), d));
+    const pagesEl = host.querySelector(".db-pages");
+    pagesEl.addEventListener("click", (e) => { const b = e.target.closest("[data-page]"); if (b) setPage(Number(b.dataset.page)); });
+    pagesEl.addEventListener("keydown", (e) => {
+      const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+      if (!d) return;
+      e.preventDefault();
+      const n = pagesOf(dashOf()).length;
+      setPage((page() + d + n) % n);
+      pagesEl.querySelector(`[data-page="${page()}"]`)?.focus();
+    });
+    host.querySelector(".db-page-add").addEventListener("click", () => {
+      let i = 0;
+      api.edit((d) => { i = addPage(d); });
+      setPage(i);
+    });
 
     editBtn.addEventListener("click", () => setEditing(!st.editing));
     add.addEventListener("change", () => {
@@ -324,7 +425,7 @@
       add.value = "";
       if (!type) return;
       let made;
-      api.edit((d) => { made = newWidget(type, d.widgets); d.widgets.push(made); });
+      editPage((ws, d) => { made = newWidget(type, ws, {}, allWidgets(d)); ws.push(made); });
       select(made.id);
       render();
     });
@@ -353,7 +454,8 @@
       editBtn.textContent = on ? "Done" : "Edit layout";
       host.classList.toggle("db-editing", on);
       host.querySelector(".db-add-wrap").classList.toggle("hidden", !on);
-      if (!on) select(null);
+      host.querySelector(".db-page-add").classList.toggle("hidden", !on);
+      select(on ? st.sel : null); // the panel beside it shows the page's settings in edit mode
       render();
     }
     function select(id) {
@@ -362,7 +464,16 @@
       api.select(id);
     }
 
+    function renderPages() {
+      const ps = pagesOf(dashOf()), cur = page();
+      pagesEl.classList.toggle("hidden", ps.length < 2);
+      const want = ps.map((p, i) => `${i}:${pageName(dashOf(), i)}:${i === cur}`).join("|");
+      if (pagesEl.dataset.sig === want) return;
+      pagesEl.dataset.sig = want;
+      pagesEl.innerHTML = ps.map((p, i) => `<button type="button" role="tab" data-page="${i}" aria-selected="${i === cur}" tabindex="${i === cur ? 0 : -1}">${esc(pageName(dashOf(), i))}</button>`).join("");
+    }
     function render() {
+      renderPages();
       const list = widgets();
       st.cols = colsFor(grid.clientWidth || host.clientWidth || 1000);
       const boxes = layout(list, st.cols);
@@ -379,10 +490,12 @@
       list.forEach((w, i) => {
         seen.add(w.id);
         let n = st.nodes.get(w.id);
-        const sig = JSON.stringify(w);
+        // a widget with no unit of its own shows the unit its signal has in the model
+        const unit = w.unit ? "" : api.unitOf?.(w) || "";
+        const sig = JSON.stringify(w) + unit;
         if (!n || n.sig !== sig) {
           n?.el.remove();
-          n = build(w);
+          n = build(unit ? { ...w, unit } : w);
           n.sig = sig;
           st.nodes.set(w.id, n);
         }
@@ -408,6 +521,7 @@
       for (const w of widgets()) {
         const n = st.nodes.get(w.id);
         if (!n) continue;
+        if (w.type === "text") continue;
         const v = TYPES[w.type]?.kind === "control" ? api.control(w) : w.type === "scope" ? api.figure(w.scope) : api.value(w);
         const key = typeof v === "string" ? v : JSON.stringify(v);
         if (!all && key === n.last) continue;
@@ -427,6 +541,16 @@
       el.innerHTML = `<div class="db-label" title="${esc(name)}">${esc(name)}</div><div class="db-body"></div>`;
       const body = el.querySelector(".db-body");
       const n = { el, show: () => {} };
+      if (w.type === "text") {
+        // a heading or a note: no value, no label above it
+        el.querySelector(".db-label").remove();
+        const tx = document.createElement(w.style === "note" ? "p" : "h2");
+        tx.className = `db-text db-text-${w.style === "note" ? "note" : "heading"}`;
+        tx.textContent = w.text ?? "";
+        if (w.align === "center" || w.align === "right") tx.style.textAlign = w.align;
+        body.appendChild(tx);
+        el.setAttribute("aria-label", w.text || "text");
+      }
       const [lo, hi] = rangeOf(w);
       const setVal = (v, phase) => { if (!st.editing) api.setControl(w, v, phase); };
       const step = finite(w.step) && w.step > 0 ? w.step : (hi - lo) / 100;
@@ -632,7 +756,7 @@
         const b = st.drag.box;
         st.drag = null;
         if (b.x !== start.x || b.y !== start.y || b.w !== start.w || b.h !== start.h) {
-          api.edit((d) => { const x = d.widgets.find((o) => o.id === w.id); if (x) Object.assign(x, b); });
+          editPage((ws) => { const x = ws.find((o) => o.id === w.id); if (x) Object.assign(x, b); });
         }
         render();
       };
@@ -647,14 +771,52 @@
         e.preventDefault();
         if (st.cols < COLS) return;
         const b = clampBox(e.shiftKey ? { ...w, w: w.w + d[0], h: w.h + d[1] } : { ...w, x: w.x + d[0], y: w.y + d[1] });
-        api.edit((dash) => { const x = dash.widgets.find((o) => o.id === w.id); if (x) Object.assign(x, b); });
+        editPage((ws) => { const x = ws.find((o) => o.id === w.id); if (x) Object.assign(x, b); });
         render();
         st.nodes.get(w.id)?.el.focus();
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
-        api.edit((dash) => { dash.widgets = dash.widgets.filter((o) => o.id !== w.id); });
-        render();
+        removeSel();
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        e.stopPropagation();
+        duplicate(w.id);
       }
+    }
+    // copy, cut, paste and duplicate: the editor's clipboard calls these (see model-editor.js)
+    function copySel() {
+      const w = st.editing && widgets().find((o) => o.id === st.sel);
+      return w ? clipOf([w]) : null;
+    }
+    function removeSel() {
+      const id = st.sel;
+      if (!st.editing || !id) return;
+      editPage((ws) => { const k = ws.findIndex((o) => o.id === id); if (k >= 0) ws.splice(k, 1); });
+      select(null);
+      render();
+      grid.focus?.();
+    }
+    function paste(clip) {
+      if (!clip?.[CLIP_MARK]) return [];
+      if (!st.editing) setEditing(true);
+      let made = [];
+      api.edit((d) => { made = pasteWidgets(d, page(), clip.widgets, st.cols); });
+      render();
+      if (made.length) { select(made[made.length - 1].id); st.nodes.get(st.sel)?.el.focus(); }
+      return made;
+    }
+    function duplicate(id) {
+      const w = widgets().find((o) => o.id === id);
+      if (!w) return;
+      const copy = { ...w, ...freeSpot(widgets(), w.w, w.h, st.cols) };
+      paste(clipOf([copy]));
+    }
+    /** Add a widget to the page shown (from the diagram: see the editor's "Show on dashboard"). */
+    function addWidget(type, extra) {
+      let made = null;
+      editPage((ws, d) => { made = newWidget(type, ws, extra, allWidgets(d)); ws.push(made); });
+      render();
+      return made;
     }
 
     function destroy() {
@@ -665,7 +827,8 @@
     }
 
     render();
-    return { render, refresh, setEditing, editing: () => st.editing, selected: () => st.sel, select, setFull, destroy };
+    return { render, refresh, setEditing, editing: () => st.editing, selected: () => st.sel, select, setFull, destroy,
+      page, setPage, copySel, removeSel, paste, duplicate, addWidget };
   }
 
   /** Arrow keys, Page Up/Down, Home and End on a knob. */
@@ -680,7 +843,9 @@
     setVal(v, "end");
   }
 
-  const api = { TYPES, COLS, ROW, rangeOf, frac, fmtValue, zoneColor, parseZones, zonesText, pick, freeSpot, clampBox, layout, colsFor, newWidget, hasSinks, findBlock, probeModel, valueOf, polledNames, renameRefs, arcPath, angleOf, create };
+  const api = { TYPES, COLS, ROW, rangeOf, frac, fmtValue, zoneColor, parseZones, zonesText, pick, freeSpot, clampBox, layout, colsFor, newWidget,
+    pagesOf, pageName, allWidgets, pageWidgets, pageOf, pageIndex, addPage, removePage, movePage, tidyPages, isEmpty, CLIP_MARK, clipOf, pasteWidgets,
+    hasSinks, findBlock, probeModel, valueOf, polledNames, renameRefs, arcPath, angleOf, create };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.NumeraDashboard = api;
 })(typeof window !== "undefined" ? window : globalThis);

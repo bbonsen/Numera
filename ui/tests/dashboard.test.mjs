@@ -112,3 +112,64 @@ test("arcs on a dial", () => {
   assert.equal(D.arcPath(50, 50, 40, 0, 0), "");
   assert.match(D.arcPath(50, 50, 40, -135, 135), /^M21\.72 78\.28A40 40 0 1 1 78\.28 78\.28$/);
 });
+
+test("a one-page dashboard keeps its old form; pages come and go", () => {
+  const old = { widgets: [{ id: "w1", type: "dial", x: 0, y: 0, w: 3, h: 3, signal: "a" }] };
+  const before = JSON.stringify(old);
+  assert.equal(D.pagesOf(old).length, 1);
+  assert.equal(D.pageName(old, 0), "Page 1");
+  assert.deepEqual(D.allWidgets(old).map((w) => w.id), ["w1"]);
+  D.tidyPages(old);
+  assert.equal(JSON.stringify(old), before, "an older file stays as it is");
+
+  const d = JSON.parse(before);
+  assert.equal(D.addPage(d, "Controls"), 1);
+  assert.equal(d.widgets, undefined);
+  assert.deepEqual(d.pages.map((p) => p.name), ["Page 1", "Controls"]);
+  D.pageWidgets(d, 1).push(D.newWidget("knob", D.pageWidgets(d, 1), {}, D.allWidgets(d)));
+  assert.deepEqual(D.allWidgets(d).map((w) => w.id), ["w1", "w2"], "ids are unique over pages");
+  assert.equal(D.pageOf(d, "w2"), 1);
+  assert.equal(D.movePage(d, 1, -1), 0);
+  assert.deepEqual(d.pages.map((p) => p.name), ["Controls", "Page 1"]);
+  D.removePage(d, 0);
+  assert.equal(JSON.stringify(d), before, "back to one page: the old form again");
+  assert.equal(D.pageIndex(d, 5), 0);
+
+  // a single page with a name of its own stays a page
+  const named = { pages: [{ name: "Plant", widgets: [] }, { name: "B", widgets: [] }] };
+  D.removePage(named, 1);
+  assert.deepEqual(named, { pages: [{ name: "Plant", widgets: [] }] });
+  assert.equal(D.isEmpty(named), true);
+  assert.equal(D.isEmpty({ pages: [{ name: "A", widgets: [] }, { name: "B", widgets: [] }] }), false);
+});
+
+test("probes and renames see the widgets of every page", () => {
+  const model = { blocks: [{ id: "g", type: "gain", gain: 2 }, { id: "y", type: "scope" }], connections: [["g", "y"]],
+    dashboard: { pages: [{ name: "A", widgets: [] }, { name: "B", widgets: [{ id: "w1", type: "number", x: 0, y: 0, w: 2, h: 2, signal: "g" }] }] } };
+  assert.ok(Object.keys(D.probeModel(model).where).includes("w1"));
+  D.renameRefs(model.dashboard, "g", "k");
+  assert.equal(model.dashboard.pages[1].widgets[0].signal, "k");
+});
+
+test("pasted widgets get new ids and a free place", () => {
+  const d = { widgets: [{ id: "w1", type: "dial", x: 0, y: 0, w: 3, h: 3 }] };
+  const clip = D.clipOf(d.widgets);
+  assert.equal(clip[D.CLIP_MARK], 1);
+  const made = D.pasteWidgets(d, 0, clip.widgets);
+  assert.equal(made.length, 1);
+  assert.equal(made[0].id, "w2");
+  assert.ok(!(made[0].x === 0 && made[0].y === 0), "not on top of the first");
+  // on an empty page it keeps its place; an unknown type is left out
+  D.addPage(d);
+  const there = D.pasteWidgets(d, 1, [...clip.widgets, { id: "z", type: "nonsense" }]);
+  assert.deepEqual(there.map((w) => [w.id, w.x, w.y]), [["w3", 0, 0]]);
+  assert.notEqual(clip.widgets[0], d.widgets?.[0], "the clipboard holds a copy");
+});
+
+test("a text widget has text and no signal", () => {
+  const w = D.newWidget("text", []);
+  assert.equal(w.type, "text");
+  assert.equal(w.style, "heading");
+  assert.equal(typeof w.text, "string");
+  assert.equal(D.TYPES.text.kind, "text");
+});

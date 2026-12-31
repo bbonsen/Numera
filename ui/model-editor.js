@@ -937,8 +937,9 @@
   }
 
   // ------------------------------------------------------------ the dashboard (dashboard.js)
-  // Kept in the model as `dashboard: { widgets }`, so save, undo and copy take it along. The
-  // diagram or the dashboard is shown (`st.mode`); the props panel shows the widget selected.
+  // Kept in the model as `dashboard: { widgets }` (one page) or `{ pages: [{ name, widgets }] }`,
+  // so save, undo and copy take it along. The diagram or the dashboard is shown (`st.mode`);
+  // the props panel shows the widget selected, or the page.
   const DB = () => window.NumeraDashboard;
   let dash = null;
   let dashSel = null; // the widget selected in the dashboard's edit mode
@@ -946,12 +947,15 @@
     dashboard: () => st.model?.dashboard,
     edit(fn) {
       mutate(() => {
-        st.model.dashboard ??= { widgets: [] };
-        st.model.dashboard.widgets ??= [];
-        fn(st.model.dashboard);
-        if (!st.model.dashboard.widgets.length) delete st.model.dashboard;
+        const d = (st.model.dashboard ??= { widgets: [] });
+        if (!Array.isArray(d.pages)) d.widgets ??= [];
+        fn(d);
+        DB().tidyPages(d);
+        if (DB().isEmpty(d)) delete st.model.dashboard;
       });
     },
+    page: () => st.dashPage || 0,
+    setPage(i) { st.dashPage = i; dashSel = null; if (st.mode === "dash") renderProps(); },
     value: (w) => st.dashVals?.[w.id] ?? null,
     figure(id) {
       if (!id) return null;
@@ -991,6 +995,15 @@
       if (phase === "end") { setDirty(true); if (st.mode !== "dash") render(); }
     },
     select(id) { dashSel = id; if (st.mode === "dash") renderProps(); },
+    /** The unit of a widget's signal (or control block) in the model, from the last check. */
+    unitOf(w) {
+      if (!st.units) return null;
+      if (w.signal) {
+        const m = /^(.*?)(?::(\d+))?$/.exec(w.signal);
+        return st.units[m[1]]?.[(Number(m[2]) || 1) - 1] || null;
+      }
+      return w.block && !w.param ? st.units[w.block]?.[0] || null : null;
+    },
     name(w) {
       if (w.type === "scope") return w.scope ? (w.scope === "outports" ? "Outports" : w.scope.replaceAll("__", " › ")) : "";
       const ref = w.signal || (w.block && (w.param ? `${w.block}.${w.param}` : w.block));
@@ -1013,7 +1026,7 @@
   }
   /** The model as simulated, with what the dashboard's signals need (see probeModel). */
   function dashProbe(model) {
-    if (!DB() || !model.dashboard?.widgets?.length) return { model, where: {} };
+    if (!DB() || !DB().allWidgets(model.dashboard).length) return { model, where: {} };
     return DB().probeModel(model, nOutputs);
   }
   /** The values of the dashboard's widgets from a poll or the final result. */
@@ -1062,20 +1075,22 @@
     });
   }
   function renderDashProps(box) {
-    const ws = st.model.dashboard?.widgets || [];
+    const ws = DB().allWidgets(st.model.dashboard);
     const w = dashSel && ws.find((x) => x.id === dashSel);
     if (!w) {
       el("h3", {}, box, "Dashboard");
+      if (dash?.editing()) pageProps(box);
       el("div", { class: "help" }, box, dash?.editing()
         ? "Add widgets with Add above the dashboard. Click a widget to set what it shows; drag it to move it and its corner to resize it. With the keyboard: Tab to a widget, arrows move it, Shift + arrows resize it, Delete removes it."
         : "Widgets show signals while the model runs (Simulate, or Real time for live control) and change its parameters. Press Edit layout to add, move and set them up. Full screen shows only the dashboard.");
-      el("div", { class: "hint" }, box, `${ws.length} widget${ws.length === 1 ? "" : "s"}.`);
+      const np = DB().pagesOf(st.model.dashboard).length;
+      el("div", { class: "hint" }, box, `${ws.length} widget${ws.length === 1 ? "" : "s"}${np > 1 ? ` on ${np} pages` : ""}.`);
       return;
     }
     const t = DB().TYPES[w.type];
     const h = el("h3", {}, box, w.label || t.label);
     el("span", { class: "type" }, h, t.label.toLowerCase());
-    const set = (fn) => dashApi.edit((d) => { const x = d.widgets.find((o) => o.id === w.id); if (x) fn(x); });
+    const set = (fn) => dashApi.edit((d) => { const x = DB().allWidgets(d).find((o) => o.id === w.id); if (x) fn(x); });
     const numOrNone = (v) => {
       v = v.trim();
       if (v === "") return undefined;
@@ -1085,6 +1100,12 @@
     };
     const setNum = (key) => (v) => { const n = numOrNone(v); set((x) => { if (n === undefined) delete x[key]; else x[key] = n; }); };
     const setText = (key) => (v) => set((x) => { if (v.trim()) x[key] = v.trim(); else delete x[key]; });
+    if (w.type === "text") {
+      field(box, "Text", w.text ?? "", (v) => set((x) => { x.text = v; }), { textarea: 3 });
+      field(box, "Style", w.style === "note" ? "note" : "heading", (v) => set((x) => { x.style = v; }), { options: [["heading", "heading"], ["note", "note (plain text)"]] });
+      field(box, "Align", w.align || "left", (v) => set((x) => { if (v === "left") delete x.align; else x.align = v; }), { options: [["left", "left"], ["center", "centre"], ["right", "right"]] });
+      return widgetButtons(box, w);
+    }
     field(box, "Label", w.label, setText("label"), { placeholder: dashApi.name(w) || t.label });
     if (t.kind === "show" && w.type !== "scope") {
       const sigs = allSignals();
@@ -1124,7 +1145,8 @@
     }
     if (["knob", "slider", "entry"].includes(w.type)) field(box, "Step", w.step, setNum("step"), { placeholder: "any", hint: "The value moves in steps of this size (arrow keys too)." });
     if (w.type !== "scope" && w.type !== "button" && w.type !== "switch") {
-      field(box, "Unit", w.unit, setText("unit"), { placeholder: "none" });
+      const mu = dashApi.unitOf(w);
+      field(box, "Unit", w.unit, setText("unit"), { placeholder: mu ? `${mu} (from the model)` : "none" });
       field(box, "Digits", w.digits, (v) => { const n = numOrNone(v); if (n !== undefined && !(Number.isInteger(n) && n >= 0 && n <= 12)) throw new Error("a whole number from 0 to 12"); setNum("digits")(v); }, { placeholder: "as needed", hint: "Decimals after the point." });
     }
     if (["dial", "bar", "number", "led"].includes(w.type)) {
@@ -1139,9 +1161,95 @@
       field(box, "Value when on", w.on, setNum("on"), { placeholder: "1" });
       field(box, "Value when off", w.off, setNum("off"), { placeholder: "0" });
     }
+    widgetButtons(box, w);
+  }
+  // a widget straight from the diagram: the selected block (or wire: port) on the dashboard
+  const CONTROL_WIDGET = { knob: "knob", slider: "slider", toggle: "switch", push_button: "button" };
+  /** What block b (port: a wire from that output) can become on the dashboard: [value, label, type, extra]. */
+  function dashChoices(b, port) {
+    const flat = [...st.stack, b.id].join("__");
+    const out = [];
+    if (port == null && CONTROL_WIDGET[b.type]) {
+      const range = {};
+      for (const k of ["min", "max", "step"]) if (Number.isFinite(Number(b[k])) && b[k] !== undefined && !(k === "step" && !b[k])) range[k] = Number(b[k]);
+      const types = b.type === "knob" || b.type === "slider" ? ["knob", "slider", "entry"] : [CONTROL_WIDGET[b.type]];
+      for (const t of types) out.push([`c:${t}`, `${DB().TYPES[t].label} that sets it`, t, { block: flat, label: b.id, ...range }]);
+    }
+    if (port == null && (b.type === "scope" || b.type === "xy_scope")) out.push(["scope", "Scope with its live plot", "scope", { scope: flat }]);
+    const n = nOutputs(b);
+    if (n > 0) {
+      const k = port || 1;
+      const signal = `${flat}${n > 1 ? `:${k}` : ""}`;
+      const name = n > 1 ? `${b.id}:${k}` : b.id;
+      for (const t of ["dial", "number", "bar", "led"]) out.push([`s:${t}`, `${DB().TYPES[t].label} showing ${port || n === 1 ? "its output" : "output 1"}`, t, { signal, label: name }]);
+    }
+    if (port == null && !CONTROL_WIDGET[b.type]) {
+      const ps = numberParams(b);
+      if (ps.length) for (const t of ["knob", "slider", "entry"]) out.push([`p:${t}`, `${DB().TYPES[t].label} setting ${ps[0]}`, t, { block: flat, param: ps[0], label: `${b.id}.${ps[0]}` }]);
+    }
+    return out;
+  }
+  function toDashboard(box, b, port) {
+    if (!DB() || !dash) return;
+    const choices = dashChoices(b, port);
+    if (!choices.length) return;
+    field(box, "Show on dashboard", "", (v) => {
+      const c = choices.find((x) => x[0] === v);
+      if (!c) return;
+      const made = dash.addWidget(c[2], c[3]);
+      const pages = DB().pagesOf(st.model.dashboard);
+      toast(`Added a ${DB().TYPES[c[2]].label.toLowerCase()} for ${c[3].label} to the dashboard${pages.length > 1 ? ` (${DB().pageName(st.model.dashboard, dashApi.page())})` : ""}.`);
+      return made;
+    }, { options: [["", "add a widget…"], ...choices.map((c) => [c[0], c[1]])], hint: "Adds a widget for this " + (port == null ? "block" : "signal") + " to the dashboard; switch to Dashboard to place it." });
+  }
+  function widgetButtons(box, w) {
     const row = el("div", { class: "row" }, box);
-    el("button", { onclick: () => { dashApi.edit((d) => { const x = d.widgets.find((o) => o.id === w.id); if (x) d.widgets.push({ ...JSON.parse(JSON.stringify(x)), id: DB().newWidget(x.type, d.widgets).id, ...DB().freeSpot(d.widgets, x.w, x.h) }); }); } }, row, "Duplicate");
-    el("button", { onclick: () => { dashSel = null; dashApi.edit((d) => { d.widgets = d.widgets.filter((o) => o.id !== w.id); }); } }, row, "Remove");
+    el("button", { onclick: () => dash?.duplicate(w.id), title: "Ctrl/⌘ D" }, row, "Duplicate");
+    el("button", { onclick: () => { const c = dash?.copySel(); if (c) { keepClip(c); toast("Copied: paste it on any page or another dashboard with Ctrl/⌘ V."); } }, title: "Ctrl/⌘ C" }, row, "Copy");
+    const pages = DB().pagesOf(st.model.dashboard);
+    if (pages.length > 1) {
+      const here = DB().pageOf(st.model.dashboard, w.id);
+      field(box, "Page", String(here), (v) => {
+        const to = Number(v);
+        if (to === here) return;
+        dashApi.edit((d) => {
+          const from = DB().pageWidgets(d, here), k = from.findIndex((o) => o.id === w.id);
+          if (k < 0) return;
+          const [x] = from.splice(k, 1);
+          const dest = DB().pageWidgets(d, to);
+          Object.assign(x, DB().freeSpot(dest, x.w, x.h));
+          dest.push(x);
+        });
+        dashApi.setPage(to);
+        dash?.render();
+      }, { options: pages.map((p, i) => [String(i), DB().pageName(st.model.dashboard, i)]), hint: "Move the widget to another page." });
+    }
+    el("button", { onclick: () => dash?.removeSel(), title: "Delete" }, el("div", { class: "row" }, box), "Remove");
+  }
+  /** The page shown, in edit mode with no widget selected: its name, place, removal; paste. */
+  function pageProps(box) {
+    const d = st.model.dashboard;
+    const pages = DB().pagesOf(d), i = DB().pageIndex(d, st.dashPage || 0);
+    if (pages.length > 1) {
+      field(box, "Page name", DB().pageName(d, i), (v) => {
+        if (!v.trim()) throw new Error("a name for the tab");
+        dashApi.edit((x) => { x.pages[i].name = v.trim(); });
+        dash?.render();
+      });
+      const row = el("div", { class: "row" }, box);
+      const move = (by) => { let j = i; dashApi.edit((x) => { j = DB().movePage(x, i, by); }); dashApi.setPage(j); dash?.render(); };
+      if (i > 0) el("button", { onclick: () => move(-1) }, row, "← Move");
+      if (i < pages.length - 1) el("button", { onclick: () => move(1) }, row, "Move →");
+      el("button", { onclick: () => {
+        const n = (pages[i].widgets || []).length;
+        dashApi.edit((x) => DB().removePage(x, i));
+        dashApi.setPage(Math.max(0, i - 1));
+        dash?.render();
+        toast(`Removed the page${n ? ` and its ${n} widget${n === 1 ? "" : "s"}` : ""}. Undo brings it back.`);
+      } }, row, "Remove page");
+    } else el("div", { class: "hint" }, box, "+ Page above adds another page; the dashboard then shows tabs.");
+    const c = keptClip();
+    if (c?.[DB().CLIP_MARK]) el("button", { onclick: () => dash?.paste(c), title: "Ctrl/⌘ V" }, el("div", { class: "row" }, box), `Paste ${c.widgets.length === 1 ? "widget" : `${c.widgets.length} widgets`}`);
   }
 
   // ------------------------------------------------------------ linearization points
@@ -1403,6 +1511,8 @@
           <select class="me-rt-end" aria-label="End of real-time runs"><option value="t_end">to t_end</option><option value="stop">until Stop</option></select>
           <select class="me-rt-bus hidden" data-bus="can" aria-label="CAN connection of real-time runs" title="The CAN bus (or UDP) the CAN blocks use in a real-time run"></select>
           <select class="me-rt-bus hidden" data-bus="serial" aria-label="Serial connection of real-time runs" title="The serial port (or UDP) the serial blocks use in a real-time run"></select>
+          <button type="button" class="me-rt-rec" data-act="record" aria-pressed="false" title="Record what the next real-time run reads from its controls and live inputs to a file (.nrec), to replay it later">● Record</button>
+          <button type="button" class="me-rt-replay" data-act="replay" title="Replay a recording (.nrec) of a real-time run of this model, as fast as possible, with no connections">Replay…</button>
         </span>
         ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
         ${barButton("linearize", "Linearize", "The linear model between the linearization points marked on wires (select a wire to mark one)")}
@@ -1679,17 +1789,28 @@
     checkBuses();
   }
 
-  // Which wires carry buses (drawn thick): asked of the kernel after each change.
+  // Which wires carry buses (drawn thick), and the units of the signals: asked of the kernel
+  // after each change, only when the model has buses or units.
   let busTimer = null;
   function checkBuses() {
     clearTimeout(busTimer);
     const model = st.model;
     busTimer = setTimeout(() => {
-      if (st.model !== model || !JSON.stringify(model).includes('"bus_')) {
+      if (st.model !== model) return;
+      const text = JSON.stringify({ ...model, dashboard: undefined }); // a widget's unit is the dashboard's own
+      const hasUnits = text.includes('"unit"');
+      if (!hasUnits && (st.units || st.unitError)) { st.units = null; st.unitError = null; if (st.sel) renderProps(); }
+      if (!text.includes('"bus_')) {
         if (st.buses?.size) { st.buses = new Set(); st.busNames = []; renderDiagram(); }
-        return;
+        if (!hasUnits) return;
       }
       call("check_model", { model }).then((r) => {
+        if (hasUnits && st.model === model) {
+          const units = r.units || null, changed = JSON.stringify(units) !== JSON.stringify(st.units) || st.unitError;
+          st.units = units;
+          st.unitError = null;
+          if (changed) { renderDiagram(); renderProps(); if (st.mode === "dash") dash?.render(); }
+        }
         const next = new Set(r.buses || []);
         const same = st.buses && next.size === st.buses.size && [...next].every((x) => st.buses.has(x));
         st.busNames = r.bus_elements || [];
@@ -1697,8 +1818,38 @@
         const kinds = new Map((r.buses || []).map((s, k) => [s, r.bus_kinds?.[k] || {}]));
         const kindsSame = st.busKinds && JSON.stringify([...kinds]) === JSON.stringify([...st.busKinds]);
         if ((!same || !kindsSame) && st.model === model) { st.buses = next; st.busKinds = kinds; renderDiagram(); }
-      }, () => {});
+      }, (e) => {
+        // a unit that does not fit is a model error: shown at the unit fields until it is fixed
+        if (!hasUnits || st.model !== model) return;
+        const msg = String(e?.message || e).replace(/^Error:\s*/, "");
+        if (!/unit|do not fit|does not fit|declared/i.test(msg)) return;
+        if (msg !== st.unitError) { st.unitError = msg; st.units = null; renderProps(); }
+      });
     }, 250);
+  }
+  /** The units at the outputs of block b of the open diagram, from the last check: [unit|null]. */
+  const unitsOf = (b) => st.units?.[[...st.stack, b.id].join("__")] || null;
+  /** A unit as written in the model, one or one per output port. */
+  const unitText = (u) => (Array.isArray(u) ? u.join(", ") : u || "");
+  function parseUnit(text, n) {
+    const t = text.trim();
+    if (!t) return undefined;
+    if (!t.includes(",")) return t;
+    const parts = t.split(",").map((x) => x.trim());
+    if (parts.length !== n) throw new Error(`one unit per output: ${n}, not ${parts.length} (leave one empty for none)`);
+    return parts;
+  }
+  function unitField(box, b, d, before) {
+    const n = nOutputs(b), carried = unitsOf(b);
+    const shown = carried && carried.some(Boolean) ? carried.map((u) => u || "–").join(", ") : "";
+    field(box, "Unit", unitText(b.unit), (v) => { const u = parseUnit(v, n); mutate(() => { setOrDelete(b, "unit", u); prune(d); }); }, {
+      placeholder: shown ? `${shown} (carried from its inputs)` : "none",
+      hint: n > 1 ? "The unit of its outputs, such as V or m/s; one per output separated by commas (V, A). Checked when the model runs: units that do not fit are an error." : "The unit of its output, such as V, m/s or °C. Checked when the model runs: units that do not fit are an error, km into m too (put a gain between them).",
+    });
+    // the block a unit error is about: the first name in backticks (a flattened id)
+    const about = st.unitError && (/`([^`]+)`/.exec(st.unitError)?.[1] || "");
+    if (about && about === [...st.stack, b.id].join("__")) el("div", { class: "err" }, box, st.unitError);
+    box.appendChild(before); // the block's buttons stay last
   }
   /** The flattened name of the signal at output `port` of block `sb` in the open diagram. */
   function wireSig(sb, port) {
@@ -3038,7 +3189,7 @@
       const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", "fixed_point", ...COND_KEYS,
         ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : []),
-        ...(LIVE_BLOCKS.has(b.type) ? LIVE_KEYS : []), ...(b.type === "can_transmit" || b.type === "serial_transmit" ? ["safe"] : [])]);
+        ...(LIVE_BLOCKS.has(b.type) ? LIVE_KEYS : []), ...(b.type === "can_transmit" || b.type === "serial_transmit" ? ["safe"] : []), "unit"]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
       if (b.type !== "script" && b.type !== "chart") for (const k of Object.keys(b)) if (!["id", "pos", "size", "type", "blocks", "connections", "links", "notes", "ts", "ts_offset", "reset", "shape", "second_in", "rotation"].includes(k) && !keys.includes(k)) keys.push(k);
       for (const k of keys.filter((k) => !own.has(k))) {
@@ -3133,6 +3284,8 @@
       }
       if (b.type === "chart") el("button", { onclick: () => enterChart(b.id) }, row, "Open chart");
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete block");
+      if (!st.chart && !isComp(b) && nOutputs(b) > 0) unitField(box, b, d, row);
+      if (!st.chart && !isComp(b)) toDashboard(box, b, null);
       return;
     }
     if (st.sel && st.sel.kind === "wire") {
@@ -3151,6 +3304,10 @@
       const row = el("div", { class: "row" }, box);
       if (wireData(c)?.points) el("button", { onclick: () => mutate(() => setWireData(c, "points", undefined)), title: "Forget the dragged route and route the wire automatically again" }, row, "Automatic route");
       row.appendChild(el("button", { onclick: () => deleteSelection() }, null, "Delete connection"));
+      const src = parseEnd(c[0]), sb = blockById(src.id);
+      const u = sb && unitsOf(sb)?.[(src.port || 1) - 1];
+      if (u) el("div", { class: "hint" }, box, `Unit: ${u}`);
+      if (sb && !st.chart) toDashboard(box, sb, src.port);
       return;
     }
     if (st.sel?.kind === "link" && d.links?.[st.sel.index]) {
@@ -3230,9 +3387,10 @@
           : `${r.blocks} blocks after flattening · ${r.states} continuous + ${r.discrete_states} discrete states · ${r.zero_crossings} zero crossings`;
         if (r.estimated?.length) el("div", { class: "muted" }, info, `${r.states === undefined ? "States" : "Counts are estimates"}: init code and parameter expressions run only when you simulate.`);
         if (r.target) el("div", {}, info, r.target);
+        if (r.units && Object.values(r.units).some((us) => us.some(Boolean))) el("div", { class: "muted" }, info, "Units fit.");
         for (const line of (r.target_error || "").split("\n").filter(Boolean)) el("div", { class: "err" }, info, `Firmware: ${line}`);
       },
-      (e) => { info.className = "err"; info.textContent = String(e); },
+      (e) => { info.className = "err"; info.textContent = String(e?.message || e).replace(/^Error:\s*/, ""); },
     );
     const help = el("div", { class: "help" }, box);
     help.innerHTML = `<b>How to</b><br>Drag blocks from the palette (or click them). Drag from an output port (right) to an input port (left) to connect. Click a block to edit it, and drag a corner to resize it; double-click a subsystem to open it.<br>Drag a segment of a wire to route it; click a wire to give it a label. Double-click the background to add a text label.<br>
@@ -4056,27 +4214,36 @@
     pasteCount += 1;
     pasteBlocks(clip, pasteCount);
   }
+  // on the dashboard the clipboard holds widgets (dashboard.js CLIP_MARK), in the diagram blocks
+  const dashClip = () => st.mode === "dash" && dash;
+  const copyAny = () => (dashClip() ? dash.copySel() : copyBlocks());
+  const cutAny = () => (dashClip() ? dash.removeSel() : deleteSelection());
+  function pasteAny(c) {
+    if (dashClip()) { if (c?.[DB().CLIP_MARK]) dash.paste(c); }
+    else if (c?.[CLIP_MARK]) pasteClip(c);
+  }
+  const ourClip = (c) => !!(c && (c[CLIP_MARK] || c[DB()?.CLIP_MARK]));
   function onClipKey(k) {
     const op = (clipOp = { kind: k, done: false, t: performance.now() });
     if (k === "v") {
-      setTimeout(() => { if (!op.done) { op.done = true; const c = keptClip(); if (c?.[CLIP_MARK]) pasteClip(c); } }, 150);
+      setTimeout(() => { if (!op.done) { op.done = true; pasteAny(keptClip()); } }, 150);
       return;
     }
-    const clip = copyBlocks();
+    const clip = copyAny();
     if (!clip) return;
     keepClip(clip);
-    if (k === "x") setTimeout(() => { if (!op.done) { op.done = true; deleteSelection(); } }, 150);
+    if (k === "x") setTimeout(() => { if (!op.done) { op.done = true; cutAny(); } }, 150);
   }
   function onCopy(e, cut) {
     if (!clipTarget()) return;
-    const clip = copyBlocks();
+    const clip = copyAny();
     if (!clip) return;
     e.preventDefault();
     e.clipboardData?.setData("text/plain", JSON.stringify(clip, null, 1));
     keepClip(clip);
     if (cut && !(clipOp?.kind === "x" && clipOp.done)) {
       if (clipOp) clipOp.done = true;
-      deleteSelection();
+      cutAny();
     }
   }
   function onPaste(e) {
@@ -4088,12 +4255,12 @@
     const text = e.clipboardData?.getData("text/plain");
     let clip = null;
     try { clip = text ? JSON.parse(text) : keptClip(); } catch { clip = null; }
-    if (!clip || !clip[CLIP_MARK]) return; // other text on the clipboard: not ours
+    if (!ourClip(clip)) return; // other text on the clipboard: not ours
     e.preventDefault();
-    pasteClip(clip);
+    pasteAny(clip);
   }
   // WebKit enables Edit ▸ Copy, Cut and Paste without a text selection only when asked to
-  const enableClip = (e, need) => { if (clipTarget() && (!need || selIds().length)) e.preventDefault(); };
+  const enableClip = (e, need) => { if (clipTarget() && (!need || (dashClip() ? dash.selected() : selIds().length))) e.preventDefault(); };
   function connect(src, srcPort, dst, dstPort) {
     const d = diagram();
     mutate(() => {
@@ -4312,12 +4479,19 @@
     const ca = [a.x + a.w / 2, a.y + a.h / 2], cb = [b.x + b.w / 2, b.y + b.h / 2];
     const len = Math.hypot(cb[0] - ca[0], cb[1] - ca[1]) || 1;
     const nx = -(cb[1] - ca[1]) / len, ny = (cb[0] - ca[0]) / len; // left normal
+    // several segments between the same two: each its own bend, so all can be seen and picked.
+    // Both directions: each on its own left side; one direction: spread around the straight line.
     const twin = c.transitions.some((x) => x.from === t.to && x.to === t.from);
-    const bend = twin ? 22 : 0;
+    const same = c.transitions.filter((x) => x.from === t.from && x.to === t.to);
+    const k = same.indexOf(t);
+    const bend = twin ? 22 + 44 * k : (k - (same.length - 1) / 2) * 52;
     const p0 = boxEdge(a, cb[0] + nx * bend, cb[1] + ny * bend);
     const p1 = boxEdge(b, ca[0] + nx * bend, ca[1] + ny * bend);
     const mx = (p0[0] + p1[0]) / 2 + nx * bend, my = (p0[1] + p1[1]) / 2 + ny * bend;
-    return { d: `M${p0[0]},${p0[1]} Q${mx},${my} ${p1[0]},${p1[1]}`, lx: mx + nx * 6, ly: my + ny * 6 };
+    // the label beside the curve's middle (half way to the control point), on its outer side
+    const side = bend < 0 ? -1 : 1, off = bend / 2 + side * (twin ? 17 : same.length > 1 ? 9 : 6);
+    const hx = (p0[0] + p1[0]) / 2, hy = (p0[1] + p1[1]) / 2;
+    return { d: `M${p0[0]},${p0[1]} Q${mx},${my} ${p1[0]},${p1[1]}`, lx: hx + nx * off, ly: hy + ny * off + (ny * side > 0 ? 8 : 0) };
   }
   /** Where a state's (or junction's) transition handle is, in box coordinates. */
   const handleAt = (b) => (b.junction ? [b.w + 7, b.h / 2] : [b.w, b.kids ? 15 : b.h / 2]);
@@ -5055,7 +5229,10 @@
     if (document.body.dataset.split === "on" && !st.root.contains(document.activeElement)) return;
     if (modKey && k === "z") { e.preventDefault(); e.stopImmediatePropagation(); e.shiftKey ? restore(st.redo, st.undo) : restore(st.undo, st.redo); }
     else if (modKey && k === "y") { e.preventDefault(); e.stopImmediatePropagation(); restore(st.redo, st.undo); }
-    else if (st.mode === "dash") { /* the dashboard has keys of its own */ }
+    else if (st.mode === "dash") {
+      // the dashboard has keys of its own; copy, cut and paste go through the clipboard here
+      if (modKey && !e.shiftKey && !e.altKey && (k === "c" || k === "x" || k === "v") && clipTarget() && dash?.editing()) onClipKey(k);
+    }
     else if (modKey && k === "d") { e.preventDefault(); e.stopImmediatePropagation(); if (!st.chart) duplicateSelection(); }
     else if (modKey && k === "g" && !e.altKey && !st.chart) {
       // Ctrl/⌘ G: the selection into a subsystem; Ctrl/⌘ Shift G: a subsystem's blocks back out
@@ -5102,6 +5279,8 @@
       case "props": return setPropsCollapsed(!st.root.classList.contains("props-collapsed"));
       case "simulate": return simulate();
       case "realtime": realtime.on = !realtime.on; saveRealtime(); return realtimeButton();
+      case "record": recordNext = !recordNext; return recordButton();
+      case "replay": return replay();
       case "codegen": return codegen();
       case "linearize": return linearizeModel();
       case "tune": return openTuning();
@@ -5149,16 +5328,87 @@
 
   // Simulations run in the kernel's background; the plots are refreshed from snapshots
   // while they run (live scopes), and the button stops them.
-  async function simulate() {
+  // Recording and replay of real-time runs (sim's .nrec: what the run took in from its controls,
+  // live inputs and parameter changes, step by step). Recording is asked for each run.
+  let recordNext = false;
+  function recordButton(rec) {
+    const b = barEl?.querySelector(".me-rt-rec");
+    if (!b) return;
+    b.setAttribute("aria-pressed", String(recordNext || !!rec));
+    b.classList.toggle("on-air", !!rec);
+    b.textContent = rec ? `● REC ${rec.events ?? 0}` : "● Record";
+    b.title = rec ? `Recording to ${rec.path}${rec.note ? ` — ${rec.note}` : ""}` : "Record what the next real-time run reads from its controls and live inputs to a file (.nrec), to replay it later";
+  }
+  const REC_FILTERS = [{ name: "Recording of a live run", extensions: ["nrec"] }];
+  async function pickRecording() {
+    if (window.__TAURI__?.dialog) return window.__TAURI__.dialog.open({ multiple: false, directory: false, filters: REC_FILTERS });
+    return prompt("Recording to replay (path of a .nrec file):", "");
+  }
+  async function replay() {
+    if (st.job) return toast("Stop the run first.");
+    const path = await pickRecording();
+    if (!path) return;
+    let info;
+    try { info = await call("recording_info", { path }); } catch (e) { return toast(String(e?.message || e).replace(/^Error:\s*/, ""), true); }
+    if (!(await confirmReplay(path, info))) return;
+    return simulate({ replay: path });
+  }
+  /** What a recording holds, before it is replayed: true to replay. */
+  function confirmReplay(path, info) {
+    return new Promise((resolve) => {
+      const d = document.createElement("dialog");
+      d.className = "nm-dialog me-replay-dialog";
+      d.setAttribute("aria-labelledby", "meReplayTitle");
+      const served = (info.points || []).filter((x) => x.served);
+      const other = info.model && st.model?.name && info.model !== st.model.name;
+      d.innerHTML = `<form method="dialog"><h3 id="meReplayTitle">Replay a recording</h3>
+        <p class="me-replay-file"></p><ul class="me-replay-facts"></ul><p class="me-replay-warn err hidden"></p>
+        <p class="hint">It runs as fast as possible with what the run took in, step by step; nothing connects and nothing is sent. The model must have the same live points.</p>
+        <div class="nm-dialog-buttons"><button value="no">Cancel</button><button value="yes" class="primary">Replay</button></div></form>`;
+      d.querySelector(".me-replay-file").textContent = String(path).split(/[\\/]/).pop();
+      const facts = d.querySelector(".me-replay-facts");
+      const li = (t) => { const x = document.createElement("li"); x.textContent = t; facts.appendChild(x); };
+      li(`Model: ${info.model || "?"}`);
+      if (Number.isFinite(info.duration)) li(`${fmt(info.duration)} s, ${info.steps ?? "?"} steps of ${fmt(info.dt)} s`);
+      li(`${info.events ?? 0} values taken${info.updates ? `, ${info.updates} parameter change${info.updates === 1 ? "" : "s"}` : ""}`);
+      if (info.complete === false) li("The recording ends early (the run did not finish writing it): it replays up to its last value.");
+      if (served.length) li(`From: ${served.map((x) => x.block).join(", ")}`);
+      if (other) { const w = d.querySelector(".me-replay-warn"); w.textContent = `It was recorded with the model “${info.model}”, not “${st.model.name}”: the replay stops at the first live point that differs.`; w.classList.remove("hidden"); }
+      d.addEventListener("close", () => { d.remove(); resolve(d.returnValue === "yes"); });
+      document.body.appendChild(d);
+      d.showModal();
+      d.querySelector('button[value="yes"]').focus();
+    });
+  }
+
+  async function simulate(opts = {}) {
     if (st.job) {
       // second press: stop the running simulation
       try { await call("simulate_model_stop", { job: st.job }); } catch (e) { /* already finished */ }
       return;
     }
+    // a press while the run is being started (a question open): one start at a time
+    if (st.starting) return;
+    const s = st; // the tab the run starts from, also if another is shown meanwhile
+    s.starting = true;
+    let run;
+    try { run = await startRun(opts); } finally { s.starting = false; }
+    return run;
+  }
+  async function startRun(opts) {
     if (!(await allowRun(st))) return;
     let job;
     const model = st.model;
-    const rt = realtime.on ? { speed: realtime.speed, until_stopped: realtime.forever } : null;
+    const replaying = opts.replay || null;
+    const rt = realtime.on && !replaying ? { speed: realtime.speed, until_stopped: realtime.forever } : null;
+    // a recording of this run: asked where, each time (cancel: no run)
+    let record;
+    if (rt && recordNext) {
+      const stem = (st.path ? fileName().replace(/\.[^.]+$/, "") : model.name || "run") + "-" + new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+      record = await pickSavePath(`${stem}.nrec`, REC_FILTERS);
+      if (!record) return;
+      if (!/\.nrec$/i.test(record)) record += ".nrec";
+    }
     // another tab shown while the run starts: the run belongs to the diagram it started from
     const elsewhere = () => (st.model === model ? null : tabs.find((t) => t.s?.model === model)?.s);
     // the signals the dashboard shows are read by hidden display blocks, or by name
@@ -5175,7 +5425,7 @@
       }
     }
     try {
-      job = (await call("simulate_model_start", { model: probe.model, path: st.path || undefined, realtime: rt || undefined, live: grant, connections: buses })).job;
+      job = (await call("simulate_model_start", { model: probe.model, path: st.path || undefined, realtime: rt || undefined, live: grant, connections: buses, record, replay: replaying || undefined })).job;
     } catch (e) {
       const other = elsewhere();
       if (other) { Object.assign(other, { result: null, live: null, error: String(e), resultsShown: true }); return; }
@@ -5187,8 +5437,9 @@
       return;
     }
     const other = elsewhere();
-    const live = { time: 0, t_end: rt?.until_stopped ? null : model.t_end, figures: [], realtime: rt && { speed: rt.speed } };
-    const rtState = { jobRealtime: !!rt, rtSent: rt ? JSON.stringify(model) : "", rtError: null, dashWhere: probe.where, dashVals: null };
+    const live = { time: 0, t_end: rt?.until_stopped || replaying ? null : model.t_end, figures: [], realtime: rt && { speed: rt.speed }, replay: replaying };
+    const rtState = { jobRealtime: !!rt, rtSent: rt ? JSON.stringify(model) : "", rtError: null, dashWhere: probe.where, dashVals: null, replayPath: replaying };
+    if (record) { recordNext = false; recordButton({ path: record, events: 0 }); } // one recording per press
     if (other) { Object.assign(other, { job, result: null, values: null, error: null, live, resultsShown: true, ...rtState }); return; }
     if (st.model !== model) { call("simulate_model_stop", { job }).catch(() => {}); return; } // closed meanwhile
     st.result = null;
@@ -5199,6 +5450,7 @@
     st.error = null;
     if (st.mode !== "dash") showResults("plots");
     dash?.refresh();
+    st.starting = false; // started: from here a press stops it
     return follow(job);
   }
 
@@ -5290,6 +5542,8 @@
         st.poll = call("simulate_model_poll", names.length ? { job, signals: names } : { job });
         const p = await st.poll;
         if (gone()) return;
+        const rec = p.realtime?.recording;
+        if (rec) recordButton(rec);
         const liveNow = JSON.stringify(p.realtime?.live || null);
         if ((p.values && Object.keys(p.values).length) || liveNow !== st.liveSeen) {
           if (p.values && Object.keys(p.values).length) st.values = p.values;
@@ -5329,6 +5583,8 @@
       if (st.job === job) {
         st.job = null;
         st.jobRealtime = false;
+        st.replayPath = null;
+        recordButton();
         simulateButton();
       }
     }
@@ -5487,7 +5743,13 @@
   function realtimeText(rt) {
     const n = rt.overruns || 0;
     const late = n ? ` (latest ${fmt(1000 * rt.max_late)} ms)` : "";
-    return `${n} overrun${n === 1 ? "" : "s"}${late} · load ${(100 * (rt.load || 0)).toFixed(0)}%, most ${(100 * (rt.max_load || 0)).toFixed(0)}%${rt.updates ? ` · ${rt.updates} change${rt.updates === 1 ? "" : "s"} taken` : ""}`;
+    const rec = rt.recording;
+    const recText = rec ? ` · recorded ${rec.events ?? 0} values${rec.updates ? ` and ${rec.updates} change${rec.updates === 1 ? "" : "s"}` : ""} (${fmtBytes(rec.bytes || 0)}) to ${String(rec.path || "").split(/[\\/]/).pop()}${rec.note ? ` — ${rec.note}` : ""}` : "";
+    return `${n} overrun${n === 1 ? "" : "s"}${late} · load ${(100 * (rt.load || 0)).toFixed(0)}%, most ${(100 * (rt.max_load || 0)).toFixed(0)}%${rt.updates ? ` · ${rt.updates} change${rt.updates === 1 ? "" : "s"} taken` : ""}${recText}`;
+  }
+  const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} kB` : `${(n / 1048576).toFixed(1)} MB`);
+  function replayText(p) {
+    return p ? `replaying ${String(p).split(/[\\/]/).pop()}` : "";
   }
 
   function renderResults() {
@@ -5502,7 +5764,7 @@
         const pct = st.live.t_end > 0 ? Math.min(100, (100 * st.live.time) / st.live.t_end) : 0;
         const rt = st.live.realtime;
         const when = st.live.t_end == null ? `t = ${fmt(st.live.time)} s` : `t = ${fmt(st.live.time)} s of ${fmt(st.live.t_end)} s (${pct.toFixed(0)}%)`;
-        meta.textContent = `${st.live.stopped ? "stopped" : "running"}${rt ? ` in real time ×${rt.speed}` : ""} · ${when}${rt?.steps ? ` · ${realtimeText(rt)}` : ""}`;
+        meta.textContent = `${st.live.stopped ? "stopped" : "running"}${rt ? ` in real time ×${rt.speed}` : ""}${st.replayPath ? ` · ${replayText(st.replayPath)}` : ""} · ${when}${rt?.steps ? ` · ${realtimeText(rt)}` : ""}`;
         meta.title = meta.textContent;
         if (rt) {
           const note = st.rtError || (rt.note ? `Not taken while running: ${rt.note}` : "");
@@ -5517,7 +5779,7 @@
       if (!st.result) { el("div", { class: "empty" }, body, "Press ▶ Simulate to plot the scopes and outports."); return; }
       const r = st.result;
       const s = r.stats;
-      meta.title = meta.textContent = `${r.realtime ? `real time ×${r.realtime.speed}: ${realtimeText(r.realtime)} · ` : ""}${r.solver || st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
+      meta.title = meta.textContent = `${r.replay ? `replayed ${r.replay.events ?? 0} values${r.replay.updates ? `, ${r.replay.updates} changes` : ""}${r.replay.note ? ` — ${r.replay.note}` : ""} · ` : ""}${r.realtime ? `real time ×${r.realtime.speed}: ${realtimeText(r.realtime)} · ` : ""}${r.solver || st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
       const grid = el("div", { class: "me-plots" }, body);
       for (const f of r.figures) {
         const fig = el("figure", { style: "margin:0" }, grid);
@@ -5818,6 +6080,7 @@
     st.redo = [];
     st.result = st.code = st.error = st.codeError = st.live = st.values = st.fixed = st.fixedError = null;
     st.dashVals = st.dashWhere = null;
+    st.dashPage = 0;
     st.mode = "diagram";
     st.view = { x: 40, y: 30, s: 1 };
     st.chart = null;
@@ -5836,7 +6099,7 @@
   const tabs = [{ s: null }];
   let cur = 0;
   let followGen = 0;
-  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted", "fixed", "fixedError", "mode", "dashVals", "dashWhere"])];
+  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted", "fixed", "fixedError", "mode", "dashVals", "dashWhere", "dashPage"])];
   /** An untouched new diagram, which the next one opened replaces. */
   const pristine = () => !st.dirty && !st.path && !st.undo?.length;
   function captureTab() {
@@ -5996,7 +6259,7 @@
   }
 
   // ------------------------------------------------------------ moving to another window
-  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet", "mode", "dashVals", "dashWhere"];
+  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet", "mode", "dashVals", "dashWhere", "dashPage"];
 
   /** Everything the editor needs to go on in another window. */
   function stateNow() {

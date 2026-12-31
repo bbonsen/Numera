@@ -1963,7 +1963,9 @@ substates exclusive or parallel (dashed borders), the initial substate and the h
 simulation (and while one runs) the active states are highlighted from `SimResult::charts`; a
 bar above the chart scrubs through the run or plays it in 3–10 s. Junctions (palette) are small
 circles with the same dot for drawing segments; a segment leaving a junction has only a guard
-and an action in its panel. A graphical function (palette) is a box showing its signature;
+and an action in its panel. Several segments between the same two junctions or states each get
+their own bend (spread around the straight line, or on each side for both directions), so all
+can be seen and picked. A graphical function (palette) is a box showing its signature;
 double-click (or **Open function**) shows its junctions and segments in place of the chart, with
 the breadcrumb `chart › f (function)`; its panel edits the name, inputs, outputs and start
 junction (marked with the initial arrow). A chart's inputs and outputs are typed as
@@ -1986,6 +1988,28 @@ is out of sight. *Make subsystem* (Ctrl/⌘ G) puts a selection in a subsystem, 
 its edge through new inports and outports (ordered top to bottom), the physical links through
 new connection ports; *Expand subsystem* (Ctrl/⌘ Shift G) puts the blocks back and joins the
 wires and links (`ui/subsystems.js`).
+
+**Dashboard.** `ui/dashboard.js` / `.css`: the Diagram / Dashboard switch above the editor, a grid
+of widgets that show signals (dial, bar, number, LED, scope) or change the model (knob, slider,
+switch, push button, number entry, linked to a control block or a number parameter), and text
+(a heading or a note). Stored as the model's `dashboard` key, which the simulator ignores:
+`{ widgets }` for one page, `{ pages: [{ name, widgets }] }` for more (back to `{ widgets }` when
+pages are removed down to one unnamed page, so older files are unchanged); widget ids are unique
+over all pages. Values come from hidden `display` blocks added to the model sent to the run
+(`probeModel`), or from the poll's `signals`; widgets redraw at screen rate, only when a value
+changed. Copy, cut and paste of widgets share the editor's clipboard path (events and keys),
+marked `numera-widgets` beside the blocks' `numera-blocks`. *Show on dashboard* in a block's or
+wire's properties adds the matching widget (`dashChoices`). Pure helpers (layout, zones, pages,
+paste) are tested in `ui/tests/dashboard.test.mjs`.
+
+**Record, replay and units in the editor.** With Real time on, *● Record* asks for a `.nrec` path
+and passes `record` to `simulate_model_start` for one run (the poll's `realtime.recording` drives
+the REC count and the summary); *Replay…* shows `recording_info` in a dialog and starts with
+`replay` (no real time, no grant). Every block with outputs has a *Unit* field (`unit`: text, or
+one per output); when blocks have units, the check after each change (`checkBuses`, which asks
+`check_model`) keeps the carried `units` per output for placeholders, wire properties and
+dashboard widgets, and a unit error from the check is shown at the block it names. Format and
+checks: the simulator's (sim's notes, `record-units-design.md`).
 
 ---
 

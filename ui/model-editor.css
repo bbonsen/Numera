@@ -28,6 +28,12 @@ body.model-window { display: block; }
 .me-rt select { font: inherit; font-size: 12px; padding: 2px 4px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--text); }
 .me-rt-hint { margin: 0 0 6px; }
 .me-rt select.hidden { display: none; }
+.me-rt button { white-space: nowrap; font: inherit; font-size: 12px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); cursor: pointer; }
+.me-rt .me-rt-rec[aria-pressed="true"] { color: #e03131; border-color: #e03131; }
+.me-rt .me-rt-rec.on-air { background: #e03131; color: #fff; animation: me-rec 1.2s ease-in-out infinite; }
+@keyframes me-rec { 50% { opacity: 0.65; } }
+@media (prefers-reduced-motion: reduce) { .me-rt .me-rt-rec.on-air { animation: none; } }
+.me-replay-facts { margin: 6px 0; padding-left: 18px; }
 
 .me-body { display: grid; grid-template-columns: 184px 1fr var(--props-col, 250px); min-height: 0; }
 .me.props-collapsed { --props-col: 34px; }
