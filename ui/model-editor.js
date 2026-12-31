@@ -937,8 +937,9 @@
   }
 
   // ------------------------------------------------------------ the dashboard (dashboard.js)
-  // Kept in the model as `dashboard: { widgets }`, so save, undo and copy take it along. The
-  // diagram or the dashboard is shown (`st.mode`); the props panel shows the widget selected.
+  // Kept in the model as `dashboard: { widgets }` (one page) or `{ pages: [{ name, widgets }] }`,
+  // so save, undo and copy take it along. The diagram or the dashboard is shown (`st.mode`);
+  // the props panel shows the widget selected, or the page.
   const DB = () => window.NumeraDashboard;
   let dash = null;
   let dashSel = null; // the widget selected in the dashboard's edit mode
@@ -946,12 +947,15 @@
     dashboard: () => st.model?.dashboard,
     edit(fn) {
       mutate(() => {
-        st.model.dashboard ??= { widgets: [] };
-        st.model.dashboard.widgets ??= [];
-        fn(st.model.dashboard);
-        if (!st.model.dashboard.widgets.length) delete st.model.dashboard;
+        const d = (st.model.dashboard ??= { widgets: [] });
+        if (!Array.isArray(d.pages)) d.widgets ??= [];
+        fn(d);
+        DB().tidyPages(d);
+        if (DB().isEmpty(d)) delete st.model.dashboard;
       });
     },
+    page: () => st.dashPage || 0,
+    setPage(i) { st.dashPage = i; dashSel = null; if (st.mode === "dash") renderProps(); },
     value: (w) => st.dashVals?.[w.id] ?? null,
     figure(id) {
       if (!id) return null;
@@ -1013,7 +1017,7 @@
   }
   /** The model as simulated, with what the dashboard's signals need (see probeModel). */
   function dashProbe(model) {
-    if (!DB() || !model.dashboard?.widgets?.length) return { model, where: {} };
+    if (!DB() || !DB().allWidgets(model.dashboard).length) return { model, where: {} };
     return DB().probeModel(model, nOutputs);
   }
   /** The values of the dashboard's widgets from a poll or the final result. */
@@ -1062,20 +1066,22 @@
     });
   }
   function renderDashProps(box) {
-    const ws = st.model.dashboard?.widgets || [];
+    const ws = DB().allWidgets(st.model.dashboard);
     const w = dashSel && ws.find((x) => x.id === dashSel);
     if (!w) {
       el("h3", {}, box, "Dashboard");
+      if (dash?.editing()) pageProps(box);
       el("div", { class: "help" }, box, dash?.editing()
         ? "Add widgets with Add above the dashboard. Click a widget to set what it shows; drag it to move it and its corner to resize it. With the keyboard: Tab to a widget, arrows move it, Shift + arrows resize it, Delete removes it."
         : "Widgets show signals while the model runs (Simulate, or Real time for live control) and change its parameters. Press Edit layout to add, move and set them up. Full screen shows only the dashboard.");
-      el("div", { class: "hint" }, box, `${ws.length} widget${ws.length === 1 ? "" : "s"}.`);
+      const np = DB().pagesOf(st.model.dashboard).length;
+      el("div", { class: "hint" }, box, `${ws.length} widget${ws.length === 1 ? "" : "s"}${np > 1 ? ` on ${np} pages` : ""}.`);
       return;
     }
     const t = DB().TYPES[w.type];
     const h = el("h3", {}, box, w.label || t.label);
     el("span", { class: "type" }, h, t.label.toLowerCase());
-    const set = (fn) => dashApi.edit((d) => { const x = d.widgets.find((o) => o.id === w.id); if (x) fn(x); });
+    const set = (fn) => dashApi.edit((d) => { const x = DB().allWidgets(d).find((o) => o.id === w.id); if (x) fn(x); });
     const numOrNone = (v) => {
       v = v.trim();
       if (v === "") return undefined;
@@ -1085,6 +1091,12 @@
     };
     const setNum = (key) => (v) => { const n = numOrNone(v); set((x) => { if (n === undefined) delete x[key]; else x[key] = n; }); };
     const setText = (key) => (v) => set((x) => { if (v.trim()) x[key] = v.trim(); else delete x[key]; });
+    if (w.type === "text") {
+      field(box, "Text", w.text ?? "", (v) => set((x) => { x.text = v; }), { textarea: 3 });
+      field(box, "Style", w.style === "note" ? "note" : "heading", (v) => set((x) => { x.style = v; }), { options: [["heading", "heading"], ["note", "note (plain text)"]] });
+      field(box, "Align", w.align || "left", (v) => set((x) => { if (v === "left") delete x.align; else x.align = v; }), { options: [["left", "left"], ["center", "centre"], ["right", "right"]] });
+      return widgetButtons(box, w);
+    }
     field(box, "Label", w.label, setText("label"), { placeholder: dashApi.name(w) || t.label });
     if (t.kind === "show" && w.type !== "scope") {
       const sigs = allSignals();
@@ -1139,9 +1151,95 @@
       field(box, "Value when on", w.on, setNum("on"), { placeholder: "1" });
       field(box, "Value when off", w.off, setNum("off"), { placeholder: "0" });
     }
+    widgetButtons(box, w);
+  }
+  // a widget straight from the diagram: the selected block (or wire: port) on the dashboard
+  const CONTROL_WIDGET = { knob: "knob", slider: "slider", toggle: "switch", push_button: "button" };
+  /** What block b (port: a wire from that output) can become on the dashboard: [value, label, type, extra]. */
+  function dashChoices(b, port) {
+    const flat = [...st.stack, b.id].join("__");
+    const out = [];
+    if (port == null && CONTROL_WIDGET[b.type]) {
+      const range = {};
+      for (const k of ["min", "max", "step"]) if (Number.isFinite(Number(b[k])) && b[k] !== undefined && !(k === "step" && !b[k])) range[k] = Number(b[k]);
+      const types = b.type === "knob" || b.type === "slider" ? ["knob", "slider", "entry"] : [CONTROL_WIDGET[b.type]];
+      for (const t of types) out.push([`c:${t}`, `${DB().TYPES[t].label} that sets it`, t, { block: flat, label: b.id, ...range }]);
+    }
+    if (port == null && (b.type === "scope" || b.type === "xy_scope")) out.push(["scope", "Scope with its live plot", "scope", { scope: flat }]);
+    const n = nOutputs(b);
+    if (n > 0) {
+      const k = port || 1;
+      const signal = `${flat}${n > 1 ? `:${k}` : ""}`;
+      const name = n > 1 ? `${b.id}:${k}` : b.id;
+      for (const t of ["dial", "number", "bar", "led"]) out.push([`s:${t}`, `${DB().TYPES[t].label} showing ${port || n === 1 ? "its output" : "output 1"}`, t, { signal, label: name }]);
+    }
+    if (port == null && !CONTROL_WIDGET[b.type]) {
+      const ps = numberParams(b);
+      if (ps.length) for (const t of ["knob", "slider", "entry"]) out.push([`p:${t}`, `${DB().TYPES[t].label} setting ${ps[0]}`, t, { block: flat, param: ps[0], label: `${b.id}.${ps[0]}` }]);
+    }
+    return out;
+  }
+  function toDashboard(box, b, port) {
+    if (!DB() || !dash) return;
+    const choices = dashChoices(b, port);
+    if (!choices.length) return;
+    field(box, "Show on dashboard", "", (v) => {
+      const c = choices.find((x) => x[0] === v);
+      if (!c) return;
+      const made = dash.addWidget(c[2], c[3]);
+      const pages = DB().pagesOf(st.model.dashboard);
+      toast(`Added a ${DB().TYPES[c[2]].label.toLowerCase()} for ${c[3].label} to the dashboard${pages.length > 1 ? ` (${DB().pageName(st.model.dashboard, dashApi.page())})` : ""}.`);
+      return made;
+    }, { options: [["", "add a widget…"], ...choices.map((c) => [c[0], c[1]])], hint: "Adds a widget for this " + (port == null ? "block" : "signal") + " to the dashboard; switch to Dashboard to place it." });
+  }
+  function widgetButtons(box, w) {
     const row = el("div", { class: "row" }, box);
-    el("button", { onclick: () => { dashApi.edit((d) => { const x = d.widgets.find((o) => o.id === w.id); if (x) d.widgets.push({ ...JSON.parse(JSON.stringify(x)), id: DB().newWidget(x.type, d.widgets).id, ...DB().freeSpot(d.widgets, x.w, x.h) }); }); } }, row, "Duplicate");
-    el("button", { onclick: () => { dashSel = null; dashApi.edit((d) => { d.widgets = d.widgets.filter((o) => o.id !== w.id); }); } }, row, "Remove");
+    el("button", { onclick: () => dash?.duplicate(w.id), title: "Ctrl/⌘ D" }, row, "Duplicate");
+    el("button", { onclick: () => { const c = dash?.copySel(); if (c) { keepClip(c); toast("Copied: paste it on any page or another dashboard with Ctrl/⌘ V."); } }, title: "Ctrl/⌘ C" }, row, "Copy");
+    const pages = DB().pagesOf(st.model.dashboard);
+    if (pages.length > 1) {
+      const here = DB().pageOf(st.model.dashboard, w.id);
+      field(box, "Page", String(here), (v) => {
+        const to = Number(v);
+        if (to === here) return;
+        dashApi.edit((d) => {
+          const from = DB().pageWidgets(d, here), k = from.findIndex((o) => o.id === w.id);
+          if (k < 0) return;
+          const [x] = from.splice(k, 1);
+          const dest = DB().pageWidgets(d, to);
+          Object.assign(x, DB().freeSpot(dest, x.w, x.h));
+          dest.push(x);
+        });
+        dashApi.setPage(to);
+        dash?.render();
+      }, { options: pages.map((p, i) => [String(i), DB().pageName(st.model.dashboard, i)]), hint: "Move the widget to another page." });
+    }
+    el("button", { onclick: () => dash?.removeSel(), title: "Delete" }, el("div", { class: "row" }, box), "Remove");
+  }
+  /** The page shown, in edit mode with no widget selected: its name, place, removal; paste. */
+  function pageProps(box) {
+    const d = st.model.dashboard;
+    const pages = DB().pagesOf(d), i = DB().pageIndex(d, st.dashPage || 0);
+    if (pages.length > 1) {
+      field(box, "Page name", DB().pageName(d, i), (v) => {
+        if (!v.trim()) throw new Error("a name for the tab");
+        dashApi.edit((x) => { x.pages[i].name = v.trim(); });
+        dash?.render();
+      });
+      const row = el("div", { class: "row" }, box);
+      const move = (by) => { let j = i; dashApi.edit((x) => { j = DB().movePage(x, i, by); }); dashApi.setPage(j); dash?.render(); };
+      if (i > 0) el("button", { onclick: () => move(-1) }, row, "← Move");
+      if (i < pages.length - 1) el("button", { onclick: () => move(1) }, row, "Move →");
+      el("button", { onclick: () => {
+        const n = (pages[i].widgets || []).length;
+        dashApi.edit((x) => DB().removePage(x, i));
+        dashApi.setPage(Math.max(0, i - 1));
+        dash?.render();
+        toast(`Removed the page${n ? ` and its ${n} widget${n === 1 ? "" : "s"}` : ""}. Undo brings it back.`);
+      } }, row, "Remove page");
+    } else el("div", { class: "hint" }, box, "+ Page above adds another page; the dashboard then shows tabs.");
+    const c = keptClip();
+    if (c?.[DB().CLIP_MARK]) el("button", { onclick: () => dash?.paste(c), title: "Ctrl/⌘ V" }, el("div", { class: "row" }, box), `Paste ${c.widgets.length === 1 ? "widget" : `${c.widgets.length} widgets`}`);
   }
 
   // ------------------------------------------------------------ linearization points
@@ -3133,6 +3231,7 @@
       }
       if (b.type === "chart") el("button", { onclick: () => enterChart(b.id) }, row, "Open chart");
       el("button", { onclick: () => deleteSelection(), title: "Delete (Del)" }, row, "Delete block");
+      if (!st.chart && !isComp(b)) toDashboard(box, b, null);
       return;
     }
     if (st.sel && st.sel.kind === "wire") {
@@ -3151,6 +3250,8 @@
       const row = el("div", { class: "row" }, box);
       if (wireData(c)?.points) el("button", { onclick: () => mutate(() => setWireData(c, "points", undefined)), title: "Forget the dragged route and route the wire automatically again" }, row, "Automatic route");
       row.appendChild(el("button", { onclick: () => deleteSelection() }, null, "Delete connection"));
+      const src = parseEnd(c[0]), sb = blockById(src.id);
+      if (sb && !st.chart) toDashboard(box, sb, src.port);
       return;
     }
     if (st.sel?.kind === "link" && d.links?.[st.sel.index]) {
@@ -4056,27 +4157,36 @@
     pasteCount += 1;
     pasteBlocks(clip, pasteCount);
   }
+  // on the dashboard the clipboard holds widgets (dashboard.js CLIP_MARK), in the diagram blocks
+  const dashClip = () => st.mode === "dash" && dash;
+  const copyAny = () => (dashClip() ? dash.copySel() : copyBlocks());
+  const cutAny = () => (dashClip() ? dash.removeSel() : deleteSelection());
+  function pasteAny(c) {
+    if (dashClip()) { if (c?.[DB().CLIP_MARK]) dash.paste(c); }
+    else if (c?.[CLIP_MARK]) pasteClip(c);
+  }
+  const ourClip = (c) => !!(c && (c[CLIP_MARK] || c[DB()?.CLIP_MARK]));
   function onClipKey(k) {
     const op = (clipOp = { kind: k, done: false, t: performance.now() });
     if (k === "v") {
-      setTimeout(() => { if (!op.done) { op.done = true; const c = keptClip(); if (c?.[CLIP_MARK]) pasteClip(c); } }, 150);
+      setTimeout(() => { if (!op.done) { op.done = true; pasteAny(keptClip()); } }, 150);
       return;
     }
-    const clip = copyBlocks();
+    const clip = copyAny();
     if (!clip) return;
     keepClip(clip);
-    if (k === "x") setTimeout(() => { if (!op.done) { op.done = true; deleteSelection(); } }, 150);
+    if (k === "x") setTimeout(() => { if (!op.done) { op.done = true; cutAny(); } }, 150);
   }
   function onCopy(e, cut) {
     if (!clipTarget()) return;
-    const clip = copyBlocks();
+    const clip = copyAny();
     if (!clip) return;
     e.preventDefault();
     e.clipboardData?.setData("text/plain", JSON.stringify(clip, null, 1));
     keepClip(clip);
     if (cut && !(clipOp?.kind === "x" && clipOp.done)) {
       if (clipOp) clipOp.done = true;
-      deleteSelection();
+      cutAny();
     }
   }
   function onPaste(e) {
@@ -4088,12 +4198,12 @@
     const text = e.clipboardData?.getData("text/plain");
     let clip = null;
     try { clip = text ? JSON.parse(text) : keptClip(); } catch { clip = null; }
-    if (!clip || !clip[CLIP_MARK]) return; // other text on the clipboard: not ours
+    if (!ourClip(clip)) return; // other text on the clipboard: not ours
     e.preventDefault();
-    pasteClip(clip);
+    pasteAny(clip);
   }
   // WebKit enables Edit ▸ Copy, Cut and Paste without a text selection only when asked to
-  const enableClip = (e, need) => { if (clipTarget() && (!need || selIds().length)) e.preventDefault(); };
+  const enableClip = (e, need) => { if (clipTarget() && (!need || (dashClip() ? dash.selected() : selIds().length))) e.preventDefault(); };
   function connect(src, srcPort, dst, dstPort) {
     const d = diagram();
     mutate(() => {
@@ -5062,7 +5172,10 @@
     if (document.body.dataset.split === "on" && !st.root.contains(document.activeElement)) return;
     if (modKey && k === "z") { e.preventDefault(); e.stopImmediatePropagation(); e.shiftKey ? restore(st.redo, st.undo) : restore(st.undo, st.redo); }
     else if (modKey && k === "y") { e.preventDefault(); e.stopImmediatePropagation(); restore(st.redo, st.undo); }
-    else if (st.mode === "dash") { /* the dashboard has keys of its own */ }
+    else if (st.mode === "dash") {
+      // the dashboard has keys of its own; copy, cut and paste go through the clipboard here
+      if (modKey && !e.shiftKey && !e.altKey && (k === "c" || k === "x" || k === "v") && clipTarget() && dash?.editing()) onClipKey(k);
+    }
     else if (modKey && k === "d") { e.preventDefault(); e.stopImmediatePropagation(); if (!st.chart) duplicateSelection(); }
     else if (modKey && k === "g" && !e.altKey && !st.chart) {
       // Ctrl/⌘ G: the selection into a subsystem; Ctrl/⌘ Shift G: a subsystem's blocks back out
@@ -5825,6 +5938,7 @@
     st.redo = [];
     st.result = st.code = st.error = st.codeError = st.live = st.values = st.fixed = st.fixedError = null;
     st.dashVals = st.dashWhere = null;
+    st.dashPage = 0;
     st.mode = "diagram";
     st.view = { x: 40, y: 30, s: 1 };
     st.chart = null;
@@ -5843,7 +5957,7 @@
   const tabs = [{ s: null }];
   let cur = 0;
   let followGen = 0;
-  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted", "fixed", "fixedError", "mode", "dashVals", "dashWhere"])];
+  const TAB_KEYS = [...new Set(["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "result", "view", "sel", "values", "unfitted", "fixed", "fixedError", "mode", "dashVals", "dashWhere", "dashPage"])];
   /** An untouched new diagram, which the next one opened replaces. */
   const pristine = () => !st.dirty && !st.path && !st.undo?.length;
   function captureTab() {
@@ -6003,7 +6117,7 @@
   }
 
   // ------------------------------------------------------------ moving to another window
-  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet", "mode", "dashVals", "dashWhere"];
+  const MOVED = ["model", "path", "trust", "dirty", "stack", "chart", "chartFn", "chartFlow", "undo", "redo", "code", "codeTab", "codeError", "resultTab", "error", "live", "job", "tune", "lin", "linError", "linSet", "mode", "dashVals", "dashWhere", "dashPage"];
 
   /** Everything the editor needs to go on in another window. */
   function stateNow() {
