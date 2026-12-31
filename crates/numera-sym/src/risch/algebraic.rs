@@ -925,6 +925,9 @@ fn nullvector(mut rows: Vec<Vec<Num>>, m: usize) -> Option<Vec<Num>> {
 pub(super) fn algebraic(f: &Expr, x: &Expr, depth: usize) -> Verdict {
     let Ok((mut ctx, _)) = Ctx::build(x, &Expr::zero(), &[], &[], &[]) else { return Verdict::Unknown };
     let Some((field, e)) = field_of(&mut ctx, f, x) else {
+        if let Some(v) = log_radical(f, x) {
+            return v;
+        }
         return several_square_roots(f, x, depth).unwrap_or(Verdict::Unknown);
     };
     if let Some(v) = mobius(&mut ctx, &field, &e, f, x) {
@@ -941,28 +944,14 @@ pub(super) fn algebraic(f: &Expr, x: &Expr, depth: usize) -> Verdict {
             _ => unknown = true,
         }
     }
-    let lg = ctx.d(&field.g).div(&field.g);
     for (k, a) in e.iter().enumerate().skip(1) {
         if a.is_zero() {
             continue;
         }
-        let r = lg.scale(&Num::rat(k as i128, field.n as i128));
-        match ctx.rde(&r, a, 0) {
-            Yes(b) => terms.push(field.expr(&ctx, &{
-                let mut v = field.zero();
-                v[k] = b;
-                v
-            })),
-            No if exact => match log_component(&field, &mut ctx, f, x, a, k, true) {
-                Part::Unknown => match scaled_component(&field, &mut ctx, f, x, a, k) {
-                    Part::Found(t) => terms.extend(t),
-                    Part::Proof => proof = true,
-                    Part::Unknown => unknown = true,
-                },
-                Part::Found(t) => terms.extend(t),
-                Part::Proof => proof = true,
-            },
-            _ => unknown = true,
+        match component(&field, &mut ctx, f, x, a, k, exact, true) {
+            Part::Found(t) => terms.extend(t),
+            Part::Proof => proof = true,
+            Part::Unknown => unknown = true,
         }
     }
     if BROKEN.with(|b| b.get()) || mpoly::timed_out() {
@@ -981,6 +970,133 @@ pub(super) fn algebraic(f: &Expr, x: &Expr, depth: usize) -> Verdict {
         trace("algebraic: an answer that does not check");
         Verdict::Unknown
     }
+}
+
+/// `∫ a·Yᵏ` (`k ≥ 1`): the rational part from `b' + k·G'/(n·G)·b = a`, else a logarithmic
+/// part ([`log_component`], also over a number field, [`scaled_component`]).
+#[allow(clippy::too_many_arguments)]
+fn component(field: &Field, ctx: &mut Ctx, f: &Expr, x: &Expr, a: &R, k: usize, exact: bool, literal: bool) -> Part {
+    let r = ctx.d(&field.g).div(&field.g).scale(&Num::rat(k as i128, field.n as i128));
+    match ctx.rde(&r, a, 0) {
+        Yes(b) => {
+            let mut v = field.zero();
+            v[k] = b;
+            Part::Found(vec![field.expr(ctx, &v)])
+        }
+        No if exact => match log_component(field, ctx, f, x, a, k, literal) {
+            Part::Unknown => scaled_component(field, ctx, f, x, a, k),
+            p => p,
+        },
+        _ => Part::Unknown,
+    }
+}
+
+/// A radical together with one logarithm `θ = log u` (`u` rational in `x`), the
+/// integrand linear in `θ`: `f = A·θ + B` with `A`, `B` in `K = ℚ(x)[Y]/(Yⁿ − G)`.
+/// `θ` is transcendental over `K`, and by Liouville's theorem for a primitive monomial
+/// `∫ f = c·θ² + Q·θ + (an integral in K)` with `c` constant and `Q ∈ K`. The derivation
+/// keeps the components `Yᵏ` apart, and `θ' ∈ ℚ(x)`, so:
+///
+/// - the component `k = 0`, `A₀·θ + B₀ ∈ ℚ(x, θ)`, goes to the Risch algorithm for the
+///   transcendental tower;
+/// - for `k ≥ 1` the `θ` coefficient needs `(Qₖ·Yᵏ)' = Aₖ·Yᵏ` exactly (no logarithm can
+///   come from this component, and `c·θ²` lies in `k = 0`): if `b' + k·G'/(n·G)·b = Aₖ`
+///   has no solution in `ℚ(x)`, `∫ f` is not elementary; otherwise the rest
+///   `(Bₖ − Qₖ·θ')·Yᵏ` is a plain component of `K` ([`component`]).
+///
+/// `∫ log(x)/(x·√(x³ + 1))` is not elementary: `∫ dx/(x·√(x³ + 1))` has a logarithm.
+fn log_radical(f: &Expr, x: &Expr) -> Option<Verdict> {
+    // the one logarithm
+    fn logs(e: &Expr, x: &Expr, out: &mut Vec<Expr>) {
+        if let Node::Fun(Func::Log, u) = e.node() {
+            if !u.free_of(x) && !out.contains(u) {
+                out.push(u.clone());
+            }
+        }
+        for a in e.args() {
+            logs(&a, x, out);
+        }
+    }
+    let mut us = Vec::new();
+    logs(f, x, &mut us);
+    let [u] = us.as_slice() else { return None };
+    if !rational_in(u, x) {
+        return None;
+    }
+    let th = Expr::sym("%risch_theta");
+    let g = crate::algebra::expand(&crate::algebra::subs(f, &Expr::fun(Func::Log, u.clone()), &th));
+    let big_a = crate::algebra::simplify(&crate::calculus::diff(&g, &th));
+    let big_b = crate::algebra::subs(&g, &th, &Expr::zero());
+    if !big_a.free_of(&th) || big_a.is_zero() {
+        return None;
+    }
+    let Ok((mut ctx, _)) = Ctx::build(x, &Expr::zero(), &[], &[], &[]) else { return None };
+    let (mut base, mut n) = (None, 1);
+    find_radical(&(big_a.clone() + big_b.clone()), x, &mut base, &mut n)?;
+    let (field, _) = radical(&mut ctx, base?, n as usize, x)?;
+    if n < 2 || !ctx.params.is_empty() {
+        return None;
+    }
+    let ea = field.conv(&mut ctx, &big_a)?;
+    let eb = field.conv(&mut ctx, &big_b)?;
+    let ur = ctx.conv(u)?;
+    let dth = ctx.d(&ur).div(&ur);
+    let log_u = Expr::fun(Func::Log, u.clone());
+    let mut terms = Vec::new();
+    let mut unknown = false;
+    // k = 0: in the transcendental tower
+    if !ea[0].is_zero() || !eb[0].is_zero() {
+        let e0 = ctx.expr(&ea[0]) * log_u.clone() + ctx.expr(&eb[0]);
+        match super::risch(&e0, x) {
+            Verdict::Found(i) => terms.push(i),
+            Verdict::NonElementary(c) if c.is_empty() => {
+                trace("algebraic: a logarithm with a radical, the part without the radical is not elementary");
+                return Some(Verdict::NonElementary(Vec::new()));
+            }
+            _ => unknown = true,
+        }
+    }
+    for k in 1..field.n {
+        let mut rest = eb[k].clone();
+        if !ea[k].is_zero() {
+            let r = ctx.d(&field.g).div(&field.g).scale(&Num::rat(k as i128, field.n as i128));
+            match ctx.rde(&r, &ea[k], 0) {
+                Yes(q) => {
+                    let mut v = field.zero();
+                    v[k] = q.clone();
+                    terms.push(field.expr(&ctx, &v) * log_u.clone());
+                    rest = rest.sub(&q.mul(&dth));
+                }
+                No => {
+                    trace("algebraic: a logarithm with a radical whose coefficient has no rational antiderivative");
+                    return Some(Verdict::NonElementary(Vec::new()));
+                }
+                _ => return Some(Verdict::Unknown),
+            }
+        }
+        if rest.is_zero() {
+            continue;
+        }
+        match component(&field, &mut ctx, f, x, &rest, k, true, false) {
+            Part::Found(t) => terms.extend(t),
+            Part::Proof => {
+                trace("algebraic: a logarithm with a radical, and the rest is not elementary");
+                return Some(Verdict::NonElementary(Vec::new()));
+            }
+            Part::Unknown => unknown = true,
+        }
+    }
+    if BROKEN.with(|b| b.get()) || mpoly::timed_out() || unknown {
+        return Some(Verdict::Unknown);
+    }
+    let g = Expr::add(terms);
+    Some(if crate::check::antiderivative(f, &g, x) == Some(true) {
+        trace("algebraic: a logarithm with a radical");
+        Verdict::Found(g)
+    } else {
+        trace("algebraic: an answer with a logarithm and a radical that does not check");
+        Verdict::Unknown
+    })
 }
 
 /// What [`log_component`] found for one component.

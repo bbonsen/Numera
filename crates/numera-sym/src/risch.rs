@@ -3803,7 +3803,16 @@ mod tests {
         none(x().sqrt() * x().exp());
         none(x().sqrt().exp() / x());
         none(x() * (x().exp() + one.clone()).sqrt());
-        none((x() + one.clone()).sqrt().exp() / ((x() + one.clone()).sqrt() + one));
+        none((x() + one.clone()).sqrt().exp() / ((x() + one.clone()).sqrt() + one.clone()));
+        // a logarithm over a curve of genus 1: ∫ f = c·θ² + Q·θ + (an integral in K)
+        let y3 = (x().powi(3) + one.clone()).sqrt();
+        found(Expr::int(3) * x().powi(2) * x().log() / (Expr::int(2) * y3.clone()) + y3.clone() / x());
+        found(x().log() * x().powi(2) / y3.clone());
+        found(x().log() * x().powi(3) / (x().powi(4) + one.clone()).sqrt());
+        found(x().log() * x().powi(2) / r(x().powi(3) + one.clone(), 3));
+        none(x().log() / (x() * y3.clone()));
+        none(y3.clone() * x().log());
+        none((x() + one.clone()).log() * x().powi(2) / y3);
     }
 
     /// Random elementary functions: their derivatives are never reported non-elementary.
