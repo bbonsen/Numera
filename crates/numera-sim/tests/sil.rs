@@ -1697,6 +1697,31 @@ fn generated_c_matches_simulation_network_in_enabled_subsystem() {
     }
 }
 
+/// Networks in triggered subsystems: an RC driven by a ramp held from the latest trigger, and
+/// a half-wave rectifier driven by a held sine whose diode switches modes between triggers.
+#[test]
+fn generated_c_matches_simulation_network_in_triggered_subsystem() {
+    for solver in ["rk4", "ros2"] {
+        let json = r#"{"name":"triggered_net","dt":0.001,"t_end":2,"solver":"SOLVER",
+          "blocks":[{"id":"tr","type":"pulse","amplitude":1,"period":0.1,"duty":0.5,"delay":0.05},{"id":"ramp","type":"ramp","slope":1},
+            {"id":"rc","type":"subsystem","control":"triggered","trigger":"rising",
+             "blocks":[{"id":"u","type":"inport"},{"id":"V","type":"SignalVoltage"},{"id":"R","type":"Resistor","R":1},{"id":"C","type":"Capacitor","C":0.25},
+               {"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"v","type":"outport"}],
+             "connections":[["u","V"],["VS","v"]],
+             "links":[["V.p","R.p"],["R.n","C.p"],["C.n","G.p"],["V.n","G.p"],["VS.p","C.p"],["VS.n","G.p"]]},
+            {"id":"s","type":"sine","amplitude":5,"frequency":3},
+            {"id":"rect","type":"subsystem","control":"triggered","trigger":"either",
+             "blocks":[{"id":"u","type":"inport"},{"id":"V","type":"SignalVoltage"},{"id":"D","type":"Diode","Ron":1},{"id":"R","type":"Resistor","R":100},
+               {"id":"C","type":"Capacitor","C":1e-3},{"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"y","type":"outport"}],
+             "connections":[["u","V"],["VS","y"]],
+             "links":[["V.p","D.p"],["D.n","R.p"],["D.n","C.p"],["R.n","G.p"],["C.n","G.p"],["V.n","G.p"],["VS.p","C.p"],["VS.n","G.p"]]},
+            {"id":"vc","type":"outport"},{"id":"vr","type":"outport"}],
+          "connections":[["ramp","rc:1"],["tr","rc:2"],["rc","vc"],["s","rect:1"],["tr","rect:2"],["rect","vr"]]}"#;
+        let m = parse_model(&json.replace("SOLVER", solver)).unwrap();
+        check_sil(&m, &format!("phys_triggered_{solver}"));
+    }
+}
+
 /// The pneumatic example (a 5/2 valve, a double-acting cylinder, end stops): gas chambers with
 /// choked and subsonic orifices, temperatures that follow compression, in generated C.
 #[test]

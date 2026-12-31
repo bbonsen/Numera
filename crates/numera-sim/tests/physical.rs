@@ -1332,12 +1332,55 @@ pub const ENABLED_RC: &str = r#"{"name":"enabled_rc","dt":0.001,"t_end":3,"solve
     {"id":"w","type":"scope"}],
   "connections":[["en","rc"],["rc","v"],["en","tf"],["tf","w"]]}"#;
 
-/// A triggered subsystem runs only at its triggers: a network there is refused, by name.
+/// An RC circuit (τ = 0.25 s) in a triggered subsystem, driven through an inport by a ramp
+/// sampled at the triggers (rising edges every 0.1 s, the first at 0.05 s), next to the same
+/// RC as a transfer function in the same kind of subsystem. Between triggers the network runs
+/// with its input held, so at the triggers the capacitor voltage is the exact zero-order-hold
+/// discretization, v(k+1) = u(k) + (v(k) − u(k)) e^(−T/τ); the output holds in between.
+pub const TRIGGERED_RC: &str = r#"{"name":"triggered_rc","dt":0.001,"t_end":2,"solver":"SOLVER","rtol":1e-10,"atol":1e-12,
+  "blocks":[{"id":"tr","type":"pulse","amplitude":1,"period":0.1,"duty":0.5,"delay":0.05},{"id":"ramp","type":"ramp","slope":1},
+    {"id":"rc","type":"subsystem","control":"triggered","trigger":"rising",
+     "blocks":[{"id":"u","type":"inport"},{"id":"V","type":"SignalVoltage"},{"id":"R","type":"Resistor","R":1},{"id":"C","type":"Capacitor","C":0.25},
+       {"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"v","type":"outport"}],
+     "connections":[["u","V"],["VS","v"]],
+     "links":[["V.p","R.p"],["R.n","C.p"],["C.n","G.p"],["V.n","G.p"],["VS.p","C.p"],["VS.n","G.p"]]},
+    {"id":"v","type":"scope"},
+    {"id":"tf","type":"subsystem","control":"triggered","trigger":"rising",
+     "blocks":[{"id":"u","type":"inport"},{"id":"G","type":"transfer_fn","num":[1],"den":[0.25,1]},{"id":"y","type":"outport"}],
+     "connections":[["u","G"],["G","y"]]},
+    {"id":"w","type":"scope"}],
+  "connections":[["ramp","rc:1"],["tr","rc:2"],["ramp","tf:1"],["tr","tf:2"],["rc","v"],["tf","w"]]}"#;
+
 #[test]
-fn a_network_in_a_triggered_subsystem_is_refused() {
-    let json = ENABLED_RC.replace("SOLVER", "rk4").replace(r#""control":"enabled"RESET"#, r#""control":"triggered","trigger":"rising""#);
-    let e = parse_model(&json).and_then(|m| simulate(&m).map(|_| ())).unwrap_err();
-    assert!(e.contains("a physical network cannot be in a triggered subsystem (rc)"), "{e}");
+fn a_network_in_a_triggered_subsystem_is_sampled_at_its_triggers() {
+    let (tau, period, first) = (0.25_f64, 0.1, 0.05);
+    let a = (-period / tau).exp();
+    // the capacitor voltage at trigger k (time 0.05 + 0.1 k): until the first trigger the
+    // input is 0 and v stays 0; from trigger j to j + 1 the input is the ramp's value at j
+    let at_trigger = |k: usize| (0..k).fold(0.0, |v, j| {
+        let u = first + period * j as f64;
+        u + (v - u) * a
+    });
+    for solver in ["rk4", "dopri45", "rodas4"] {
+        let r = sim(&TRIGGERED_RC.replace("SOLVER", solver));
+        let same = r.signals["v"].iter().zip(&r.signals["w"]).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(same < 1e-7, "{solver}: {same} from the transfer function");
+        // fixed steps take the triggers at the steps (as for the transfer function): only the
+        // adaptive solvers, which locate them, are held to the exact discretization
+        if solver == "rk4" {
+            continue;
+        }
+        let mut worst: f64 = 0.0;
+        for (k, &t) in r.t.iter().enumerate() {
+            // the output holds the value taken at the latest trigger
+            let n = ((t - first) / period + 1e-9).floor();
+            if n < 0.0 || ((t - first) / period - n.round()).abs() < 1e-6 {
+                continue;
+            }
+            worst = worst.max((r.signals["v"][k] - at_trigger(n as usize)).abs());
+        }
+        assert!(worst < 1e-8, "{solver}: {worst} from the exact discretization");
+    }
 }
 
 #[test]
