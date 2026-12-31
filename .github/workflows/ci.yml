@@ -122,7 +122,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check the app
-        run: cargo clippy -p numera-app --locked -- -D warnings
+        run: |
+          cargo clippy -p numera-app --locked -- -D warnings
+          # the update self-test of update-test.yml, which releases are built without
+          cargo clippy -p numera-app --locked --features update-selftest -- -D warnings
 
   # The desktop app built (not packaged) on every system for pull requests (review GR-5), so a
   # change that breaks the macOS or Windows build shows before a release.

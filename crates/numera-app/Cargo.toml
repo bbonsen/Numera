@@ -9,6 +9,10 @@ license.workspace = true
 name = "numera-app"
 path = "src/main.rs"
 
+[features]
+# The update self-test of .github/workflows/update-test.yml (updates.rs); never in a release.
+update-selftest = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

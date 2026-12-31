@@ -52,7 +52,7 @@ fn config_with(c: &Connection, now: Option<rustls::pki_types::UnixTime>) -> Resu
             for cert in read_certs("ca_file", path)? {
                 roots.add(cert).map_err(|_| format!("ca_file: {path} holds a certificate that is not a CA certificate rustls can use"))?;
             }
-            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build().map_err(|e| format!("ca_file: {e}"))?;
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(|e| format!("ca_file: {e}"))?;
             match now {
                 None => builder.with_webpki_verifier(verifier),
                 Some(now) => at_time(builder, verifier, now),
@@ -68,6 +68,9 @@ fn config_with(c: &Connection, now: Option<rustls::pki_types::UnixTime>) -> Resu
                 return Err(format!("client_key: there is no file {key}"));
             }
             let k = PrivateKeyDer::from_pem_file(key).map_err(|_| format!("client_key: {key} holds no private key in PEM form (PKCS#8, PKCS#1 or SEC1)"))?;
+            if provider.key_provider.load_private_key(k.clone_key()).is_err() {
+                return Err(format!("client_key: {key} holds a private key that cannot be used: it must be RSA, Ed25519 or ECDSA on P-256 or P-384 (an EC key made with LibreSSL's `openssl ecparam` is sometimes one byte short; make a new one)"));
+            }
             builder.with_client_auth_cert(certs, k).map_err(|_| format!("client_key: the key in {key} does not belong to the certificate in {cert}, or is of a kind rustls cannot use"))?
         }
         _ => return Err("a client certificate needs both client_cert and client_key".into()),
@@ -246,16 +249,27 @@ pub(crate) mod tests {
         let certs = Certs { dir: dir.clone() };
         std::fs::write(dir.join("ext.cnf"), "[req]\ndistinguished_name=dn\n[dn]\n[srv]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n[wrong]\nsubjectAltName=DNS:elsewhere.test\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n[cli]\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n").ok()?;
         let ec = ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out"];
+        // The keys rustls loads. LibreSSL (macOS's `openssl`) writes the private number without
+        // its leading zero byte when it has one (1 key in 256), and ring refuses such a key:
+        // make another until it takes it.
+        let usable = |name: &str| {
+            (0..32).any(|_| {
+                openssl(&dir, &[&ec[..], &[name]].concat())
+                    && PrivateKeyDer::from_pem_file(dir.join(name)).is_ok_and(|k| super::provider().key_provider.load_private_key(k).is_ok())
+            })
+        };
+        if !(usable("srv.key") && usable("cli.key")) {
+            eprintln!("note: the `openssl` program is missing or failed; the TLS tests are skipped");
+            return None;
+        }
         let ok = [
             [&ec[..], &["ca.key"]].concat(),
             vec!["req", "-x509", "-new", "-key", "ca.key", "-sha256", "-days", "3", "-subj", "/CN=Numera test CA", "-extensions", "ca", "-config", "ext.cnf", "-out", "ca.pem"],
             [&ec[..], &["other.key"]].concat(),
             vec!["req", "-x509", "-new", "-key", "other.key", "-sha256", "-days", "3", "-subj", "/CN=Other CA", "-extensions", "ca", "-config", "ext.cnf", "-out", "other.pem"],
-            [&ec[..], &["srv.key"]].concat(),
             vec!["req", "-new", "-key", "srv.key", "-subj", "/CN=localhost", "-config", "ext.cnf", "-out", "srv.csr"],
             vec!["x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-sha256", "-extfile", "ext.cnf", "-extensions", "srv", "-out", "srv.pem"],
             vec!["x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-sha256", "-extfile", "ext.cnf", "-extensions", "wrong", "-out", "wrong.pem"],
-            [&ec[..], &["cli.key"]].concat(),
             vec!["req", "-new", "-key", "cli.key", "-subj", "/CN=numera client", "-config", "ext.cnf", "-out", "cli.csr"],
             vec!["x509", "-req", "-in", "cli.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-sha256", "-extfile", "ext.cnf", "-extensions", "cli", "-out", "cli.pem"],
             // rustls wants PKCS#8 or SEC1; ecparam writes SEC1 ("EC PRIVATE KEY"), which it reads
@@ -291,27 +305,47 @@ pub(crate) mod tests {
             }
         };
         let config = Arc::new(b.with_single_cert(chain, key).unwrap());
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (listeners, port) = localhost_listeners();
         let serve = Arc::new(serve);
-        std::thread::spawn(move || {
-            for s in listener.incoming() {
-                let Ok(s) = s else { continue };
-                let (config, serve) = (config.clone(), serve.clone());
-                std::thread::spawn(move || {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut conn = rustls::ServerConnection::new(config).unwrap();
-                    let mut s = s;
-                    while conn.is_handshaking() {
-                        if conn.complete_io(&mut s).is_err() {
-                            return;
-                        }
-                    }
-                    serve(StreamOwned::new(conn, s));
-                });
-            }
-        });
+        for listener in listeners {
+            let (config, serve) = (config.clone(), serve.clone());
+            std::thread::spawn(move || accept(listener, config, serve));
+        }
         port
+    }
+
+    /// Listeners on 127.0.0.1 and ::1 with the same free port. The tests dial `localhost`
+    /// (the certificates are made for it), which resolves to ::1 first, and a port free on
+    /// 127.0.0.1 may be another program's on ::1 (Android's emulator listens there): the client
+    /// would then talk to it. Without IPv6, 127.0.0.1 alone.
+    fn localhost_listeners() -> (Vec<std::net::TcpListener>, u16) {
+        loop {
+            let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = v4.local_addr().unwrap().port();
+            match std::net::TcpListener::bind(("::1", port)) {
+                Ok(v6) => return (vec![v4, v6], port),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(_) => return (vec![v4], port),
+            }
+        }
+    }
+
+    fn accept<F: Fn(StreamOwned<rustls::ServerConnection, TcpStream>) + Send + Sync + 'static>(listener: std::net::TcpListener, config: Arc<rustls::ServerConfig>, serve: Arc<F>) {
+        for s in listener.incoming() {
+            let Ok(s) = s else { continue };
+            let (config, serve) = (config.clone(), serve.clone());
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut conn = rustls::ServerConnection::new(config).unwrap();
+                let mut s = s;
+                while conn.is_handshaking() {
+                    if conn.complete_io(&mut s).is_err() {
+                        return;
+                    }
+                }
+                serve(StreamOwned::new(conn, s));
+            });
+        }
     }
 
     fn conn(url: String, extra: serde_json::Value) -> Connection {
@@ -389,6 +423,11 @@ pub(crate) mod tests {
         let bad = json!({ "ca_file": certs.path("ca.pem"), "client_cert": certs.path("cli.pem"), "client_key": certs.path("bad.key") });
         let e = try_connect(&conn(url.clone(), bad), None).err().unwrap();
         assert!(e.contains("bad.key") && !e.contains("c2VjcmV0"), "{e}");
+        // a P-256 key one byte short, as LibreSSL writes 1 key in 256 (made up here: 31 bytes of 0x11)
+        std::fs::write(certs.dir.join("short.key"), "-----BEGIN EC PRIVATE KEY-----\nMDACAQEEHxERERERERERERERERERERERERERERERERERERERERGgCgYIKoZIzj0DAQc=\n-----END EC PRIVATE KEY-----\n").unwrap();
+        let short = json!({ "ca_file": certs.path("ca.pem"), "client_cert": certs.path("cli.pem"), "client_key": certs.path("short.key") });
+        let e = try_connect(&conn(url.clone(), short), None).err().unwrap();
+        assert!(e.contains("short.key") && e.contains("one byte short") && !e.contains("ERERER"), "{e}");
         let e = try_connect(&conn(url.clone(), json!({ "client_cert": certs.path("cli.pem") })), None).err().unwrap();
         assert!(e.contains("both client_cert and client_key"), "{e}");
         let e = try_connect(&conn(url, json!({ "ca_file": certs.path("missing.pem") })), None).err().unwrap();

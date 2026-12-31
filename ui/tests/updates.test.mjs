@@ -82,3 +82,19 @@ test("release notes: headings, bullets, bold and code, never HTML", () => {
   assert.deepEqual(U.noteBlocks(""), []);
   assert.deepEqual(U.noteBlocks("<script>alert(1)</script>plain").map((x) => x.spans), [[{ text: "alert(1)plain" }]]);
 });
+
+test("a refused update says why, in plain words", () => {
+  const f = (e) => U.failureText(e, "1.0.0", "https://x");
+  // the plugin's texts, as Tauri's updater gives them
+  assert.match(f("The signature verification failed"), /not signed with Numera's update key/);
+  assert.match(f("The signature was created with a different key than the one provided"), /not signed with Numera's update key/);
+  assert.match(f("The update was signed for version 0.9.1 but the update endpoint announced version 0.9.5. The endpoint response may have been tampered with to force installing a different release."), /signed for another version than the 1\.0\.0/);
+  assert.match(f("invalid updater binary format"), /not the kind of installer/);
+  assert.match(f("Authentication failed or was cancelled"), /password was not given/);
+  const lost = f("failed to install the update and to restore the previous app, which was left at /tmp/x");
+  assert.match(lost, /could not be put back/);
+  assert.doesNotMatch(lost, /not changed/);
+  // every answer keeps the details, says nothing changed and where to get it
+  const r = f("error sending request for url (http://127.0.0.1:1/x)");
+  assert.equal(r, "The update could not be downloaded or installed. Numera was not changed; you can download Numera 1.0.0 from https://x. Details: error sending request for url (http://127.0.0.1:1/x).");
+});

@@ -550,6 +550,8 @@ fn main() {
             // Windows and Linux pass the files to open as arguments
             let args: Vec<String> = std::env::args().collect();
             queue_opened(app.handle(), launch_files(&args, &std::env::current_dir().unwrap_or_default()));
+            #[cfg(feature = "update-selftest")]
+            updates::selftest(app.handle()); // .github/workflows/update-test.yml only
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files, quit::set_unsaved, window_menu::set_window_menu, updates::update_check, updates::update_download, updates::update_install, updates::update_support])

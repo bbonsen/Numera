@@ -34,6 +34,33 @@
     return null;
   }
 
+  /**
+   * Why an update was not installed, in plain words, from the error the download or install
+   * gave (the updater plugin's own English text). A refused update leaves the installed version
+   * as it was; only a failed install that could not put the old version back does not. `e`: the error, `version`: the update's version, `page`: the releases page.
+   */
+  function failureText(e, version, page) {
+    const raw = String(e ?? "").trim();
+    const t = raw.toLowerCase();
+    let why;
+    if (/signed for version|does not specify the version/.test(t))
+      why = `The download is signed for another version than the ${version} that was announced, so it was not installed. The update information may have been tampered with.`;
+    else if (/signature verification failed|different key|signature .*could not be decoded|invalid encoding in minisign|unexpected signature algorithm|unsupported signature/.test(t))
+      why = "The download is not signed with Numera's update key, so it was not installed. It may have been changed on the way, or the release is faulty.";
+    else if (/invalid updater binary format|binary for the current target not found/.test(t))
+      why = "The download is not the kind of installer this copy of Numera needs, so it was not installed.";
+    else if (/authentication failed or was cancelled/.test(t))
+      why = "The administrator's password was not given, so the update was not installed.";
+    else if (/restore the previous app/.test(t))
+      why = "Installing the update failed, and the previous version could not be put back in its place (the details say where it is).";
+    else if (/not been downloaded|no update to download/.test(t))
+      why = "The update was not downloaded yet.";
+    else why = "The update could not be downloaded or installed.";
+    const detail = raw ? ` Details: ${raw.replace(/\.$/, "")}.` : "";
+    const kept = /restore the previous app/.test(t) ? "You" : "Numera was not changed; you";
+    return `${why} ${kept} can download Numera ${version} from ${page}.${detail}`;
+  }
+
   /** Semantic version order: negative when a < b (`v` prefixes and `+build` are ignored). */
   function compareVersions(a, b) {
     const parse = (v) => {
@@ -113,7 +140,7 @@
     return blocks.map((b) => (b.text !== undefined ? { kind: b.kind, spans: spans(b.text) } : b));
   }
 
-  const api = { checkAtStart, progressText, resultText, compareVersions, releasesBetween, updatedSince, noteBlocks };
+  const api = { checkAtStart, progressText, resultText, failureText, compareVersions, releasesBetween, updatedSince, noteBlocks };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;
@@ -171,7 +198,7 @@
         try { localStorage.setItem(NOTES_KEY, JSON.stringify({ version: r.version, notes: r.notes || "" })); } catch {}
         await invoke("update_install");
       } catch (e) {
-        status.textContent = `The update failed: ${e}. You can download it from ${r.page}.`;
+        status.textContent = failureText(e, r.version, r.page);
         install.disabled = later.disabled = false;
       }
     });
