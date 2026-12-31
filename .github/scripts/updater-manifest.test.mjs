@@ -43,6 +43,8 @@ test("every platform gets its signed artifact", () => {
   assert.equal(p["linux-x86_64-deb"].url.endsWith(".deb"), true);
   // no signature, no entry; stable copies and dmgs are never used
   assert.equal(p["linux-x86_64-rpm"], undefined);
+  // and the installers left without an update are named
+  assert.deepEqual(buildManifest(RELEASE, sig, opts).byHand, [".rpm"]);
   assert.ok(!used.some((n) => n.startsWith("numera-") || n.endsWith(".dmg")));
 });
 

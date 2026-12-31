@@ -162,7 +162,8 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD          # prompts for the pass
 ```
 
 The public key (the one line in the `.pub` file) goes into the app as
-`plugins.updater.pubkey` in `crates/numera-app/tauri.conf.json` (empty now). It is not secret.
+`plugins.updater.pubkey` in `crates/numera-app/tauri.conf.json` (key id `EDC298CA26E7B2B4`
+since the release after 0.9.0). It is not secret.
 One command checks it and writes it there, changing only that line:
 
 ```bash
@@ -313,8 +314,10 @@ the environment; `PREFLIGHT_OFFLINE=1` leaves out the question to Apple.
 
 **Desktop app.** With `TAURI_SIGNING_PRIVATE_KEY` set, every app job turns on Tauri's
 `bundle.createUpdaterArtifacts`: the macOS jobs upload `Numera_<arch>.app.tar.gz`, Windows and
-Linux sign the NSIS installer, the MSI, the AppImage and the `.deb` themselves; each gets a
-`<file>.sig`, and a *Check the updater signatures* step fails the job if none was made. Once
+Linux sign the NSIS installer, the MSI, the AppImage, the `.deb` and the `.rpm` themselves; each
+gets a `<file>.sig`. A *Check the updater signatures* step fails the job when the `.app.tar.gz`,
+the NSIS installer, the MSI or the AppImage has none, and warns when the `.deb` or `.rpm` has
+none (copies installed from those are then told to download the release by hand). Once
 every platform has uploaded, the Checksums job runs
 [`.github/scripts/updater-manifest.mjs`](../.github/scripts/updater-manifest.mjs) (tested by
 `node --test .github/scripts/`, which that job also runs) and uploads `latest.json`:
@@ -322,15 +325,27 @@ every platform has uploaded, the Checksums job runs
 ```json
 { "version": "0.7.0", "notes": "<the release notes>", "pub_date": "…",
   "platforms": { "darwin-aarch64": { "signature": "…", "url": "…/Numera_aarch64.app.tar.gz" },
-                 "darwin-x86_64": …, "windows-x86_64": …, "windows-x86_64-msi": …,
-                 "linux-x86_64": …, "linux-x86_64-deb": … } }
+                 "darwin-aarch64-app": …, "darwin-x86_64": …, "darwin-x86_64-app": …,
+                 "windows-x86_64": …, "windows-x86_64-nsis": …, "windows-x86_64-msi": …,
+                 "linux-x86_64": …, "linux-x86_64-appimage": …, "linux-x86_64-deb": …,
+                 "linux-x86_64-rpm": … } }
 ```
 
 It is hashed into `SHA256SUMS.txt` with everything else. The app is to read it from
 `https://github.com/bbonsen/Numera/releases/latest/download/latest.json`, which always points at
 the newest published non-pre-release. If a platform's signed artifact is missing although every
 app job succeeded, the job fails instead of publishing a manifest that leaves those users
-behind.
+behind. Its log also names the kinds of installer left without an entry of their own.
+
+**Where the app cannot update itself.** The plugin looks for `<os>-<arch>-<installer>` (the
+kind the copy was installed with) and falls back to the plain `<os>-<arch>` entry, which is the
+AppImage on Linux and the NSIS setup on Windows. `updates.rs` does not let a copy install another
+kind's file: a `.deb`, `.rpm` or MSI copy whose own entry is missing hears that the new version
+exists and that it should download it from the releases page and install it the way it
+installed Numera. The `.deb` and `.rpm` update with `pkexec` (the system asks for an
+administrator's password; without a password prompt the update fails and says where to download
+it), and the MSI with `msiexec /passive`, which Windows may ask to allow. Development builds and
+copies installed some other way (Homebrew, a copied binary) cannot update themselves and say so.
 
 Without the secret, the *Update signing setup* step and the Checksums job log a notice
 ("No TAURI_SIGNING_PRIVATE_KEY secret: update signing skipped …"), no updater artifacts or
@@ -481,13 +496,45 @@ preflight now finds in a minute:
 - **Windows "signature UnknownError"**: the certificate chain is not trusted (e.g. a self-signed
   test certificate). Public releases need a certificate from a public CA or Trusted Signing.
 
+## Trying an update locally
+
+An update can be tried on one machine without publishing anything, with a throwaway key and a
+web server on 127.0.0.1. Nothing of it is committed: the key and the config files stay in a
+temporary folder, and the copies get their own identifier, so their settings and
+`localStorage` are apart from an installed Numera and both can run at once.
+
+```bash
+T=$(mktemp -d); npx tauri signer generate --ci -p test -w "$T/test.key"
+```
+
+For each of two versions, a config file passed with `--config` overrides the version, sets
+`"identifier": "org.numera.updatetest"`, `plugins.updater.pubkey` to the contents of
+`$T/test.key.pub`, `endpoints` to `["http://127.0.0.1:<port>/latest.json"]` with
+`"dangerousInsecureTransportProtocol": true`, and `bundle.createUpdaterArtifacts: true` (plus
+`bundle.macOS.signingIdentity: "-"` on a Mac without a certificate). Build both in
+`crates/numera-app` with `TAURI_SIGNING_PRIVATE_KEY="$(cat $T/test.key)"` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD=test`:
+
+```bash
+npx tauri build --bundles app --config "$T/conf-0.9.0.json" -- --locked
+```
+
+Copy the older `.app` out, build the newer, put its `Numera.app.tar.gz` and `.sig` in a folder,
+write `latest.json` there with `updater-manifest.mjs` (and the URLs changed to the local
+server), serve it with `python3 -m http.server <port> --bind 127.0.0.1`, and start the older
+copy with `NUMERA_CONFIG_DIR` set to an empty folder. To try the refusals, serve a file signed
+with another key, a file changed after signing, a manifest with an older version and one whose
+version is not the signed one.
+
 ## Known gaps
 
-- Automatic updates have not been tried end to end: that needs the key, a signed release and
-  a newer signed release. Try it with two pre-release tags before relying on it.
-- Releases up to 0.7.0 cannot update themselves: 0.6.0 and earlier have no updater, and 0.7.0
-  was built with an empty `plugins.updater.pubkey`. Their users install the first release made
-  with the key by hand; from there on updates are automatic.
+- Automatic updates were tried end to end on macOS (Apple Silicon) with two local builds and a
+  throwaway key (*Trying an update locally* above), not yet between two real releases, and not on
+  Windows or Linux. Try the first keyed release's update on each system before relying on it.
+- Releases up to 0.9.0 cannot update themselves: 0.6.0 and earlier have no updater, and 0.7.0
+  to 0.9.0 were built with an empty `plugins.updater.pubkey` (they say so when asked). Their
+  users install the first release made with the key by hand; from there on updates are
+  automatic.
 
 - With Azure Trusted Signing the Windows jobs run `cargo install trusted-signing-cli --locked`
   without a version, so they take whatever version is newest. Pin it (`--version x.y.z`) once

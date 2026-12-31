@@ -387,20 +387,32 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
+          # every installer that can update itself needs its signature: without one, latest.json
+          # has no entry for it and its copies are sent to the download page (an MSI or .deb
+          # copy never gets another kind's installer: updates.rs refuses it)
           case "$RUNNER_OS" in
-            macOS) sigs=("$BUNDLE"/macos/*.app.tar.gz.sig) ;;
-            Windows) sigs=("$BUNDLE"/nsis/*.exe.sig "$BUNDLE"/msi/*.msi.sig) ;;
-            Linux) sigs=("$BUNDLE"/appimage/*.AppImage.sig) ;;
+            macOS) need=("macos/*.app.tar.gz"); want=() ;;
+            Windows) need=("nsis/*.exe" "msi/*.msi"); want=() ;;
+            Linux) need=("appimage/*.AppImage"); want=("deb/*.deb" "rpm/*.rpm") ;;
           esac
           echo "### Update signing: ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
-          if (( ${#sigs[@]} == 0 )); then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY is set but the build made no signed updater artifact"
-            exit 1
-          fi
-          for f in "${sigs[@]}"; do
-            echo "$(basename "${f%.sig}"): update signature made"
-            echo "- $(basename "${f%.sig}"): update signature made" >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+          for pat in "${need[@]}" "${want[@]}"; do
+            sigs=("$BUNDLE"/$pat.sig)
+            if (( ${#sigs[@]} )); then
+              for f in "${sigs[@]}"; do
+                echo "$(basename "${f%.sig}"): update signature made"
+                echo "- $(basename "${f%.sig}"): update signature made" >> "$GITHUB_STEP_SUMMARY"
+              done
+            elif [[ " ${need[*]} " == *" $pat "* ]]; then
+              echo "::error::TAURI_SIGNING_PRIVATE_KEY is set but no signed $pat was made"
+              fail=1
+            else
+              echo "::warning::no signed $pat: copies installed from it are told to download new versions by hand"
+              echo "- $pat: no update signature (those copies update by hand)" >> "$GITHUB_STEP_SUMMARY"
+            fi
           done
+          exit $fail
 
       # Tauri notarizes and staples the .app inside the disk image; the image itself is
       # notarized and stapled here so it opens without a network check, then re-uploaded.

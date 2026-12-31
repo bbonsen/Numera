@@ -118,8 +118,11 @@ downloads the update, checks its signature, asks to save your work and restarts.
 release notes of every version since the one you had; <b>Help</b> &rsaquo; What’s New in Numera shows them again.</p>
 <p>On Linux, the AppImage updates itself. A copy installed from the <code>.deb</code> or <code>.rpm</code> package
 needs an administrator's password to update (the system asks for it); if no password prompt appears, download the
-new package and install it with your package manager. A copy built from source, or installed some other way, cannot
-update itself; <b>Settings</b> &rsaquo; Updates says which kind you have. The command-line tool updates with
+new package and install it with your package manager. On Windows, the setup program and the MSI both update
+themselves; Windows may ask you to allow the MSI's installer. If a release has no automatic update for the kind of
+installer you used, Numera says so and points to the download page. A copy built from source, or installed some
+other way, cannot update itself, and neither can 0.9.0 and earlier: install the next version by hand once.
+<b>Settings</b> &rsaquo; Updates says which kind you have. The command-line tool updates with
 <code>numera update</code>.</p>`,
     },
     {

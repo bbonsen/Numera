@@ -66,6 +66,36 @@ pub fn support(kind: Option<&str>) -> (bool, String) {
     }
 }
 
+/// Whether the file an update offers (its URL's path) is the kind of installer this copy was
+/// installed with. The plugin falls back to the plain `<os>-<arch>` entry of `latest.json`
+/// when there is none for the installer (the AppImage on Linux, the NSIS setup on Windows), and
+/// installing that would fail for a `.deb` or `.rpm` copy and put a second copy beside an MSI one.
+pub fn artifact_fits(kind: Option<&str>, url_path: &str) -> bool {
+    let file = url_path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let ends = |exts: &[&str]| exts.iter().any(|e| file.ends_with(e));
+    match kind {
+        Some("app") => ends(&[".app.tar.gz"]),
+        Some("nsis") => ends(&[".exe", ".exe.zip", ".nsis.zip"]),
+        Some("msi") => ends(&[".msi", ".msi.zip"]),
+        Some("appimage") => ends(&[".appimage", ".appimage.tar.gz"]),
+        Some("deb") => ends(&[".deb"]),
+        Some("rpm") => ends(&[".rpm"]),
+        _ => true,
+    }
+}
+
+/// What a copy is told when the release offers no update for its kind of installer.
+pub fn no_artifact_note(kind: &str) -> String {
+    let what = match kind {
+        "msi" => "the MSI installer".to_string(),
+        "nsis" => "the setup program".to_string(),
+        "app" => "macOS".to_string(),
+        "appimage" => "the AppImage".to_string(),
+        k => format!("the .{k} package"),
+    };
+    format!("This release has no automatic update for {what}. Download it from {RELEASES_PAGE} and install it the way you installed Numera.")
+}
+
 /// For Settings and the Help: whether this copy can update itself, and how.
 #[tauri::command]
 pub fn update_support(app: tauri::AppHandle) -> Json {
@@ -87,8 +117,13 @@ pub async fn update_check(app: tauri::AppHandle, pending: tauri::State<'_, Pendi
         return Ok(json!({ "available": false, "current": current, "page": RELEASES_PAGE,
             "disabled": "This copy of Numera was built without an update key, so it cannot update itself." }));
     }
-    let (can, note) = support(install_kind());
+    let kind = install_kind();
+    let (can, note) = support(kind);
     let update = app.updater().map_err(err)?.check().await.map_err(err)?;
+    let (can, note) = match (&update, kind) {
+        (Some(u), Some(k)) if can && !artifact_fits(kind, u.download_url.path()) => (false, no_artifact_note(k)),
+        _ => (can, note),
+    };
     let reply = match &update {
         // a copy that cannot install it still hears of the new version, with how to get it
         Some(u) if !can => json!({ "available": false, "current": current, "page": RELEASES_PAGE, "newer": u.version, "disabled": note }),
@@ -289,6 +324,27 @@ mod tests {
         expected.retain(|a| a["ext"] != json!(["mo"]));
         assert_eq!(win["bundle"]["fileAssociations"], json!(expected));
         assert_eq!(exts(&win), ["nmd", "nm", "nsim", "nblock", "fmu"]);
+    }
+
+    #[test]
+    fn a_copy_installs_only_its_own_kind_of_installer() {
+        let gh = "/bbonsen/Numera/releases/download/v1.0.0/";
+        let fits = |k: &str, f: &str| artifact_fits(Some(k), &format!("{gh}{f}"));
+        assert!(fits("app", "Numera_aarch64.app.tar.gz"));
+        assert!(fits("nsis", "Numera_1.0.0_x64-setup.exe"));
+        assert!(fits("msi", "Numera_1.0.0_x64_en-US.msi"));
+        assert!(fits("appimage", "Numera_1.0.0_amd64.AppImage"));
+        assert!(fits("deb", "Numera_1.0.0_amd64.deb"));
+        assert!(fits("rpm", "Numera-1.0.0-1.x86_64.rpm"));
+        // the plain entries the plugin falls back to
+        assert!(!fits("deb", "Numera_1.0.0_amd64.AppImage"));
+        assert!(!fits("rpm", "Numera_1.0.0_amd64.AppImage"));
+        assert!(!fits("msi", "Numera_1.0.0_x64-setup.exe"));
+        assert!(!fits("app", "Numera_1.0.0_amd64.AppImage"));
+        assert!(artifact_fits(None, "/anything"));
+        let n = no_artifact_note("deb");
+        assert!(n.contains(".deb package") && n.contains(RELEASES_PAGE));
+        assert!(no_artifact_note("msi").contains("MSI installer"));
     }
 
     #[test]
