@@ -4312,12 +4312,19 @@
     const ca = [a.x + a.w / 2, a.y + a.h / 2], cb = [b.x + b.w / 2, b.y + b.h / 2];
     const len = Math.hypot(cb[0] - ca[0], cb[1] - ca[1]) || 1;
     const nx = -(cb[1] - ca[1]) / len, ny = (cb[0] - ca[0]) / len; // left normal
+    // several segments between the same two: each its own bend, so all can be seen and picked.
+    // Both directions: each on its own left side; one direction: spread around the straight line.
     const twin = c.transitions.some((x) => x.from === t.to && x.to === t.from);
-    const bend = twin ? 22 : 0;
+    const same = c.transitions.filter((x) => x.from === t.from && x.to === t.to);
+    const k = same.indexOf(t);
+    const bend = twin ? 22 + 44 * k : (k - (same.length - 1) / 2) * 52;
     const p0 = boxEdge(a, cb[0] + nx * bend, cb[1] + ny * bend);
     const p1 = boxEdge(b, ca[0] + nx * bend, ca[1] + ny * bend);
     const mx = (p0[0] + p1[0]) / 2 + nx * bend, my = (p0[1] + p1[1]) / 2 + ny * bend;
-    return { d: `M${p0[0]},${p0[1]} Q${mx},${my} ${p1[0]},${p1[1]}`, lx: mx + nx * 6, ly: my + ny * 6 };
+    // the label beside the curve's middle (half way to the control point), on its outer side
+    const side = bend < 0 ? -1 : 1, off = bend / 2 + side * (twin ? 17 : same.length > 1 ? 9 : 6);
+    const hx = (p0[0] + p1[0]) / 2, hy = (p0[1] + p1[1]) / 2;
+    return { d: `M${p0[0]},${p0[1]} Q${mx},${my} ${p1[0]},${p1[1]}`, lx: hx + nx * off, ly: hy + ny * off + (ny * side > 0 ? 8 : 0) };
   }
   /** Where a state's (or junction's) transition handle is, in box coordinates. */
   const handleAt = (b) => (b.junction ? [b.w + 7, b.h / 2] : [b.w, b.kids ? 15 : b.h / 2]);
