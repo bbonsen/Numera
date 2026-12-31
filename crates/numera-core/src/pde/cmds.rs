@@ -37,7 +37,7 @@ pub struct ModelData {
 #[path = "cmds3.rs"]
 mod three;
 #[path = "reduce.rs"]
-mod reduce;
+pub(super) mod reduce;
 pub use three::{boundary_surface, geometry_surface, Surface3};
 
 impl ModelData {

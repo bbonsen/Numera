@@ -460,6 +460,131 @@ pub fn reduce_model(it: &mut Interpreter, m: &PdeModel, spec: &Spec) -> Result<R
     Ok(Reduced { a: amat, b: bmat, c: cmat, d: from_fn(noutputs, ninputs, |i, j| dmat[i][j]) })
 }
 
+/// [`reduce_model`] for a model given as a value (`model = createpde()` and so on).
+pub fn reduce_value(it: &mut Interpreter, model: &Value, spec: &Spec) -> Result<Reduced> {
+    let m = model_of(Some(model), "pdeReduce")?;
+    reduce_model(it, &m, spec)
+}
+
+/// A small picture of a model for a block icon (SVG, 160×110): the mesh in faint lines, the
+/// inputs coloured and numbered where they act (boundaries as thick lines, regions shaded), the
+/// outputs as numbered dots (points) or dashed lines (boundary means). 3-D models are drawn in an
+/// oblique view of their boundary. Lines and text use `currentColor`, so the picture follows the
+/// page's colour; the input colours are fixed.
+pub fn picture(model: &Value, spec: &Spec) -> Result<String> {
+    const W: f64 = 160.0;
+    const H: f64 = 110.0;
+    const PAD: f64 = 10.0;
+    const COLOURS: [&str; 6] = ["#e4572e", "#2e86de", "#17a589", "#f39c12", "#8e44ad", "#c0392b"];
+    let m = model_of(Some(model), "pdeReduce")?;
+    let d = m.0.borrow();
+    // corner triangles (2-D) or boundary triangles (3-D) in the plane, with their face or cell
+    // (regions: 2-D faces; boundaries: edges as segments or 3-D faces as triangles)
+    let three = d.solid.is_some();
+    let project = |q: [f64; 3]| -> (f64, f64) { if three { (q[0] + 0.45 * q[1], q[2] + 0.3 * q[1]) } else { (q[0], q[1]) } };
+    let mut tris: Vec<([(f64, f64); 3], usize)> = Vec::new();
+    let mut segs: Vec<([(f64, f64); 2], usize)> = Vec::new();
+    if three {
+        let mesh = d.tets.as_ref().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
+        for (t, face) in &mesh.tri {
+            tris.push((t.map(|v| project(mesh.p[v])), *face));
+        }
+    } else {
+        let mesh = d.mesh.as_ref().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
+        for (k, t) in mesh.t.iter().enumerate() {
+            tris.push((t.map(|v| mesh.p[v]), mesh.tface[k]));
+        }
+        for sg in &mesh.segs {
+            segs.push(([mesh.p[sg.a], mesh.p[sg.b]], sg.edge + 1));
+        }
+    }
+    let pts = tris.iter().flat_map(|(t, _)| t.iter().copied());
+    let (mut lo, mut hi) = ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for (x, y) in pts {
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    let sc = ((W - 2.0 * PAD) / (hi.0 - lo.0).max(1e-300)).min((H - 2.0 * PAD) / (hi.1 - lo.1).max(1e-300));
+    let (ox, oy) = ((W - sc * (hi.0 - lo.0)) / 2.0, (H - sc * (hi.1 - lo.1)) / 2.0);
+    let to = |(x, y): (f64, f64)| (ox + sc * (x - lo.0), H - oy - sc * (y - lo.1));
+    let poly = |t: &[(f64, f64); 3]| t.iter().map(|&q| { let (x, y) = to(q); format!("{x:.1},{y:.1}") }).collect::<Vec<_>>().join(" ");
+    let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">"#);
+    // shaded inputs (regions in 2-D, faces in 3-D)
+    for (k, inp) in spec.inputs.iter().enumerate() {
+        let col = COLOURS[k % COLOURS.len()];
+        let (ids, region) = match inp {
+            Input::Source(ids, _) => (ids, true),
+            Input::Value(ids, _) | Input::Flux(ids, _) => (ids, false),
+        };
+        if region != three {
+            // 2-D sources shade faces; 3-D boundary inputs shade boundary faces
+            for (t, _) in tris.iter().filter(|(_, f)| ids.contains(f)) {
+                svg += &format!(r#"<polygon points="{}" fill="{col}" fill-opacity="0.35"/>"#, poly(t));
+            }
+        }
+    }
+    // the mesh
+    let mut path = String::new();
+    for (t, _) in &tris {
+        let q = t.map(to);
+        path += &format!("M{:.1} {:.1}L{:.1} {:.1}L{:.1} {:.1}Z", q[0].0, q[0].1, q[1].0, q[1].1, q[2].0, q[2].1);
+    }
+    svg += &format!(r#"<path d="{path}" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="0.5"/>"#);
+    let label = |svg: &mut String, (x, y): (f64, f64), text: &str, col: &str| {
+        let (x, y) = (x.clamp(6.0, W - 6.0), y.clamp(9.0, H - 3.0));
+        *svg += &format!(r#"<text x="{x:.1}" y="{y:.1}" font-size="9" font-family="sans-serif" text-anchor="middle" fill="{col}" font-weight="600">{text}</text>"#);
+    };
+    let centre = |ts: Vec<&[(f64, f64); 3]>| -> Option<(f64, f64)> {
+        if ts.is_empty() {
+            return None;
+        }
+        let n = ts.len() as f64 * 3.0;
+        Some(to((ts.iter().flat_map(|t| t.iter()).map(|q| q.0).sum::<f64>() / n, ts.iter().flat_map(|t| t.iter()).map(|q| q.1).sum::<f64>() / n)))
+    };
+    // boundary inputs in 2-D: thick coloured edges; labels for all inputs
+    for (k, inp) in spec.inputs.iter().enumerate() {
+        let col = COLOURS[k % COLOURS.len()];
+        let at = match inp {
+            Input::Value(ids, _) | Input::Flux(ids, _) if !three => {
+                let mine: Vec<_> = segs.iter().filter(|(_, e)| ids.contains(e)).collect();
+                for (s, _) in &mine {
+                    let (a, b) = (to(s[0]), to(s[1]));
+                    svg += &format!(r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{col}" stroke-width="2.5" stroke-linecap="round"/>"#, a.0, a.1, b.0, b.1);
+                }
+                mine.get(mine.len() / 2).map(|(s, _)| to(((s[0].0 + s[1].0) / 2.0, (s[0].1 + s[1].1) / 2.0)))
+            }
+            Input::Value(ids, _) | Input::Flux(ids, _) | Input::Source(ids, _) => centre(tris.iter().filter(|(_, f)| ids.contains(f)).map(|(t, _)| t).collect()),
+        };
+        if let Some(q) = at {
+            label(&mut svg, (q.0, q.1 - 3.0), &format!("{}", k + 1), col);
+        }
+    }
+    // outputs
+    for (k, out) in spec.outputs.iter().enumerate() {
+        let at = match out {
+            Output::Point(p, _) => {
+                let q = to(project([p[0], p[1], p.get(2).copied().unwrap_or(0.0)]));
+                svg += &format!(r#"<circle cx="{:.1}" cy="{:.1}" r="2.5" fill="currentColor"/>"#, q.0, q.1);
+                Some(q)
+            }
+            Output::BoundaryMean(ids, _) if !three => {
+                let mine: Vec<_> = segs.iter().filter(|(_, e)| ids.contains(e)).collect();
+                for (s, _) in &mine {
+                    let (a, b) = (to(s[0]), to(s[1]));
+                    svg += &format!(r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 2"/>"#, a.0, a.1, b.0, b.1);
+                }
+                mine.get(mine.len() / 2).map(|(s, _)| to(((s[0].0 + s[1].0) / 2.0, (s[0].1 + s[1].1) / 2.0)))
+            }
+            Output::BoundaryMean(ids, _) | Output::RegionMean(ids, _) => centre(tris.iter().filter(|(_, f)| ids.contains(f)).map(|(t, _)| t).collect()),
+        };
+        if let Some(q) = at {
+            label(&mut svg, (q.0 + 7.0, q.1 + 8.0), &format!("y{}", k + 1), "currentColor");
+        }
+    }
+    svg += "</svg>";
+    Ok(svg)
+}
+
 /// The r lowest eigenpairs of K φ = λ M φ (K, M symmetric, M positive definite), M-orthonormal.
 fn lowest_modes(k: &SparseMatrix, m: &SparseMatrix, r: usize) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
     let n = k.rows;

@@ -234,3 +234,36 @@ fn errors_of_systems_and_3d() {
         assert!(e.contains(want), "{src}\n{e}");
     }
 }
+
+#[test]
+fn the_rust_entry_and_the_block_picture() {
+    use numera_core::pde::reduce::{picture, reduce_value, Input, Output, Spec};
+    let mut it = run(&format!(
+        r#"{HEAT}
+        model = heat(0.2);
+        sys = pdeReduce(model, "ValueInputs", 4, "FluxInputs", 2, "OutputPoints", [0.5; 0.5], "OutputEdges", 2, "Modes", 8);
+        [A, B, C, D] = ssdata(sys);
+        cube = createpde(); cube.Geometry = multicuboid(1, 1, 1); generateMesh(cube, "Hmax", 0.5);
+        specifyCoefficients(cube, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+    "#
+    ));
+    let spec = Spec { inputs: vec![Input::Value(vec![4], 0), Input::Flux(vec![2], 0)], outputs: vec![Output::Point(vec![0.5, 0.5], 0), Output::BoundaryMean(vec![2], 0)], modes: 8, static_correction: true };
+    let model = it.get_var("model").unwrap().clone();
+    let r = reduce_value(&mut it, &model, &spec).unwrap();
+    for (name, m) in [("A", &r.a), ("B", &r.b), ("C", &r.c), ("D", &r.d)] {
+        let want = num(&it, name);
+        assert_eq!(m.data.len(), want.len(), "{name}");
+        assert!(m.data.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-12 * (1.0 + b.abs())), "{name}");
+    }
+    let svg = picture(&model, &spec).unwrap();
+    assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"));
+    assert!(svg.contains(r##"stroke="#e4572e""##) && svg.contains(r##"stroke="#2e86de""##), "the two inputs' edges");
+    assert!(svg.contains("<circle") && svg.contains(">y1<") && svg.contains(">y2<") && svg.contains(">2<"));
+    assert!(svg.len() < 40_000, "{} bytes", svg.len());
+    // 3-D: boundary faces shaded for a flux input on the top
+    let cube = it.get_var("cube").unwrap().clone();
+    let spec3 = Spec { inputs: vec![Input::Flux(vec![2], 0)], outputs: vec![Output::Point(vec![0.0, 0.0, 0.5], 0)], modes: 5, static_correction: false };
+    let svg3 = picture(&cube, &spec3).unwrap();
+    assert!(svg3.contains(r##"fill="#e4572e""##) && svg3.contains(">y1<"));
+    assert!(picture(it.get_var("A").unwrap(), &spec3).is_err());
+}
