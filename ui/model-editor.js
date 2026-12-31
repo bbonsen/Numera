@@ -5369,6 +5369,7 @@
       li(`Model: ${info.model || "?"}`);
       if (Number.isFinite(info.duration)) li(`${fmt(info.duration)} s, ${info.steps ?? "?"} steps of ${fmt(info.dt)} s`);
       li(`${info.events ?? 0} values taken${info.updates ? `, ${info.updates} parameter change${info.updates === 1 ? "" : "s"}` : ""}`);
+      if (info.complete === false) li("The recording ends early (the run did not finish writing it): it replays up to its last value.");
       if (served.length) li(`From: ${served.map((x) => x.block).join(", ")}`);
       if (other) { const w = d.querySelector(".me-replay-warn"); w.textContent = `It was recorded with the model “${info.model}”, not “${st.model.name}”: the replay stops at the first live point that differs.`; w.classList.remove("hidden"); }
       d.addEventListener("close", () => { d.remove(); resolve(d.returnValue === "yes"); });
@@ -5384,6 +5385,15 @@
       try { await call("simulate_model_stop", { job: st.job }); } catch (e) { /* already finished */ }
       return;
     }
+    // a press while the run is being started (a question open): one start at a time
+    if (st.starting) return;
+    const s = st; // the tab the run starts from, also if another is shown meanwhile
+    s.starting = true;
+    let run;
+    try { run = await startRun(opts); } finally { s.starting = false; }
+    return run;
+  }
+  async function startRun(opts) {
     if (!(await allowRun(st))) return;
     let job;
     const model = st.model;
@@ -5438,6 +5448,7 @@
     st.error = null;
     if (st.mode !== "dash") showResults("plots");
     dash?.refresh();
+    st.starting = false; // started: from here a press stops it
     return follow(job);
   }
 
@@ -5731,7 +5742,7 @@
     const n = rt.overruns || 0;
     const late = n ? ` (latest ${fmt(1000 * rt.max_late)} ms)` : "";
     const rec = rt.recording;
-    const recText = rec ? ` · recorded ${rec.events ?? 0} values (${fmtBytes(rec.bytes || 0)}) to ${String(rec.path || "").split(/[\\/]/).pop()}${rec.note ? ` — ${rec.note}` : ""}` : "";
+    const recText = rec ? ` · recorded ${rec.events ?? 0} values${rec.updates ? ` and ${rec.updates} change${rec.updates === 1 ? "" : "s"}` : ""} (${fmtBytes(rec.bytes || 0)}) to ${String(rec.path || "").split(/[\\/]/).pop()}${rec.note ? ` — ${rec.note}` : ""}` : "";
     return `${n} overrun${n === 1 ? "" : "s"}${late} · load ${(100 * (rt.load || 0)).toFixed(0)}%, most ${(100 * (rt.max_load || 0)).toFixed(0)}%${rt.updates ? ` · ${rt.updates} change${rt.updates === 1 ? "" : "s"} taken` : ""}${recText}`;
   }
   const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} kB` : `${(n / 1048576).toFixed(1)} MB`);
@@ -5766,7 +5777,7 @@
       if (!st.result) { el("div", { class: "empty" }, body, "Press ▶ Simulate to plot the scopes and outports."); return; }
       const r = st.result;
       const s = r.stats;
-      meta.title = meta.textContent = `${r.realtime ? `real time ×${r.realtime.speed}: ${realtimeText(r.realtime)} · ` : ""}${r.solver || st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
+      meta.title = meta.textContent = `${r.replay ? `replayed ${r.replay.events ?? 0} values${r.replay.updates ? `, ${r.replay.updates} changes` : ""}${r.replay.note ? ` — ${r.replay.note}` : ""} · ` : ""}${r.realtime ? `real time ×${r.realtime.speed}: ${realtimeText(r.realtime)} · ` : ""}${r.solver || st.model.solver || "rk4"} · ${s.steps} steps${s.rejected ? ` (${s.rejected} rejected${s.dense_rejected ? `, ${s.dense_rejected} for output accuracy` : ""})` : ""} · ${s.rhs_evals} evaluations${s.jacobians ? ` · ${s.jacobians} Jacobians` : ""}${r.events.length ? ` · ${r.events.length} events` : ""} · ${r.t.length} points`;
       const grid = el("div", { class: "me-plots" }, body);
       for (const f of r.figures) {
         const fig = el("figure", { style: "margin:0" }, grid);
