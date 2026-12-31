@@ -308,7 +308,7 @@ enum Line {
 
 /// A recording being read, line by line.
 pub struct Recording {
-    reader: Box<dyn BufRead>,
+    reader: Box<dyn BufRead + Send>,
     pub header: Header,
     next: Option<Line>,
     line_no: usize,
@@ -332,7 +332,7 @@ impl Recording {
         Recording::from_reader(Box::new(std::io::Cursor::new(text.into_bytes())))
     }
 
-    pub fn from_reader(mut reader: Box<dyn BufRead>) -> Result<Recording, String> {
+    pub fn from_reader(mut reader: Box<dyn BufRead + Send>) -> Result<Recording, String> {
         let mut first = String::new();
         reader.read_line(&mut first).map_err(|e| format!("cannot read the recording: {e}"))?;
         let h: Value = serde_json::from_str(first.trim()).map_err(|_| "this is not a Numera recording (.nrec)".to_string())?;
