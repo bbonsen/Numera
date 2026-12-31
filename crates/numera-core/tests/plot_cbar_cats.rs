@@ -49,9 +49,9 @@ fn colorbar_goes_on_each_side() {
     assert!(sy > 300.0 && sw > sh, "south: lying, under the plot");
     let (_, ny, nw, nh) = cbar_box(&svg_of(&format!("{base}colorbar(\"northoutside\", \"Label\", \"level\")")));
     assert!(ny < 100.0 && nw > nh, "north: lying, over the plot");
-    // MATLAB's inside places go to the same side
+    // MATLAB's inside place of the same side is inside the plot, above the outside one
     let (_, sy2, _, _) = cbar_box(&svg_of(&format!("{base}colorbar(\"south\")")));
-    assert_eq!(sy2, sy);
+    assert!(sy2 < sy);
 }
 
 #[test]
@@ -129,4 +129,64 @@ fn ginput_and_gtext_need_a_window() {
     assert!(err("plot(1:3); ginput(1)").contains("no figure window"));
     assert!(err("plot(1:3); gtext(\"a\")").contains("no figure window"));
     assert!(err("ginput(0)").contains("whole number"));
+}
+
+/// The x, y, width and height of the plot area (the interaction mark).
+fn plot_box(svg: &str) -> (f64, f64, f64, f64) {
+    let at = svg.find(r#"<rect class="nm-axes""#).expect("axes");
+    let tag = &svg[at..at + svg[at..].find("/>").unwrap()];
+    let num = |k: &str| -> f64 {
+        let i = tag.find(&format!(" {k}=\"")).unwrap() + k.len() + 3;
+        tag[i..i + tag[i..].find('"').unwrap()].parse().unwrap()
+    };
+    (num("x"), num("y"), num("width"), num("height"))
+}
+
+#[test]
+fn inside_places_keep_the_bar_in_the_plot() {
+    let img = "imagesc(magic(6)); ";
+    let outside = svg_of(&format!("{img}colorbar"));
+    let plain = plot_box(&svg_of(&format!("{img}colorbar off")));
+    for (side, at) in [("east", 0), ("west", 1), ("north", 2), ("south", 3)] {
+        let svg = svg_of(&format!("{img}colorbar(\"{side}\")"));
+        let (px, py, pw, ph) = plot_box(&svg);
+        // no room kept beside the plot: the plot area is that of no colorbar
+        assert_eq!((px, py, pw, ph), plain, "{side}");
+        let (x, y, w, h) = cbar_box(&svg);
+        assert!(x >= px && x + w <= px + pw && y >= py && y + h <= py + ph, "{side}: bar inside the plot");
+        let near = [px + pw - (x + w), x - px, y - py, py + ph - (y + h)][at];
+        assert!((near - 10.0).abs() < 0.5, "{side}: 10 px from its side, got {near}");
+        assert!(svg.contains(r#"fill="nm:bg" fill-opacity="0.85""#) || svg.contains("fill-opacity=\"0.85\""), "{side}: a panel");
+    }
+    assert!(plot_box(&outside).2 < plain.2, "outside, the plot makes room");
+}
+
+#[test]
+fn colorbar_handles_read_and_change_it() {
+    let mut it = it_after("imagesc([0 1; 2 3]); c = colorbar; t = c.Ticks; loc = c.Location; lim = c.Limits; v = c.Visible;");
+    let get = |it: &Interpreter, n: &str| it.get_var(n).cloned().unwrap_or_else(|| panic!("{n}"));
+    assert_eq!(get(&it, "loc").text(), Some("eastoutside"));
+    assert_eq!(get(&it, "v").text(), Some("on"));
+    let lim = get(&it, "lim").to_matrix().unwrap().data.into_vec();
+    assert_eq!(lim, vec![0.0, 3.0]);
+    assert!(!get(&it, "t").to_matrix().unwrap().data.is_empty(), "the ticks as drawn");
+    it.eval("c.Ticks = [0 1.5 3]; c.TickLabels = [\"lo\" \"mid\" \"hi\"]; c.Label.String = \"level\"; c.Location = \"westoutside\"; c.Limits = [0 4];").unwrap();
+    let f = &it.figures[0];
+    assert_eq!(f.cbar.ticks.as_deref(), Some(&[0.0, 1.5, 3.0][..]));
+    assert_eq!(f.cbar.labels.as_ref().unwrap(), &["lo", "mid", "hi"]);
+    assert_eq!(f.clabel.as_deref(), Some("level"));
+    assert_eq!(f.cbar.loc, numera_core::plot::CbarLoc::West);
+    assert_eq!(f.clim, Some((0.0, 4.0)));
+    it.eval("s = c.Label.String; l2 = get(c, \"TickLabels\"); set(c, \"Visible\", \"off\"); v2 = c.Visible;").unwrap();
+    assert_eq!(get(&it, "s").text(), Some("level"));
+    assert_eq!(get(&it, "v2").text(), Some("off"));
+    // the colorbar of the subplot it was made for
+    let it = it_after("subplot(1, 2, 1); imagesc(eye(3)); c = colorbar; subplot(1, 2, 2); imagesc(eye(3)); c.Location = \"southoutside\";");
+    let f = &it.figures[0];
+    assert_eq!(f.panels[0].cbar.loc, numera_core::plot::CbarLoc::South);
+    assert_eq!(f.panels[1].cbar.loc, numera_core::plot::CbarLoc::East);
+    // mistakes are named
+    assert!(err("imagesc(eye(2)); c = colorbar; c.Wobble = 1").contains("no settable property"));
+    assert!(err("imagesc(eye(2)); c = colorbar; x = c.Wobble").contains("no property"));
+    assert!(err("imagesc(eye(2)); c = colorbar; c.Ticks = [2 1]").contains("rise"));
 }

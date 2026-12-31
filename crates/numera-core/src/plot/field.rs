@@ -187,7 +187,7 @@ fn fmt_value(v: f64) -> String {
 
 /// The ticks of a colorbar and their labels: `Ticks` within the range, or round numbers;
 /// `TickLabels` in order (ticks past the last label get none).
-fn colorbar_ticks(cb: &Colorbar, style: &CbarStyle) -> Vec<(f64, String)> {
+pub(crate) fn colorbar_ticks(cb: &Colorbar, style: &CbarStyle) -> Vec<(f64, String)> {
     let (lo, hi) = (cb.lo.min(cb.hi), cb.lo.max(cb.hi));
     let at: Vec<f64> = match &style.ticks {
         Some(t) => t.iter().copied().filter(|v| *v >= lo - 1e-9 * (hi - lo) && *v <= hi + 1e-9 * (hi - lo)).collect(),
