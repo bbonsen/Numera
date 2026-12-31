@@ -9,6 +9,7 @@ pub mod analysis;
 pub mod delay;
 pub mod design;
 pub mod iddata;
+pub mod idpredict;
 pub mod ident;
 pub mod la;
 pub mod lti;
@@ -19,6 +20,7 @@ pub mod musyn;
 pub mod noise;
 pub mod pid;
 pub mod poly;
+pub mod polyest;
 pub mod reduce;
 pub mod riccati;
 pub mod robust;
@@ -249,6 +251,10 @@ pub fn get_field(g: &Lti, name: &str) -> Result<Value> {
         ("td", Some(p)) => Value::scalar(if p.0 == 0.0 { 0.0 } else { p.2 / p.0 }),
         ("n", Some(p)) => Value::scalar(if p.3 == 0.0 { f64::INFINITY } else { p.2 / p.0 / p.3 }),
         ("nominalvalue", _) => sys_val(g.nominal()?),
+        ("noisemodel", _) => match &g.noise {
+            Some(h) => sys_val((**h).clone()),
+            None => sys_val(Lti::gain_matrix(&la::eye(g.io().0), g.ts)),
+        },
         ("frequency", _) if lti::is_frd(g) => col(frd::data(g).unwrap().w.clone()),
         ("responsedata", _) if lti::is_frd(g) => frd_response(g),
         ("uncertainty", _) => match &uncertain::as_lft(g)?.model {
@@ -267,7 +273,7 @@ pub fn get_field(g: &Lti, name: &str) -> Result<Value> {
         },
         _ => {
             return Err(Error::msg(format!("a {} model has no property \"{name}\"", g.type_name()))
-                .hint("properties: InputDelay, OutputDelay, IODelay, InternalDelay, Ts, A, B, C, D, num, den; PID: Kp, Ki, Kd, Tf, Ti, Td, N;\n  uncertain: NominalValue, Uncertainty"))
+                .hint("properties: InputDelay, OutputDelay, IODelay, InternalDelay, Ts, A, B, C, D, num, den; PID: Kp, Ki, Kd, Tf, Ti, Td, N;\n  uncertain: NominalValue, Uncertainty; identified models: NoiseModel"))
         }
     })
 }
@@ -1586,17 +1592,42 @@ fn register_more(it: &mut Interpreter) {
     register_frd(it);
     it.register(
         "arx",
-        "[G, fit] = arx(y, u, Ts, [na nb nk]) — ARX model y[k] + a1 y[k-1] + … = b1 u[k-nk] + … fitted by least squares\n  to sampled output y and input u; G is a discrete transfer function, fit the simulation fit in percent.\n  arx(data, orders) takes an iddata object. MIMO data (y N×ny, u N×nu, columns are channels): [na nb nk] gives every\n  output na own past values (A diagonal) and every input nb terms after nk steps; or a ny×(ny+2nu) matrix [na nb nk]\n  with na ny×ny (cross terms allowed), nb and nk ny×nu, or \"na\", na, \"nb\", nb, \"nk\", nk. Each output is fitted by\n  least squares on its own; G = A⁻¹B is a transfer-function matrix and fit has one value per output.",
+        "[G, fit] = arx(y, u, Ts, [na nb nk]) — ARX model y[k] + a1 y[k-1] + … = b1 u[k-nk] + … fitted by least squares\n  to sampled output y and input u; G is a discrete transfer function, fit the simulation fit in percent.\n  arx(data, orders) takes an iddata object. MIMO data (y N×ny, u N×nu, columns are channels): [na nb nk] gives every\n  output na own past values (A diagonal) and every input nb terms after nk steps; or a ny×(ny+2nu) matrix [na nb nk]\n  with na ny×ny (cross terms allowed), nb and nk ny×nu, or \"na\", na, \"nb\", nb, \"nk\", nk. Each output is fitted by\n  least squares on its own; G = A⁻¹B is a transfer-function matrix and fit has one value per output. G keeps the noise\n  model H = A⁻¹ (G.NoiseModel), used by predict, resid and compare with a horizon.",
         iddata::arx_builtin,
     );
     it.register(
         "iddata",
-        "data = iddata(y, u, Ts) — sampled data for identification: y N×ny outputs, u N×nu inputs (columns are channels; a\n  vector is one channel), sample time Ts (default 1). iddata(y, [], Ts) is a time series. Options \"OutputName\" and\n  \"InputName\" (cell arrays of text). data.OutputData (data.y), InputData (u), Ts, OutputName, InputName, SamplingInstants;\n  data(k) selects samples, data(k, outputs, inputs) also channels. Properties are read-only: build a new object to change\n  them. Use with arx(data, orders) and tfest(data, np, nz).\n  Example: data = iddata((1:5)', ones(5, 1), 0.1); data.Ts gives 0.1.",
+        "data = iddata(y, u, Ts) — sampled data for identification: y N×ny outputs, u N×nu inputs (columns are channels; a\n  vector is one channel), sample time Ts (default 1). iddata(y, [], Ts) is a time series. Options \"OutputName\" and\n  \"InputName\" (cell arrays of text). data.OutputData (data.y), InputData (u), Ts, OutputName, InputName, SamplingInstants;\n  data(k) selects samples, data(k, outputs, inputs) also channels. Properties are read-only: build a new object to change\n  them. Use with arx, oe, armax, tfest, compare, predict and resid.\n  Example: data = iddata((1:5)', ones(5, 1), 0.1); data.Ts gives 0.1.",
         iddata::iddata_builtin,
     );
     it.register(
+        "oe",
+        "[sys, fit] = oe(data, [nb nf nk]) — output-error model y = B(q)/F(q) u[k-nk] + e: nb numerator terms, nf poles (F\n  monic), nk samples of input delay, fitted by minimising the simulation error (Levenberg–Marquardt from an ARX\n  start). oe(y, u, Ts, orders) also works. MIMO data: [nb nf nk] for every pair, or a ny×3nu matrix [nb nf nk], or\n  \"nb\", nb, \"nf\", nf, \"nk\", nk; each output is fitted on its own. sys is a discrete transfer function (no noise\n  model: predict equals simulation); fit is the simulation fit in percent, one per output.",
+        |_, a, _| iddata::polyest_builtin(&a, "oe"),
+    );
+    it.register(
+        "armax",
+        "[sys, fit] = armax(data, [na nb nc nk]) — ARMAX model A(q) y = B(q) u[k-nk] + C(q) e (A and C monic, C stable),\n  fitted by minimising the one-step prediction error (Levenberg–Marquardt from a Hannan–Rissanen start).\n  armax(y, u, Ts, orders) also works. Several inputs: [na nb1 … nbm nc nk1 … nkm]; MIMO data: a ny×(ny+2nu+1)\n  matrix [na nb nc nk] with na diagonal, or \"na\", \"nb\", \"nc\", \"nk\" pairs; each output is fitted on its own.\n  sys is G = B/A with the noise model H = C/A (shown, and used by predict, resid and compare with a horizon);\n  fit is the simulation fit in percent, one per output.",
+        |_, a, _| iddata::polyest_builtin(&a, "armax"),
+    );
+    it.register(
+        "compare",
+        "compare(data, sys) — plot the measured outputs of an iddata object with the model's simulated outputs and the fit\n  100 (1 - |y - ŷ| / |y - mean(y)|) in percent (NRMSE, as MATLAB); compare(data, sys1, sys2, …) overlays models;\n  compare(data, sys, k) compares k-step ahead predictions instead (Inf: simulation, the default).\n  [y, fit, x0] = compare(...) returns the model output as iddata, the fit per output and the initial state;\n  several models give cell arrays. \"InitialCondition\": \"e\" (estimated by least squares, the default), \"z\" (zero)\n  or a vector of states.",
+        idpredict::compare_builtin,
+    );
+    it.register(
+        "predict",
+        "yp = predict(sys, data, k) — k-step ahead prediction of the outputs (default k = 1) as an iddata object, using\n  the outputs up to k samples back. Models with a noise model (arx, armax) predict through their Kalman form; others\n  (tf, ss, tfest, oe) predict by simulation. k = Inf simulates. [yp, x0] = predict(...) also returns the initial\n  state; \"InitialCondition\" as in compare. Without outputs it plots the data and the prediction.",
+        idpredict::predict_builtin,
+    );
+    it.register(
+        "resid",
+        "resid(data, sys) — residual analysis: the one-step prediction errors e of the model, plotted as the\n  autocorrelation of e (lags 0 to 25) and the cross-correlation of each input with e (lags -25 to 25), with 99 %\n  confidence bands: bars outside them hint at a model that misses dynamics. resid(data, sys, \"corr\", M) or\n  \"MaxLag\", M sets the lags. [E, R] = resid(...) returns the residuals as iddata (with the inputs) and R, the\n  (M+1)×(ny+nu)×(ny+nu) covariances R(k+1, i, j) = Σ z_i(t) z_j(t-k) / N of z = [e u].",
+        idpredict::resid_builtin,
+    );
+    it.register(
         "tfest",
-        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.\n  tfest(data, np, nz) takes an iddata object. MIMO data: np and nz are one number or ny×nu matrices (the poles and\n  zeros of each G(i, j)); each output is fitted on its own, with all inputs together, and fit has one value per output.\n  tfest(H, np[, nz]) fits frequency-response data H (an frd model; continuous or discrete as H is), stable poles.",
+        "[G, fit] = tfest(y, u, Ts, np) — continuous transfer function with np poles fitted to output y and input u\n  sampled every Ts (zero-order hold), by output-error least squares; tfest(y, u, Ts, np, nz) sets the zeros\n  (default np - 1). fit is the simulation fit in percent.\n  tfest(data, np, nz) takes an iddata object. MIMO data: np and nz are one number or ny×nu matrices (the poles and\n  zeros of each G(i, j)); each output is fitted on its own, with all inputs together, and fit has one value per output.\n  Input delays: tfest(data, np, nz, iodelay) or \"InputDelay\", d (seconds; one per input, the same for every output);\n  NaN estimates a delay (whole samples from ARX models, then the fraction by the fit's error).\n  tfest(H, np[, nz]) fits frequency-response data H (an frd model; continuous or discrete as H is), stable poles.",
         |_, a, _| {
             if let Some(Value::Sys(h)) = a.first() {
                 if !lti::is_frd(h) {
@@ -2337,21 +2368,30 @@ fn register_frd(it: &mut Interpreter) {
     );
     it.register(
         "wcdiskmargin",
-        "wcdm = wcdiskmargin(L) — worst-case disk margins of an uncertain loop L, loop at a time: the smallest disk margin\n  over the modeled uncertainty (LowerBound guaranteed, UpperBound reached by WorstPerturbation, whose gain and phase\n  margins are reported). wcdiskmargin(L, σ) skews the disks.",
+        "wcdm = wcdiskmargin(L) — worst-case disk margins of an uncertain loop L, loop at a time: the smallest disk margin\n  over the modeled uncertainty (LowerBound guaranteed, UpperBound reached by WorstPerturbation, whose gain and phase\n  margins are reported). wcdiskmargin(L, σ) skews the disks. wcdiskmargin(L, \"mimo\") gives the multiloop margin\n  instead: simultaneous, independent disk variations in all loops together with the uncertainty (a skewed μ problem,\n  by bisection on robstab); wcdiskmargin(L, \"siso\") is the loop-at-a-time default, and wcdiskmargin(L, type, σ).",
         |it, a, nargout| {
             let l = unc_arg(&a, 0)?;
-            let sigma = skew_arg(&a, 1)?;
-            let res = disk::wcdiskmargin(&l, sigma, &mut rand_of(it))?;
-            let extra: Vec<Value> = res
-                .iter()
-                .map(|(_, m, x)| match &m.worst {
-                    Some((v, t)) => values_struct(&uncertain::as_lft(x).unwrap_or_else(|_| x.clone()), v, *t),
-                    None => record(vec![]),
-                })
-                .collect();
+            crate::arity::at_most("wcdiskmargin", 3, a.len())?;
+            let (mimo, si) = match a.get(1).and_then(Value::text) {
+                Some(t) if t.eq_ignore_ascii_case("mimo") => (true, 2),
+                Some(t) if t.eq_ignore_ascii_case("siso") => (false, 2),
+                Some(t) => return Err(Error::msg(format!("wcdiskmargin: unknown type \"{t}\"")).hint("\"siso\" (loop at a time, the default) or \"mimo\" (all loops at once)")),
+                None => (false, 1),
+            };
+            let sigma = skew_arg(&a, si)?;
+            let worst_of = |m: &mu::Margin, x: &Lti| match &m.worst {
+                Some((v, t)) => {
+                    let g = uncertain::as_lft(x).unwrap_or_else(|_| x.clone());
+                    let fields: Vec<(String, Value)> = uncertain::named_values(unc_data(&g), v, *t).into_iter().filter(|(n, _)| !n.starts_with(disk::DISK_ATOM)).collect();
+                    crate::containers::struct_val(crate::containers::StructArray::scalar(fields))
+                }
+                None => record(vec![]),
+            };
+            let res = if mimo { vec![disk::wcdiskmargin_mimo(&l, sigma, &mut rand_of(it))?] } else { disk::wcdiskmargin(&l, sigma, &mut rand_of(it))? };
+            let extra: Vec<Value> = res.iter().map(|(_, m, x)| worst_of(m, x)).collect();
             let ds: Vec<&disk::Disk> = res.iter().map(|r| &r.0).collect();
             if nargout == 0 {
-                it.print(&disk_report("Worst-case disk margins:", &ds));
+                it.print(&disk_report(if mimo { "Worst-case multiloop disk margin:" } else { "Worst-case disk margins:" }, &ds));
                 return Ok(vec![]);
             }
             Ok(vec![disk_struct(&ds, Some(extra))])

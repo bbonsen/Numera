@@ -57,6 +57,9 @@ pub struct Lti {
     pub ts: f64,
     pub in_delay: Vec<f64>,
     pub out_delay: Vec<f64>,
+    /// The noise model H of an identified model (y = G u + H e, H discrete, ny×ny, H(∞) = I),
+    /// kept by `arx` and `armax` for `predict` and `resid`. Other operations drop it.
+    pub noise: Option<std::rc::Rc<Lti>>,
 }
 
 pub type ZpkData = (Vec<(f64, f64)>, Vec<(f64, f64)>, f64);
@@ -90,7 +93,7 @@ fn internal_error(what: &str) -> Error {
 }
 
 fn new(model: Model, ts: f64) -> Lti {
-    Lti { model, ts, in_delay: Vec::new(), out_delay: Vec::new() }
+    Lti { model, ts, in_delay: Vec::new(), out_delay: Vec::new(), noise: None }
 }
 
 impl Lti {
@@ -603,6 +606,23 @@ impl Lti {
     }
 
     pub fn display(&self, name: &str) -> String {
+        let s = self.display_model(name);
+        match &self.noise {
+            Some(h) => {
+                let hd = h.display("H");
+                let hs: Vec<&str> = hd.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("Sample time")).collect();
+                let s = s.trim_end_matches('\n');
+                let (body, tail) = match s.rfind("\n  Sample time") {
+                    Some(at) => (&s[..at], &s[at..]),
+                    None => (s, ""),
+                };
+                format!("{body}\n  Noise model (y = G u + H e):\n    {}{tail}\n", hs.join("\n    "))
+            }
+            None => s,
+        }
+    }
+
+    fn display_model(&self, name: &str) -> String {
         let v = self.var();
         let head = if name.is_empty() { String::new() } else { format!("{name}({v}) = ") };
         let tail = if self.is_discrete() { format!("\n  Sample time: {} s\n", fmt_c(self.ts)) } else { "\n".to_string() };

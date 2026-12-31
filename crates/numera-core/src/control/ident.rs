@@ -131,9 +131,36 @@ pub fn arx_mimo(y: &[Vec<f64>], u: &[Vec<f64>], ts: f64, na: &[Vec<usize>], nb: 
                 dens.push(den);
             }
         }
-        Lti::tf_matrix(ny, nu, nums, dens, ts)?
+        let mut g = Lti::tf_matrix(ny, nu, nums, dens, ts)?;
+        // noise model H = A⁻¹ = diag(1/A_ii)
+        let (mut hn, mut hd) = (Vec::new(), Vec::new());
+        for j in 0..ny {
+            for i in 0..ny {
+                if i == j {
+                    let mut num = vec![0.0; na[i][i] + 1];
+                    num[0] = 1.0;
+                    hn.push(num);
+                    hd.push(std::iter::once(1.0).chain(a[i][i].iter().copied()).collect());
+                } else {
+                    hn.push(vec![0.0]);
+                    hd.push(vec![1.0]);
+                }
+            }
+        }
+        if na.iter().enumerate().any(|(i, r)| r[i] > 0) {
+            g.noise = Some(std::rc::Rc::new(Lti::tf_matrix(ny, ny, hn, hd, ts)?));
+        }
+        g
     } else {
-        arx_realize(&a, &b, nk, ts)?
+        // realize [G H] together (H = A⁻¹: the noise enters like an input with B = I at lag 0)
+        let be: Vec<Vec<Vec<f64>>> = b.iter().enumerate().map(|(i, row)| row.iter().cloned().chain((0..ny).map(|j| if i == j { vec![1.0] } else { Vec::new() })).collect()).collect();
+        let nke: Vec<Vec<usize>> = nk.iter().map(|row| row.iter().copied().chain(std::iter::repeat_n(0, ny)).collect()).collect();
+        let gh = arx_realize(&a, &be, &nke, ts)?;
+        let rows: Vec<usize> = (0..ny).collect();
+        let mut g = lti::minreal(&lti::index(&gh, &rows, &(0..nu).collect::<Vec<_>>())?, 1e-9)?.to_kind(lti::Kind::Tf)?;
+        let h = lti::minreal(&lti::index(&gh, &rows, &(nu..nu + ny).collect::<Vec<_>>())?, 1e-9)?.to_kind(lti::Kind::Tf)?;
+        g.noise = Some(std::rc::Rc::new(h));
+        g
     };
     let yh = sim_mimo(&g, u, ts)?;
     Ok((g, (0..ny).map(|i| fit_percent(&y[i], &yh[i])).collect()))
@@ -199,7 +226,7 @@ fn arx_realize(a: &[Vec<Vec<f64>>], b: &[Vec<Vec<f64>>], nk: &[Vec<usize>], ts: 
 }
 
 /// Simulated outputs (one vector per output) of g for inputs u (one vector per input).
-fn sim_mimo(g: &Lti, u: &[Vec<f64>], ts: f64) -> Result<Vec<Vec<f64>>> {
+pub(crate) fn sim_mimo(g: &Lti, u: &[Vec<f64>], ts: f64) -> Result<Vec<Vec<f64>>> {
     let n = u[0].len();
     let t: Vec<f64> = (0..n).map(|k| k as f64 * ts).collect();
     let m = Matrix::new(n, u.len(), u.concat());
@@ -222,11 +249,17 @@ fn split<'a>(th: &'a [f64], np: &[usize], nz: &[usize]) -> Vec<(Vec<f64>, &'a [f
         .collect()
 }
 
+/// G = num/den with an input delay of `tau` seconds.
+fn delayed(num: &[f64], den: &[f64], tau: f64) -> Result<Lti> {
+    let g = Lti::tf(num, den, 0.0)?;
+    if tau > 0.0 { g.with_delays(vec![tau], vec![]) } else { Ok(g) }
+}
+
 /// The squared simulation error of y = Σ_j G_j u_j and the residuals (None if a G_j is unstable).
-fn cost(y: &[f64], u: &[Vec<f64>], ts: f64, th: &[f64], np: &[usize], nz: &[usize]) -> Option<(f64, Vec<f64>)> {
+fn cost(y: &[f64], u: &[Vec<f64>], ts: f64, th: &[f64], np: &[usize], nz: &[usize], tau: &[f64]) -> Option<(f64, Vec<f64>)> {
     let mut r = y.to_vec();
-    for ((den, num), uj) in split(th, np, nz).into_iter().zip(u) {
-        let g = Lti::tf(num, &den, 0.0).ok()?;
+    for (((den, num), uj), &dj) in split(th, np, nz).into_iter().zip(u).zip(tau) {
+        let g = delayed(num, &den, dj).ok()?;
         if !analysis::is_stable(&g).ok()? {
             return None;
         }
@@ -238,15 +271,15 @@ fn cost(y: &[f64], u: &[Vec<f64>], ts: f64, th: &[f64], np: &[usize], nz: &[usiz
 }
 
 /// Numerator coefficients (degree nz_j for input j) that best fit the data for fixed denominators.
-fn fit_numerator(y: &[f64], u: &[Vec<f64>], ts: f64, dens: &[Vec<f64>], nz: &[usize]) -> Result<Vec<Vec<f64>>> {
+fn fit_numerator(y: &[f64], u: &[Vec<f64>], ts: f64, dens: &[Vec<f64>], nz: &[usize], tau: &[f64]) -> Result<Vec<Vec<f64>>> {
     let ncol: usize = nz.iter().map(|z| z + 1).sum();
     let mut phi = Matrix::zeros(y.len(), ncol);
     let mut c = 0;
-    for ((den, &z), uj) in dens.iter().zip(nz).zip(u) {
+    for (((den, &z), uj), &dj) in dens.iter().zip(nz).zip(u).zip(tau) {
         for i in 0..=z {
             let mut num = vec![0.0; z + 1 - i];
             num[0] = 1.0; // s^(z - i)
-            for (r, v) in sim(&Lti::tf(&num, den, 0.0)?, uj, ts)?.into_iter().enumerate() {
+            for (r, v) in sim(&delayed(&num, den, dj)?, uj, ts)?.into_iter().enumerate() {
                 phi.set(r, c, v);
             }
             c += 1;
@@ -265,13 +298,14 @@ fn fit_numerator(y: &[f64], u: &[Vec<f64>], ts: f64, dens: &[Vec<f64>], nz: &[us
 /// (zero-order-hold input), by output-error Levenberg–Marquardt from an ARX start.
 pub fn tfest(y: &[f64], u: &[f64], ts: f64, np: usize, nz: usize) -> Result<(Lti, f64)> {
     check_data(y, u, ts, np + nz + 1)?;
-    let (g, fit) = tfest_miso(y, &[u.to_vec()], ts, &[np], &[nz])?;
+    let (g, fit) = tfest_miso(y, &[u.to_vec()], ts, &[np], &[nz], &[0.0])?;
     Ok((g.into_iter().next().unwrap_or_else(|| Lti::gain(0.0, 0.0)), fit))
 }
 
 /// One output of a MIMO model: G_j (np_j poles, nz_j zeros) for each input, fitted together
 /// to y = Σ_j G_j u_j by output-error Levenberg–Marquardt, from ARX and real-pole starts.
-pub fn tfest_miso(y: &[f64], u: &[Vec<f64>], ts: f64, np: &[usize], nz: &[usize]) -> Result<(Vec<Lti>, f64)> {
+/// `tau` holds each input's known delay in seconds (G_j e^{−s τ_j}; the returned G_j carry it).
+pub fn tfest_miso(y: &[f64], u: &[Vec<f64>], ts: f64, np: &[usize], nz: &[usize], tau: &[f64]) -> Result<(Vec<Lti>, f64)> {
     if np.contains(&0) {
         return Err(Error::msg("the number of poles must be at least 1"));
     }
@@ -293,7 +327,16 @@ pub fn tfest_miso(y: &[f64], u: &[Vec<f64>], ts: f64, np: &[usize], nz: &[usize]
     let mut starts: Vec<Vec<Vec<f64>>> = Vec::new();
     if np.iter().all(|&p| p == np[0]) {
         let p = np[0];
-        if let Ok((gd, _)) = arx_mimo(&[y.to_vec()], u, ts, &[vec![p]], &[vec![p; nu]], &[vec![1; nu]]) {
+        // the inputs shifted by the whole samples of their delays, so that the start has no delay
+        let ush: Vec<Vec<f64>> = u
+            .iter()
+            .zip(tau)
+            .map(|(uj, d)| {
+                let sh = (d / ts + 1e-9).floor() as usize;
+                (0..uj.len()).map(|k| if k >= sh { uj[k - sh] } else { 0.0 }).collect()
+            })
+            .collect();
+        if let Ok((gd, _)) = arx_mimo(&[y.to_vec()], &ush, ts, &[vec![p]], &[vec![p; nu]], &[vec![1; nu]]) {
             let dens: Vec<Vec<f64>> = (0..nu)
                 .filter_map(|j| {
                     let (num, den) = gd.tf_entry(0, j).ok()?;
@@ -325,9 +368,9 @@ pub fn tfest_miso(y: &[f64], u: &[Vec<f64>], ts: f64, np: &[usize], nz: &[usize]
     }
     let mut best: Option<(f64, Vec<f64>)> = None;
     for dens in starts {
-        let Ok(nums) = fit_numerator(y, u, ts, &dens, nz) else { continue };
+        let Ok(nums) = fit_numerator(y, u, ts, &dens, nz, tau) else { continue };
         let th: Vec<f64> = dens.iter().zip(nums).flat_map(|(d, n)| d[1..].iter().copied().chain(n).collect::<Vec<_>>()).collect();
-        if let Some((c, _)) = cost(y, u, ts, &th, np, nz) {
+        if let Some((c, _)) = cost(y, u, ts, &th, np, nz, tau) {
             if best.as_ref().is_none_or(|b| c < b.0) {
                 best = Some((c, th));
             }
@@ -337,13 +380,13 @@ pub fn tfest_miso(y: &[f64], u: &[Vec<f64>], ts: f64, np: &[usize], nz: &[usize]
     // Levenberg–Marquardt on the simulation error
     let mut lambda = 1e-3;
     for _ in 0..200 {
-        let Some((_, r)) = cost(y, u, ts, &th, np, nz) else { break };
+        let Some((_, r)) = cost(y, u, ts, &th, np, nz, tau) else { break };
         let mut jac = Matrix::zeros(y.len(), npar);
         for i in 0..npar {
             let h = 1e-6 * th[i].abs().max(1e-3);
             let mut tp = th.clone();
             tp[i] += h;
-            let Some((_, rp)) = cost(y, u, ts, &tp, np, nz) else { continue };
+            let Some((_, rp)) = cost(y, u, ts, &tp, np, nz, tau) else { continue };
             for k in 0..y.len() {
                 jac.set(k, i, (r[k] - rp[k]) / h); // d ŷ / dθ
             }
@@ -362,7 +405,7 @@ pub fn tfest_miso(y: &[f64], u: &[Vec<f64>], ts: f64, np: &[usize], nz: &[usize]
                 continue;
             };
             let tn: Vec<f64> = th.iter().zip(&step.data).map(|(a, b)| a + b).collect();
-            match cost(y, u, ts, &tn, np, nz) {
+            match cost(y, u, ts, &tn, np, nz, tau) {
                 Some((c, _)) if c < c0 => {
                     let rel = (c0 - c) / c0.max(1e-300);
                     th = tn;
@@ -378,7 +421,7 @@ pub fn tfest_miso(y: &[f64], u: &[Vec<f64>], ts: f64, np: &[usize], nz: &[usize]
             break;
         }
     }
-    let gs: Vec<Lti> = split(&th, np, nz).into_iter().map(|(den, num)| Lti::tf(num, &den, 0.0)).collect::<Result<_>>()?;
+    let gs: Vec<Lti> = split(&th, np, nz).into_iter().zip(tau).map(|((den, num), &dj)| delayed(num, &den, dj)).collect::<Result<_>>()?;
     let mut yh = vec![0.0; y.len()];
     for (g, uj) in gs.iter().zip(u) {
         for (a, b) in yh.iter_mut().zip(sim(g, uj, ts)?) {

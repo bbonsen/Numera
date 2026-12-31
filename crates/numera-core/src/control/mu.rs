@@ -1053,6 +1053,75 @@ pub fn robstab(g: &Lti, rnd: &mut Rand) -> Result<Margin> {
     Ok(Margin { lower: lower.min(upper), upper, freq, worst: best })
 }
 
+/// Skewed robust stability: the largest α ≤ `top` such that the system stays stable when the
+/// atoms picked by `scaled` (by name) grow to α times their bounds and the others keep theirs,
+/// guaranteed by the mixed-μ upper bound of M11 with those columns scaled by α, checked over a
+/// frequency grid (bisection on α where the current value fails) and refined around the
+/// binding frequency. Returns (α, frequency).
+pub fn skewed_lower(g: &Lti, scaled: &dyn Fn(&str) -> bool, top: f64) -> Result<(f64, f64)> {
+    let u = unc_of(g)?;
+    let ts = g.ts;
+    if !analysis::is_stable(&u.nominal(ts)?)? {
+        return Ok((0.0, f64::NAN));
+    }
+    let blocks = blocks_of(u);
+    let mut cols = Vec::new();
+    for &k in &u.occ {
+        let (r, _) = u.atoms[k].size();
+        cols.extend(std::iter::repeat_n(scaled(&u.atoms[k].name), r));
+    }
+    let m11 = u.m11(ts)?;
+    let has_real = blocks.iter().any(|b| b.kind == BlockKind::Real);
+    let ok = |m: &CMat, alpha: f64| -> Result<bool> {
+        let r = vec![1.0; m.rows()];
+        let c: Vec<f64> = cols.iter().map(|&s| if s { 1.0 / alpha } else { 1.0 }).collect();
+        let ms = m.scaled(&r, &c);
+        let b = if has_real { mu_upper_mixed(&ms, &blocks)? } else { mu_upper(&ms, &blocks, None)?.0 };
+        Ok(b < 1.0)
+    };
+    // the largest α that passes at one frequency, below `cur`
+    let tol = 1e-3 * top;
+    let at = |w: f64, cur: f64| -> Result<f64> {
+        let m = cmat_at(&m11, w)?;
+        if ok(&m, cur)? {
+            return Ok(cur);
+        }
+        let (mut a, mut b) = (0.0, cur);
+        while b - a > tol {
+            let c = 0.5 * (a + b);
+            if ok(&m, c)? { a = c } else { b = c }
+        }
+        Ok(a)
+    };
+    let mut w = grid(&m11)?;
+    w.push(0.0);
+    w.push(if ts > 0.0 { std::f64::consts::PI / ts } else { 1e8 });
+    let (mut best, mut wb) = (top, f64::NAN);
+    for &wi in &w {
+        let a = at(wi, best)?;
+        if a < best {
+            best = a;
+            wb = wi;
+        }
+    }
+    if wb.is_finite() && wb > 0.0 {
+        let (mut lo, mut hi) = ((wb * 0.7).ln(), (wb * 1.4).ln());
+        let phi = 0.618_033_988_749_895;
+        for _ in 0..10 {
+            let (x1, x2) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
+            let (f1, f2) = (at(x1.exp(), best)?, at(x2.exp(), best)?);
+            for (f, x) in [(f1, x1), (f2, x2)] {
+                if f < best {
+                    best = f;
+                    wb = x.exp();
+                }
+            }
+            if f1 < f2 { hi = x2 } else { lo = x1 }
+        }
+    }
+    Ok((best, wb))
+}
+
 /// Frequency of the pole closest to the stability boundary.
 fn crossing_freq(u: &Unc, ts: f64, v: &[Val], t: f64) -> Result<f64> {
     let p = uncertain::instance(u, ts, v, t)?.poles()?;

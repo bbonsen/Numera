@@ -879,3 +879,118 @@ fn discretizing_internal_delays_and_reducing_unstable_systems() {
     close(&[scalar(&it, "dr")], &[scalar(&it, "dg")], 1e-6);
     close(&[scalar(&it, "pd")], &[0.01f64.exp()], 1e-6);
 }
+
+/// oe and armax: exact recovery from noise-free data, and estimates near the truth from noisy
+/// data (white noise from a fixed seed; the tolerances are many standard errors wide).
+#[test]
+fn oe_and_armax_estimates() {
+    let it = run(
+        "rng(11); N = 600; Ts = 0.1; u = sign(randn(N, 1)); \
+         x = filter([0 0.4 0.2], [1 -1.2 0.5], u); [m, f] = oe(iddata(x, u, Ts), [2 2 1]); [nm, dm] = tfdata(m); \
+         e = 0.3*randn(N, 1); y = filter([0 0.5], [1 -0.7], u) + filter([1 0.5], [1 -0.7], e); \
+         [ma, fa] = armax(iddata(y, u, Ts), [1 1 1 1]); [na, da] = tfdata(ma); [nh, dh] = tfdata(ma.NoiseModel); \
+         [mo, fo] = oe(y, u, Ts, \"nb\", 1, \"nf\", 1, \"nk\", 1); [no, dmo] = tfdata(mo); \
+         u2 = sign(randn(N, 2)); y2 = filter([0 0.5], [1 -0.6], u2(:, 1)) + filter([0 0 -0.3], [1 -0.2], u2(:, 2)) + 0.05*randn(N, 1); \
+         [m2, f2] = oe(iddata(y2, u2, 1), [1 1 1 1 1 2]); p2 = sort(abs(pole(m2)));",
+    );
+    close(&num(&it, "nm"), &[0.4, 0.2], 1e-8);
+    close(&num(&it, "dm"), &[1.0, -1.2, 0.5], 1e-8);
+    assert!(scalar(&it, "f") > 99.9999);
+    let (na, da, nh) = (num(&it, "na"), num(&it, "da"), num(&it, "nh"));
+    assert!((na[na.len() - 1] - 0.5).abs() < 0.05 && (da[1] + 0.7).abs() < 0.05, "{na:?} {da:?}");
+    assert!((nh[1] - 0.5).abs() < 0.1, "C = {nh:?}");
+    assert_eq!(num(&it, "dh"), da);
+    // an output-error fit of ARMAX data still finds G
+    let (no, d_o) = (num(&it, "no"), num(&it, "dmo"));
+    assert!((no[no.len() - 1] - 0.5).abs() < 0.1 && (d_o[1] + 0.7).abs() < 0.1, "{no:?} {d_o:?}");
+    assert!(scalar(&it, "f2") > 90.0, "noise 0.05 on a signal of std 0.7 allows about 93 %");
+    close(&num(&it, "p2"), &[0.0, 0.2, 0.6], 0.05); // 0: the second input's extra delay
+}
+
+/// compare, predict and resid: the fit is MATLAB's NRMSE, a model without a noise model
+/// predicts by simulation, the one- and two-step predictions of an ARMAX model match the
+/// textbook predictors (1 − H̄ₖ/H) y + (H̄ₖ/H) G u, residuals of the right model are white.
+#[test]
+fn compare_predict_and_resid() {
+    let mut it = run(
+        "rng(12); N = 500; Ts = 0.1; t = (0:N-1)'*Ts; u = sign(randn(N, 1)); e = 0.3*randn(N, 1); \
+         y = filter([0 0.5], [1 -0.7], u) + filter([1 0.5], [1 -0.7], e); d = iddata(y, u, Ts); \
+         ma = armax(d, [1 1 1 1]); mo = oe(d, [1 1 1]); mx = arx(d, [1 1 1]); \
+         [yc, fit] = compare(d, mo, \"InitialCondition\", \"z\"); ys = lsim(mo, u, t); \
+         fit0 = 100*(1 - norm(y - ys)/norm(y - mean(y))); dsim = max(abs(yc.OutputData - ys)); \
+         [yk, fk] = compare(d, mo, 3, \"InitialCondition\", \"z\"); dk = max(abs(yk.OutputData - ys)); \
+         [ye, fe, x0] = compare(d, mo); \
+         z = tf(\"z\", Ts); [nh, dh] = tfdata(ma.NoiseModel); H = ma.NoiseModel; G = tf(ma); \
+         W1 = 1/H; W2 = (1 + (nh(2) - dh(2))/z)/H; \
+         p1 = lsim(1 - W1, y, t) + lsim(W1*G, u, t); p2 = lsim(1 - W2, y, t) + lsim(W2*G, u, t); \
+         yp1 = predict(ma, d, 1, \"InitialCondition\", \"z\"); yp2 = predict(ma, d, 2, \"InitialCondition\", \"z\"); \
+         d1 = max(abs(yp1.OutputData - p1)); d2 = max(abs(yp2.OutputData - p2)); \
+         [nx, dx] = tfdata(mx); px = predict(mx, d, \"InitialCondition\", \"z\"); px = px.OutputData; \
+         dx1 = max(abs(px(2:end) - (-dx(2)*y(1:end-1) + nx(end)*u(1:end-1)))); \
+         [E, R] = resid(d, ma); r = R(:, 1, 1)/R(1, 1, 1); white = max(abs(r(2:11))); sr = size(R); \
+         [Ex, Rx] = resid(d, mx); rx = Rx(:, 1, 1)/Rx(1, 1, 1); \
+         pe = predict(ma, d); de = max(abs(E.OutputData - (y - pe.OutputData))); \
+         [yy, ff] = compare(d, ma, mo); nf = numel(ff);",
+    );
+    close(&[scalar(&it, "fit")], &[scalar(&it, "fit0")], 1e-10);
+    assert!(scalar(&it, "dsim") < 1e-12 && scalar(&it, "dk") < 1e-12);
+    assert!(scalar(&it, "fe") >= scalar(&it, "fit") - 1e-9, "an estimated initial state cannot fit worse");
+    assert!(scalar(&it, "d1") < 1e-9 && scalar(&it, "d2") < 1e-9, "{} {}", scalar(&it, "d1"), scalar(&it, "d2"));
+    assert!(scalar(&it, "dx1") < 1e-9, "{}", scalar(&it, "dx1"));
+    assert!(scalar(&it, "white") < 0.15, "{}", scalar(&it, "white"));
+    assert!(num(&it, "rx")[1].abs() > 0.2, "an ARX model leaves the MA part in its residuals: {:?}", &num(&it, "rx")[..3]);
+    assert_eq!(num(&it, "sr"), vec![26.0, 2.0, 2.0]);
+    assert!(scalar(&it, "de") < 1e-12);
+    assert_eq!(scalar(&it, "nf"), 2.0);
+    it.eval("compare(d, ma, mo); predict(ma, d, 5); resid(d, ma);").unwrap();
+    let figs = it.take_figures();
+    assert_eq!(figs.len(), 3);
+    assert_eq!(figs[0].series.len(), 3);
+    assert!(figs[0].series[1].label.as_deref().is_some_and(|l| l.ends_with('%')));
+    assert_eq!(figs[2].panels.len(), 2, "autocorrelation and cross-correlation");
+}
+
+/// tfest with input delays: a given delay, an estimated one, and one per input.
+#[test]
+fn tfest_with_input_delays() {
+    let it = run(
+        "Ts = 0.1; N = 250; t = (0:N-1)'*Ts; rng(4); u = sign(randn(N/5, 1)); u = kron(u, ones(5, 1)); \
+         G = tf(2, [1 3 2]); G.InputDelay = 0.37; y = lsim(G, u, t); d = iddata(y, u, Ts); \
+         [g1, f1] = tfest(d, 2, 0, 0.37); [n1, d1] = tfdata(g1); t1 = g1.InputDelay; \
+         [g2, f2] = tfest(d, 2, 0, NaN); t2 = g2.InputDelay; [n2, d2] = tfdata(g2); \
+         v = sign(randn(N/5, 1)); v = kron(v, ones(5, 1)); H = tf(1, [1 1]); H.InputDelay = 0.2; \
+         y3 = y + lsim(H, v, t); [g3, f3] = tfest(iddata(y3, [u v], Ts), [2 1], [0 0], \"InputDelay\", [NaN 0.2]); t3 = g3.InputDelay;",
+    );
+    close(&num(&it, "n1"), &[2.0], 1e-5);
+    close(&num(&it, "d1"), &[1.0, 3.0, 2.0], 1e-5);
+    assert_eq!(scalar(&it, "t1"), 0.37);
+    assert!(scalar(&it, "f1") > 99.99);
+    assert!((scalar(&it, "t2") - 0.37).abs() < 2e-3, "{}", scalar(&it, "t2"));
+    close(&num(&it, "d2"), &[1.0, 3.0, 2.0], 1e-2);
+    let t3 = num(&it, "t3");
+    assert!((t3[0] - 0.37).abs() < 2e-3 && t3[1] == 0.2, "{t3:?}");
+    assert!(scalar(&it, "f3") > 99.9);
+}
+
+/// Multiloop worst-case disk margins: for one loop they equal the loop-at-a-time margins; for
+/// a 2×2 loop the bounds bracket the smallest multiloop margin found over a grid of the
+/// uncertain parameter, and the nominal margin bounds them from above.
+#[test]
+fn wcdiskmargin_multiloop() {
+    let it = run(
+        "s = tf(\"s\"); k = ureal(\"k\", 2, \"Percentage\", 40); L1 = k/(s^3 + 10*s^2 + 10*s + 10); \
+         W1 = wcdiskmargin(L1); W2 = wcdiskmargin(L1, \"mimo\"); b1 = [W1.LowerBound W1.UpperBound]; b2 = [W2.LowerBound W2.UpperBound]; \
+         a = ureal(\"a\", 1, \"Percentage\", 30); P = [a/(s + 1), 0.4/(s + 2); 0.3/(s + 3), 2/(s + 1)]; \
+         C = [3/s + 1, 0; 0, 1/s + 0.5]; L = P*C; Wm = wcdiskmargin(L, \"mimo\", 0); bm = [Wm.LowerBound Wm.UpperBound]; \
+         wa = Wm.WorstPerturbation.a; [~, MM] = diskmargin(L.NominalValue); nom = MM.DiskMargin; \
+         mins = Inf; for v = linspace(0.7, 1.3, 13), [~, M] = diskmargin(usubs(L, \"a\", v)); mins = min(mins, M.DiskMargin); end",
+    );
+    let (b1, b2) = (num(&it, "b1"), num(&it, "b2"));
+    assert!((b2[0] - b1[0]).abs() < 5e-3 * b1[0] && (b2[1] - b1[1]).abs() < 5e-3 * b1[1], "{b1:?} {b2:?}");
+    let bm = num(&it, "bm");
+    let mins = scalar(&it, "mins");
+    assert!(bm[0] > 0.8 * mins && bm[0] <= mins + 1e-9 && bm[1] <= mins + 1e-6 && bm[1] >= bm[0], "{bm:?} vs {mins}");
+    assert!(bm[1] <= scalar(&it, "nom") + 1e-9);
+    let wa = scalar(&it, "wa");
+    assert!((0.7 - 1e-9..=1.3 + 1e-9).contains(&wa), "{wa}");
+}
