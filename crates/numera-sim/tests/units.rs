@@ -104,3 +104,27 @@ fn simulate_in_the_language_gives_the_units_of_its_signals() {
     assert_eq!(out.split_whitespace().collect::<Vec<_>>(), vec!["K", "K/s"], "{out}");
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn a_state_space_block_too_stiff_for_its_fixed_step_is_refused_with_the_step_that_works() {
+    // modes at -1 and -500 1/s (a reduced PDE's fastest mode); rk4 is stable to dt ≈ 2.785/500
+    let m = |solver: &str, dt: f64| {
+        parse_model(&format!(
+            r#"{{"name":"m","dt":{dt},"t_end":0.1,"solver":"{solver}","blocks":[
+            {{"id":"u","type":"constant","value":1}},
+            {{"id":"p","type":"state_space","a":[[-1,0],[0,-500]],"b":[[1],[1]],"c":[[1,1]]}},
+            {{"id":"o","type":"outport"}}],"connections":[["u","p"],["p","o"]]}}"#
+        ))
+        .unwrap()
+    };
+    let e = simulate(&m("rk4", 0.01)).unwrap_err();
+    assert!(e.contains("p:") && e.contains("-500") && e.contains("dt = 0.0056"), "{e}");
+    let e = simulate(&m("euler", 0.005)).unwrap_err();
+    assert!(e.contains("dt = 0.0040"), "{e}");
+    simulate(&m("rk4", 0.005)).unwrap();
+    simulate(&m("ros2", 0.01)).unwrap();
+    // an undamped oscillator is the model's own (not decaying): not refused
+    let osc = serde_json::to_string(&m("euler", 0.01)).unwrap().replace("[[-1.0,0.0],[0.0,-500.0]]", "[[0.0,1.0],[-1.0,0.0]]");
+    assert!(osc.contains("[[0.0,1.0]"), "{osc}");
+    simulate(&parse_model(&osc).unwrap()).unwrap();
+}

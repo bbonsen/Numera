@@ -726,6 +726,7 @@ impl Compiled {
                 }
                 BlockKind::StateSpace { a, b: bm, c, d, x0 } => {
                     ss.insert(i, Ss::from_params(a, bm, c, d, x0).map_err(|e| format!("{id}: {e}"))?);
+                    crate::heat::check_ss_step(model.solver, model.dt, a).map_err(|e| format!("{id}: {e}"))?;
                 }
                 BlockKind::Heat1d { length, nodes, k, rho, cp, left, right, t0, source, points } => {
                     ss.insert(i, crate::heat::heat_ss(*length, *nodes, *k, *rho, *cp, *left, *right, t0, *source, points).map_err(|e| format!("{id}: {e}"))?);

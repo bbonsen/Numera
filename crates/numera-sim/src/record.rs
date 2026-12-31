@@ -16,6 +16,7 @@
 //! {"end":500,"events":42}
 //! ```
 //!
+//! A control's point has the `setting` it started from, which a replay starts from too.
 //! `k` is the step (model time k·dt), `p` an index into `points` (all live points of the
 //! flattened model, in block order), `v` the values as the point gave them (a control's
 //! position before it is put on its range and steps); values that are not finite are the
@@ -28,7 +29,7 @@
 
 use crate::engine::SimResult;
 use crate::live::{LiveInbox, LiveIo, LivePoint};
-use crate::model::Model;
+use crate::model::{Block, BlockKind, Model, PATH_SEP};
 use crate::realtime::{Control, RealTime, RtStats};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -200,7 +201,13 @@ impl Recorder {
         let pts: Vec<Value> = points
             .iter()
             .zip(served)
-            .map(|(p, s)| json!({ "block": p.block, "type": p.kind.type_name(), "input": p.input, "names": p.names, "served": s }))
+            .map(|(p, s)| {
+                let mut v = json!({ "block": p.block, "type": p.kind.type_name(), "input": p.input, "names": p.names, "served": s });
+                if let Some(x) = setting(&p.kind) {
+                    v["setting"] = json!(x);
+                }
+                v
+            })
             .collect();
         self.started = true;
         self.line(&json!({ "numera_recording": VERSION, "model": model.name, "dt": model.dt, "model_hash": model_hash(model), "points": pts }));
@@ -240,10 +247,52 @@ impl Recorder {
     }
 }
 
+/// The setting a control starts from (a knob's or slider's value, a toggle's 1 or 0).
+fn setting(k: &BlockKind) -> Option<f64> {
+    match k {
+        BlockKind::Knob { value, .. } | BlockKind::Slider { value, .. } => Some(*value),
+        BlockKind::Toggle { value, .. } => Some(*value as u8 as f64),
+        _ => None,
+    }
+}
+
+/// Call `f` with the flattened id and kind of every block, inside subsystems too.
+fn each_block(blocks: &mut [Block], prefix: &str, f: &mut dyn FnMut(&str, &mut BlockKind)) {
+    for b in blocks {
+        let id = format!("{prefix}{}", b.id);
+        if let BlockKind::Subsystem { blocks, .. } = &mut b.kind {
+            each_block(blocks, &format!("{id}{PATH_SEP}"), f);
+        } else {
+            f(&id, &mut b.kind);
+        }
+    }
+}
+
+/// Set the controls of `m` to the settings they started from in the recorded run.
+fn start_settings(m: &mut Model, h: &Header) {
+    let at: std::collections::HashMap<&str, f64> = h.points.iter().filter_map(|p| p.setting.map(|s| (p.block.as_str(), s))).collect();
+    each_block(&mut m.blocks, "", &mut |id, k| {
+        let Some(&s) = at.get(id) else { return };
+        match k {
+            BlockKind::Knob { value, .. } | BlockKind::Slider { value, .. } => *value = s,
+            BlockKind::Toggle { value, .. } => *value = s != 0.0,
+            _ => {}
+        }
+    });
+}
+
 /// A short fingerprint of a model (FNV-1a of its JSON), to tell whether a replay runs the
-/// model that was recorded.
+/// model that was recorded. The settings of the controls (which the editor keeps as the
+/// dashboard moves them, and which the recording holds) and the dashboard are left out.
 pub fn model_hash(m: &Model) -> String {
-    let s = serde_json::to_string(m).unwrap_or_default();
+    let mut m = m.clone();
+    m.dashboard = None;
+    each_block(&mut m.blocks, "", &mut |_, k| match k {
+        BlockKind::Knob { value, .. } | BlockKind::Slider { value, .. } => *value = 0.0,
+        BlockKind::Toggle { value, .. } => *value = false,
+        _ => {}
+    });
+    let s = serde_json::to_string(&m).unwrap_or_default();
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
         h ^= b as u64;
@@ -289,6 +338,8 @@ pub struct RecordedPoint {
     pub input: bool,
     pub names: Vec<String>,
     pub served: bool,
+    /// The setting a control started from.
+    pub setting: Option<f64>,
 }
 
 /// The header of a recording.
@@ -351,6 +402,7 @@ impl Recording {
                 input: p.get("input").and_then(Value::as_bool).unwrap_or(false),
                 names: p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default(),
                 served: p.get("served").and_then(Value::as_bool).unwrap_or(false),
+                setting: p.get("setting").and_then(Value::as_f64),
             })
             .collect();
         let header = Header {
@@ -534,6 +586,10 @@ impl LiveIo for ReplayIo {
 /// model is not the one recorded (its parameters differ).
 pub fn replay(model: &Model, recording: Recording, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control) -> Result<(SimResult, RtStats), String> {
     let same = recording.header.model_hash.is_empty() || recording.header.model_hash == model_hash(model);
+    // the controls start where they started in the recorded run (the editor may have kept a later setting)
+    let mut started = model.clone();
+    start_settings(&mut started, &recording.header);
+    let model = &started;
     let rec = Rc::new(RefCell::new(recording));
     let mut io = ReplayIo { rec: rec.clone(), dt: model.dt };
     let fast = RealTime { speed: f64::INFINITY, duration: Some(f64::INFINITY), keep: opts.keep };

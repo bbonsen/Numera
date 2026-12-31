@@ -245,3 +245,21 @@ fn a_long_recording_goes_to_its_file_and_its_replay_keeps_only_recent_results() 
     same_signals(&live, &again);
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn a_replay_starts_the_controls_where_the_recorded_run_started_them() {
+    let m = parse_model(PLANT).unwrap();
+    let mut rec = Recorder::in_memory();
+    let (live, _) = live_run(&m, &mut rec);
+    let text = rec.text().unwrap();
+    assert!(text.lines().next().unwrap().contains(r#""setting":2.0"#));
+    // the editor kept the knob's last setting and moved the toggle, and added a dashboard
+    let mut kept = m.clone();
+    kept.blocks[0].kind = BlockKind::Knob { value: 10.0, min: 0.0, max: 10.0, step: 0.5 };
+    kept.blocks[1].kind = BlockKind::Toggle { value: true, on: 1.0, off: 0.0 };
+    kept.dashboard = Some(serde_json::json!({"widgets": []}));
+    assert_eq!(record::model_hash(&kept), record::model_hash(&m));
+    let (again, s) = record::replay(&kept, Recording::from_text(text).unwrap(), &RealTime::default(), &mut |_, _| Control::Go).unwrap();
+    assert_eq!(s.note, None);
+    same_signals(&live, &again);
+}
