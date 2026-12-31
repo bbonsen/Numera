@@ -356,6 +356,47 @@ y = lsim(tf(2, [1 3 2]), u, t);
 [G, fit] = tfest(y, u, 0.05, 2, 0)</pre>
 <pre class="out">G(s) = 2 / (s^2 + 3 s + 2)
 fit = 100.0000</pre>
+<pre class="ex" data-fn="oe">rng(4);
+u = sign(randn(500, 1));
+y = filter([0 0.4 0.2], [1 -1.2 0.5], u) + 0.05*randn(500, 1);
+[G, fit] = oe(iddata(y, u, 1), [2 2 1])</pre>
+<pre class="out">G(z) = (0.39703 z + 0.20255) / (z^2 - 1.2005 z + 0.50075)
+  Sample time: 1 s
+fit = 95.5659</pre>
+<pre class="ex" data-fn="armax">rng(5);
+u = sign(randn(500, 1));
+e = 0.2*randn(500, 1);
+y = filter([0 0.5], [1 -0.7], u) + filter([1 0.5], [1 -0.7], e);
+[G, fit] = armax(iddata(y, u, 1), [1 1 1 1])</pre>
+<pre class="out">G(z) = 0.4962 / (z - 0.71213)
+  Noise model (y = G u + H e):
+    H(z) = (z + 0.48325) / (z - 0.71213)
+  Sample time: 1 s
+fit = 49.3865</pre>
+<pre class="ex" data-fig="fn-compare">rng(6);
+t = (0:0.1:39.9)';
+u = kron(sign(randn(40, 1)), ones(10, 1));
+G = tf(2, [1 3 2]);
+G.InputDelay = 0.3;
+y = lsim(G, u, t) + 0.02*randn(400, 1);
+data = iddata(y, u, 0.1);
+G1 = tfest(data, 2, 0, NaN)   % the delay estimated too
+G2 = tfest(data, 1, 0);
+compare(data, G1, G2)</pre>
+<pre class="out">G1(s) = exp(-0.29307 s) * 1.9667 / (s^2 + 2.9463 s + 1.964)</pre>
+<pre class="ex" data-fig="fn-predict">rng(5);
+u = sign(randn(300, 1));
+e = 0.2*randn(300, 1);
+y = filter([0 0.5], [1 -0.7], u) + filter([1 0.5], [1 -0.7], e);
+data = iddata(y, u, 1);
+G = armax(data, [1 1 1 1]);
+predict(G, data(1:100), 2)</pre>
+<pre class="ex" data-fig="fn-resid">rng(5);
+u = sign(randn(500, 1));
+e = 0.2*randn(500, 1);
+y = filter([0 0.5], [1 -0.7], u) + filter([1 0.5], [1 -0.7], e);
+data = iddata(y, u, 1);
+resid(data, arx(data, [1 1 1]))   % ARX leaves the MA part: bars outside the bands</pre>
 <pre class="ex" data-fn="hinfnorm">[n, w] = hinfnorm(tf(1, [1 0.2 1]))</pre>
 <pre class="out">n = 5.0252
 w = 0.9899</pre>

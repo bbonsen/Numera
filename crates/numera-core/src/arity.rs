@@ -181,13 +181,13 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "dot" | "cross" | "norm" | "rank" | "roots" | "latex" | "num2str" | "strcmp" | "exist" | "complex" | "isfield"
         | "rmfield" | "getfield" | "startsWith" | "endsWith" | "split" | "strsplit" | "strjoin" | "datestr" | "array2table" | "head" | "tail" | "removevars" |
         "histcounts" | "sym" | "collect" | "jacobian" | "hessian" | "partfrac" | "poly2sym" | "assume" | "assumeAlso" |
-        "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" | "wcdiskmargin" => 2,
+        "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" => 2,
         "linspace" | "sum" | "mean" | "median" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "balred" | "loopsens" | "place" |
         "acker" | "sort" | "conv2" | "fspecial" | "imresize" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
         "combine" | "symsum" | "gbasis" | "contains" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" | "c2d" | "max" | "min" | "std" | "var" |
         "kalman" | "mixsyn" | "frd" | "imrotate" => 4,
-        "pid" | "pidstd" | "tfest" | "simplify" | "uss" | "imfilter" | "groupsummary" => 5,
+        "pid" | "pidstd" | "simplify" | "uss" | "imfilter" | "groupsummary" => 5,
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" | "solve" => 6,
         "icare" | "lqrfinite" | "musyn" => 7,
         "lsim" => 8,
@@ -217,7 +217,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "tetramesh" | "pdeplot3D" | "xline" | "yline" | "xregion" | "yregion" | "text" | "annotation" | "title" | "xlabel" | "ylabel" | "zlabel" | "subtitle" | "sgtitle" | "plotyy" | "xticklabels" | "yticklabels" | "triangulation" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
-        "arx" | "iddata" => return Some(None),
+        "arx" | "iddata" | "tfest" | "oe" | "armax" | "compare" | "predict" | "resid" | "wcdiskmargin" => return Some(None),
         "compose" | "textscan" => return Some(None),
         _ => return None,
     }))

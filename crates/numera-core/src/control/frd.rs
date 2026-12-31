@@ -123,7 +123,7 @@ pub fn new(w: Vec<f64>, re: Vec<Matrix>, im: Vec<Matrix>, ts: f64) -> Result<Lti
         return Err(Error::msg("frd frequencies must be distinct"));
     }
     let f = Frd { w: idx.iter().map(|&k| w[k]).collect(), re: idx.iter().map(|&k| re[k].clone()).collect(), im: idx.iter().map(|&k| im[k].clone()).collect() };
-    Ok(Lti { model: Model::Frd(Box::new(f)), ts, in_delay: Vec::new(), out_delay: Vec::new() })
+    Ok(Lti { model: Model::Frd(Box::new(f)), ts, in_delay: Vec::new(), out_delay: Vec::new(), noise: None })
 }
 
 pub fn data(g: &Lti) -> Option<&Frd> {

@@ -184,3 +184,108 @@ pub fn wcdiskmargin(l: &Lti, sigma: f64, rnd: &mut Rand) -> Result<Vec<(Disk, mu
     }
     Ok(out)
 }
+
+/// The name prefix of the disk variations added by `wcdiskmargin_mimo` (left out of reports).
+pub const DISK_ATOM: &str = "DiskVariation_";
+
+/// Worst-case multiloop disk margin of an uncertain loop: the largest α such that the loop stays
+/// stable for every modeled uncertainty together with simultaneous disk variations of size α in
+/// all loops. With X = S + (σ−1)/2 I, it is the robust stability of X closed through
+/// diag(δ₁ … δ_p), each δ_i a complex gain bounded by α (a skewed μ problem), found by bisection
+/// on α with `robstab`: the lower bound is guaranteed, the upper bound has a destabilizing
+/// perturbation (returned with the margin of the augmented system).
+pub fn wcdiskmargin_mimo(l: &Lti, sigma: f64, rnd: &mut Rand) -> Result<(Disk, mu::Margin, Lti)> {
+    let (p, m) = l.io();
+    if p != m {
+        return Err(Error::msg(format!("wcdiskmargin needs a square loop transfer L, got {p}×{m}")));
+    }
+    if !l.is_unc() {
+        return Err(Error::msg("wcdiskmargin needs an uncertain loop").hint("for a fixed loop use diskmargin(L)"));
+    }
+    if !sigma.is_finite() {
+        return Err(Error::msg("the skew σ must be a finite number (0 for balanced disks)"));
+    }
+    let ts = l.ts;
+    let lft = super::uncertain::as_lft(l)?;
+    let eye = Lti::gain_matrix(&Matrix::eye(p, p), ts);
+    let s = lti::feedback(&eye, &lft, -1.0)?;
+    let mut shift = Matrix::eye(p, p);
+    for i in 0..p {
+        shift.set(i, i, (sigma - 1.0) / 2.0);
+    }
+    let x = lti::parallel(&s, &Lti::gain_matrix(&shift, ts), 1.0)?;
+    let build = |alpha: f64| -> Result<Lti> {
+        let ds: Vec<Lti> = (0..p).map(|i| super::uncertain::ultidyn(&format!("{DISK_ATOM}{}", i + 1), 1, 1, alpha, ts)).collect::<Result<_>>()?;
+        lti::feedback(&x, &lti::append(&ds)?, 1.0)
+    };
+    // the nominal loop's multiloop margin bounds the worst case from above
+    let (_, nom) = diskmargin(&l.nominal()?, sigma, rnd)?;
+    if nom.alpha <= 0.0 {
+        let none = mu::Margin { lower: 0.0, upper: 0.0, freq: f64::NAN, worst: None };
+        return Ok((disk(0.0, 0.0, f64::NAN, sigma), none, x));
+    }
+    // upper bound: instances of the uncertainty (corners and a grid of the real parameters,
+    // random dynamic ones), each with its own multiloop margin; the smallest destabilizes
+    let u = super::mu::unc_of(&lft)?;
+    let mut best: (f64, f64, Vec<super::uncertain::Val>) = (nom.upper, nom.freq, (0..u.atoms.len()).map(|_| super::uncertain::Val::Real(0.0)).collect());
+    let try_vals = |v: Vec<super::uncertain::Val>, rnd: &mut Rand, best: &mut (f64, f64, Vec<super::uncertain::Val>)| -> Result<()> {
+        let g = super::uncertain::instance(u, ts, &v, 1.0)?;
+        let (_, mm) = diskmargin(&g, sigma, rnd)?;
+        if mm.upper < best.0 {
+            *best = (mm.upper, mm.freq, v);
+        }
+        Ok(())
+    };
+    let reals: Vec<usize> = (0..u.atoms.len()).filter(|&k| matches!(u.atoms[k].kind, super::uncertain::AtomKind::Real { .. })).collect();
+    let levels: &[f64] = match reals.len() {
+        0 => &[],
+        1 => &[0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
+        2 => &[0.0, 0.25, 0.5, 0.75, 1.0],
+        3 => &[0.0, 0.5, 1.0],
+        _ => &[0.0, 1.0],
+    };
+    let combos = if reals.len() <= 6 { levels.len().pow(reals.len() as u32) } else { 0 };
+    for c in 0..combos {
+        let mut v = super::uncertain::random_vals(u, ts, rnd)?;
+        let mut rest = c;
+        for &k in &reals {
+            let (lo, hi) = u.atoms[k].delta_range();
+            v[k] = super::uncertain::Val::Real(lo + (hi - lo) * levels[rest % levels.len()]);
+            rest /= levels.len();
+        }
+        try_vals(v, rnd, &mut best)?;
+    }
+    for _ in 0..8 {
+        let v = super::uncertain::random_vals(u, ts, rnd)?;
+        try_vals(v, rnd, &mut best)?;
+    }
+    // refine the real parameters of the worst instance, one at a time (golden-section search)
+    for &k in &reals {
+        let (lo, hi) = u.atoms[k].delta_range();
+        let cur = match best.2[k] { super::uncertain::Val::Real(d) => d, _ => 0.0 };
+        let step = (hi - lo) / (levels.len().max(2) - 1) as f64;
+        let (mut a, mut b) = ((cur - step).max(lo), (cur + step).min(hi));
+        let g = 0.5 * (5f64.sqrt() - 1.0);
+        for _ in 0..12 {
+            let (c, d) = (b - g * (b - a), a + g * (b - a));
+            let eval = |t: f64, rnd: &mut Rand, best: &mut (f64, f64, Vec<super::uncertain::Val>)| -> Result<f64> {
+                let mut v = best.2.clone();
+                v[k] = super::uncertain::Val::Real(t);
+                let inst = super::uncertain::instance(u, ts, &v, 1.0)?;
+                let (_, mm) = diskmargin(&inst, sigma, rnd)?;
+                if mm.upper < best.0 {
+                    *best = (mm.upper, mm.freq, v);
+                }
+                Ok(mm.upper)
+            };
+            if eval(c, rnd, &mut best)? < eval(d, rnd, &mut best)? { b = d } else { a = c }
+        }
+    }
+    let upper = best.0;
+    // lower bound: skewed μ on X closed through unit disk blocks, the disk blocks scaled by α
+    let top = if upper.is_finite() { upper } else { 100.0 };
+    let (a, _) = mu::skewed_lower(&build(1.0)?, &|name| name.starts_with(DISK_ATOM), top)?;
+    let lower = a.min(upper);
+    let margin = mu::Margin { lower, upper, freq: best.1, worst: Some((best.2, 1.0)) };
+    Ok((disk(lower, upper, best.1, sigma), margin, lft))
+}
