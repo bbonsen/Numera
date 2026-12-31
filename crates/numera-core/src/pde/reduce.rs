@@ -1,37 +1,93 @@
-//! `pdeReduce`: a linear, time-dependent 2-D model reduced to a small state-space system for
-//! the simulator (its `state_space` block) and the control functions.
+//! `pdeReduce`: a linear, time-dependent model (2-D or 3-D, one equation or a system) reduced to a
+//! small state-space system for the simulator (its `state_space` and `pde2d` blocks) and the
+//! control functions.
 //!
 //! The model d·u' − ∇·(c∇u) + a·u = f (or m·u'' + d·u' + … = …) with constant coefficients is
 //! discretized as D·u' + K·u = B·w, w the inputs:
 //!
-//! - a source on faces (f = w there), a heat flux on edges (n·(c∇u) = w), and a value on edges
-//!   (u = w). A value is imposed as a stiff Robin condition n·(c∇u) = q·(w − u), q = 10⁶·c/h, so
-//!   that it is a load like the others (no derivative of w): the error is about 10⁻⁶ and the
-//!   stiff boundary modes are cut off with the other high ones;
+//! - a source on regions (f = w there: faces in 2-D, cells in 3-D), a flux on boundaries
+//!   (n·(c∇u) = w: edges in 2-D, faces in 3-D), and a value on boundaries (u = w). A value is
+//!   imposed as a stiff Robin condition n·(c∇u) = q·(w − u), q = 10⁶·c/h, so that it is a load
+//!   like the others (no derivative of w): the error is about 10⁻⁶ and the stiff boundary modes
+//!   are cut off with the other high ones. Each input acts on one equation of a system;
 //! - the model's own Dirichlet conditions (u = 0) and Robin terms q stay; its own loads (f, g,
 //!   Dirichlet values) must be 0 (make them inputs).
 //!
-//! Outputs are y = C·u: u at points, the mean of u over edges or over faces.
+//! Outputs are y = C·u: one equation's u at a point, or its mean over boundaries or regions.
 //!
 //! Reduction: the r lowest modes K·φ = λ·D·φ (D-orthonormal), states the modal coordinates:
 //! x' = −Λ·x + Φᵀ·B·w (diagonal A), y = C·Φ·x + Dₛ·w. The static correction Dₛ = C·(K⁻¹ − Φ·Λ⁻¹·Φᵀ)·B
 //! makes the steady state exact; it is a direct feedthrough (entries below 10⁻¹² of the scale
 //! are set to 0). With m ≠ 0 the states are x and x' (2r): x'' + Φᵀ·Dd·Φ·x' + Λ·x = Φᵀ·B·w.
+//!
+//! [`reduce_model`] with a [`Spec`] is the entry for Rust callers (the simulator's `pde2d` block).
 
 use super::*;
 use crate::control::Lti;
+use crate::pde::fem3;
+use crate::pde::solid::TetMesh;
 use crate::sparse::SparseMatrix;
 use faer::linalg::solvers::Solve;
+
+/// An input of the reduced model: boundary or region ids (1-based, as applyBoundaryCondition and
+/// specifyCoefficients number them) and the equation it acts on (0-based).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    /// u = w on these boundaries (edges in 2-D, faces in 3-D)
+    Value(Vec<usize>, usize),
+    /// n·(c∇u) = w on these boundaries
+    Flux(Vec<usize>, usize),
+    /// f = w on these regions (faces in 2-D, cells in 3-D)
+    Source(Vec<usize>, usize),
+}
+
+/// An output of the reduced model, of one equation (0-based).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Output {
+    /// u at a point ([x, y] or [x, y, z])
+    Point(Vec<f64>, usize),
+    /// the mean of u over these boundaries
+    BoundaryMean(Vec<usize>, usize),
+    /// the mean of u over these regions
+    RegionMean(Vec<usize>, usize),
+}
+
+/// What to reduce: inputs and outputs in order, the number of modes, the static correction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spec {
+    pub inputs: Vec<Input>,
+    pub outputs: Vec<Output>,
+    pub modes: usize,
+    pub static_correction: bool,
+}
+
+/// The reduced system x' = A x + B w, y = C x + D w.
+#[derive(Clone, Debug)]
+pub struct Reduced {
+    pub a: Matrix,
+    pub b: Matrix,
+    pub c: Matrix,
+    pub d: Matrix,
+}
+
+/// The most states a reduced model may have (the simulator's generated C writes A·x out).
+pub const MAX_STATES: usize = 200;
 
 pub(super) fn register(it: &mut Interpreter) {
     it.register(
         "pdeReduce",
-        "sys = pdeReduce(model, …) — a time-dependent linear 2-D model reduced to a state-space system (ss) of its lowest modes,\n  for the simulator's state_space block ([A, B, C, D] = ssdata(sys)) and the control functions. Inputs, in this order:\n  \"ValueInputs\", edges (u = w on them), \"FluxInputs\", edges (n·(c∇u) = w), \"SourceInputs\", faces (f = w there); give a cell\n  {e1, e2, …} for several inputs, each a set of edges or faces. Outputs, in this order: \"OutputPoints\", [x; y] (one per column),\n  \"OutputEdges\" and \"OutputFaces\" (the mean of u over each set). \"Modes\", r (20; at most 200 states), \"StaticCorrection\", true:\n  the steady state is then exact, through a direct feedthrough D (a feedback loop around it needs a unit delay or a\n  controller without feedthrough); false gives D = 0 except where a value input drives an output directly.\n  d u' − ∇·(c∇u) + a u = f gives r states (A diagonal); m ≠ 0 gives 2r (positions and velocities).\n  The coefficients must be constant and the model's own loads (f, g, Dirichlet values) 0.",
-        |it, a, _| reduce(it, &a),
+        "sys = pdeReduce(model, …) — a time-dependent linear model (2-D or 3-D, one equation or a system) reduced to a state-space\n  system (ss) of its lowest modes, for the simulator ([A, B, C, D] = ssdata(sys) in a state_space block) and the control\n  functions. Inputs, in this order: \"ValueInputs\", ids (u = w there) and \"FluxInputs\", ids (n·(c∇u) = w) on boundaries (edges\n  in 2-D, faces in 3-D); \"SourceInputs\", ids (f = w) on regions (faces in 2-D, cells in 3-D); a cell {ids1, ids2, …} gives\n  several inputs. Outputs, in this order: \"OutputPoints\", [x; y] or [x; y; z] (one per column); means over boundaries,\n  \"OutputEdges\" (2-D) or \"OutputFaces\" (3-D); means over regions, \"OutputFaces\" (2-D) or \"OutputCells\" (3-D).\n  For a system, \"InputEquations\" and \"OutputEquations\" give each input's and output's equation (1 by default; one number for all).\n  \"Modes\", r (20; at most 200 states), \"StaticCorrection\", true: the steady state is then exact, through a direct\n  feedthrough D (a feedback loop around it needs a unit delay or a controller without feedthrough); false gives D = 0.\n  d u' − ∇·(c∇u) + a u = f gives r states (A diagonal); m ≠ 0 gives 2r (positions and velocities).\n  The coefficients must be constant and the model's own loads (f, g, Dirichlet values) 0.",
+        |it, a, _| {
+            let m = model_of(a.first(), "pdeReduce")?;
+            let spec = spec_of(&m, &a[1..])?;
+            let r = reduce_model(it, &m, &spec)?;
+            let sys = Lti::ss(r.a, r.b, r.c, r.d, 0.0)?;
+            Ok(vec![Value::Sys(Rc::new(sys))])
+        },
     );
 }
 
-/// The sets of edges or faces of an option: a vector is one set, a cell several.
+/// The sets of ids of an option: a vector is one set, a cell several.
 fn sets(v: Option<&Value>, what: &str, count: usize) -> Result<Vec<Vec<usize>>> {
     let ids = |v: &Value| -> Result<Vec<usize>> {
         let d = v.to_matrix()?.data;
@@ -52,67 +108,74 @@ fn sets(v: Option<&Value>, what: &str, count: usize) -> Result<Vec<Vec<usize>>> 
     }
 }
 
-fn scalar_of(c: &Coef) -> f64 {
-    match c {
-        Coef::Const(v) => v.iter().fold(0.0, |m: f64, x| m.max(x.abs())),
-        Coef::Func(_) => 0.0,
-    }
-}
-
-fn reduce(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
-    let m = model_of(a.first(), "pdeReduce")?;
-    let o = name_values(&a[1..], &["ValueInputs", "FluxInputs", "SourceInputs", "OutputPoints", "OutputEdges", "OutputFaces", "Modes", "StaticCorrection"])?;
-    let (g, mesh, coefs, bcs, neq) = {
+/// pdeReduce's options as a [`Spec`].
+fn spec_of(m: &PdeModel, opts: &[Value]) -> Result<Spec> {
+    let (three, nb, nr, neq) = {
         let d = m.0.borrow();
-        if d.solid.is_some() {
-            return Err(Error::msg("pdeReduce works on 2-D models"));
+        match &d.solid {
+            Some(s) => (true, s.faces(), s.cells(), d.neq()),
+            None => {
+                let g = d.geom.as_ref().ok_or_else(|| Error::msg("the model has no geometry yet"))?;
+                (false, g.edges.len(), g.faces, d.neq())
+            }
         }
-        let g = d.geom.clone().ok_or_else(|| Error::msg("the model has no geometry yet"))?;
-        let mesh = d.mesh.clone().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
-        if d.coefs.is_empty() {
-            return Err(Error::msg("the model has no coefficients yet"));
-        }
-        (g, mesh, d.coefs.clone(), d.bcs.clone(), d.neq())
     };
-    if neq != 1 {
-        return Err(Error::msg("pdeReduce: systems of equations are not supported yet (one equation)"));
-    }
-    if fem::has_func(&coefs, &bcs) {
-        return Err(Error::msg("pdeReduce needs constant coefficients and boundary conditions (a linear, time-invariant model)"));
-    }
-    if coefs.iter().any(|s| !s.f.is_zero()) {
-        return Err(Error::msg("pdeReduce: the model's own f must be 0").hint("make the source an input: \"SourceInputs\", faces"));
-    }
-    for b in &bcs {
-        let own_load = match &b.kind {
-            BcKind::Dirichlet { r, .. } => !r.is_zero(),
-            BcKind::Neumann { g, .. } => !g.is_zero(),
-        };
-        if own_load {
-            return Err(Error::msg(format!("pdeReduce: the model's own boundary condition on edges {:?} has a nonzero value", b.edges.iter().map(|x| x + 1).collect::<Vec<_>>())).hint("make it an input: \"ValueInputs\" or \"FluxInputs\""));
+    let o = name_values(opts, &["ValueInputs", "FluxInputs", "SourceInputs", "OutputPoints", "OutputEdges", "OutputFaces", "OutputCells", "Modes", "StaticCorrection", "InputEquations", "OutputEquations"])?;
+    let (bname, rname) = if three { ("face", "cell") } else { ("edge", "face") };
+    let value_in = sets(o.get("ValueInputs"), bname, nb)?;
+    let flux_in = sets(o.get("FluxInputs"), bname, nb)?;
+    let source_in = sets(o.get("SourceInputs"), rname, nr)?;
+    let (bound_out, region_out) = if three {
+        if o.has("OutputEdges") {
+            return Err(Error::msg("pdeReduce: a 3-D model has no edges to average over").hint("\"OutputFaces\" (boundary faces) or \"OutputCells\""));
         }
-    }
-    let nedges = g.edges.len();
-    let value_in = sets(o.get("ValueInputs"), "edge", nedges)?;
-    let flux_in = sets(o.get("FluxInputs"), "edge", nedges)?;
-    let source_in = sets(o.get("SourceInputs"), "face", g.faces)?;
-    let edge_out = sets(o.get("OutputEdges"), "edge", nedges)?;
-    let face_out = sets(o.get("OutputFaces"), "face", g.faces)?;
-    let points: Vec<(f64, f64)> = match o.get("OutputPoints") {
+        (sets(o.get("OutputFaces"), "face", nb)?, sets(o.get("OutputCells"), "cell", nr)?)
+    } else {
+        if o.has("OutputCells") {
+            return Err(Error::msg("pdeReduce: a 2-D model has no cells").hint("\"OutputFaces\" averages over faces (regions)"));
+        }
+        (sets(o.get("OutputEdges"), "edge", nb)?, sets(o.get("OutputFaces"), "face", nr)?)
+    };
+    let dim = if three { 3 } else { 2 };
+    let points: Vec<Vec<f64>> = match o.get("OutputPoints") {
         None => vec![],
         Some(v) => {
             let p = v.to_matrix()?;
-            if p.rows != 2 {
-                return Err(Error::msg("pdeReduce: OutputPoints is [x; y], one point per column"));
+            if p.rows != dim {
+                return Err(Error::msg(format!("pdeReduce: OutputPoints is [x; y{}], one point per column", if three { "; z" } else { "" })));
             }
-            (0..p.cols).map(|j| (p.get(0, j), p.get(1, j))).collect()
+            (0..p.cols).map(|j| (0..dim).map(|i| p.get(i, j)).collect()).collect()
         }
     };
     let ninputs = value_in.len() + flux_in.len() + source_in.len();
-    let noutputs = points.len() + edge_out.len() + face_out.len();
-    if ninputs == 0 || noutputs == 0 {
-        return Err(Error::msg("pdeReduce needs at least one input and one output").hint("\"FluxInputs\", 1, \"OutputPoints\", [0.5; 0.5]"));
-    }
+    let noutputs = points.len() + bound_out.len() + region_out.len();
+    let equations = |name: &str, count: usize| -> Result<Vec<usize>> {
+        let Some(v) = o.get(name) else { return Ok(vec![0; count]) };
+        let d = v.to_matrix()?.data;
+        let d = if d.len() == 1 { vec![d[0]; count] } else { d.to_vec() };
+        if d.len() != count {
+            return Err(Error::msg(format!("pdeReduce: {name} has {} entries for {count}", d.len())));
+        }
+        d.iter()
+            .map(|&e| {
+                if e >= 1.0 && e.fract() == 0.0 && (e as usize) <= neq {
+                    Ok(e as usize - 1)
+                } else {
+                    Err(Error::msg(format!("pdeReduce: equation {e} does not exist (the model has {neq})")))
+                }
+            })
+            .collect()
+    };
+    let mut ie = equations("InputEquations", ninputs)?.into_iter();
+    let mut oe = equations("OutputEquations", noutputs)?.into_iter();
+    let mut inputs = Vec::new();
+    inputs.extend(value_in.into_iter().map(|s| Input::Value(s, ie.next().unwrap_or(0))));
+    inputs.extend(flux_in.into_iter().map(|s| Input::Flux(s, ie.next().unwrap_or(0))));
+    inputs.extend(source_in.into_iter().map(|s| Input::Source(s, ie.next().unwrap_or(0))));
+    let mut outputs = Vec::new();
+    outputs.extend(points.into_iter().map(|p| Output::Point(p, oe.next().unwrap_or(0))));
+    outputs.extend(bound_out.into_iter().map(|s| Output::BoundaryMean(s, oe.next().unwrap_or(0))));
+    outputs.extend(region_out.into_iter().map(|s| Output::RegionMean(s, oe.next().unwrap_or(0))));
     let modes = match o.get("Modes") {
         Some(v) => {
             let r = v.as_scalar()?;
@@ -123,82 +186,201 @@ fn reduce(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
         }
         None => 20,
     };
-    if modes > 200 {
-        return Err(Error::msg(format!("pdeReduce: {modes} modes is too many for the simulator (at most 200 states)")).hint("use fewer Modes"));
+    let static_correction = o.get("StaticCorrection").is_none_or(|v| on(Some(v)));
+    Ok(Spec { inputs, outputs, modes, static_correction })
+}
+
+fn scalar_of(c: &Coef) -> f64 {
+    match c {
+        Coef::Const(v) => v.iter().fold(0.0, |m: f64, x| m.max(x.abs())),
+        Coef::Func(_) => 0.0,
     }
-    let correction = o.get("StaticCorrection").is_none_or(|v| on(Some(v)));
-    let ef = edge_faces(&g);
-    // the model without loads; a value input as a stiff Robin condition
+}
+
+/// The discretization of a model, 2-D or 3-D.
+enum Disc {
+    Two { mesh: Mesh, ef: Vec<(usize, usize)> },
+    Three { mesh: TetMesh, faces: usize },
+}
+
+impl Disc {
+    fn assemble(&self, it: &mut Interpreter, coefs: &[CoefSet], bcs: &[Bc], n: usize) -> Result<fem::System> {
+        match self {
+            Disc::Two { mesh, ef } => fem::assemble(it, mesh, coefs, bcs, ef, None, 0.0, n),
+            Disc::Three { mesh, faces } => fem::Disc::assemble(&fem3::Problem3 { mesh, n, coefs, bcs, faces: *faces }, it, None, 0.0),
+        }
+    }
+    fn dirichlet(&self, it: &mut Interpreter, coefs: &[CoefSet], bcs: &[Bc], n: usize) -> Result<Vec<Option<f64>>> {
+        match self {
+            Disc::Two { mesh, ef } => fem::dirichlet(it, mesh, bcs, ef, None, 0.0, n),
+            Disc::Three { mesh, faces } => fem::Disc::dirichlet(&fem3::Problem3 { mesh, n, coefs, bcs, faces: *faces }, it, None, 0.0),
+        }
+    }
+    fn nodes(&self) -> usize {
+        match self {
+            Disc::Two { mesh, .. } => mesh.p.len(),
+            Disc::Three { mesh, .. } => mesh.p.len(),
+        }
+    }
+    /// The shortest boundary piece (2-D) or element edge (3-D): the h of the stiff Robin term.
+    fn hmin(&self) -> f64 {
+        match self {
+            Disc::Two { mesh, .. } => mesh.segs.iter().map(|s| (mesh.p[s.a].0 - mesh.p[s.b].0).hypot(mesh.p[s.a].1 - mesh.p[s.b].1)).fold(f64::INFINITY, f64::min),
+            Disc::Three { mesh, .. } => {
+                let mut h = f64::INFINITY;
+                for t in &mesh.t {
+                    for (i, j) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+                        let (a, b) = (mesh.p[t[i]], mesh.p[t[j]]);
+                        h = h.min(((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt());
+                    }
+                }
+                h
+            }
+        }
+    }
+    /// The basis functions at a point, as (node, weight).
+    fn point_weights(&self, p: &[f64]) -> Result<Vec<(usize, f64)>> {
+        let outside = || Error::msg(format!("pdeReduce: the output point {p:?} is outside the mesh"));
+        match self {
+            Disc::Two { mesh, .. } => {
+                let (e, xi, eta) = Locator::new(mesh).find(p[0], p[1]).ok_or_else(outside)?;
+                let (phi, _) = fem::basis(mesh.order, xi, eta);
+                Ok(mesh.element(e).into_iter().zip(phi).collect())
+            }
+            Disc::Three { mesh, .. } => {
+                let (e, l) = fem3::Locator3::new(mesh).find([p[0], p[1], p[2]]).ok_or_else(outside)?;
+                let (phi, _) = fem3::basis(mesh.order(), l);
+                Ok(mesh.element(e).into_iter().zip(phi).collect())
+            }
+        }
+    }
+}
+
+/// The reduced system of a model (see the module's description).
+pub fn reduce_model(it: &mut Interpreter, m: &PdeModel, spec: &Spec) -> Result<Reduced> {
+    let (disc, coefs, bcs, neq) = {
+        let d = m.0.borrow();
+        if d.coefs.is_empty() {
+            return Err(Error::msg("the model has no coefficients yet"));
+        }
+        let disc = if d.solid.is_some() {
+            let mesh = d.tets.clone().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
+            Disc::Three { mesh, faces: d.solid.as_ref().map_or(0, |s| s.faces()) }
+        } else {
+            let g = d.geom.clone().ok_or_else(|| Error::msg("the model has no geometry yet"))?;
+            let mesh = d.mesh.clone().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
+            Disc::Two { ef: edge_faces(&g), mesh }
+        };
+        (disc, d.coefs.clone(), d.bcs.clone(), d.neq())
+    };
+    let bword = if matches!(disc, Disc::Three { .. }) { "faces" } else { "edges" };
+    if fem::has_func(&coefs, &bcs) {
+        return Err(Error::msg("pdeReduce needs constant coefficients and boundary conditions (a linear, time-invariant model)"));
+    }
+    if coefs.iter().any(|s| !s.f.is_zero()) {
+        return Err(Error::msg("pdeReduce: the model's own f must be 0").hint("make the source an input: \"SourceInputs\", ids"));
+    }
+    for b in &bcs {
+        let own_load = match &b.kind {
+            BcKind::Dirichlet { r, .. } => !r.is_zero(),
+            BcKind::Neumann { g, .. } => !g.is_zero(),
+        };
+        if own_load {
+            return Err(Error::msg(format!("pdeReduce: the model's own boundary condition on {bword} {:?} has a nonzero value", b.edges.iter().map(|x| x + 1).collect::<Vec<_>>())).hint("make it an input: \"ValueInputs\" or \"FluxInputs\""));
+        }
+    }
+    let ninputs = spec.inputs.len();
+    let noutputs = spec.outputs.len();
+    if ninputs == 0 || noutputs == 0 {
+        return Err(Error::msg("pdeReduce needs at least one input and one output").hint("\"FluxInputs\", 1, \"OutputPoints\", [0.5; 0.5]"));
+    }
+    if spec.modes == 0 {
+        return Err(Error::msg("pdeReduce: Modes is a positive whole number"));
+    }
+    if spec.modes > MAX_STATES {
+        return Err(Error::msg(format!("pdeReduce: {} modes is too many for the simulator (at most {MAX_STATES} states)", spec.modes)).hint("use fewer Modes"));
+    }
+    let in_eq = |i: &Input| match i {
+        Input::Value(_, e) | Input::Flux(_, e) | Input::Source(_, e) => *e,
+    };
+    let out_eq = |o: &Output| match o {
+        Output::Point(_, e) | Output::BoundaryMean(_, e) | Output::RegionMean(_, e) => *e,
+    };
+    if let Some(e) = spec.inputs.iter().map(in_eq).chain(spec.outputs.iter().map(out_eq)).find(|&e| e >= neq) {
+        return Err(Error::msg(format!("pdeReduce: equation {} does not exist (the model has {neq})", e + 1)));
+    }
+    // the model without loads; a value input as a stiff Robin condition on its equation
     let zero_f: Vec<CoefSet> = coefs.iter().map(|s| CoefSet { f: Coef::zero(), ..s.clone() }).collect();
     let cmax = zero_f.iter().map(|s| scalar_of(&s.c)).fold(0.0, f64::max).max(1e-300);
-    let hmin = mesh.segs.iter().map(|s| (mesh.p[s.a].0 - mesh.p[s.b].0).hypot(mesh.p[s.a].1 - mesh.p[s.b].1)).fold(f64::INFINITY, f64::min);
-    let q = 1e6 * cmax / hmin.max(1e-300);
-    // (edges of the model's conditions are 0-based)
-    let robin = |edges: &[usize], g: f64, q: f64| Bc { edges: edges.iter().map(|e| e - 1).collect(), kind: BcKind::Neumann { g: Coef::Const(vec![g]), q: Coef::Const(vec![q]) }, comps: None };
+    let q = 1e6 * cmax / disc.hmin().max(1e-300);
+    // (the ids of the model's conditions are 0-based)
+    let robin = |ids: &[usize], g: f64, q: f64, eq: usize| Bc { edges: ids.iter().map(|e| e - 1).collect(), kind: BcKind::Neumann { g: Coef::Const(vec![g]), q: Coef::Const(vec![q]) }, comps: Some(vec![eq]) };
     let mut base_bcs = bcs.clone();
-    for e in &value_in {
-        if let Some(b) = bcs.iter().find(|b| matches!(b.kind, BcKind::Dirichlet { .. }) && b.edges.iter().any(|x| e.contains(&(x + 1)))) {
-            return Err(Error::msg(format!("pdeReduce: edges {:?} have a Dirichlet condition of the model and are a value input", b.edges.iter().map(|x| x + 1).collect::<Vec<_>>())));
+    for inp in &spec.inputs {
+        if let Input::Value(ids, eq) = inp {
+            if let Some(b) = bcs.iter().find(|b| matches!(b.kind, BcKind::Dirichlet { .. }) && b.comps(neq).contains(eq) && b.edges.iter().any(|x| ids.contains(&(x + 1)))) {
+                return Err(Error::msg(format!("pdeReduce: {bword} {:?} have a Dirichlet condition of the model and are a value input", b.edges.iter().map(|x| x + 1).collect::<Vec<_>>())));
+            }
+            base_bcs.push(robin(ids, 0.0, q, *eq));
         }
-        base_bcs.push(robin(e, 0.0, q));
     }
-    let sys = fem::assemble(it, &mesh, &zero_f, &base_bcs, &ef, None, 0.0, 1)?;
+    let sys = disc.assemble(it, &zero_f, &base_bcs, neq)?;
     let second = sys.m.is_some();
     let mass = match (&sys.m, &sys.d) {
         (Some(mm), _) => mm.clone(),
         (None, Some(d)) => d.clone(),
         (None, None) => return Err(Error::msg("pdeReduce needs a time-dependent model: d ≠ 0 (or m ≠ 0)")),
     };
-    // a load vector: the model's matrices assembled with one load switched on
-    let mut load = |bcs: Vec<Bc>, faces: Option<&[usize]>| -> Result<Vec<f64>> {
-        let mut cs: Vec<CoefSet> = zero_f.iter().map(|s| CoefSet { f: Coef::zero(), ..s.clone() }).collect();
-        if let Some(f) = faces {
+    // a load vector: the model assembled with one load switched on
+    let mut load = |bcs: Vec<Bc>, regions: Option<(&[usize], usize)>| -> Result<Vec<f64>> {
+        let mut cs = zero_f.clone();
+        if let Some((r, eq)) = regions {
             let mut s = zero_f[0].clone();
-            s.faces = Some(f.to_vec());
-            s.f = Coef::Const(vec![1.0]);
+            s.faces = Some(r.to_vec());
+            let mut f = vec![0.0; neq];
+            f[eq] = 1.0;
+            s.f = Coef::Const(f);
             cs.push(s);
         }
-        Ok(fem::assemble(it, &mesh, &cs, &bcs, &ef, None, 0.0, 1)?.f)
+        Ok(disc.assemble(it, &cs, &bcs, neq)?.f)
     };
     let mut bfull: Vec<Vec<f64>> = Vec::new();
-    for e in &value_in {
-        bfull.push(load(vec![robin(e, q, 0.0)], None)?);
+    for inp in &spec.inputs {
+        bfull.push(match inp {
+            Input::Value(ids, eq) => load(vec![robin(ids, q, 0.0, *eq)], None)?,
+            Input::Flux(ids, eq) => load(vec![robin(ids, 1.0, 0.0, *eq)], None)?,
+            Input::Source(ids, eq) => load(vec![], Some((ids, *eq)))?,
+        });
     }
-    for e in &flux_in {
-        bfull.push(load(vec![robin(e, 1.0, 0.0)], None)?);
-    }
-    for f in &source_in {
-        bfull.push(load(vec![], Some(f))?);
-    }
-    // output rows over all nodes
-    let np = mesh.p.len();
-    let mut cfull: Vec<Vec<f64>> = Vec::new();
-    let loc = Locator::new(&mesh);
-    for &(x, y) in &points {
-        let (e, xi, eta) = loc.find(x, y).ok_or_else(|| Error::msg(format!("pdeReduce: the output point ({x}, {y}) is outside the mesh")))?;
-        let (phi, _) = fem::basis(mesh.order, xi, eta);
-        let mut row = vec![0.0; np];
-        for (k, &nd) in mesh.element(e).iter().enumerate() {
-            row[nd] += phi[k];
+    // output rows over all unknowns (component-major)
+    let np = disc.nodes();
+    let dofs = np * neq;
+    let mean_of = |w: Vec<f64>, eq: usize| -> Vec<f64> {
+        let s: f64 = w[eq * np..(eq + 1) * np].iter().sum();
+        let mut row = vec![0.0; dofs];
+        for i in eq * np..(eq + 1) * np {
+            row[i] = w[i] / s;
         }
-        cfull.push(row);
-    }
-    let mean = |w: Vec<f64>| -> Vec<f64> {
-        let s: f64 = w.iter().sum();
-        w.iter().map(|v| v / s).collect()
+        row
     };
-    for e in &edge_out {
-        let w = load(vec![robin(e, 1.0, 0.0)], None)?;
-        cfull.push(mean(w));
+    let mut cfull: Vec<Vec<f64>> = Vec::new();
+    for out in &spec.outputs {
+        cfull.push(match out {
+            Output::Point(p, eq) => {
+                let mut row = vec![0.0; dofs];
+                for (nd, w) in disc.point_weights(p)? {
+                    row[eq * np + nd] += w;
+                }
+                row
+            }
+            Output::BoundaryMean(ids, eq) => mean_of(load(vec![robin(ids, 1.0, 0.0, *eq)], None)?, *eq),
+            Output::RegionMean(ids, eq) => mean_of(load(vec![], Some((ids, *eq)))?, *eq),
+        });
     }
-    for f in &face_out {
-        let w = load(vec![], Some(f))?;
-        cfull.push(mean(w));
-    }
-    // the free unknowns (the model's own Dirichlet nodes are 0)
-    let dir = fem::dirichlet(it, &mesh, &bcs, &ef, None, 0.0, 1)?;
+    // the free unknowns (the model's own Dirichlet values are 0)
+    let dir = disc.dirichlet(it, &coefs, &bcs, neq)?;
     let split = fem::split(&dir);
-    let zeros = vec![0.0; np];
+    let zeros = vec![0.0; dofs];
     let (k, _) = fem::reduce(&sys.k, &split, &zeros);
     let (mm, _) = fem::reduce(&mass, &split, &zeros);
     let damp = if second { sys.d.as_ref().map(|d| fem::reduce(d, &split, &zeros).0) } else { None };
@@ -206,10 +388,10 @@ fn reduce(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
     let restrict = |v: &[f64]| -> Vec<f64> { split.free.iter().map(|&i| v[i]).collect() };
     let b: Vec<Vec<f64>> = bfull.iter().map(|v| restrict(v)).collect();
     let c: Vec<Vec<f64>> = cfull.iter().map(|v| restrict(v)).collect();
-    let r = modes.min(n);
+    let r = spec.modes.min(n);
     let states = if second { 2 * r } else { r };
-    if states > 200 {
-        return Err(Error::msg(format!("pdeReduce: {states} states is too many for the simulator (at most 200)")).hint("use fewer Modes"));
+    if states > MAX_STATES {
+        return Err(Error::msg(format!("pdeReduce: {states} states is too many for the simulator (at most {MAX_STATES})")).hint("use fewer Modes"));
     }
     let (lam, phi) = lowest_modes(&k, &mm, r)?;
     let tiny = lam.iter().fold(0.0, |m: f64, v| m.max(v.abs())) * 1e-12;
@@ -219,7 +401,7 @@ fn reduce(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
     let cp: Vec<Vec<f64>> = c.iter().map(|ci| phi.iter().map(|ph| dot(ci, ph)).collect()).collect(); // p × r
     // the static correction
     let mut dmat = vec![vec![0.0; ninputs]; noutputs];
-    if correction {
+    if spec.static_correction {
         if lam.iter().any(|&l| l.abs() <= tiny.max(1e-300)) {
             return Err(Error::msg("pdeReduce: the model has no steady state (no Dirichlet or Robin condition), so no static correction").hint("\"StaticCorrection\", false"));
         }
@@ -275,9 +457,132 @@ fn reduce(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
         let cm = from_fn(noutputs, 2 * r, |i, t| if t < r { cp[i][t] } else { 0.0 });
         (am, bm, cm)
     };
-    let dm = from_fn(noutputs, ninputs, |i, j| dmat[i][j]);
-    let sys = Lti::ss(amat, bmat, cmat, dm, 0.0)?;
-    Ok(vec![Value::Sys(Rc::new(sys))])
+    Ok(Reduced { a: amat, b: bmat, c: cmat, d: from_fn(noutputs, ninputs, |i, j| dmat[i][j]) })
+}
+
+/// [`reduce_model`] for a model given as a value (`model = createpde()` and so on).
+pub fn reduce_value(it: &mut Interpreter, model: &Value, spec: &Spec) -> Result<Reduced> {
+    let m = model_of(Some(model), "pdeReduce")?;
+    reduce_model(it, &m, spec)
+}
+
+/// A small picture of a model for a block icon (SVG, 160×110): the mesh in faint lines, the
+/// inputs coloured and numbered where they act (boundaries as thick lines, regions shaded), the
+/// outputs as numbered dots (points) or dashed lines (boundary means). 3-D models are drawn in an
+/// oblique view of their boundary. Lines and text use `currentColor`, so the picture follows the
+/// page's colour; the input colours are fixed.
+pub fn picture(model: &Value, spec: &Spec) -> Result<String> {
+    const W: f64 = 160.0;
+    const H: f64 = 110.0;
+    const PAD: f64 = 10.0;
+    const COLOURS: [&str; 6] = ["#e4572e", "#2e86de", "#17a589", "#f39c12", "#8e44ad", "#c0392b"];
+    let m = model_of(Some(model), "pdeReduce")?;
+    let d = m.0.borrow();
+    // corner triangles (2-D) or boundary triangles (3-D) in the plane, with their face or cell
+    // (regions: 2-D faces; boundaries: edges as segments or 3-D faces as triangles)
+    let three = d.solid.is_some();
+    let project = |q: [f64; 3]| -> (f64, f64) { if three { (q[0] + 0.45 * q[1], q[2] + 0.3 * q[1]) } else { (q[0], q[1]) } };
+    let mut tris: Vec<([(f64, f64); 3], usize)> = Vec::new();
+    let mut segs: Vec<([(f64, f64); 2], usize)> = Vec::new();
+    if three {
+        let mesh = d.tets.as_ref().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
+        for (t, face) in &mesh.tri {
+            tris.push((t.map(|v| project(mesh.p[v])), *face));
+        }
+    } else {
+        let mesh = d.mesh.as_ref().ok_or_else(|| Error::msg("the model has no mesh yet").hint("generateMesh(model)"))?;
+        for (k, t) in mesh.t.iter().enumerate() {
+            tris.push((t.map(|v| mesh.p[v]), mesh.tface[k]));
+        }
+        for sg in &mesh.segs {
+            segs.push(([mesh.p[sg.a], mesh.p[sg.b]], sg.edge + 1));
+        }
+    }
+    let pts = tris.iter().flat_map(|(t, _)| t.iter().copied());
+    let (mut lo, mut hi) = ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for (x, y) in pts {
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    let sc = ((W - 2.0 * PAD) / (hi.0 - lo.0).max(1e-300)).min((H - 2.0 * PAD) / (hi.1 - lo.1).max(1e-300));
+    let (ox, oy) = ((W - sc * (hi.0 - lo.0)) / 2.0, (H - sc * (hi.1 - lo.1)) / 2.0);
+    let to = |(x, y): (f64, f64)| (ox + sc * (x - lo.0), H - oy - sc * (y - lo.1));
+    let poly = |t: &[(f64, f64); 3]| t.iter().map(|&q| { let (x, y) = to(q); format!("{x:.1},{y:.1}") }).collect::<Vec<_>>().join(" ");
+    let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">"#);
+    // shaded inputs (regions in 2-D, faces in 3-D)
+    for (k, inp) in spec.inputs.iter().enumerate() {
+        let col = COLOURS[k % COLOURS.len()];
+        let (ids, region) = match inp {
+            Input::Source(ids, _) => (ids, true),
+            Input::Value(ids, _) | Input::Flux(ids, _) => (ids, false),
+        };
+        if region != three {
+            // 2-D sources shade faces; 3-D boundary inputs shade boundary faces
+            for (t, _) in tris.iter().filter(|(_, f)| ids.contains(f)) {
+                svg += &format!(r#"<polygon points="{}" fill="{col}" fill-opacity="0.35"/>"#, poly(t));
+            }
+        }
+    }
+    // the mesh
+    let mut path = String::new();
+    for (t, _) in &tris {
+        let q = t.map(to);
+        path += &format!("M{:.1} {:.1}L{:.1} {:.1}L{:.1} {:.1}Z", q[0].0, q[0].1, q[1].0, q[1].1, q[2].0, q[2].1);
+    }
+    svg += &format!(r#"<path d="{path}" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="0.5"/>"#);
+    let label = |svg: &mut String, (x, y): (f64, f64), text: &str, col: &str| {
+        let (x, y) = (x.clamp(6.0, W - 6.0), y.clamp(9.0, H - 3.0));
+        *svg += &format!(r#"<text x="{x:.1}" y="{y:.1}" font-size="9" font-family="sans-serif" text-anchor="middle" fill="{col}" font-weight="600">{text}</text>"#);
+    };
+    let centre = |ts: Vec<&[(f64, f64); 3]>| -> Option<(f64, f64)> {
+        if ts.is_empty() {
+            return None;
+        }
+        let n = ts.len() as f64 * 3.0;
+        Some(to((ts.iter().flat_map(|t| t.iter()).map(|q| q.0).sum::<f64>() / n, ts.iter().flat_map(|t| t.iter()).map(|q| q.1).sum::<f64>() / n)))
+    };
+    // boundary inputs in 2-D: thick coloured edges; labels for all inputs
+    for (k, inp) in spec.inputs.iter().enumerate() {
+        let col = COLOURS[k % COLOURS.len()];
+        let at = match inp {
+            Input::Value(ids, _) | Input::Flux(ids, _) if !three => {
+                let mine: Vec<_> = segs.iter().filter(|(_, e)| ids.contains(e)).collect();
+                for (s, _) in &mine {
+                    let (a, b) = (to(s[0]), to(s[1]));
+                    svg += &format!(r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{col}" stroke-width="2.5" stroke-linecap="round"/>"#, a.0, a.1, b.0, b.1);
+                }
+                mine.get(mine.len() / 2).map(|(s, _)| to(((s[0].0 + s[1].0) / 2.0, (s[0].1 + s[1].1) / 2.0)))
+            }
+            Input::Value(ids, _) | Input::Flux(ids, _) | Input::Source(ids, _) => centre(tris.iter().filter(|(_, f)| ids.contains(f)).map(|(t, _)| t).collect()),
+        };
+        if let Some(q) = at {
+            label(&mut svg, (q.0, q.1 - 3.0), &format!("{}", k + 1), col);
+        }
+    }
+    // outputs
+    for (k, out) in spec.outputs.iter().enumerate() {
+        let at = match out {
+            Output::Point(p, _) => {
+                let q = to(project([p[0], p[1], p.get(2).copied().unwrap_or(0.0)]));
+                svg += &format!(r#"<circle cx="{:.1}" cy="{:.1}" r="2.5" fill="currentColor"/>"#, q.0, q.1);
+                Some(q)
+            }
+            Output::BoundaryMean(ids, _) if !three => {
+                let mine: Vec<_> = segs.iter().filter(|(_, e)| ids.contains(e)).collect();
+                for (s, _) in &mine {
+                    let (a, b) = (to(s[0]), to(s[1]));
+                    svg += &format!(r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 2"/>"#, a.0, a.1, b.0, b.1);
+                }
+                mine.get(mine.len() / 2).map(|(s, _)| to(((s[0].0 + s[1].0) / 2.0, (s[0].1 + s[1].1) / 2.0)))
+            }
+            Output::BoundaryMean(ids, _) | Output::RegionMean(ids, _) => centre(tris.iter().filter(|(_, f)| ids.contains(f)).map(|(t, _)| t).collect()),
+        };
+        if let Some(q) = at {
+            label(&mut svg, (q.0 + 7.0, q.1 + 8.0), &format!("y{}", k + 1), "currentColor");
+        }
+    }
+    svg += "</svg>";
+    Ok(svg)
 }
 
 /// The r lowest eigenpairs of K φ = λ M φ (K, M symmetric, M positive definite), M-orthonormal.
