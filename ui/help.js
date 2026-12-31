@@ -40,7 +40,7 @@
     ["PDEs", "pdepe pdeval createpde decsg geometryFromEdges generateMesh applyBoundaryCondition specifyCoefficients setInitialConditions solvepde solvepdeeig adaptmesh multicuboid multicylinder multisphere importGeometry interpolateSolution evaluateGradient findNodes pdegplot pdemesh pdeplot pdeplot3D initmesh refinemesh assema"],
     ["Signal processing", "fft ifft fft2 ifft2 fftshift ifftshift nextpow2 hilbert interpft unwrap medfilt1 sgolay sgolayfilt rms peak2peak peak2rms mag2db db2mag pow2db db2pow filter filtfilt deconv xcorr resample butter cheby1 cheby2 ellip bilinear fir1 freqz freqs hann hamming blackman kaiser rectwin periodogram pwelch spectrogram"],
     ["Optimization & root finding", "fzero fminbnd fminsearch fminunc fsolve lsqnonlin lsqcurvefit linprog quadprog fmincon intlinprog fminimax fgoalattain optimset optimget optimoptions"],
-    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh sphere cylinder ellipsoid plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text xline yline xregion yregion annotation grid axis xlim ylim zlim xticks yticks xticklabels yticklabels yyaxis plotyy view set get gca gcf saveas print exportgraphics"],
+    ["Plotting", "plot scatter bar stairs area errorbar stem pie histogram boxplot violin contour contourf imagesc heatmap surf mesh sphere cylinder ellipsoid plot3 scatter3 quiver quiver3 contour3 triplot trisurf trimesh triangulation tetramesh polarplot fill patch colormap colorbar clim caxis viridis plasma inferno magma cividis gray hot cool jet theme semilogx semilogy loglog figure clf close subplot hold title subtitle sgtitle xlabel ylabel zlabel legend text gtext ginput xline yline xregion yregion annotation grid axis xlim ylim zlim xticks yticks xticklabels yticklabels yyaxis plotyy view set get gca gcf saveas print exportgraphics"],
     ["Images", "imread imwrite imfinfo imshow image colorbar imresize imrotate rgb2gray im2double conv2 imfilter fspecial imhist"],
     ["Maps", "geoplot geoscatter geodensityplot geoshow mapshow geobasemap geolimits addCustomBasemap removeCustomBasemap readgeojson readgeoraster geotiffread georasterinfo geotiffwrite georefcells georefpostings maprefcells maprefpostings"],
     ["Typeset math", "latex show typeset"],
@@ -626,6 +626,19 @@ They all add to the current plot without <code>hold on</code>; positions may be 
 with its <code>"String"</code> at the tail) and <code>annotation("textbox", [x y w h], "String", "…")</code> (also
 <code>"rectangle"</code> and <code>"ellipse"</code>, with <code>"FaceColor"</code> and <code>"FaceAlpha"</code>). Annotations stay
 when the figure's plot is replaced.</p>
+<h3>Clicking in a figure: ginput and gtext</h3>
+<pre class="ex">plot(1:10, (1:10).^2)
+[x, y] = ginput(3)        % click three points
+gtext("here", "Color", "r")   % click where the text goes</pre>
+<p>While code waits in <code>ginput(n)</code>, the app shows its current figure over the window: each click inside the
+axes is a point, in the axes' own units (log axes, subplots and time axes too; on a time axis the values are datetimes or
+durations). <code>[x, y, button] = ginput(n)</code> also gives the mouse button (1 left, 2 middle, 3 right), and a key
+pressed with the mouse over the axes counts as a point with the key's character code. <kbd>Enter</kbd> (or Done) ends
+early with the points so far; <code>ginput</code> without a count takes points until <kbd>Enter</kbd>. <kbd>Esc</kbd>,
+the Stop button or the dialog's Stop end the run as Stop does, and the variables made so far stay.
+<code>gtext("text", …)</code> waits for one click and writes the text there with <code>text</code>'s options; a click in a
+subplot makes that subplot current. On the command line, in scripts run from a terminal and through the MCP server there
+is no window to click in, so both stop at once with an error instead of waiting.</p>
 <h3>Lines and points in 3-D</h3>
 <pre class="ex" data-fig="plots-plot3">t = linspace(0, 6*pi, 300);
 plot3(sin(t), cos(t), t / (2*pi), "LineWidth", 2, "DisplayName", "helix")
@@ -664,7 +677,10 @@ the level lines at their heights, each in its level's colour.</p>
 <p>Colour scales: <code>clim([lo hi])</code> (or <code>caxis</code>) fixes the range the colormap spans, for images,
 contours, surfaces and points coloured by value; values outside take the end colours, and
 <code>clim("auto")</code> goes back. <code>colorbar("Label", "T (°C)")</code> labels the scale and <code>colorbar off</code>
-hides it, in 3-D too. The Edit plot dialog has a <em>colour</em> row for these limits.</p>
+hides it, in 3-D too. <code>colorbar("southoutside")</code> (or <code>"Location"</code>, with <code>"westoutside"</code>,
+<code>"northoutside"</code> and the default <code>"eastoutside"</code>) moves it to another side of a flat plot; a 3-D plot
+keeps it on the right. <code>"Ticks", [0 0.5 1]</code> chooses the values marked on it and <code>"TickLabels", ["low" "mid"
+"high"]</code> what they say. The Edit plot dialog has a <em>colour</em> row for these limits.</p>
 <p>The triangle plots also take a <code>delaunayTriangulation</code> (<code>triplot(DT)</code>, <code>trisurf(DT, z)</code>) or a
 <code>triangulation(T, P)</code>, whose points may lie in space (<code>trisurf(TR)</code>).</p>
 <h3>Meshes of tetrahedra</h3>

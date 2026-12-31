@@ -63,6 +63,7 @@ pub mod sparse;
 mod plot_annot;
 mod plot_patch;
 mod plot_shapes;
+pub mod plot_clicks;
 mod plot_cmds;
 mod plot_handles;
 pub mod imaging;

@@ -64,15 +64,19 @@ function run(code, console = false, onOutput = null) {
         await new Promise((ok) => setTimeout(ok, 250));
         const r = polling ? await call("eval_progress").catch(() => null) : null;
         if (polling && r && r.output) onOutput((live += r.output));
+        // ginput and gtext: the code waits for clicks in the figure shown
+        if (polling && r && r.click) Figures.askClicks(r.click, call, stopRun);
       }
     })();
     try {
-      const r = await call("eval", { code, console });
+      // `clicks`: this window shows figures while the code runs, so ginput may wait for clicks
+      const r = await call("eval", { code, console, clicks: polling });
       renderVariables(r.variables);
       if (filesVisible()) listFiles();
       return r;
     } finally {
       polling = false;
+      Figures.endClicks(true);
       setBusy(-1);
     }
   });

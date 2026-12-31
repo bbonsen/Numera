@@ -24,6 +24,9 @@
 // An icon bar (on hover inline, always shown in a plot window) zooms in and out, resets the
 // view, switches the grid, edits titles, labels, line styles, marker sizes and axis limits, copies the plot as an
 // image and saves it (PNG, SVG, PDF) or its data (CSV).
+//
+// ginput and gtext: while the running code waits for clicks, `askClicks` shows its figure over the
+// window and sends the points back (`figure_click`); Enter ends early, Esc stops the run.
 "use strict";
 
 const Figures = (() => {
@@ -743,13 +746,132 @@ const Figures = (() => {
     return [x, y];
   }
 
+  // ------------------------------------------------------------ clicks for ginput and gtext
+  // While code waits in ginput or gtext, the kernel's `eval_progress` carries
+  // `click: { seq, svg, n, prompt }`. The figure is shown over the window; each click inside
+  // its axes is a point in data units (a key pressed over the axes counts too, with its
+  // character code as the button). After n points, or at Enter, they go back with
+  // `figure_click`. Esc and the Stop button stop the run.
+  let clickView = null;
+  // the request last answered: a poll sent before the answer may still bring it back
+  let answered = null;
+  function clickStyles() {
+    if (document.getElementById("nm-click-style")) return;
+    const st = document.createElement("style");
+    st.id = "nm-click-style";
+    st.textContent = `
+.nm-click-view{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.35)}
+.nm-click-box{background:var(--panel,#fff);color:var(--text,#111);border-radius:10px;box-shadow:0 10px 40px rgba(0,0,0,.35);padding:12px;max-width:94vw;max-height:94vh;display:flex;flex-direction:column;gap:8px}
+.nm-click-head{display:flex;gap:12px;align-items:baseline;font-size:13px}
+.nm-click-head b{font-weight:600}
+.nm-click-head .nm-click-at{margin-left:auto;font-variant-numeric:tabular-nums;opacity:.75}
+.nm-click-plot{position:relative;cursor:crosshair;overflow:auto;line-height:0}
+.nm-click-plot svg{max-width:88vw;max-height:76vh;height:auto}
+.nm-click-mark{position:absolute;width:11px;height:11px;margin:-6px 0 0 -6px;border:2px solid #dc2626;border-radius:50%;pointer-events:none}
+.nm-click-foot{display:flex;gap:8px;justify-content:flex-end;font-size:12px;align-items:center}
+.nm-click-foot span{margin-right:auto;opacity:.75}`;
+    document.head.appendChild(st);
+  }
+  // `runOver`: the run ended, so request numbers may start again (a restarted kernel)
+  function endClicks(runOver = false) {
+    if (runOver) answered = null;
+    if (!clickView) return;
+    document.removeEventListener("keydown", clickView.onKey, true);
+    clickView.el.remove();
+    clickView = null;
+  }
+  function askClicks(req, call, stop) {
+    if ((clickView && clickView.seq === req.seq) || req.seq === answered) return;
+    endClicks();
+    clickStyles();
+    const wrap = el("div", "nm-click-view");
+    const box = el("div", "nm-click-box");
+    const head = el("div", "nm-click-head");
+    const title = el("b", "");
+    title.textContent = req.prompt || "Click in the figure";
+    const at = el("span", "nm-click-at");
+    head.append(title, at);
+    const plot = el("div", "nm-click-plot");
+    plot.innerHTML = req.svg;
+    const foot = el("div", "nm-click-foot");
+    const count = el("span", "");
+    const done = el("button", "");
+    done.textContent = "Done (Enter)";
+    const stopBtn = el("button", "");
+    stopBtn.textContent = "Stop (Esc)";
+    foot.append(count, done, stopBtn);
+    box.append(head, plot, foot);
+    wrap.append(box);
+    document.body.append(wrap);
+    const points = [];
+    let mouse = null;
+    const view = { seq: req.seq, el: wrap, onKey: null };
+    const showCount = () => {
+      count.textContent = req.n ? `${points.length} of ${req.n} point${req.n === 1 ? "" : "s"}` : `${points.length} point${points.length === 1 ? "" : "s"}`;
+    };
+    showCount();
+    const finish = () => {
+      if (clickView !== view) return;
+      answered = req.seq;
+      endClicks();
+      call("figure_click", { seq: req.seq, points }).catch((e) => say(`The clicks did not reach the code: ${e}`, true));
+    };
+    const add = (cx, cy, button) => {
+      const ax = axesAt(plot, cx, cy);
+      if (!ax) return say("Click inside the axes of the plot");
+      const { X, Y } = toAxis(ax, cx, cy);
+      points.push({ x: dataX(ax, X), y: dataY(ax, Y), path: ax.path, button });
+      const r = plot.getBoundingClientRect();
+      const m = el("div", "nm-click-mark");
+      m.style.left = `${cx - r.left + plot.scrollLeft}px`;
+      m.style.top = `${cy - r.top + plot.scrollTop}px`;
+      plot.append(m);
+      showCount();
+      if (req.n && points.length >= req.n) finish();
+    };
+    plot.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      add(ev.clientX, ev.clientY, ev.button === 1 ? 2 : ev.button === 2 ? 3 : 1);
+    });
+    plot.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    plot.addEventListener("mousemove", (ev) => {
+      mouse = { cx: ev.clientX, cy: ev.clientY };
+      const ax = axesAt(plot, ev.clientX, ev.clientY);
+      if (!ax) return (at.textContent = "");
+      const { X, Y } = toAxis(ax, ev.clientX, ev.clientY);
+      at.textContent = readout(ax, dataX(ax, X), dataY(ax, Y));
+    });
+    plot.addEventListener("mouseleave", () => { mouse = null; at.textContent = ""; });
+    done.addEventListener("click", finish);
+    stopBtn.addEventListener("click", () => stop && stop());
+    view.onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (stop) stop();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        finish();
+      } else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && mouse) {
+        // a key over the axes: a point with the key's character code as its button
+        e.preventDefault();
+        e.stopPropagation();
+        add(mouse.cx, mouse.cy, e.key.codePointAt(0));
+      }
+    };
+    document.addEventListener("keydown", view.onKey, true);
+    clickView = view;
+    done.focus();
+  }
+
   function el(tag, cls) {
     const e = document.createElement(tag);
     e.className = cls;
     return e;
   }
 
-  return { attach, limitsFrom, zoomHistory, limitText, limitAxes, axisName, ticksText, ticksFrom };
+  return { attach, askClicks, endClicks, limitsFrom, zoomHistory, limitText, limitAxes, axisName, ticksText, ticksFrom };
 })();
 
 if (typeof module !== "undefined" && module.exports) {

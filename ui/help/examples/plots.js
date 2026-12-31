@@ -114,6 +114,20 @@ colorbar</pre>
 colorbar("Label", "value")
 title("magic(8)")</pre>
 
+<pre class="ex" data-fig="fn-colorbar-2">[X, Y] = meshgrid(-2:0.1:2);
+contourf(X, Y, X .* exp(-X.^2 - Y.^2), 10)
+colorbar("southoutside", "Ticks", [-0.4 0 0.4], "TickLabels", ["low" "zero" "high"], "Label", "height")</pre>
+
+<pre class="ex" data-fig="fn-histogram-2">% a categorical array: one bar per category, in category order
+sizes = categorical(["M" "S" "L" "M" "M" "XL" "S" "M" "L"], ["S" "M" "L" "XL"]);
+histogram(sizes)
+title("Shirts sold by size")</pre>
+
+<pre class="ex" data-fig="fn-bar-2">% bars named by a categorical array stand in category order
+day = categorical(["Wed" "Mon" "Tue"], ["Mon" "Tue" "Wed"]);
+bar(day, [12 7 9])
+ylabel("orders")</pre>
+
 <pre class="ex" data-fig="fn-clim">imagesc(magic(8))
 colorbar
 clim([10 50])      % values below 10 and above 50 take the end colours

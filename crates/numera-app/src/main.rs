@@ -54,6 +54,10 @@ async fn kernel(cmd: String, args: Json, state: tauri::State<'_, KernelHandle>) 
         // the output of the running eval so far, read while the kernel's thread runs it
         return Ok(numera_kernel::eval_progress(&state.2));
     }
+    if cmd == "figure_click" {
+        // the clicks ginput waits for, while the kernel's thread waits in it
+        return numera_kernel::figure_click(&state.2, &args);
+    }
     let (tx, rx) = channel();
     state.0.lock().map_err(|e| e.to_string())?.send((cmd, args, tx)).map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(|e| e.to_string())?)

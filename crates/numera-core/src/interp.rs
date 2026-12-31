@@ -103,6 +103,9 @@ pub struct Interpreter {
     /// Where printed text goes as it is printed (see [`Interpreter::set_output_sink`]);
     /// None keeps it in `output` until the run ends.
     sink: Option<OutputSink>,
+    /// Who answers `ginput` and `gtext`: a window that shows the figure and waits for clicks
+    /// (see [`Interpreter::set_click_source`]); None where there is no window.
+    pub(crate) clicks: Option<crate::plot_clicks::ClickSource>,
     /// Figures produced by plot commands since the last `take_figures`.
     pub figures: Vec<Figure>,
     /// The code comes line by line from a prompt: `hold` and `subplot` then go on with a plot
@@ -171,6 +174,7 @@ impl Interpreter {
             builtins: FxMap::default(),
             output: String::new(),
             sink: None,
+            clicks: None,
             figures: Vec::new(),
             interactive: false,
             end_ctx: Vec::new(),
@@ -415,6 +419,17 @@ impl Interpreter {
     /// Collect printed text again (the default).
     pub fn clear_output_sink(&mut self) {
         self.sink = None;
+    }
+
+    /// Let `ginput` and `gtext` ask `source` for clicks in a figure: the app shows the figure
+    /// and waits. Without one (the command line, scripts, the MCP server) they fail at once.
+    pub fn set_click_source(&mut self, source: impl FnMut(&crate::plot_clicks::ClickAsk) -> std::result::Result<Vec<crate::plot_clicks::Click>, String> + 'static) {
+        self.clicks = Some(Box::new(source));
+    }
+
+    /// No more clicks: `ginput` fails again.
+    pub fn clear_click_source(&mut self) {
+        self.clicks = None;
     }
 
     /// Before reading from the console (`input`): text printed so far is shown first.

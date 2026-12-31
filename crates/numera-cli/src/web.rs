@@ -188,6 +188,9 @@ impl Server {
             } else if cmd == "eval_progress" {
                 // the output of the running eval so far, read while the kernel's thread runs it
                 Ok(numera_kernel::eval_progress(&self.live))
+            } else if cmd == "figure_click" {
+                // the clicks ginput waits for, while the kernel's thread waits in it
+                numera_kernel::figure_click(&self.live, &args)
             } else {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let sent = self.kernel.lock().map_err(|e| e.to_string()).and_then(|k| k.send((cmd.to_string(), args, tx)).map_err(|e| e.to_string()));

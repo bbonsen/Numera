@@ -567,6 +567,21 @@ pub(crate) fn interpreter_of_value(v: &Value) -> Result<crate::tex::Interp> {
     crate::tex::Interp::parse(&s).ok_or_else(|| Error::msg(format!("the interpreter is \"tex\", \"latex\" or \"none\", not \"{s}\"")))
 }
 
+/// The options `colorbar` takes as name–value pairs (some only for MATLAB's sake).
+const CBAR_OPTIONS: &[&str] = &["location", "ticks", "ticklabels", "label", "interpreter", "direction", "limits", "fontsize", "color", "ticklabelinterpreter", "box"];
+
+/// A colorbar side by MATLAB's name; the inside places go to the same side, outside.
+fn cbar_loc(w: &str) -> Option<crate::plot::CbarLoc> {
+    use crate::plot::CbarLoc::*;
+    Some(match w {
+        "eastoutside" | "east" => East,
+        "westoutside" | "west" => West,
+        "northoutside" | "north" => North,
+        "southoutside" | "south" => South,
+        _ => return None,
+    })
+}
+
 /// Plot text marked with its interpreter (unmarked text is read as TeX).
 pub(crate) fn marked(s: String, mode: Option<crate::tex::Interp>) -> String {
     match mode {
@@ -1208,7 +1223,111 @@ fn bins_from(data: &[f64], v: Option<&Value>) -> Result<Vec<f64>> {
     }
 }
 
+/// `histogram(C)` of a categorical array: a bar per category, in category order (or only
+/// the categories given), with the names on the x axis. Undefined values are not counted.
+fn categorical_histogram(c: crate::data::categorical::Categorical, rest: &[Value]) -> Result<Figure> {
+    let names = &c.cats.names;
+    let mut k = 0;
+    // which categories, in which order: all of them, or those given
+    let mut shown: Vec<usize> = (0..names.len()).collect();
+    let pick = |v: &Value| -> Result<Vec<usize>> {
+        let (_, _, want) = crate::strings::to_strings(v).map_err(|_| Error::msg("the categories to show are texts, e.g. [\"red\" \"blue\"]"))?;
+        want.iter()
+            .map(|w| names.iter().position(|n| n == w).ok_or_else(|| Error::msg(format!("\"{w}\" is not a category")).hint(format!("the categories are {}", names.join(", ")))))
+            .collect()
+    };
+    if let Some(v) = rest.first().filter(|v| !is_text(v) || !matches!(v.text().map(str::to_lowercase).as_deref(), Some("normalization" | "categories" | "displayorder" | "facecolor" | "displayname" | "title" | "xlabel" | "ylabel" | "color"))) {
+        shown = pick(v)?;
+        k = 1;
+    }
+    let mut norm = "count".to_string();
+    let mut order = "data".to_string();
+    let mut opts = Vec::new();
+    while k < rest.len() {
+        let key = rest[k].text().map(str::to_lowercase);
+        let val = rest.get(k + 1);
+        match (key.as_deref(), val) {
+            (Some("categories"), Some(v)) => shown = pick(v)?,
+            (Some("normalization"), Some(v)) => norm = str_of(v, "normalization")?.to_lowercase(),
+            (Some("displayorder"), Some(v)) => order = str_of(v, "DisplayOrder")?.to_lowercase(),
+            _ => {
+                opts.extend(rest[k..(k + 2).min(rest.len())].iter().cloned());
+            }
+        }
+        k += 2;
+    }
+    let mut count = vec![0.0; names.len()];
+    for &code in &c.codes.data {
+        if code > 0.0 {
+            count[code as usize - 1] += 1.0;
+        }
+    }
+    let mut bars: Vec<(String, f64)> = shown.iter().map(|&i| (names[i].clone(), count[i])).collect();
+    match order.as_str() {
+        "data" => {}
+        "descend" => bars.sort_by(|a, b| b.1.total_cmp(&a.1)),
+        "ascend" => bars.sort_by(|a, b| a.1.total_cmp(&b.1)),
+        o => return Err(Error::msg(format!("unknown DisplayOrder \"{o}\"")).hint("use \"data\" (category order), \"ascend\" or \"descend\"")),
+    }
+    let total: f64 = bars.iter().map(|b| b.1).sum::<f64>().max(1.0);
+    let ylabel = match norm.as_str() {
+        "count" => "count",
+        "probability" => {
+            bars.iter_mut().for_each(|b| b.1 /= total);
+            "probability"
+        }
+        "percentage" => {
+            bars.iter_mut().for_each(|b| b.1 *= 100.0 / total);
+            "percent"
+        }
+        o => return Err(Error::msg(format!("unknown normalization \"{o}\" for categories")).hint("use count, probability or percentage")),
+    };
+    let x = Matrix::row_vec((1..=bars.len()).map(|i| i as f64).collect());
+    let y = Matrix::row_vec(bars.iter().map(|b| b.1).collect());
+    let mut args = vec![Value::Num(x), Value::Num(y)];
+    args.extend(opts);
+    let mut fig = xy_figure(args, PlotKind::Bar)?;
+    fig.ylabel = fig.ylabel.or(Some(ylabel.into()));
+    fig.xticklabels = bars.iter().enumerate().map(|(i, b)| (i as f64 + 1.0, as_typed(&b.0))).collect();
+    Ok(fig)
+}
+
+/// Tick labels at their positions.
+type TickLabels = Vec<(f64, String)>;
+
+/// `bar(C, y)` with a categorical C: the bars go in category order (the categories that
+/// occur), named on the x axis. Returns the arguments with C as positions 1, 2, … and the labels.
+fn categorical_bar(mut a: Vec<Value>) -> Result<(Vec<Value>, TickLabels)> {
+    let Some(c) = a.first().and_then(crate::data::categorical::of) else { return Ok((a, vec![])) };
+    if a.len() < 2 || is_text(&a[1]) {
+        return Err(Error::msg("give bar(C, y): a categorical C names the bars of the values y").hint("histogram(C) counts the categories"));
+    }
+    let mut seen = vec![false; c.cats.names.len()];
+    for &code in &c.codes.data {
+        if code == 0.0 {
+            return Err(Error::msg("bar(C, y): C has undefined values, which name no bar"));
+        }
+        let k = code as usize - 1;
+        if seen[k] {
+            return Err(Error::msg(format!("bar(C, y): the category \"{}\" comes twice", c.cats.names[k])).hint("give each category once"));
+        }
+        seen[k] = true;
+    }
+    // positions in category order, among the categories that occur
+    let pos: Vec<usize> = seen.iter().scan(0, |n, &s| {
+        *n += s as usize;
+        Some(*n)
+    }).collect();
+    let x = c.codes.map(|code| pos[code as usize - 1] as f64);
+    let labels = (0..seen.len()).filter(|&k| seen[k]).map(|k| (pos[k] as f64, as_typed(&c.cats.names[k]))).collect();
+    a[0] = Value::Num(x);
+    Ok((a, labels))
+}
+
 fn histogram(a: Vec<Value>) -> Result<Figure> {
+    if let Some(c) = a.first().and_then(crate::data::categorical::of) {
+        return categorical_histogram(c, &a[1..]);
+    }
     let ex = expand_table(a)?;
     let a = ex.args;
     if ex.text.first().is_some_and(Option::is_some) {
@@ -2532,16 +2651,24 @@ pub fn register(it: &mut Interpreter) {
     crate::plot_annot::register(it);
     crate::plot_patch::register(it);
     crate::plot_shapes::register(it);
+    crate::plot_clicks::register(it);
     for (name, kind, help) in [
         ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\").\n  f = plot(...) also gives the figure's number, for figure(f) or saveas(f, \"plot.png\")."),
         ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot.\n  scatter(x, y, s, c) sizes each marker (area in points², 36 is the usual size; one or one per point) and colours it:\n  c is one colour (\"r\", [1 0 0]), one value per point (through the colormap; colorbar shows the scale) or N×3 RGB rows.\n  Then a marker (\"^\", \"s\", \"d\") and \"filled\" for solid markers (outlines otherwise)"),
-        ("bar", PlotKind::Bar, "bar(y) / bar(x, y, ...) — bar chart; bar(T, \"category\", \"value\") labels the bars; same options as plot"),
+        ("bar", PlotKind::Bar, "bar(y) / bar(x, y, ...) — bar chart; bar(T, \"category\", \"value\") labels the bars; bar(C, y) with a categorical C puts\n  the bars in category order with their names; same options as plot"),
         ("stairs", PlotKind::Stairs, "stairs(x, y, ...) — staircase plot (for discrete-time signals); same options as plot"),
         ("area", PlotKind::Area, "area(x, y, ...) — line plot with the area down to zero filled; same options as plot"),
         ("stem", PlotKind::Stem, "stem(x, y, ...) — stems from zero with a marker at each value (discrete signals); same options as plot"),
     ] {
         it.register(name, help, move |it, a, nargout| {
-            let fig = if kind == PlotKind::Scatter && is_bubble_call(&a) { bubbles_figure(a)? } else { xy_figure(strip_filled(a, kind), kind)? };
+            let fig = if kind == PlotKind::Scatter && is_bubble_call(&a) {
+                bubbles_figure(a)?
+            } else if kind == PlotKind::Bar && a.first().and_then(crate::data::categorical::of).is_some() {
+                let (a, labels) = categorical_bar(a)?;
+                Figure { xticklabels: labels, ..xy_figure(a, kind)? }
+            } else {
+                xy_figure(strip_filled(a, kind), kind)?
+            };
             push_lines(it, fig, nargout)
         });
     }
@@ -2632,7 +2759,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "histogram",
-        "histogram(x) / histogram(x, nbins) / histogram(x, edges) — histogram with automatic bins; histogram(T, \"col\").\n  Options: \"bins\", \"normalization\" (\"count\", \"probability\", \"pdf\"), and the plot options.",
+        "histogram(x) / histogram(x, nbins) / histogram(x, edges) — histogram with automatic bins; histogram(T, \"col\").\n  Options: \"bins\", \"normalization\" (\"count\", \"probability\", \"pdf\"), and the plot options.\n  histogram(C) of a categorical array counts each category, in category order, with the names on the axis;\n  histogram(C, [\"a\" \"b\"]) or \"Categories\" shows only those; \"DisplayOrder\", \"descend\" sorts by count;\n  \"Normalization\", \"probability\" or \"percentage\"",
         |it, a, _| {
             let fig = histogram(a)?;
             it.push_figure(fig);
@@ -3189,27 +3316,74 @@ pub fn register(it: &mut Interpreter) {
         apply_axis(it.current_axes()?, &v)
             .map(|_| vec![])
     });
-    it.register("colorbar", "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity),\n  contours, surfaces, or markers coloured by value (scatter(x, y, s, c), scatter3). colorbar(\"Label\", \"T (°C)\") shows it with a label\n  beside it; clim([lo hi]) sets its range", |it, a, _| {
-        let mut a = a;
-        if a.first().and_then(Value::text).is_some_and(|s| s.eq_ignore_ascii_case("label")) {
-            let Some(l) = a.get(1) else { return Err(Error::msg("give colorbar(\"Label\", \"text\")")) };
-            let l = str_of(l, "the colorbar label")?;
-            let mode = interpreter_in(&a[2..])?;
-            it.current_axes()?.clabel = Some(marked(l, mode));
-            a.drain(..2);
-            if mode.is_some() {
-                let k = a.iter().position(|v| v.text().is_some_and(|t| t.eq_ignore_ascii_case("interpreter"))).unwrap_or(0);
-                a.drain(k..k + 2);
+    it.register(
+        "colorbar",
+        "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity),\n  contours, surfaces, or markers coloured by value (scatter(x, y, s, c), scatter3). colorbar(\"southoutside\") puts it under the\n  plot (also \"westoutside\", \"northoutside\", \"eastoutside\", the default; a 3-D plot keeps it on the right). Options:\n  \"Location\", side; \"Ticks\", [0 0.5 1] (the values marked); \"TickLabels\", [\"low\" \"mid\" \"high\"] (what they say, in order);\n  \"Label\", \"T (°C)\" (beside or under it; \"Interpreter\", \"latex\" for its label). clim([lo hi]) sets its range",
+        |it, a, _| {
+            let mut on = true;
+            let mut k = 0;
+            // one word first: on, off or a side
+            if let Some(w) = a.first().and_then(Value::text) {
+                let w = w.to_lowercase();
+                match w.as_str() {
+                    "on" | "show" => k = 1,
+                    "off" | "hide" => {
+                        on = false;
+                        k = 1;
+                    }
+                    _ => {
+                        if let Some(loc) = cbar_loc(&w) {
+                            it.current_axes()?.cbar.loc = loc;
+                            k = 1;
+                        } else if !CBAR_OPTIONS.contains(&w.as_str()) {
+                            return Err(Error::msg(format!("unknown colorbar mode \"{w}\""))
+                                .hint("use colorbar, colorbar off, a side such as colorbar(\"southoutside\"), or options such as \"Ticks\""));
+                        }
+                    }
+                }
             }
-        }
-        let on = match a.first() {
-            None => true,
-            Some(v) => match str_of(v, "the colorbar mode")?.to_lowercase().as_str() {
-                "on" | "show" | "eastoutside" | "east" => true,
-                "off" | "hide" => false,
-                m => return Err(Error::msg(format!("unknown colorbar mode \"{m}\"")).hint("use colorbar, colorbar on or colorbar off")),
-            },
-        };
+            let mode = interpreter_in(&a[k..])?;
+            while k < a.len() {
+                let key = str_of(&a[k], "a colorbar option")?.to_lowercase();
+                let val = a.get(k + 1).ok_or_else(|| Error::msg(format!("colorbar option \"{key}\" needs a value")))?;
+                match key.as_str() {
+                    "location" => {
+                        let w = str_of(val, "the colorbar location")?;
+                        it.current_axes()?.cbar.loc = cbar_loc(&w.to_lowercase()).ok_or_else(|| {
+                            Error::msg(format!("unknown colorbar location \"{w}\"")).hint("use \"eastoutside\" (the default), \"westoutside\", \"northoutside\" or \"southoutside\"")
+                        })?;
+                    }
+                    "ticks" => {
+                        let t = val.to_matrix()?.data;
+                        if t.iter().any(|v| !v.is_finite()) {
+                            return Err(Error::msg("the colorbar ticks must be finite numbers"));
+                        }
+                        if t.windows(2).any(|w| w[1] <= w[0]) {
+                            return Err(Error::msg("the colorbar ticks must rise, e.g. [0 0.5 1]"));
+                        }
+                        it.current_axes()?.cbar.ticks = Some(t);
+                    }
+                    "ticklabels" => {
+                        let (_, _, l) = crate::strings::to_strings(val).map_err(|_| Error::msg("TickLabels are texts, e.g. [\"low\" \"high\"]"))?;
+                        it.current_axes()?.cbar.labels = Some(l);
+                    }
+                    "label" => {
+                        let l = str_of(val, "the colorbar label")?;
+                        it.current_axes()?.clabel = Some(marked(l, mode));
+                    }
+                    m if CBAR_OPTIONS.contains(&m) => {}
+                    m => {
+                        return Err(Error::msg(format!("unknown colorbar option \"{m}\"")).hint("options: Location, Ticks, TickLabels, Label (and colorbar off)"));
+                    }
+                }
+                k += 2;
+            }
+            let f = it.current_axes()?;
+            if let (Some(t), Some(l)) = (&f.cbar.ticks, &f.cbar.labels) {
+                if l.len() > t.len() {
+                    return Err(Error::msg(format!("{} tick labels for {} colorbar ticks", l.len(), t.len())).hint("give one label per tick"));
+                }
+            }
         let f = it.current_axes()?;
         let mut found = false;
         for l in f.layers.iter_mut() {
@@ -3239,7 +3413,8 @@ pub fn register(it: &mut Interpreter) {
             return Err(Error::msg("the current plot has nothing to show a colour scale for").hint("colorbar goes with grey or indexed images (imshow, image), imagesc, contour and geodensity; a true-colour image has no colour scale"));
         }
         none()
-    });
+    },
+    );
     it.register("view", "view(az, el) — viewing angles in degrees of the current surf/mesh plot (default -37.5, 30); view(2) looks from above", |it, a, _| {
         let (az, el) = match a.as_slice() {
             [v] if v.as_scalar().ok() == Some(2.0) => (0.0, 90.0),
