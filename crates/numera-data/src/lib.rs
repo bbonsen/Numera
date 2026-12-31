@@ -24,6 +24,7 @@ pub mod lazy;
 pub mod lazytable;
 pub mod hdf5;
 pub mod images;
+mod gif_anim;
 pub mod json;
 pub mod mat;
 pub mod xlsx;
@@ -38,6 +39,7 @@ use std::sync::Arc;
 /// the other Numera crates.
 pub fn register(it: &mut Interpreter) {
     images::register(it);
+    numera_core::plot::export::set_gif_encoder(gif_anim::encode);
     geojson::register(it);
     georaster::register(it);
     lazy::register(it);

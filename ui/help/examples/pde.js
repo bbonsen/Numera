@@ -225,6 +225,27 @@ inner = find(dl(6, :) &gt; 0 &amp; dl(7, :) &gt; 0);    % the borders x = 1 and 
 at1 = inner(dl(2, inner) == 1);
 dl1 = csgdel(dl, [], at1);
 max(max(dl1(6:7, :)))      % two faces left</pre>
+<pre class="ex" data-fig="fn-movie">% a travelling wave: draw each frame, keep it, then play them in the figure
+x = linspace(0, 1, 100);
+figure(1)
+for k = 1:12
+    plot(x, sin(2*pi*(x - k/12)), "xlim", [0 1], "ylim", [-1.2 1.2], "title", sprintf("frame %d", k));
+    F(k) = getframe;
+end
+movie(F, 0, 6)              % over and over, 6 frames per second; saveas(gcf, "wave.gif") for a GIF</pre>
+<pre class="ex" data-fn="getframe">% heat spreading from the left edge: one frame per time, on a fixed colour scale
+model = createpde(); geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.1);
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+applyBoundaryCondition(model, "dirichlet", "Edge", 4, "u", 1);
+setInitialConditions(model, 0);
+t = linspace(0, 0.5, 11); r = solvepde(model, t);
+figure(1)
+for k = 1:numel(t)
+    pdeplot(model, "XYData", r.NodalSolution(:, k), "ColorLimits", [0 1], "Title", sprintf("t = %.2f", t(k)));
+    F(k) = getframe;
+end
+numel(F)                    % 11 frames; movie(F) plays them</pre>
 <pre class="ex" data-fig="fn-pdeReduce">% a plate heated through its right edge, left edge held at a temperature: 2 inputs,
 % the temperature in the middle as the output, reduced to its 12 lowest modes
 model = createpde();
