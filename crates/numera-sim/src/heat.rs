@@ -44,6 +44,69 @@ pub fn check_step(solver: Solver, dt: f64, length: f64, nodes: usize, k: f64, rh
     Ok(())
 }
 
+/// The most states whose eigenvalues [`check_ss_step`] computes (beyond, it checks nothing).
+const MOST_CHECKED: usize = 400;
+
+/// An explicit fixed-step solver keeps a decaying mode λ (Re λ < 0) of `ẋ = A x` decaying only
+/// when dt·λ lies in its stability region (|R(dt·λ)| ≤ 1, R(z) = 1 + z for Euler and the
+/// Taylor polynomial of degree 4 for RK4). Refuse a dt outside it for the fastest such mode,
+/// with the largest dt that works (as for `heat1d`; a reduced PDE is a `state_space` block).
+/// Modes that do not decay (Re λ ≥ 0) are the model's own and not checked.
+pub fn check_ss_step(solver: Solver, dt: f64, a: &[Vec<f64>]) -> Result<(), String> {
+    let name = match solver {
+        Solver::Euler => "euler",
+        Solver::Rk4 => "rk4",
+        _ => return Ok(()),
+    };
+    let n = a.len();
+    if n == 0 || n > MOST_CHECKED || a.iter().any(|r| r.len() != n || r.iter().any(|v| !v.is_finite())) {
+        return Ok(());
+    }
+    let Ok(eig) = numera_core::Matrix::from_rows(a).eigenvalues() else { return Ok(()) };
+    let amp = |h: f64, (re, im): (f64, f64)| -> f64 {
+        let z = (h * re, h * im);
+        let mul = |a: (f64, f64), b: (f64, f64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+        // R(z) = Σ z^k / k! up to the solver's order, by Horner
+        let order = if solver == Solver::Euler { 1 } else { 4 };
+        let mut r = (1.0, 0.0);
+        for k in (1..=order).rev() {
+            let t = mul(r, z);
+            r = (1.0 + t.0 / k as f64, t.1 / k as f64);
+        }
+        r.0.hypot(r.1)
+    };
+    let tol = 1e-9;
+    let mut worst: Option<(f64, (f64, f64))> = None;
+    for &l in eig.iter().filter(|l| l.0 < 0.0) {
+        if amp(dt, l) <= 1.0 + tol {
+            continue;
+        }
+        // the largest stable step for this mode: stable just above 0, unstable at dt
+        let (mut lo, mut hi) = (0.0, dt);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if amp(mid, l) <= 1.0 + tol {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if worst.is_none_or(|(w, _)| lo < w) {
+            worst = Some((lo, l));
+        }
+    }
+    match worst {
+        None => Ok(()),
+        Some((h, (re, im))) => {
+            let mode = if im.abs() > 1e-12 * re.abs() { format!("{re:.4} ± {:.4}i", im.abs()) } else { format!("{re:.4}") };
+            Err(format!(
+                "its fastest decaying mode has the eigenvalue {mode} 1/s, for which the fixed-step {name} solver is stable only up to dt = {h:.4}, \
+                 not {dt}: use a smaller dt, fewer states (modes), or a stiff solver (rodas4, or ros2 at a fixed step)"
+            ))
+        }
+    }
+}
+
 /// The state-space realisation of a `heat1d` block.
 #[allow(clippy::too_many_arguments)]
 pub fn heat_ss(length: f64, nodes: usize, k: f64, rho: f64, cp: f64, left: HeatBc, right: HeatBc, t0: &Vals, source: bool, points: &[f64]) -> Result<Ss, String> {

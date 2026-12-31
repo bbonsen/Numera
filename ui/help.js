@@ -1707,7 +1707,9 @@ at the <b>points</b> you list, e.g. <code>0 0.25 0.5</code>. It is discretized i
 <code>pdepe</code>, so the solver integrates the nodes' temperatures, and energy is kept exactly. It linearizes exactly and
 generates C. More nodes are finer but stiffer: a fixed-step <code>rk4</code> needs dt below about 0.7·h²·ρ·cp/k (h the node
 spacing) and says so when it is too large; use <code>rodas4</code>, fewer nodes or a smaller step. See
-<code>examples/heat_rod.nsim</code>.</p>
+<code>examples/heat_rod.nsim</code>. A <b>State space</b> block is checked the same way: under <code>euler</code> or <code>rk4</code>, a step
+too large for its fastest decaying mode (an eigenvalue of A) is refused with the largest step that works, as happens with a
+reduced PDE model of many modes.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
 inputs and parameters, such as <code>temp &gt; hot</code>), decisions in columns with T, F or – (either) per condition (click a cell
 to change it), and per decision the numbered actions it runs (<code>speed = 2;</code>). Each run the first decision whose column
