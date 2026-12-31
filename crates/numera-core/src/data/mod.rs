@@ -248,6 +248,9 @@ pub struct Table {
     /// The categories of categorical columns, by column name. The column holds the text
     /// of each value (empty for undefined); `T.c` gives the categorical array back.
     pub categories: BTreeMap<String, std::rc::Rc<categorical::Cats>>,
+    /// The calendar-duration columns, by name. The column holds the text of each value
+    /// (`1y 2mo 3d 04:05:06`); `T.c` gives the calendar durations back.
+    pub caldurs: std::collections::BTreeSet<String>,
 }
 
 
@@ -403,6 +406,7 @@ impl Table {
             zones: self.zones.clone(),
             row_times: self.row_times,
             categories: self.categories.clone(),
+            caldurs: self.caldurs.clone(),
             ..Default::default()
         }
     }
@@ -484,7 +488,8 @@ impl Table {
         let row_times = self.row_times && idx.first() == Some(&0);
         let zones = self.zones.iter().filter(|(n, _)| names.contains(n)).map(|(n, z)| (n.clone(), z.clone())).collect();
         let categories = self.categories.iter().filter(|(n, _)| names.contains(n)).map(|(n, c)| (n.clone(), c.clone())).collect();
-        Table { units: self.units_for(&names), descriptions, zones, categories, row_names: self.row_names.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect(), row_times, ..self.meta() }
+        let caldurs = self.caldurs.iter().filter(|n| names.contains(n)).cloned().collect();
+        Table { units: self.units_for(&names), descriptions, zones, categories, caldurs, row_names: self.row_names.clone(), names, cols: idx.iter().map(|&i| self.cols[i].clone()).collect(), row_times, ..self.meta() }
     }
     pub fn head(&self, n: usize) -> Table {
         self.take_rows(&(0..n.min(self.nrows())).collect::<Vec<_>>())
@@ -528,6 +533,9 @@ impl Table {
         }
         if let Some(c) = self.categories.remove(&old) {
             self.categories.insert(new.to_string(), c);
+        }
+        if self.caldurs.remove(&old) {
+            self.caldurs.insert(new.to_string());
         }
         self.names[i] = new.to_string();
         Ok(())
@@ -672,6 +680,9 @@ impl Table {
             if let Some(c) = self.categories.get(k) {
                 t.categories.insert(k.clone(), c.clone());
             }
+            if self.caldurs.contains(k) {
+                t.caldurs.insert(k.clone());
+            }
         }
         for m in methods.iter().map(|m| m.trim().to_lowercase()).filter(|m| !m.is_empty() && m != "count") {
             for d in &data_names {
@@ -758,6 +769,11 @@ impl Table {
                 Some(c) => out.categories.insert(n.clone(), c.clone()),
                 None => out.categories.remove(&n),
             };
+            if other.caldurs.contains(name) {
+                out.caldurs.insert(n.clone());
+            } else {
+                out.caldurs.remove(&n);
+            }
             out.names.push(n);
             out.cols.push(col);
         }

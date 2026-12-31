@@ -1488,6 +1488,7 @@ impl Interpreter {
                 }
                 Value::Time(t) => t.with_secs(t.secs.transpose()),
                 v if crate::calendar::of(&v).is_some() => crate::calendar::transpose(&v).expect("calendar duration"),
+                v if crate::data::categorical::of(&v).is_some() => crate::data::categorical::transpose(&v).expect("categorical"),
                 v @ (Value::Cell(_) | Value::Struct(_)) if v.dims().len() > 2 => {
                     return Err(Error::msg("Transpose is not defined for arrays with more than two dimensions").hint("use permute(A, [2 1 3]) to swap the first two dimensions"))
                 }
@@ -1790,6 +1791,12 @@ impl Interpreter {
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Sym(_))) {
             return crate::symbolic::concat(&evaluated);
         }
+        if let Some(r) = crate::data::categorical::concat(&evaluated) {
+            return r;
+        }
+        if let Some(r) = crate::calendar::concat(&evaluated) {
+            return r;
+        }
         if evaluated.iter().flatten().any(|v| matches!(v, Value::Cell(_) | Value::Struct(_)) || crate::classes::is_user_handle(v)) {
             return containers::concat(evaluated);
         }
@@ -1928,6 +1935,12 @@ impl Interpreter {
             Err(args) => args,
         };
         if let Some(r) = crate::symbolic::overload(self, name, &args, nargout) {
+            return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
+        }
+        if matches!(name, "horzcat" | "vertcat" | "cat") && args.iter().any(|v| crate::data::categorical::of(v).is_some() || crate::calendar::of(v).is_some()) {
+            return crate::calendar::cat_call(name, &args).map(|v| vec![v]);
+        }
+        if let Some(r) = crate::calendar::overload(name, &args) {
             return r.map_err(|e| if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } });
         }
         if let Some(r) = crate::data::categorical::overload(self, name, &args) {
@@ -2662,6 +2675,10 @@ impl Interpreter {
             // c(k) = "blue": a new categorical array (it is a value, not a handle)
             let keys = self.eval_args(args)?;
             return crate::data::categorical::assign(&c, &keys, &rhs);
+        }
+        if let Some(c) = cur.as_ref().and_then(crate::calendar::of) {
+            let keys = self.eval_args(args)?;
+            return crate::calendar::assign(&c, &keys, &rhs);
         }
         if let Some(Value::Handle(h)) = &cur {
             // m(key) = v changes the map itself (a handle), so every copy sees it

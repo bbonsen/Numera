@@ -577,7 +577,10 @@ fn outerjoin(it: &Interpreter, a: &[Value]) -> Result<Table> {
             out.zones.insert(name.clone(), z.clone());
         }
         if let Some(c) = from.categories.get(src) {
-            out.categories.insert(name, c.clone());
+            out.categories.insert(name.clone(), c.clone());
+        }
+        if from.caldurs.contains(src) {
+            out.caldurs.insert(name);
         }
     };
     for (c, n) in ta.names.iter().enumerate() {
@@ -611,6 +614,42 @@ fn outerjoin(it: &Interpreter, a: &[Value]) -> Result<Table> {
     jo.pick(out, &sides)
 }
 
+/// `convertvars(T, vars, type)`: the variables turned into `type` ("categorical", "string",
+/// "double", "cellstr", "datetime", "duration", …: any function of one argument, or a
+/// function handle), each as `T.x` gives it.
+fn convertvars(it: &mut Interpreter, a: &[Value]) -> Result<Table> {
+    let t = table_at(a, 0, "convertvars")?;
+    let (Some(vars), Some(to)) = (a.get(1), a.get(2)) else {
+        return Err(Error::msg("convertvars needs a table, the variables and a type, e.g. convertvars(T, \"size\", \"categorical\")"));
+    };
+    let cols: Vec<usize> = match vars {
+        Value::Bool(m) => m.data.iter().enumerate().filter(|(_, &b)| b != 0.0).map(|(k, _)| k + t.first_var()).collect(),
+        v => columns(&t, v, "convertvars: the variables")?,
+    };
+    let mut out = (*t).clone();
+    for k in cols {
+        let name = t.names[k].clone();
+        let col = super::builtins::get_column(&Value::Table(t.clone()), &name)?;
+        let new = match to {
+            Value::Func(f) => it.call_function(f, vec![col], 1)?,
+            v => {
+                let f = v.text().ok_or_else(|| Error::msg("convertvars: the type is a name such as \"categorical\", or a function handle"))?.to_string();
+                it.call_named(&f, vec![col], 1)?
+            }
+        }
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::msg(format!("convertvars: the conversion of `{name}` gave no value")))?;
+        // a converted column loses the old column's unit, zone and categories
+        out.units.remove(&name);
+        out.zones.remove(&name);
+        out.categories.remove(&name);
+        out.caldurs.remove(&name);
+        out = super::builtins::with_column(out, &name, new)?;
+    }
+    Ok(out)
+}
+
 pub(crate) fn register(it: &mut Interpreter) {
     it.register(
         "varfun",
@@ -621,6 +660,11 @@ pub(crate) fn register(it: &mut Interpreter) {
         "rowfun",
         "rowfun(f, T) — f of each row of a table, with the row's variables as its arguments: rowfun(@(a, b) a + b, T).\n  Options: \"InputVariables\"; \"GroupingVariables\" (f of each group's columns, with GroupCount; f may give a column, several rows per group); \"OutputVariableNames\", [\"lo\" \"hi\"]\n  and \"NumOutputs\" (several outputs; Var1, Var2, … by default); \"SeparateInputs\", false (one row vector instead);\n  \"OutputFormat\", \"uniform\" (an array). A timetable keeps its row times.",
         |it, a, _| Ok(vec![rowfun(it, &a)?]),
+    );
+    it.register(
+        "convertvars",
+        "convertvars(T, vars, type) — the variables vars of T (names, numbers or a logical mask) converted to type: \"categorical\",\n  \"string\", \"double\", \"datetime\", … (any function of one argument, or a function handle).\n  convertvars(T, \"size\", \"categorical\") makes a text column read from a CSV file categorical again.",
+        |it, a, _| Ok(vec![Value::Table(Rc::new(convertvars(it, &a)?))]),
     );
     it.register(
         "lag",

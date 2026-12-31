@@ -274,6 +274,48 @@ pub(crate) fn from_batches(schema: &Schema, batches: &[RecordBatch]) -> Result<T
             }
         }
     }
+    for (k, f) in schema.fields().iter().enumerate() {
+        if f.metadata().get(CALENDAR_DURATION_KEY).is_some_and(|v| v == "true") && matches!(t.cols[k], Column::Str(_)) {
+            t.caldurs.insert(f.name().clone());
+        }
+    }
+    // categorical columns: dictionary-encoded text (pandas' and Polars' categoricals) or a
+    // column Numera wrote with its categories; ordered dictionaries are ordinal
+    for (k, f) in schema.fields().iter().enumerate() {
+        let dict_text = matches!(f.data_type(), DataType::Dictionary(_, v) if is_text(v));
+        let listed = f.metadata().get(CATEGORIES_KEY).and_then(|s| crate::json::parse(s).ok()).map(|j| crate::json::to_value(&j));
+        let Column::Str(v) = &t.cols[k] else { continue };
+        if !dict_text && listed.is_none() {
+            continue;
+        }
+        let mut names: Vec<String> = match listed {
+            Some(numera_core::value::Value::Strs(a)) => a.data.clone(),
+            Some(numera_core::value::Value::Str(s)) => vec![s],
+            Some(numera_core::value::Value::Cell(c)) => c.data.iter().filter_map(|x| x.text().map(String::from)).collect(),
+            _ => Vec::new(),
+        };
+        if names.is_empty() {
+            // the dictionaries' values, in order, across the batches
+            for b in batches {
+                if let Some(d) = arrow::array::AsArray::as_any_dictionary_opt(b.column(k)) {
+                    if let Ok(vals) = cast(d.values(), &DataType::Utf8) {
+                        let vals = vals.as_any().downcast_ref::<StringArray>().expect("cast to Utf8");
+                        names.extend((0..vals.len()).filter(|&i| !vals.is_null(i)).map(|i| vals.value(i).to_string()).filter(|n| !n.is_empty()));
+                    }
+                }
+            }
+        }
+        // values outside the list (a file written elsewhere) become categories too
+        names.extend(v.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>());
+        let mut unique: Vec<String> = Vec::new();
+        for n in names {
+            if !unique.contains(&n) {
+                unique.push(n);
+            }
+        }
+        let ordinal = f.dict_is_ordered() == Some(true);
+        t.categories.insert(f.name().clone(), std::rc::Rc::new(numera_core::data::categorical::Cats { names: unique, ordinal }));
+    }
     let meta = schema.metadata();
     if let Some(d) = meta.get(TABLE_DESCRIPTION_KEY) {
         t.description = d.clone();
@@ -311,6 +353,11 @@ pub const UNIT_KEY: &str = "unit";
 pub const DESCRIPTION_KEY: &str = "description";
 /// Schema metadata: the name of the column of row names (`T.Properties.RowNames`).
 pub const ROW_NAMES_KEY: &str = "numera.row_names";
+/// The field metadata key of a categorical column's categories, as a JSON array of texts, in
+/// order (the dictionary may leave out unused ones).
+pub const CATEGORIES_KEY: &str = "numera.categories";
+/// The field metadata key that marks a text column of calendar durations (`1y 2mo 3d`).
+pub const CALENDAR_DURATION_KEY: &str = "numera.calendar_duration";
 /// Schema metadata: the table's description.
 pub const TABLE_DESCRIPTION_KEY: &str = "numera.description";
 /// Schema metadata: `DimensionNames`, as a JSON array of two texts.
@@ -375,7 +422,22 @@ fn to_batch(t: &Table) -> Result<RecordBatch> {
                 fields.push(Field::new(name, DataType::Float64, false));
                 arrays.push(Arc::new(Float64Array::from(v.clone())));
             }
+            Column::Str(v) if t.categories.contains_key(name) => {
+                // a categorical column: a dictionary column of all its categories (undefined is
+                // null), ordered when ordinal; the categories are also in the field metadata,
+                // so a reader keeps unused ones and their order
+                let cats = &t.categories[name];
+                let keys: Vec<Option<i32>> = v.iter().map(|s| cats.names.iter().position(|n| n == s).map(|k| k as i32)).collect();
+                let dict = arrow::array::DictionaryArray::<arrow::datatypes::Int32Type>::try_new(arrow::array::Int32Array::from(keys), Arc::new(StringArray::from(cats.names.clone())))
+                    .map_err(|e| io_err("cannot build a categorical column", e))?;
+                fm.insert(CATEGORIES_KEY.to_string(), crate::json::encode(&numera_core::strings::value(1, cats.names.len(), cats.names.clone()), false, true)?);
+                fields.push(Field::new_dictionary(name, DataType::Int32, DataType::Utf8, true).with_dict_is_ordered(cats.ordinal));
+                arrays.push(Arc::new(dict));
+            }
             Column::Str(v) => {
+                if t.caldurs.contains(name) {
+                    fm.insert(CALENDAR_DURATION_KEY.to_string(), "true".to_string());
+                }
                 // a missing string is written as null
                 let any_missing = v.iter().any(|s| numera_core::strings::is_missing(s));
                 fields.push(Field::new(name, DataType::Utf8, any_missing));

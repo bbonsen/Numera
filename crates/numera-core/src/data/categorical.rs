@@ -142,6 +142,13 @@ pub fn from_column(texts: &[String], cats: &Rc<Cats>) -> Value {
     object_val(Categorical { codes: Matrix::col_vec(codes), cats: cats.clone() })
 }
 
+/// A categorical array of the given shape from text (empty text is undefined; text outside
+/// the categories too).
+pub fn from_texts(rows: usize, cols: usize, texts: &[String], cats: Rc<Cats>) -> Value {
+    let codes = texts.iter().map(|s| cats.names.iter().position(|n| n == s).map_or(0.0, |k| (k + 1) as f64)).collect();
+    object_val(Categorical { codes: Matrix::new(rows, cols, codes), cats })
+}
+
 fn missing(s: &str) -> bool {
     s.is_empty() || crate::strings::is_missing(s) || s == UNDEFINED
 }
@@ -261,6 +268,73 @@ fn val(c: Categorical) -> Value {
     object_val(c)
 }
 
+/// `c'`: the transposed array.
+pub(crate) fn transpose(v: &Value) -> Option<Value> {
+    let c = of(v)?;
+    Some(val(c.with_codes(c.codes.transpose())))
+}
+
+/// `[a, b; c, d]` with a categorical array among the values, as MATLAB joins them: the
+/// categories of all the arrays, the first's first, and text becomes a category of its own.
+/// Ordinal arrays need the same categories in the same order, and text must be one of them.
+/// An ordinal and a non-ordinal array do not mix.
+pub(crate) fn concat(vals: &[Vec<Value>]) -> Option<Result<Value>> {
+    if !vals.iter().flatten().any(|v| of(v).is_some()) {
+        return None;
+    }
+    Some((|| {
+        let cs: Vec<Categorical> = vals.iter().flatten().filter_map(of).collect();
+        let ordinal = cs[0].cats.ordinal;
+        if cs.iter().any(|c| c.cats.ordinal != ordinal) {
+            return Err(Error::msg("an ordinal and a non-ordinal categorical array cannot be joined").hint("make both ordinal with categorical(c, \"Ordinal\", true), or neither"));
+        }
+        let mut names = cs[0].cats.names.clone();
+        for v in vals.iter().flatten() {
+            let new: Vec<String> = match (of(v), texts(v)) {
+                (Some(c), _) => c.cats.names.clone(),
+                (None, Some((t, _, _))) => t.into_iter().filter(|s| !missing(s)).collect(),
+                (None, None) if matches!(v, Value::Num(m) if m.is_empty()) => continue,
+                _ => return Err(Error::msg(format!("a categorical array is joined with text or other categorical arrays, not a {}", v.type_name())).hint("turn numbers into categories with categorical(x)")),
+            };
+            if ordinal {
+                if of(v).is_none() {
+                    if let Some(n) = new.iter().find(|n| !names.contains(n)) {
+                        return Err(Error::msg(format!("\"{n}\" is not a category of the ordinal array")).hint(format!("the categories are {}; add it first with addcats", names.join(", "))));
+                    }
+                    continue;
+                }
+                if of(v).is_some_and(|c| c.cats.names != names) {
+                    return Err(Error::msg("ordinal categorical arrays are joined only with the same categories, in the same order").hint(format!("the categories are {}; match them with reordercats, addcats or removecats", names.join(", "))));
+                }
+            } else {
+                for n in new {
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+        let cats = Rc::new(Cats { names, ordinal });
+        let code = |s: &str| if missing(s) { 0.0 } else { cats.names.iter().position(|n| n == s).map_or(0.0, |k| (k + 1) as f64) };
+        let mut rows = Vec::new();
+        for row in vals {
+            let mut mats = Vec::new();
+            for v in row {
+                if let Some(c) = of(v) {
+                    mats.push(c.recode(cats.clone()).codes);
+                } else if let Some((t, r, k)) = texts(v) {
+                    mats.push(Matrix::new(r, k, t.iter().map(|s| code(s)).collect()));
+                }
+            }
+            if !mats.is_empty() {
+                rows.push(crate::interp::hcat(&mats)?);
+            }
+        }
+        let codes = if rows.len() == 1 { rows.pop().expect("one row") } else { crate::interp::vcat(&rows)? };
+        Ok(val(Categorical { codes, cats }))
+    })())
+}
+
 /// `==`, `~=` with text or another categorical; `<`, `<=`, `>`, `>=` for ordinal ones.
 pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
     let (ca, cb) = (of(a), of(b));
@@ -358,7 +432,7 @@ pub(crate) fn overload(it: &mut Interpreter, name: &str, a: &[Value]) -> Option<
 pub fn register(it: &mut Interpreter) {
     it.register(
         "categorical",
-        "categorical(x) — a categorical array: the values of x (text or numbers) out of the categories, the distinct values sorted;\n  categorical(x, valueset) — these categories, in this order; categorical(x, valueset, catnames) — with other names;\n  \"Ordinal\", true — ordered categories (for <, >, max). Missing values are <undefined>.",
+        "categorical(x) — a categorical array: the values of x (text or numbers) out of the categories, the distinct values sorted;\n  categorical(x, valueset) — these categories, in this order; categorical(x, valueset, catnames) — with other names;\n  \"Ordinal\", true — ordered categories (for <, >, max). Missing values are <undefined>.\n  [a b] joins them: the categories of both, the first's first, and text adds categories; ordinal arrays need the same categories in the same order.\n  Files: Parquet and Arrow keep the categories, their order and ordinal (a dictionary column); MAT files too (writetable and save; MATLAB reads\n  the text as a cell array). CSV and Excel keep only the text: convertvars(T, \"c\", \"categorical\") makes it categorical again. A Parquet file\n  written elsewhere gives the categories that occur, in the order they first appear.",
         |_, a, _| Ok(vec![val(categorical(&a)?)]),
     );
     it.register("categories", "categories(c) — the categories of a categorical array, as a column cell array of text", |_, a, _| Ok(vec![cellstr(&cat_arg(&a, "categories")?.cats.names)]));
@@ -494,7 +568,7 @@ pub(crate) fn assign(c: &Categorical, keys: &[Value], rhs: &Value) -> Result<Val
     if values.len() != 1 && values.len() != idx.len() {
         return Err(Error::msg(format!("{} values for {} places", values.len(), idx.len())));
     }
-    let mut data = c.codes.data.clone();
+    let mut data = c.codes.data.to_vec();
     let top = idx.iter().max().map_or(0, |m| m + 1);
     if top > n && !(c.codes.rows <= 1 || c.codes.cols <= 1) {
         return Err(Error::msg("a categorical matrix cannot grow by a linear index"));

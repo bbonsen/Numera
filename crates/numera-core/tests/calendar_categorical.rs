@@ -105,3 +105,73 @@ fn categorical_arrays() {
     assert!(err(&format!("{c} c(1) = \"pink\"")).contains("addcats"));
     assert_eq!(run("T = table(\"k\", categorical([\"a\"; \"b\"])); U = table(\"k\", categorical([\"c\"; \"a\"])); V = [T; U]; disp(numel(categories(V.k)))"), "3\n");
 }
+
+// ---- round 14: concatenation, calendar-duration columns, between and caldiff
+
+#[test]
+fn categorical_concatenation() {
+    // the categories of all the arrays, the first's first; text adds categories
+    assert_eq!(run("c = [categorical([\"x\" \"y\"]) categorical([\"z\" \"x\"])]; disp(strjoin(string(categories(c))', \",\")); disp(size(c))"), "x,y,z\n   1   4\n");
+    assert_eq!(run("c = [categorical([\"x\" \"y\"]); categorical([\"z\" \"x\"])]; disp(size(c)); disp(string(c(2, 1)))"), "   2   2\n\"z\"\n");
+    assert_eq!(run("c = [categorical(\"x\") \"w\" \"\"]; disp(strjoin(string(categories(c))', \",\")); disp(isundefined(c))"), "x,w\n   0   0   1\n");
+    assert_eq!(run("c = vertcat(categorical(\"a\"), categorical(\"b\")); disp(size(c)); c = cat(2, categorical(\"a\"), \"b\"); disp(size(c))"), "   2   1\n   1   2\n");
+    assert_eq!(run("c = categorical([\"a\" \"b\"])'; disp(size(c))"), "   2   1\n");
+    // ordinal: the same categories in the same order, text among them
+    assert_eq!(run("o = categorical([\"lo\" \"hi\"], [\"lo\" \"hi\"], \"Ordinal\", true); p = [o \"lo\" o]; disp(isordinal(p)); disp(size(p))"), "1\n   1   5\n");
+    assert!(err("o = categorical(\"lo\", [\"lo\" \"hi\"], \"Ordinal\", true); [o categorical(\"lo\")]").contains("ordinal and a non-ordinal"));
+    assert!(err("o = categorical(\"lo\", [\"lo\" \"hi\"], \"Ordinal\", true); q = categorical(\"lo\", [\"hi\" \"lo\"], \"Ordinal\", true); [o q]").contains("same categories, in the same order"));
+    assert!(err("o = categorical(\"lo\", [\"lo\" \"hi\"], \"Ordinal\", true); [o \"mid\"]").contains("\"mid\" is not a category"));
+    assert!(err("[categorical(\"a\") 1]").contains("not a double"));
+    // tables: text and categorical columns join; [A, B] keeps the categories
+    assert_eq!(
+        run("A = table(\"c\", categorical([\"x\"; \"y\"])); B = table(\"c\", [\"z\"; \"x\"]); C = [A; B]; disp(class(C.c)); disp(strjoin(string(categories(C.c))', \",\")); D = [B; A]; disp(strjoin(string(categories(D.c))', \",\"))"),
+        "categorical\nx,y,z\nz,x,y\n"
+    );
+    assert_eq!(run("E = [table(\"n\", [1; 2]), table(\"k\", categorical([\"p\"; \"q\"]))]; disp(class(E.k))"), "categorical\n");
+    assert!(err("o = table(\"c\", categorical([\"lo\"; \"hi\"], [\"lo\" \"hi\"], \"Ordinal\", true)); [o; table(\"c\", \"mid\")]").contains("ordinal categorical with other categories"));
+}
+
+#[test]
+fn calendar_duration_concatenation_and_assignment() {
+    assert_eq!(run("k = [calmonths(1) caldays(2); calyears(1) hours(3)]; disp(size(k)); disp(k(4))"), "   2   2\n03:00:00\n");
+    assert_eq!(run("k = cat(1, calmonths(1), caldays(4)); disp(size(k))"), "   2   1\n");
+    assert_eq!(run("k = calmonths(1:3); k(2) = caldays(5); k(5) = calweeks(1); disp(k)"), "    1mo   5d  3mo   0d   7d\n");
+    assert!(run("disp(isequal([calmonths(1) caldays(1)], [calmonths(1) caldays(1)]))").starts_with('1'));
+    assert!(err("[calmonths(1) 3]").contains("not a double"));
+}
+
+#[test]
+fn between_and_caldiff() {
+    assert_eq!(run("disp(between(datetime(2024, 1, 31), datetime(2024, 3, 1)))"), "1mo 1d\n");
+    assert_eq!(run("disp(between(datetime(2024, 3, 1), datetime(2024, 1, 31)))"), "-1mo -1d\n");
+    assert_eq!(run("a = datetime(2024, 1, 15, 8, 0, 0); b = datetime(2025, 3, 20, 6, 30, 0); d = between(a, b); disp(d); disp(a + d == b)"), "1y 2mo 4d 22:30:00\n1\n");
+    assert_eq!(run("disp(between(datetime(2024, 1, 15), datetime(2024, 3, 20), \"days\"))"), "65d\n");
+    assert_eq!(run("disp(between(datetime(2024, 1, 15), datetime(2026, 3, 20), \"quarters\"))"), "2y\n");
+    // a DST change: one calendar day, 23 hours
+    assert_eq!(
+        run("z = datetime(2024, 3, 30, 12, 0, 0, \"TimeZone\", \"Europe/Amsterdam\"); disp(between(z, z + caldays(1)))"),
+        "1d\n"
+    );
+    assert_eq!(run("t = datetime(2024, 1, 31) + calmonths(0:3); disp(caldiff(t))"), "       1mo  1mo 2d     1mo\n");
+    assert_eq!(run("t = datetime(2024, 1, 31) + calmonths(0:3); disp(caldiff(t', \"days\"))"), "    29d\n    31d\n    30d\n");
+    assert!(err("between(1, 2)").contains("needs datetimes"));
+    assert!(err("between(datetime(2024, 1, 1), datetime(2024, 2, 1), \"fortnights\")").contains("unknown unit"));
+}
+
+#[test]
+fn calendar_duration_columns() {
+    let src = "T = table(\"start\", datetime(2024, [1; 3], 31), \"len\", [calmonths(1); calendarDuration(1, 0, 0, 2, 0, 0.5)]);";
+    assert_eq!(run(&format!("{src} disp(class(T.len)); T.stop = T.start + T.len; disp(T.stop(1))")), "calendarDuration\n2024-02-29\n");
+    assert!(run(&format!("{src} T")).contains("1y 02:00:00.5"));
+    assert_eq!(run(&format!("{src} T.len(2) = calweeks(1); disp(T.len(2)); S = [T; T(1, :)]; disp(class(S.len)); disp(height(S))")), "7d\ncalendarDuration\n3\n");
+    assert_eq!(run(&format!("{src} U = convertvars(T, \"len\", \"string\"); V = convertvars(U, \"len\", \"calendarDuration\"); disp(isequal(V.len, T.len))")), "1\n");
+    assert!(err(&format!("{src} [T; table(\"start\", datetime(2024, 1, 1), \"len\", \"x\")]")).contains("calendar durations in one table"));
+}
+
+#[test]
+fn convertvars_types() {
+    let src = "T = table(\"size\", [\"M\"; \"S\"; \"M\"], \"n\", [1; 2; 3]);";
+    assert_eq!(run(&format!("{src} U = convertvars(T, \"size\", \"categorical\"); disp(class(U.size)); disp(strjoin(string(categories(U.size))', \",\"))")), "categorical\nM,S\n");
+    assert_eq!(run(&format!("{src} U = convertvars(T, 1, @(x) categorical(x, [\"S\" \"M\" \"L\"], \"Ordinal\", true)); disp(isordinal(U.size))")), "1\n");
+    assert_eq!(run(&format!("{src} U = convertvars(T, [false true], \"string\"); disp(class(U.n))")), "string\n");
+}

@@ -985,4 +985,74 @@ innerjoin(people, orders, "LeftKeys", "id", "RightKeys", "person")</pre>
      2    Bo      pen
      3    Cy      cup
      3    Cy      ink</pre>
+
+<pre class="ex" data-fn="between">between(datetime(2024, 1, 31), datetime(2024, 3, 1))
+a = datetime(2024, 1, 15, 8, 0, 0);
+b = datetime(2025, 3, 20, 6, 30, 0);
+d = between(a, b)
+a + d == b
+between(a, b, "days")      % whole calendar days only</pre>
+<pre class="out">ans = 1mo 1d
+d = 1y 2mo 4d 22:30:00
+ans = 1
+ans = 429d</pre>
+
+<pre class="ex" data-fn="caldiff">t = datetime(2024, 1, 31) + calmonths(0:3)
+caldiff(t)
+caldiff(t, "days")</pre>
+<pre class="out">t = 1×4 datetime array
+
+    2024-01-31    2024-02-29    2024-03-31    2024-04-30
+
+ans = 1×3 calendarDuration
+
+       1mo  1mo 2d     1mo
+ans = 1×3 calendarDuration
+
+    29d  31d  30d</pre>
+
+<pre class="ex" data-fn="convertvars">T = table("size", ["M"; "S"; "M"], "price", [12; 8; 11]);
+writetable(T, "shirts.csv");
+U = readtable("shirts.csv");          % CSV keeps only the text
+class(U.size)
+U = convertvars(U, "size", @(x) categorical(x, ["S" "M" "L"], "Ordinal", true));
+U.size'</pre>
+<pre class="out">ans = string
+ans = 1×3 categorical array (ordinal)
+
+    M    S    M</pre>
+
+<pre class="ex" data-fn="categorical">a = categorical(["red" "blue"]);
+b = categorical(["green" "red"]);
+c = [a b "white"]          % the categories of both, and white
+categories(c)</pre>
+<pre class="out">c = 1×5 categorical array
+
+    red      blue     green    red      white
+ans =
+  4×1 cell array
+    {'blue'}
+    {'red'}
+    {'green'}
+    {'white'}</pre>
+
+<pre class="ex" data-fn="calendarDuration">T = table("start", datetime(2024, [1; 3], 31), "term", [calmonths(1); calyears(1)]);
+T.stop = T.start + T.term</pre>
+<pre class="out">T = 2×3 table
+
+      start       term       stop
+    ──────────    ────    ──────────
+    2024-01-31    1mo     2024-02-29
+    2024-03-31    1y      2025-03-31</pre>
+
+<pre class="ex" data-fn="parquetwrite">s = categorical(["M"; "S"; "L"], ["S" "M" "L"], "Ordinal", true);
+T = table("size", s, "n", [3; 1; 2]);
+parquetwrite("sizes.parquet", T);   % a dictionary column, ordered
+B = parquetread("sizes.parquet");
+categories(B.size)'
+B.size(1) &gt; B.size(2)</pre>
+<pre class="out">ans =
+  1×3 cell array
+    {'S'}    {'M'}    {'L'}
+ans = 1</pre>
 `);
