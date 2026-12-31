@@ -49,7 +49,7 @@
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat calyears calquarters calmonths calweeks caldays calendarDuration iscalendarduration between caldiff"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac symsum harmonic pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred iddata arx oe armax tfest compare predict resid hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
-    ["Simulation", "simulate findop trim linearize frestimate simfit"],
+    ["Simulation", "simulate findop trim linearize frestimate simfit nrecread"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
   const isMac = navigator.platform.toUpperCase().includes("MAC");
@@ -1820,7 +1820,9 @@ recording in <code>info.recording</code>). <code>simulate("m.nsim", "Replay", "r
 same model on the recording as fast as possible, without opening a connection or sending anything, and gives the signals of the
 live run. A recording holds values, never a connection's address or passwords. It is written as the run goes (a <code>.nrec</code>
 file is JSON Lines), so a long run does not fill the memory; one in <code>info.recording</code> stops at 64 MB. A replay of a model whose
-live blocks changed is refused; one whose parameters changed runs, with a note.</p>
+live blocks changed is refused; one whose parameters changed runs, with a note. <code>rec = nrecread("run.nrec")</code> reads a
+recording as data: <code>rec.t</code> and one column per recorded input, held between its messages, for <code>simfit</code> or
+<code>iddata</code>.</p>
 <p><b>Units on signals.</b> Any block can say what its output is: <b>unit</b> in its properties (<code>"V"</code>, <code>"m/s"</code>,
 <code>"°C"</code>, written as for <code>unit("km/h")</code>; for a block with several outputs a list, <code>["V", "A"]</code>). Units go along
 the connections: a sum, switch, saturation, delay and the ports of subsystems pass theirs on, an integrator multiplies by s, a
