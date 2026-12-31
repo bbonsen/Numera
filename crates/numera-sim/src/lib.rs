@@ -22,6 +22,7 @@ pub mod physical;
 pub mod ode;
 mod pdepe;
 pub mod realtime;
+pub mod record;
 pub mod script;
 pub mod lookup;
 pub mod rate;
@@ -667,10 +668,27 @@ pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
 }
 
 /// The options of `simulate` after the model: `"RealTime", speed` and `"Duration", seconds`.
-fn realtime_options(a: &[Value]) -> Result<Option<(RealTime, bool)>, Error> {
+/// Where `simulate` records a real-time run: a file, or `info.recording`.
+enum RecordTo {
+    File(String),
+    Info,
+}
+
+/// The options of `simulate`.
+#[derive(Default)]
+struct SimOptions {
+    /// A real-time run, with live connections or not.
+    rt: Option<(RealTime, bool)>,
+    record: Option<RecordTo>,
+    /// A recording to replay: its file, or its text.
+    replay: Option<String>,
+}
+
+fn sim_options(a: &[Value]) -> Result<SimOptions, Error> {
     if !a.len().is_multiple_of(2) {
         return Err(Error::msg("simulate: options come in pairs, such as \"RealTime\", 1"));
     }
+    let mut o = SimOptions::default();
     let mut rt: Option<RealTime> = None;
     let mut duration = None;
     let mut live = None;
@@ -688,15 +706,26 @@ fn realtime_options(a: &[Value]) -> Result<Option<(RealTime, bool)>, Error> {
             }
             "duration" => duration = Some(v.as_scalar()?),
             "live" => live = Some(v.as_scalar()? != 0.0),
-            _ => return Err(Error::msg(format!("simulate: unknown option `{}`; use RealTime, Duration or Live", pair[0].as_str()?))),
+            "record" => {
+                o.record = match v {
+                    Value::Str(_) => Some(RecordTo::File(v.as_str()?.to_string())),
+                    _ => (v.as_scalar()? != 0.0).then_some(RecordTo::Info),
+                }
+            }
+            "replay" => o.replay = Some(v.as_str().map_err(|_| Error::msg("simulate: Replay takes a recording: its file, or info.recording"))?.to_string()),
+            _ => return Err(Error::msg(format!("simulate: unknown option `{}`; use RealTime, Duration, Live, Record or Replay", pair[0].as_str()?))),
         }
+    }
+    if o.replay.is_some() && (rt.is_some() || duration.is_some() || live.is_some() || o.record.is_some()) {
+        return Err(Error::msg("simulate: Replay runs a recording as fast as possible, without RealTime, Duration, Live or Record"));
     }
     if let Some(r) = rt.as_mut() {
         r.duration = duration;
-    } else if duration.is_some() || live.is_some() {
-        return Err(Error::msg("simulate: Duration and Live are options of real-time runs (\"RealTime\", 1)"));
+    } else if duration.is_some() || live.is_some() || o.record.is_some() {
+        return Err(Error::msg("simulate: Duration, Live and Record are options of real-time runs (\"RealTime\", 1)"));
     }
-    Ok(rt.map(|r| (r, live.unwrap_or(true))))
+    o.rt = rt.map(|r| (r, live.unwrap_or(true)));
+    Ok(o)
 }
 
 /// Add `simulate` to the language:
@@ -752,20 +781,38 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "simulate",
-        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.\n  Live data: knobs and live_in/live_out blocks take the program's live connections (\"Live\", false: none),\n  or the connection \"loopback\"; info also has live_points, live_received, live_overwritten, live_timeouts\n  and live_sent.",
+        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.\n  Live data: knobs and live_in/live_out blocks take the program's live connections (\"Live\", false: none),\n  or the connection \"loopback\"; info also has live_points, live_received, live_overwritten, live_timeouts\n  and live_sent.\n  \"Record\", \"run.nrec\" records what the live points gave the steps (and parameter changes) to a file;\n  \"Record\", true into info.recording. simulate(\"model.nsim\", \"Replay\", \"run.nrec\") (or info.recording) runs the\n  model on a recording as fast as possible, without connections, and gives the live run's signals.",
         |it, a, nargout| {
             let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?.to_string();
-            let rt = realtime_options(&a[1..])?;
+            let o = sim_options(&a[1..])?;
             // parameters may name variables of the caller's workspace
             let model = load_model_with(&src, Some(it)).map_err(Error::msg)?;
-            let (r, stats) = match &rt {
-                Some((opts, live)) => {
+            let mut recording_text = None;
+            let (r, stats) = match (&o.rt, &o.replay) {
+                (Some((opts, live)), _) => {
                     // live connections: the program's (installed with live::set_factory), or loopback
                     let mut io = live.then(live::new_io);
-                    let (r, s) = realtime::simulate_realtime_live(&model, opts, &mut |_, _| realtime::Control::Go, io.as_mut().map(|b| &mut **b as &mut dyn live::LiveIo)).map_err(Error::msg)?;
+                    let mut rec = match &o.record {
+                        Some(RecordTo::File(p)) => Some(record::Recorder::to_file(p).map_err(Error::msg)?),
+                        Some(RecordTo::Info) => Some(record::Recorder::in_memory()),
+                        None => None,
+                    };
+                    let (r, s) = realtime::simulate_realtime_with(&model, opts, &mut |_, _| realtime::Control::Go, io.as_mut().map(|b| &mut **b as &mut dyn live::LiveIo), rec.as_mut()).map_err(Error::msg)?;
+                    if matches!(o.record, Some(RecordTo::Info)) {
+                        recording_text = rec.and_then(record::Recorder::text);
+                    }
                     (r, Some(s))
                 }
-                None => (simulate(&model).map_err(Error::msg)?, None),
+                (None, Some(src)) => {
+                    // a recording's text starts with its header; anything else is a file
+                    let rec = if src.trim_start().starts_with('{') { record::Recording::from_text(src.clone()) } else { record::Recording::open(src) }.map_err(Error::msg)?;
+                    let (r, s) = record::replay(&model, rec, &RealTime::default(), &mut |_, _| realtime::Control::Go).map_err(Error::msg)?;
+                    if let Some(n) = &s.note {
+                        it.print(&format!("simulate: {n}\n"));
+                    }
+                    (r, Some(s))
+                }
+                (None, None) => (simulate(&model).map_err(Error::msg)?, None),
             };
             save_logged(&model, &r, Some(it)).map_err(Error::msg)?;
             let n = r.t.len();
@@ -794,6 +841,12 @@ pub fn register(it: &mut Interpreter) {
                     f("live_overwritten", s.live_overwritten as f64),
                     f("live_timeouts", s.live_timeouts as f64),
                     f("live_sent", s.live_sent as f64),
+                    f("recorded_events", s.recording.as_ref().map_or(0.0, |r| r.events as f64)),
+                    f("recorded_bytes", s.recording.as_ref().map_or(0.0, |r| r.bytes as f64)),
+                    ("recording".to_string(), Value::Str(recording_text.unwrap_or_default())),
+                    ("recording_note".to_string(), Value::Str(s.recording.as_ref().and_then(|r| r.note.clone()).unwrap_or_default())),
+                    f("replay_events", s.replay_events as f64),
+                    f("replay_updates", s.replay_updates as f64),
                 ]))));
             }
             Ok(out)

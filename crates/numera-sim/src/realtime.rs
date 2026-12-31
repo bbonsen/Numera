@@ -14,14 +14,16 @@
 use crate::engine::{run_fixed_from, Carry, Compiled, RunState, Segment, SimResult, StepIo};
 use crate::live::{self, LiveInbox, LiveIo, LivePoint};
 use crate::model::{flatten, BlockKind, Model, PATH_SEP};
-use std::cell::Cell;
+use crate::record::{RecordStatus, Recorder};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// How to run in real time.
 #[derive(Clone, Debug)]
 pub struct RealTime {
-    /// Model seconds per wall-clock second: 1 is real time, 2 twice as fast.
+    /// Model seconds per wall-clock second: 1 is real time, 2 twice as fast, infinity as fast
+    /// as possible (not paced: a replay).
     pub speed: f64,
     /// Model seconds to run; `None` for the model's `t_end`, infinity until stopped.
     pub duration: Option<f64>,
@@ -65,6 +67,12 @@ pub struct RtStats {
     pub live_timeouts: u64,
     /// Live values handed over to be sent.
     pub live_sent: u64,
+    /// How far the run's recording got (a run with a [`Recorder`]).
+    pub recording: Option<RecordStatus>,
+    /// A replay ([`crate::record::replay`]): the recorded values and parameter changes it
+    /// handed over.
+    pub replay_events: u64,
+    pub replay_updates: u64,
 }
 
 /// What the run does after a step; see [`simulate_realtime`].
@@ -89,23 +97,48 @@ pub fn simulate_realtime(model: &Model, opts: &RealTime, control: &mut dyn FnMut
 /// ([`LiveIo::open`]); between two steps the run takes their newest values and hands over the
 /// outputs that are due. It is closed when the run ends, also by an error.
 pub fn simulate_realtime_live(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control, io: Option<&mut dyn LiveIo>) -> Result<(SimResult, RtStats), String> {
-    match io {
-        None => run(model, opts, control, None),
+    simulate_realtime_with(model, opts, control, io, None)
+}
+
+/// [`simulate_realtime_live`] that also records what the live points gave the steps, and the
+/// parameter changes taken while running, with `rec` (see [`crate::record`]). The recording
+/// is finished when the run ends, also by an error; `RtStats::recording` says how far it got.
+pub fn simulate_realtime_with(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control, io: Option<&mut dyn LiveIo>, rec: Option<&mut Recorder>) -> Result<(SimResult, RtStats), String> {
+    // the run shares the recorder between its steps and its loop: it holds it meanwhile
+    let cell = rec.as_ref().map(|_| RefCell::new(Recorder::in_memory()));
+    let mut rec = rec;
+    if let (Some(cell), Some(r)) = (&cell, rec.as_deref_mut()) {
+        std::mem::swap(&mut *cell.borrow_mut(), r);
+    }
+    let r = match io {
+        None => run(model, opts, control, None, cell.as_ref()),
         Some(io) => {
-            let r = run(model, opts, control, Some(&mut *io));
+            let r = run(model, opts, control, Some(&mut *io), cell.as_ref());
             io.close();
             r
         }
+    };
+    match (cell, rec) {
+        (Some(cell), Some(out)) => {
+            *out = cell.into_inner();
+            out.finish();
+            r.map(|(res, mut s)| {
+                s.recording = Some(out.status());
+                (res, s)
+            })
+        }
+        _ => r,
     }
 }
 
-fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control, io: Option<&mut dyn LiveIo>) -> Result<(SimResult, RtStats), String> {
+fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control, io: Option<&mut dyn LiveIo>, rec: Option<&RefCell<Recorder>>) -> Result<(SimResult, RtStats), String> {
     if !model.solver.is_fixed_step() {
         return Err(format!("real-time runs need a fixed-step solver (euler, rk4 or ros2), not {:?}", model.solver).to_lowercase());
     }
-    if !(opts.speed > 0.0 && opts.speed.is_finite()) {
+    if !(opts.speed > 0.0) {
         return Err("the speed of a real-time run must be a number above 0".into());
     }
+    let paced = opts.speed.is_finite();
     let duration = opts.duration.unwrap_or(model.t_end);
     if duration.is_nan() || duration < 0.0 {
         return Err("the duration of a real-time run must be 0 or more (Inf: until stopped)".into());
@@ -128,7 +161,13 @@ fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtSt
             return Err(format!("the live connections answered for {} live points, not {}", on.len(), points.len()));
         }
         served = points.iter().zip(&on).filter(|(_, &s)| s).map(|(p, _)| p.block.clone()).collect();
+        if let Some(rec) = rec {
+            rec.borrow_mut().begin(model, &points, &on);
+        }
         live_setup = Some((io, points, on));
+    } else if let Some(rec) = rec {
+        let points = live::plan(model)?;
+        rec.borrow_mut().begin(model, &points, &vec![false; points.len()]);
     }
     let compile = |m: &Model| -> Result<Compiled, String> {
         let mut c = if served.is_empty() { Compiled::new(m)? } else { Compiled::new(&live::lower(&flatten(m)?, &served)?)? };
@@ -138,11 +177,11 @@ fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtSt
     let mut c = compile(model)?;
     let counts = LiveCounts::default();
     let mut live = match live_setup {
-        Some((io, points, on)) => Some(LiveRun::new(&c, io, points, &on, &counts)?),
+        Some((io, points, on)) => Some(LiveRun::new(&c, io, points, &on, &counts, rec)?),
         None => None,
     };
     let dt = c.model.dt;
-    let period = dt / opts.speed;
+    let period = if paced { dt / opts.speed } else { 0.0 };
     let keep = ((opts.keep / dt).ceil() as usize).clamp(2, MOST_POINTS);
     let mut stats = RtStats::default();
     let start = Instant::now();
@@ -150,6 +189,7 @@ fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtSt
     let mut deadline = period;
     let mut began = 0.0; // when the current step began
     let mut carry: Option<Carry> = None;
+    let mut last_k = 0u64; // the step of the last point shown
     loop {
         let mut stop = false;
         let mut update: Option<Box<Model>> = None;
@@ -157,16 +197,28 @@ fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtSt
         let segment = {
             let mut observe = |r: &SimResult| -> bool {
                 let now = start.elapsed().as_secs_f64();
-                let used = (now - began) / period;
                 stats.steps += 1;
-                stats.load += (used - stats.load) / stats.steps.min(1000) as f64;
-                stats.max_load = stats.max_load.max(used);
-                if now > deadline {
-                    stats.overruns += 1;
-                    stats.max_late = stats.max_late.max(now - deadline);
-                    deadline = now; // do not hurry to catch up
-                } else {
-                    sleep_until(start, deadline);
+                last_k = r.t.last().map(|t| (t / dt).round() as u64).unwrap_or(0);
+                if let Some(rec) = rec {
+                    let mut rec = rec.borrow_mut();
+                    rec.step_done(last_k);
+                    let st = stats.recording.get_or_insert_with(Default::default);
+                    (st.events, st.updates, st.bytes) = (rec.events(), rec.updates(), rec.bytes());
+                    if st.note.is_none() {
+                        st.note = rec.note().map(String::from);
+                    }
+                }
+                if paced {
+                    let used = (now - began) / period;
+                    stats.load += (used - stats.load) / stats.steps.min(1000) as f64;
+                    stats.max_load = stats.max_load.max(used);
+                    if now > deadline {
+                        stats.overruns += 1;
+                        stats.max_late = stats.max_late.max(now - deadline);
+                        deadline = now; // do not hurry to catch up
+                    } else {
+                        sleep_until(start, deadline);
+                    }
                 }
                 stats.wall = start.elapsed().as_secs_f64();
                 began = stats.wall;
@@ -197,6 +249,9 @@ fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtSt
             match compile(&m).and_then(|new| same_layout(&c, &new).map(|_| new)) {
                 Ok(new) => {
                     c = new;
+                    if let Some(rec) = rec {
+                        rec.borrow_mut().update(last_k, &m);
+                    }
                     stats.updates += 1;
                     stats.note = None;
                 }
@@ -266,10 +321,11 @@ struct LiveRun<'a> {
     counts: &'a LiveCounts,
     buf: Vec<f64>,
     dt: f64,
+    rec: Option<&'a RefCell<Recorder>>,
 }
 
 impl<'a> LiveRun<'a> {
-    fn new(c: &Compiled, io: &'a mut dyn LiveIo, points: Vec<LivePoint>, on: &[bool], counts: &'a LiveCounts) -> Result<LiveRun<'a>, String> {
+    fn new(c: &Compiled, io: &'a mut dyn LiveIo, points: Vec<LivePoint>, on: &[bool], counts: &'a LiveCounts, rec: Option<&'a RefCell<Recorder>>) -> Result<LiveRun<'a>, String> {
         let dt = c.model.dt;
         let sub = |b: &str, n: &str| format!("{b}{PATH_SEP}{n}");
         let (mut ins, mut outs) = (Vec::new(), Vec::new());
@@ -300,7 +356,7 @@ impl<'a> LiveRun<'a> {
             }
         }
         counts.points.set(on.iter().filter(|s| **s).count() as u32);
-        Ok(LiveRun { io, inbox: LiveInbox::new(&points), ins, outs, counts, buf: Vec::new(), dt })
+        Ok(LiveRun { io, inbox: LiveInbox::new(&points), ins, outs, counts, buf: Vec::new(), dt, rec })
     }
 }
 
@@ -326,6 +382,9 @@ impl StepIo for LiveRun<'_> {
         for s in &mut self.ins {
             let got = match self.inbox.take(s.point) {
                 Some(v) => {
+                    if let Some(rec) = self.rec {
+                        rec.borrow_mut().event((t / self.dt).round() as u64, s.point, v);
+                    }
                     self.buf.clear();
                     match &s.control {
                         Some(k) => self.buf.extend(v.iter().map(|&x| live::control_value(k, x))),
