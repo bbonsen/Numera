@@ -15,7 +15,7 @@ function libraryClasses() {
   for (const m of text.matchAll(/(partial\s+)?model\s+(\w+)([\s\S]*?)end\s+\2;/g)) {
     const body = m[3];
     const ports = [];
-    for (const d of body.matchAll(/^\s*(?:Pin|Flange|RotFlange|FluidPort|HeatPort|Frame)\s+([\w\s,]+);/gm)) ports.push(...d[1].split(",").map((s) => s.trim()));
+    for (const d of body.matchAll(/^\s*(?:Pin|Flange|RotFlange|FluidPort|GasPort|HeatPort|Frame)\s+([\w\s,]+);/gm)) ports.push(...d[1].split(",").map((s) => s.trim()));
     classes.set(m[2], {
       partial: !!m[1],
       ports,

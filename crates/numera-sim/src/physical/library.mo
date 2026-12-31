@@ -693,6 +693,242 @@ equation
   annotation(icon = "flow_sensor", domain = "hydraulic");
 end FlowSensor;
 
+// ---------------------------------------------------------------- pneumatic
+// An ideal gas (air by default): pressures absolute in pascal, temperatures in kelvin. A port
+// carries the mass flow and the enthalpy flow (cp T of the gas that passes) into the
+// component. Orifices are isenthalpic (the energy flow is cp times the upstream temperature);
+// volumes and chambers hold mass and internal energy cv m T. Put a volume, a reservoir or a
+// source at each node: a node of orifices alone has no temperature when nothing flows.
+
+connector GasPort "Pneumatic port"
+  Real p(unit = "Pa") "Absolute pressure";
+  Real T(unit = "K") "Temperature";
+  flow Real mdot(unit = "kg/s") "Mass flow into the component";
+  flow Real H(unit = "W") "Enthalpy flow into the component";
+end GasPort;
+
+model GasReservoir "Reservoir (the atmosphere, a supply): gas at a constant pressure and temperature"
+  GasPort port;
+  parameter Real p0(unit = "Pa") = 101325 "Absolute pressure";
+  parameter Real T0(unit = "K") = 293.15 "Temperature";
+equation
+  port.p = p0;
+  port.T = T0;
+  annotation(icon = "gas_reservoir", label = p0, domain = "pneumatic");
+end GasReservoir;
+
+model GasPressureSource "Gas at the absolute pressure of a signal and a constant temperature (a pressure regulator)"
+  GasPort port;
+  input Real p_s(unit = "Pa") "Absolute pressure";
+  parameter Real T0(unit = "K") = 293.15 "Temperature";
+equation
+  port.p = p_s;
+  port.T = T0;
+  annotation(icon = "gas_pressure_source", domain = "pneumatic");
+end GasPressureSource;
+
+model GasMassFlowSource "Pushes the mass flow of a signal into its node, at temperature T0 (taken out at the node's temperature when negative)"
+  GasPort port;
+  input Real m_s(unit = "kg/s") "Mass flow into the node";
+  parameter Real T0(unit = "K") = 293.15 "Temperature of the gas pushed in";
+  parameter Real R(unit = "J/(kg.K)") = 287.05 "Specific gas constant (air)";
+  parameter Real cp(unit = "J/(kg.K)") = 1004.5 "Specific heat at constant pressure (air)";
+equation
+  port.mdot = -m_s;
+  port.H = -cp * ((T0 + port.T) / 2 * m_s + (T0 - port.T) / 2 * abs(m_s));
+  annotation(icon = "gas_flow_source", domain = "pneumatic");
+end GasMassFlowSource;
+
+model GasVolume "Rigid volume of gas (a tank, a pipe's volume): holds mass and energy; its heat port exchanges heat with the gas (adiabatic when not connected)"
+  GasPort port;
+  HeatPort heat;
+  parameter Real V(unit = "m3") = 1e-3 "Volume";
+  parameter Real p0(unit = "Pa") = 101325 "Initial absolute pressure";
+  parameter Real T0(unit = "K") = 293.15 "Initial temperature";
+  parameter Real R(unit = "J/(kg.K)") = 287.05 "Specific gas constant (air)";
+  parameter Real cp(unit = "J/(kg.K)") = 1004.5 "Specific heat at constant pressure (air)";
+  Real p(unit = "Pa", start = p0) "Absolute pressure";
+  Real T(unit = "K", start = T0) "Temperature";
+equation
+  p = port.p;
+  T = port.T;
+  T = heat.T;
+  V / R * (der(p) / T - p * der(T) / T ^ 2) = port.mdot;
+  (cp - R) / R * V * der(p) = port.H + heat.Q;
+  annotation(icon = "gas_volume", label = V, domain = "pneumatic");
+end GasVolume;
+
+model GasOrifice "Orifice for a gas: compressible flow from the higher pressure to the lower, choked (sonic) below the critical pressure ratio, laminar near equal pressures"
+  GasPort port_a, port_b;
+  parameter Real A(unit = "m2") = 1e-5 "Area";
+  parameter Real Cd = 0.8 "Discharge coefficient";
+  parameter Real pr_lam = 0.999 "Pressure ratio above which the flow is laminar (linear in the pressure drop)";
+  parameter Real R(unit = "J/(kg.K)") = 287.05 "Specific gas constant (air)";
+  parameter Real cp(unit = "J/(kg.K)") = 1004.5 "Specific heat at constant pressure (air)";
+  Real pu_f(unit = "Pa") "Upstream pressure, port_a to port_b";
+  Real pr_f "Pressure ratio (downstream / upstream, at least the critical ratio), port_a to port_b";
+  Real F_f "Flow function of the pressure ratio, port_a to port_b";
+  Real T_f(unit = "K") "Upstream temperature, port_a to port_b";
+  Real m_f(unit = "kg/s") "Mass flow, port_a to port_b";
+equation
+  pu_f = (port_a.p + port_b.p + abs(port_a.p - port_b.p)) / 2;
+  pr_f = (((port_a.p + port_b.p - abs(port_a.p - port_b.p)) / (2 * pu_f)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((port_a.p + port_b.p - abs(port_a.p - port_b.p)) / (2 * pu_f)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_f = pr_f ^ (2 * (cp - R) / cp) - pr_f ^ ((2 * cp - R) / cp);
+  T_f = (port_a.T + port_b.T) / 2 + sign((port_a.p - port_b.p) / pu_f) * (port_a.T - port_b.T) / 2;
+  m_f = Cd * (A) * sign((port_a.p - port_b.p) / pu_f) * pu_f * sqrt(2 * cp / (R ^ 2 * T_f)) * F_f / (F_f ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  port_a.mdot = m_f;
+  port_b.mdot = -m_f;
+  port_a.H = cp * T_f * m_f;
+  port_b.H = -cp * T_f * m_f;
+  annotation(icon = "gas_orifice", label = A, domain = "pneumatic");
+end GasOrifice;
+
+model GasValve "Valve for a gas: an orifice opened by a signal from 0 (closed, only the leak) to 1"
+  GasPort port_a, port_b;
+  input Real opening "Opening, 0 to 1";
+  parameter Real A(unit = "m2") = 1e-5 "Area when fully open";
+  parameter Real A_leak(unit = "m2") = 1e-10 "Area when closed";
+  parameter Real Cd = 0.8 "Discharge coefficient";
+  parameter Real pr_lam = 0.999 "Pressure ratio above which the flow is laminar (linear in the pressure drop)";
+  parameter Real R(unit = "J/(kg.K)") = 287.05 "Specific gas constant (air)";
+  parameter Real cp(unit = "J/(kg.K)") = 1004.5 "Specific heat at constant pressure (air)";
+  Real pu_f(unit = "Pa") "Upstream pressure, port_a to port_b";
+  Real pr_f "Pressure ratio (downstream / upstream, at least the critical ratio), port_a to port_b";
+  Real F_f "Flow function of the pressure ratio, port_a to port_b";
+  Real T_f(unit = "K") "Upstream temperature, port_a to port_b";
+  Real m_f(unit = "kg/s") "Mass flow, port_a to port_b";
+equation
+  pu_f = (port_a.p + port_b.p + abs(port_a.p - port_b.p)) / 2;
+  pr_f = (((port_a.p + port_b.p - abs(port_a.p - port_b.p)) / (2 * pu_f)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((port_a.p + port_b.p - abs(port_a.p - port_b.p)) / (2 * pu_f)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_f = pr_f ^ (2 * (cp - R) / cp) - pr_f ^ ((2 * cp - R) / cp);
+  T_f = (port_a.T + port_b.T) / 2 + sign((port_a.p - port_b.p) / pu_f) * (port_a.T - port_b.T) / 2;
+  m_f = Cd * (A * opening + A_leak) * sign((port_a.p - port_b.p) / pu_f) * pu_f * sqrt(2 * cp / (R ^ 2 * T_f)) * F_f / (F_f ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  port_a.mdot = m_f;
+  port_b.mdot = -m_f;
+  port_a.H = cp * T_f * m_f;
+  port_b.H = -cp * T_f * m_f;
+  annotation(icon = "gas_valve", domain = "pneumatic");
+end GasValve;
+
+model GasValve52 "5/2 directional valve: u = 0 connects P to B and A to the exhaust EA, u = 1 connects P to A and B to the exhaust EB (in between, both partly)"
+  GasPort P, A, B, EA, EB;
+  input Real u "Spool position, 0 to 1";
+  parameter Real A_max(unit = "m2") = 1e-5 "Area of each path when fully open";
+  parameter Real A_leak(unit = "m2") = 1e-10 "Area of each path when closed";
+  parameter Real Cd = 0.8 "Discharge coefficient";
+  parameter Real pr_lam = 0.999 "Pressure ratio above which the flow is laminar (linear in the pressure drop)";
+  parameter Real R(unit = "J/(kg.K)") = 287.05 "Specific gas constant (air)";
+  parameter Real cp(unit = "J/(kg.K)") = 1004.5 "Specific heat at constant pressure (air)";
+  Real pu_pa(unit = "Pa") "Upstream pressure, P to A";
+  Real pr_pa "Pressure ratio (downstream / upstream, at least the critical ratio), P to A";
+  Real F_pa "Flow function of the pressure ratio, P to A";
+  Real T_pa(unit = "K") "Upstream temperature, P to A";
+  Real m_pa(unit = "kg/s") "Mass flow, P to A";
+  Real pu_pb(unit = "Pa") "Upstream pressure, P to B";
+  Real pr_pb "Pressure ratio (downstream / upstream, at least the critical ratio), P to B";
+  Real F_pb "Flow function of the pressure ratio, P to B";
+  Real T_pb(unit = "K") "Upstream temperature, P to B";
+  Real m_pb(unit = "kg/s") "Mass flow, P to B";
+  Real pu_aea(unit = "Pa") "Upstream pressure, A to EA";
+  Real pr_aea "Pressure ratio (downstream / upstream, at least the critical ratio), A to EA";
+  Real F_aea "Flow function of the pressure ratio, A to EA";
+  Real T_aea(unit = "K") "Upstream temperature, A to EA";
+  Real m_aea(unit = "kg/s") "Mass flow, A to EA";
+  Real pu_beb(unit = "Pa") "Upstream pressure, B to EB";
+  Real pr_beb "Pressure ratio (downstream / upstream, at least the critical ratio), B to EB";
+  Real F_beb "Flow function of the pressure ratio, B to EB";
+  Real T_beb(unit = "K") "Upstream temperature, B to EB";
+  Real m_beb(unit = "kg/s") "Mass flow, B to EB";
+equation
+  pu_pa = (P.p + A.p + abs(P.p - A.p)) / 2;
+  pr_pa = (((P.p + A.p - abs(P.p - A.p)) / (2 * pu_pa)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((P.p + A.p - abs(P.p - A.p)) / (2 * pu_pa)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_pa = pr_pa ^ (2 * (cp - R) / cp) - pr_pa ^ ((2 * cp - R) / cp);
+  T_pa = (P.T + A.T) / 2 + sign((P.p - A.p) / pu_pa) * (P.T - A.T) / 2;
+  m_pa = Cd * (A_max * u + A_leak) * sign((P.p - A.p) / pu_pa) * pu_pa * sqrt(2 * cp / (R ^ 2 * T_pa)) * F_pa / (F_pa ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_pb = (P.p + B.p + abs(P.p - B.p)) / 2;
+  pr_pb = (((P.p + B.p - abs(P.p - B.p)) / (2 * pu_pb)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((P.p + B.p - abs(P.p - B.p)) / (2 * pu_pb)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_pb = pr_pb ^ (2 * (cp - R) / cp) - pr_pb ^ ((2 * cp - R) / cp);
+  T_pb = (P.T + B.T) / 2 + sign((P.p - B.p) / pu_pb) * (P.T - B.T) / 2;
+  m_pb = Cd * (A_max * (1 - u) + A_leak) * sign((P.p - B.p) / pu_pb) * pu_pb * sqrt(2 * cp / (R ^ 2 * T_pb)) * F_pb / (F_pb ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_aea = (A.p + EA.p + abs(A.p - EA.p)) / 2;
+  pr_aea = (((A.p + EA.p - abs(A.p - EA.p)) / (2 * pu_aea)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((A.p + EA.p - abs(A.p - EA.p)) / (2 * pu_aea)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_aea = pr_aea ^ (2 * (cp - R) / cp) - pr_aea ^ ((2 * cp - R) / cp);
+  T_aea = (A.T + EA.T) / 2 + sign((A.p - EA.p) / pu_aea) * (A.T - EA.T) / 2;
+  m_aea = Cd * (A_max * (1 - u) + A_leak) * sign((A.p - EA.p) / pu_aea) * pu_aea * sqrt(2 * cp / (R ^ 2 * T_aea)) * F_aea / (F_aea ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  pu_beb = (B.p + EB.p + abs(B.p - EB.p)) / 2;
+  pr_beb = (((B.p + EB.p - abs(B.p - EB.p)) / (2 * pu_beb)) + (2 * (cp - R) / (2 * cp - R)) ^ (cp / R) + abs(((B.p + EB.p - abs(B.p - EB.p)) / (2 * pu_beb)) - (2 * (cp - R) / (2 * cp - R)) ^ (cp / R))) / 2;
+  F_beb = pr_beb ^ (2 * (cp - R) / cp) - pr_beb ^ ((2 * cp - R) / cp);
+  T_beb = (B.T + EB.T) / 2 + sign((B.p - EB.p) / pu_beb) * (B.T - EB.T) / 2;
+  m_beb = Cd * (A_max * u + A_leak) * sign((B.p - EB.p) / pu_beb) * pu_beb * sqrt(2 * cp / (R ^ 2 * T_beb)) * F_beb / (F_beb ^ 2 + (pr_lam ^ (2 * (cp - R) / cp) - pr_lam ^ ((2 * cp - R) / cp)) ^ 2) ^ 0.25;
+  P.mdot = m_pa + m_pb;
+  P.H = cp * (T_pa * m_pa + T_pb * m_pb);
+  A.mdot = m_aea - m_pa;
+  A.H = cp * (T_aea * m_aea - T_pa * m_pa);
+  B.mdot = m_beb - m_pb;
+  B.H = cp * (T_beb * m_beb - T_pb * m_pb);
+  EA.mdot = -m_aea;
+  EA.H = -cp * T_aea * m_aea;
+  EB.mdot = -m_beb;
+  EB.H = -cp * T_beb * m_beb;
+  annotation(icon = "valve52", domain = "pneumatic");
+end GasValve52;
+
+model GasCylinder "Double-acting pneumatic cylinder: chamber A pushes the rod (flange) out, chamber B on the rod side pushes it in; the rod's own area sees the ambient pressure"
+  GasPort port_a, port_b;
+  Flange flange;
+  parameter Real A_a(unit = "m2") = 8e-4 "Piston area (chamber A)";
+  parameter Real A_b(unit = "m2") = 6e-4 "Annulus area (chamber B, the rod side)";
+  parameter Real L(unit = "m") = 0.1 "Stroke: chamber B is empty but for V0 at s = L";
+  parameter Real V0(unit = "m3") = 5e-6 "Dead volume of each chamber";
+  parameter Real p_amb(unit = "Pa") = 101325 "Ambient pressure on the rod";
+  parameter Real p_a0(unit = "Pa") = 101325 "Initial pressure in chamber A";
+  parameter Real p_b0(unit = "Pa") = 101325 "Initial pressure in chamber B";
+  parameter Real T0(unit = "K") = 293.15 "Initial temperature of both chambers";
+  parameter Real R(unit = "J/(kg.K)") = 287.05 "Specific gas constant (air)";
+  parameter Real cp(unit = "J/(kg.K)") = 1004.5 "Specific heat at constant pressure (air)";
+  Real p_a(unit = "Pa", start = p_a0) "Pressure in chamber A";
+  Real p_b(unit = "Pa", start = p_b0) "Pressure in chamber B";
+  Real T_a(unit = "K", start = T0) "Temperature in chamber A";
+  Real T_b(unit = "K", start = T0) "Temperature in chamber B";
+  Real s(unit = "m") "Rod position";
+equation
+  s = flange.s;
+  p_a = port_a.p;
+  p_b = port_b.p;
+  T_a = port_a.T;
+  T_b = port_b.T;
+  (der(p_a) * (V0 + A_a * s) + p_a * A_a * der(s)) / T_a - p_a * (V0 + A_a * s) * der(T_a) / T_a ^ 2 = R * port_a.mdot;
+  (cp - R) / R * (der(p_a) * (V0 + A_a * s) + p_a * A_a * der(s)) = port_a.H - p_a * A_a * der(s);
+  (der(p_b) * (V0 + A_b * (L - s)) - p_b * A_b * der(s)) / T_b - p_b * (V0 + A_b * (L - s)) * der(T_b) / T_b ^ 2 = R * port_b.mdot;
+  (cp - R) / R * (der(p_b) * (V0 + A_b * (L - s)) - p_b * A_b * der(s)) = port_b.H + p_b * A_b * der(s);
+  flange.f = p_b * A_b - p_a * A_a + p_amb * (A_a - A_b);
+  annotation(icon = "gas_cylinder", label = A_a, domain = "pneumatic");
+end GasCylinder;
+
+model GasPressureSensor "Measures the absolute pressure and the temperature at a port"
+  GasPort port;
+  output Real p(unit = "Pa") "Absolute pressure";
+  output Real T(unit = "K") "Temperature";
+equation
+  port.mdot = 0;
+  port.H = 0;
+  p = port.p;
+  T = port.T;
+  annotation(icon = "gas_pressure_sensor", domain = "pneumatic");
+end GasPressureSensor;
+
+model GasFlowSensor "Measures the mass flow from port_a to port_b"
+  GasPort port_a, port_b;
+  output Real mdot(unit = "kg/s") "Mass flow";
+equation
+  port_a.p = port_b.p;
+  port_a.T = port_b.T;
+  port_a.mdot = mdot;
+  port_b.mdot = -mdot;
+  port_a.H + port_b.H = 0;
+  annotation(icon = "gas_flow_sensor", domain = "pneumatic");
+end GasFlowSensor;
+
 // ---------------------------------------------------------------- thermal
 // Temperatures in kelvin; a heat flow Q is positive into the component.
 

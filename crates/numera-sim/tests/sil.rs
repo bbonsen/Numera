@@ -1696,3 +1696,27 @@ fn generated_c_matches_simulation_network_in_enabled_subsystem() {
         }
     }
 }
+
+/// The pneumatic example (a 5/2 valve, a double-acting cylinder, end stops): gas chambers with
+/// choked and subsonic orifices, temperatures that follow compression, in generated C.
+#[test]
+fn generated_c_matches_simulation_pneumatic_cylinder() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/pneumatic_cylinder.nsim")).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v["solver"] = serde_json::json!("ros2");
+    v["dt"] = serde_json::json!(1e-4);
+    v["t_end"] = serde_json::json!(1.5);
+    // the generated C's outputs are its outports
+    for b in v["blocks"].as_array_mut().unwrap() {
+        if b["type"] == "scope" {
+            b["type"] = serde_json::json!("outport");
+        }
+    }
+    let m = parse_model(&v.to_string()).unwrap();
+    let r = simulate(&m).unwrap();
+    // the rod reaches its end stop and starts back
+    let s = &r.signals["rod"];
+    assert!(s.iter().cloned().fold(f64::MIN, f64::max) > 0.099, "the rod runs out");
+    assert!(*s.last().unwrap() < 0.09, "and back");
+    check_sil(&m, "pneumatic_cylinder");
+}

@@ -1,0 +1,123 @@
+//! `simfit`: the inertia and friction of a DC motor fitted to a measured speed (data from the
+//! model itself with known values and a little noise), their uncertainty against the spread
+//! the noise gives, and two inertias on one shaft that the data cannot tell apart.
+
+use numera_core::interp::Interpreter;
+use numera_core::value::Value;
+
+/// A DC motor driven by the voltage `Vin` (rows [t v] from the workspace): R = 1 Ω,
+/// L = 1 mH, k = 0.05 N·m/A, an inertia J and viscous friction b; the speed is `w`.
+const MOTOR: &str = r#"{"name":"motor","dt":0.01,"t_end":1.2,"solver":"rodas4","rtol":1e-9,"atol":1e-12,"init":"J = 1e-3; b = 1e-3; J2 = 0;",
+  "blocks":[{"id":"src","type":"from_workspace","data":"Vin"},
+    {"id":"SV","type":"SignalVoltage"},{"id":"Rm","type":"Resistor","R":1},{"id":"La","type":"Inductor","L":1e-3},
+    {"id":"M","type":"EMF","k":0.05},{"id":"G","type":"Ground"},
+    {"id":"J1","type":"Inertia","J":"J"},{"id":"J2","type":"Inertia","J":"J2"},
+    {"id":"D","type":"RotationalDamper","d":"b"},{"id":"F","type":"RotationalFixed"},
+    {"id":"S","type":"AngularSpeedSensor"},{"id":"w","type":"scope"}],
+  "connections":[["src","SV"],["S","w"]],
+  "links":[["SV.p","Rm.p"],["Rm.n","La.p"],["La.n","M.p"],["M.n","G.p"],["SV.n","G.p"],
+    ["M.flange","J1.flange_a"],["J1.flange_b","J2.flange_a"],["J2.flange_b","D.flange_a"],["D.flange_b","F.flange"],["S.flange","J1.flange_a"]]}"#;
+
+fn setup(noise: f64) -> (Interpreter, String) {
+    let file = std::env::temp_dir().join(format!("numera_simfit_{}_{}.nsim", std::process::id(), (noise * 1e6) as u64));
+    std::fs::write(&file, MOTOR).unwrap();
+    let path = file.display().to_string().replace('\\', "/");
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    it.eval("Vin = [0 0; 0.1 12; 0.6 12; 0.7 -6; 1.2 -6];").unwrap();
+    // the measurement: the model with J = 2e-3, b = 4e-4, sampled every 10 ms, plus noise
+    let v: serde_json::Value = serde_json::from_str(MOTOR).unwrap();
+    let m = numera_sim::prepare_model_setting(&v, &mut it, None, &[("J".into(), 2e-3), ("b".into(), 4e-4)]).unwrap();
+    let r = numera_sim::simulate(&m).unwrap();
+    // one sample per time (an adaptive solver reports both sides of an event)
+    let keep: Vec<usize> = (0..r.t.len()).filter(|&k| k + 1 == r.t.len() || r.t[k + 1] > r.t[k]).collect();
+    let t: Vec<f64> = keep.iter().map(|&k| r.t[k]).collect();
+    let w: Vec<f64> = keep.iter().map(|&k| r.signals["w"][k]).collect();
+    let wmax = w.iter().cloned().fold(0.0, f64::max);
+    // deterministic noise of standard deviation `noise` × the largest speed
+    let mut seed = 12345u64;
+    let mut gauss = || {
+        let mut u = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let (a, b) = (u(), u());
+        (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+    };
+    let wm: Vec<f64> = w.iter().map(|x| x + noise * wmax * gauss()).collect();
+    let col = |v: &[f64]| Value::Num(numera_core::matrix::Matrix::new(v.len(), 1, v.to_vec()));
+    it.set_var("tt", col(&t));
+    it.set_var("wm", col(&wm));
+    it.eval("data = struct(\"t\", tt, \"w\", wm);").unwrap();
+    (it, path)
+}
+
+fn num(it: &Interpreter, e: &str) -> f64 {
+    it.get_var(e).unwrap_or_else(|| panic!("no {e}")).as_scalar().unwrap()
+}
+
+#[test]
+fn the_inertia_and_friction_of_a_motor_from_its_speed() {
+    // without noise: the true values, a perfect fit
+    let (mut it, path) = setup(0.0);
+    it.eval(&format!(
+        r#"[p, info] = simfit("{path}", data, struct("J", [1e-3 1e-5 1e-1], "b", [1e-3 0 1e-1]));
+           J = p.J; b = p.b; fit = info.fit.w; ok = all(info.determined.J) && info.determined.b;"#
+    ))
+    .unwrap();
+    let (j, b, fit) = (num(&it, "J"), num(&it, "b"), num(&it, "fit"));
+    assert!((j / 2e-3 - 1.0).abs() < 1e-5 && (b / 4e-4 - 1.0).abs() < 1e-4, "J = {j}, b = {b}");
+    assert!(fit > 99.99, "fit {fit}");
+    assert_eq!(num(&it, "ok"), 1.0);
+
+    // with 1% noise: near the true values, within a few standard deviations, which are small
+    let (mut it, path) = setup(0.01);
+    it.eval(&format!(
+        r#"[p, info] = simfit("{path}", data, struct("J", [1e-3 1e-5 1e-1], "b", [1e-3 0 1e-1]));
+           J = p.J; b = p.b; sJ = info.std.J; sb = info.std.b; fit = info.fit.w; n = numel(info.notes);
+           ciJ = info.ci95.J; rJb = info.correlation(1, 2);"#
+    ))
+    .unwrap();
+    let (j, b, sj, sb, fit) = (num(&it, "J"), num(&it, "b"), num(&it, "sJ"), num(&it, "sb"), num(&it, "fit"));
+    assert!((j - 2e-3).abs() < 4.0 * sj && (b - 4e-4).abs() < 4.0 * sb, "J = {j} ± {sj}, b = {b} ± {sb}");
+    assert!(sj < 0.02 * j && sb < 0.2 * b && sj > 0.0 && sb > 0.0, "σJ = {sj}, σb = {sb}");
+    assert!(fit > 95.0 && fit < 100.0, "fit {fit}");
+    assert_eq!(num(&it, "n"), 0.0, "no notes for a well-posed fit");
+    let r = num(&it, "rJb");
+    assert!(r.abs() < 1.0, "correlation {r}");
+}
+
+#[test]
+fn two_inertias_on_one_shaft_cannot_be_told_apart() {
+    let (mut it, path) = setup(0.0);
+    it.eval(&format!(
+        r#"[p, info] = simfit("{path}", data, struct("J", [1e-3 1e-5 1e-1], "J2", [5e-4 0 1e-1], "b", [1e-3 0 1e-1]));
+           dJ = info.determined.J; dJ2 = info.determined.J2; db = info.determined.b; total = p.J + p.J2; b = p.b;
+           notes = join(info.notes, " | ");"#
+    ))
+    .unwrap();
+    assert_eq!((num(&it, "dJ"), num(&it, "dJ2"), num(&it, "db")), (0.0, 0.0, 1.0));
+    // what the data does fix: their sum, and the friction
+    let (total, b) = (num(&it, "total"), num(&it, "b"));
+    assert!((total / 2e-3 - 1.0).abs() < 1e-4 && (b / 4e-4 - 1.0).abs() < 1e-3, "J + J2 = {total}, b = {b}");
+    let notes = it.get_var("notes").unwrap().as_str().unwrap().to_string();
+    assert!(notes.contains("cannot determine J and J2 apart") || notes.contains("cannot determine J2 and J apart"), "{notes}");
+}
+
+#[test]
+fn simfit_explains_its_mistakes() {
+    let (mut it, path) = setup(0.0);
+    for (call, says) in [
+        (format!(r#"simfit("{path}", data, struct("J", [1 2 3]))"#), "within its bounds"),
+        (format!(r#"simfit("{path}", struct("t", tt, "speed", wm), struct("J", 1e-3))"#), "records no signal `speed`"),
+        (format!(r#"simfit("{path}", struct("w", wm), struct("J", 1e-3))"#), "column t"),
+    ] {
+        let e = it.eval(&call).unwrap_err();
+        assert!(e.to_string().contains(says), "{call}: {e}");
+    }
+    // a parameter the model does not use: found out, not an error
+    it.eval(&format!(r#"[p, info] = simfit("{path}", data, struct("b", [1e-3 0 1], "K", 2)); dK = info.determined.K; notes = join(info.notes, " | ");"#)).unwrap();
+    assert_eq!(num(&it, "dK"), 0.0);
+    let notes = it.get_var("notes").unwrap().as_str().unwrap().to_string();
+    assert!(notes.contains("cannot determine K: the outputs do not change with it"), "{notes}");
+}

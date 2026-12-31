@@ -622,4 +622,21 @@ G = freqresp(tf(2, [0.5 1]), w);
    1.9403   1.9403
    1.4139   1.4142
    0.4841   0.4851</pre>
+<pre class="ex" data-fn="simfit">fid = fopen("fitlag.nsim", "w");
+fprintf(fid, "%s", ['{"name":"fitlag","dt":0.01,"t_end":3,"solver":"rk4","init":"K = 1; tau = 1;","blocks":[' ...
+  '{"id":"u","type":"inport","value":1},' ...
+  '{"id":"G","type":"transfer_fn","num":["K"],"den":"[tau 1]"},' ...
+  '{"id":"y","type":"outport"}],"connections":[["u","G"],["G","y"]]}']);
+fclose(fid);
+t = (0:0.1:3)';
+y = 2 * (1 - exp(-t / 0.5)) + 0.01 * sin(37 * t);   % "measured": K = 2, tau = 0.5, a little noise
+[p, info] = simfit("fitlag.nsim", struct("t", t, "y", y), struct("K", [1 0 10], "tau", [1 0.01 10]));
+[p.K p.tau; info.std.K info.std.tau]
+info.fit.y</pre>
+<pre class="out">ans =
+
+   1.9996   0.4997
+   0.0021   0.0022
+
+ans = 98.6492</pre>
 `);

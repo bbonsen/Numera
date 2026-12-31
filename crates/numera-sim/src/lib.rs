@@ -5,6 +5,7 @@
 //! blocks, and a C99 code generator ([`generate_c`]) for model-based firmware design.
 
 pub mod chart;
+pub mod fit;
 pub mod frest;
 pub mod heat;
 pub mod linearize;
@@ -703,6 +704,7 @@ fn realtime_options(a: &[Value]) -> Result<Option<(RealTime, bool)>, Error> {
 /// `[t, y, names, info] = simulate("model.nsim", "RealTime", speed, "Duration", seconds)`.
 pub fn register(it: &mut Interpreter) {
     linearize::register(it);
+    fit::register(it);
     lang_ode::register(it);
     pdepe::register(it);
     it.register(
