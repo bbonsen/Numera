@@ -148,11 +148,13 @@ pub struct Interpreter {
     /// The argument names of the user function about to be called, for `inputname`:
     /// (function name, names). The function keeps them only if it uses `inputname`.
     pending_arg_names: Option<(String, Vec<Option<String>>)>,
+    /// The last warning's message and identifier, for `lastwarn`.
+    pub(crate) last_warning: (String, String),
 }
 
 /// Builtins that see the variable names of their arguments (`table(id, g)` names its
 /// columns `id` and `g`, `display(x)` shows `x = …`).
-const WANTS_INPUT_NAMES: &[&str] = &["table", "timetable", "synchronize", "outerjoin", "display"];
+const WANTS_INPUT_NAMES: &[&str] = &["table", "timetable", "synchronize", "outerjoin", "display", "celldisp"];
 
 impl Default for Interpreter {
     fn default() -> Self {
@@ -196,6 +198,7 @@ impl Interpreter {
             input_names: Vec::new(),
             script_path: None,
             pending_arg_names: None,
+            last_warning: Default::default(),
         };
         // a new session shows numbers in the default format again
         crate::value::set_num_format(crate::value::NumFormat::Short);
@@ -217,6 +220,7 @@ impl Interpreter {
         crate::everyday_data::register(&mut it);
         crate::everyday_more::register(&mut it);
         crate::everyday_text::register(&mut it);
+        crate::everyday_lang::register(&mut it);
         crate::deltri::register(&mut it);
         crate::scattered::register(&mut it);
         crate::optim::register(&mut it);
@@ -225,6 +229,8 @@ impl Interpreter {
         crate::pde::register(&mut it);
         crate::containers::wrap_shapes(&mut it);
         crate::classes::register(&mut it);
+        // text in front of the numeric sort, issorted and sortrows (after every other wrapper)
+        crate::string_order::register(&mut it);
         it
     }
 
@@ -700,17 +706,18 @@ impl Interpreter {
         }
         let Subs::One(sub, n) = self.eval_subscripts(args, rows, cols)? else { return Ok(false) };
         let Some(Value::Num(m) | Value::Bool(m)) = self.var_mut(name) else { return Ok(false) };
+        let len = m.data.len();
         match (n, sub) {
-            (1, [k, _]) if k < m.data.len() => m.data[k] = x,
-            // growing a vector by one element
-            (1, [k, _]) if k == m.data.len() && (m.rows == 1 || m.data.is_empty() && m.rows == 0) => {
+            (1, [k, _]) if k < len => m.data[k] = x,
+            // growing a vector by one element (amortized: the elements grow by doubling)
+            (1, [k, _]) if k == len && (m.rows == 1 || len == 0 && m.rows == 0) => {
                 m.data.push(x);
                 m.rows = 1;
-                m.cols = m.data.len();
+                m.cols = len + 1;
             }
-            (1, [k, _]) if k == m.data.len() && m.cols == 1 => {
+            (1, [k, _]) if k == len && m.cols == 1 => {
                 m.data.push(x);
-                m.rows = m.data.len();
+                m.rows = len + 1;
             }
             (2, [r, c]) if r < m.rows && c < m.cols => m.set(r, c, x),
             _ => return Ok(false),
@@ -1544,6 +1551,14 @@ impl Interpreter {
                     return self.call_named(name, a, nargout);
                 }
                 if let Expr::Field(base, name) = callee.strip() {
+                    // a builtin with a package name, matlab.lang.makeValidName(x), when the
+                    // first part is not a variable
+                    if dotted_root(callee).is_some_and(|root| self.get_var(root).is_none()) {
+                        if let Some(full) = dotted_name(callee).filter(|full| self.has_builtin(full)) {
+                            let a = self.eval_args(args)?;
+                            return self.call_named(&full, a, nargout);
+                        }
+                    }
                     if self.is_package(base, "containers") && name == "Map" {
                         let a = self.eval_args(args)?;
                         return self.call_named("containers.Map", a, nargout);
@@ -1959,13 +1974,13 @@ impl Interpreter {
             let plots = self.plot_state.plots;
             let out = crate::alloc::guard(|| f(self, args, nargout)).map_err(|e| {
                 // errors raised on purpose by the program keep their own message
-                if matches!(name, "error" | "rethrow" | "assert") {
+                if matches!(name, "error" | "rethrow" | "assert" | "throw" | "throwAsCaller") {
                     // no caret under a deliberate `error(…)` call
                     return Error { col: e.col.or(Some(0)), ..e };
                 }
                 // argument validation reports in MATLAB's words, with the function name inputParser was given
                 // and eval'd code reports its own errors
-                if matches!(name, "parse" | "narginchk" | "nargoutchk" | "eval" | "evalin") || name.starts_with("mustBe") {
+                if matches!(name, "parse" | "narginchk" | "nargoutchk" | "eval" | "evalin" | "validateattributes" | "builtin" | "nthargout") || name.starts_with("mustBe") {
                     return e;
                 }
                 if e.message.starts_with(name) { e } else { Error { message: format!("{name}: {}", e.message), ..e } }
@@ -3522,4 +3537,22 @@ fn arg_names(args: &[Expr], given: usize) -> Vec<Option<String>> {
 fn method_arg_names(base: &Expr, args: &[Expr], given: usize) -> Vec<Option<String>> {
     let first = if let Expr::Ident(n) = base.strip() { Some(n.clone()) } else { None };
     std::iter::once(first).chain(arg_names(args, given.saturating_sub(1))).collect()
+}
+
+/// The first name of `a.b.c` written as plain names (None for anything else).
+fn dotted_root(e: &Expr) -> Option<&str> {
+    match e.strip() {
+        Expr::Ident(n) => Some(n),
+        Expr::Field(base, _) => dotted_root(base),
+        _ => None,
+    }
+}
+
+/// `a.b.c` written as plain names, as the dotted text "a.b.c" (None for anything else).
+fn dotted_name(e: &Expr) -> Option<String> {
+    match e.strip() {
+        Expr::Ident(n) => Some(n.clone()),
+        Expr::Field(base, name) => dotted_name(base).map(|b| format!("{b}.{name}")),
+        _ => None,
+    }
 }

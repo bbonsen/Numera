@@ -28,6 +28,9 @@ fn max_args(name: &str) -> Option<Option<usize>> {
     if let Some(n) = crate::everyday_text::max_args(name) {
         return Some(n);
     }
+    if let Some(n) = crate::everyday_lang::max_args(name) {
+        return Some(n);
+    }
     if let Some(n) = crate::deltri::max_args(name) {
         return Some(n);
     }
@@ -192,10 +195,10 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "imhist" | "kroneckerDelta" | "vpa" | "rewrite" | "divergence" | "curl" | "laplacian" | "series" | "parallel" | "minreal" | "d2c" | "rlocus" | "lyap" | "pade" | "ctrb" | "obsv" | "lft" | "usample" | "robgain" | "mussv" => 2,
         "linspace" | "sum" | "mean" | "median" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "balred" | "loopsens" | "place" |
-        "acker" | "sort" | "conv2" | "fspecial" | "imresize" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
+        "acker" | "conv2" | "fspecial" | "imresize" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
         "combine" | "symsum" | "gbasis" | "contains" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" | "c2d" | "max" | "min" | "std" | "var" |
         "kalman" | "mixsyn" | "frd" | "imrotate" => 4,
-        "pid" | "pidstd" | "simplify" | "uss" | "imfilter" | "groupsummary" => 5,
+        "sort" | "pid" | "pidstd" | "simplify" | "uss" | "imfilter" | "groupsummary" => 5,
         "lqe" | "idare" | "ultidyn" | "dlqrfinite" | "solve" => 6,
         "icare" | "lqrfinite" | "musyn" => 7,
         "lsim" => 8,

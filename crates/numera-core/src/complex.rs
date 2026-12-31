@@ -680,7 +680,7 @@ pub fn register(it: &mut Interpreter) {
             });
         }
     }
-    extend(it, "sort", "sort(v) — ascending sort; sort(v, \"descend\"); [s, i] = sort(v); complex values by magnitude, then angle", |_, a, nargout, _| {
+    extend(it, "sort", "sort(v) — ascending sort; sort(v, \"descend\"); [s, i] = sort(v); complex values by magnitude, then angle\n  String arrays and cell arrays of text sort by character codes, missing strings last (\"MissingPlacement\", \"first\" puts them first)", |_, a, nargout, _| {
         let Some(Value::Complex(z)) = a.first() else { return None };
         if z.re.rows != 1 && z.re.cols != 1 {
             return Some(Err(Error::msg("sort of a complex matrix is not supported yet; sort a vector")));
