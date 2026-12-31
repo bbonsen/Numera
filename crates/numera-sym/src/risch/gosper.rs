@@ -488,7 +488,7 @@ fn hyper_inner(coeffs: &[Expr], n: &Expr) -> Option<Vec<(Expr, Expr)>> {
                 let mut uv = vec![(Num::ONE, Num::ZERO)];
                 for _ in 0..order {
                     let (u, v) = uv.last().unwrap().clone();
-                    uv.push((u.mul(&zp).add(&v.mul(&zq).mul(&dd)), u.mul(&zq).add(&v.mul(&zp))));
+                    uv.push((u.mul(&zp).add(v.mul(&zq).mul(&dd)), u.mul(&zq).add(v.mul(&zp))));
                 }
                 let mut c_found = None;
                 for dc in 0..=6i64 {
@@ -534,7 +534,7 @@ fn quadratic_roots(zpoly: &Rp) -> Vec<(Num, Num, Num)> {
         // z² + b·z + c: z = −b/2 ± √(b² − 4c)/2
         let f = f.monic();
         let (b, c) = (f.0[1].clone(), f.0[0].clone());
-        let disc = b.mul(&b).sub(&c.mul(Num::int(4)));
+        let disc = b.mul(&b).sub(c.mul(Num::int(4)));
         // √disc = s·√δ with δ squarefree
         let Some((s, dd)) = split_square(&disc) else { continue };
         let p = b.neg().div(Num::int(2));
