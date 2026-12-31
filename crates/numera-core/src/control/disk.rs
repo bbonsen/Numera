@@ -255,9 +255,13 @@ pub fn wcdiskmargin_mimo(l: &Lti, sigma: f64, rnd: &mut Rand) -> Result<(Disk, m
         }
         try_vals(v, rnd, &mut best)?;
     }
-    for _ in 0..8 {
-        let v = super::uncertain::random_vals(u, ts, rnd)?;
-        try_vals(v, rnd, &mut best)?;
+    // random instances find the worst dynamic uncertainty; real parameters alone are covered by
+    // the grid and the refinement below
+    if reals.len() < u.atoms.len() || combos == 0 {
+        for _ in 0..8 {
+            let v = super::uncertain::random_vals(u, ts, rnd)?;
+            try_vals(v, rnd, &mut best)?;
+        }
     }
     // refine the real parameters of the worst instance, one at a time (golden-section search)
     for &k in &reals {
@@ -266,19 +270,35 @@ pub fn wcdiskmargin_mimo(l: &Lti, sigma: f64, rnd: &mut Rand) -> Result<(Disk, m
         let step = (hi - lo) / (levels.len().max(2) - 1) as f64;
         let (mut a, mut b) = ((cur - step).max(lo), (cur + step).min(hi));
         let g = 0.5 * (5f64.sqrt() - 1.0);
+        // the other parameters stay where the grid put them while k moves
+        let base = best.2.clone();
+        let eval = |t: f64, rnd: &mut Rand, best: &mut (f64, f64, Vec<super::uncertain::Val>)| -> Result<f64> {
+            let mut v = base.clone();
+            v[k] = super::uncertain::Val::Real(t);
+            let inst = super::uncertain::instance(u, ts, &v, 1.0)?;
+            let (_, mm) = diskmargin(&inst, sigma, rnd)?;
+            if mm.upper < best.0 {
+                *best = (mm.upper, mm.freq, v);
+            }
+            Ok(mm.upper)
+        };
+        // golden-section search: one new point per step, the other carried over
+        let (mut c, mut d) = (b - g * (b - a), a + g * (b - a));
+        let (mut fc, mut fd) = (eval(c, rnd, &mut best)?, eval(d, rnd, &mut best)?);
         for _ in 0..12 {
-            let (c, d) = (b - g * (b - a), a + g * (b - a));
-            let eval = |t: f64, rnd: &mut Rand, best: &mut (f64, f64, Vec<super::uncertain::Val>)| -> Result<f64> {
-                let mut v = best.2.clone();
-                v[k] = super::uncertain::Val::Real(t);
-                let inst = super::uncertain::instance(u, ts, &v, 1.0)?;
-                let (_, mm) = diskmargin(&inst, sigma, rnd)?;
-                if mm.upper < best.0 {
-                    *best = (mm.upper, mm.freq, v);
-                }
-                Ok(mm.upper)
-            };
-            if eval(c, rnd, &mut best)? < eval(d, rnd, &mut best)? { b = d } else { a = c }
+            if fc < fd {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - g * (b - a);
+                fc = eval(c, rnd, &mut best)?;
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + g * (b - a);
+                fd = eval(d, rnd, &mut best)?;
+            }
         }
     }
     let upper = best.0;
