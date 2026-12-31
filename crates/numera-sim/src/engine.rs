@@ -511,7 +511,9 @@ impl Compiled {
         if !(model.dt > 0.0 && model.dt.is_finite()) || !(model.t_end >= 0.0 && model.t_end.is_finite()) {
             return Err("dt must be > 0 and t_end >= 0".into());
         }
-        let flat = crate::live::lower(&flatten(model)?, &Default::default())?;
+        let flat = flatten(model)?;
+        crate::units::check(&flat)?;
+        let flat = crate::live::lower(&flat, &Default::default())?;
         let mut model = crate::firmware::lower_for_simulation(&crate::physical::lower(&flat)?)?;
         load_data_files(&mut model.blocks)?;
         lower_signal_builders(&mut model.blocks)?;
@@ -724,6 +726,7 @@ impl Compiled {
                 }
                 BlockKind::StateSpace { a, b: bm, c, d, x0 } => {
                     ss.insert(i, Ss::from_params(a, bm, c, d, x0).map_err(|e| format!("{id}: {e}"))?);
+                    crate::heat::check_ss_step(model.solver, model.dt, a).map_err(|e| format!("{id}: {e}"))?;
                 }
                 BlockKind::Heat1d { length, nodes, k, rho, cp, left, right, t0, source, points } => {
                     ss.insert(i, crate::heat::heat_ss(*length, *nodes, *k, *rho, *cp, *left, *right, t0, *source, points).map_err(|e| format!("{id}: {e}"))?);

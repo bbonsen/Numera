@@ -83,6 +83,8 @@ struct SimJob {
     control_ids: Vec<String>,
     /// How each live point is doing.
     live_status: live::Status,
+    /// A replay of a recording ([`numera_sim::record`]): the model time it ends at.
+    replay_end: Option<f64>,
 }
 
 #[derive(Default)]
@@ -143,6 +145,7 @@ fn rt_json(s: &numera_sim::RtStats, speed: f64) -> Json {
         "live_rejected": s.live_rejected,
         "live_timeouts": s.live_timeouts,
         "live_sent": s.live_sent,
+        "recording": s.recording.as_ref().map(|r| json!({ "path": r.path, "events": r.events, "updates": r.updates, "bytes": r.bytes, "note": r.note })),
     })
 }
 
@@ -1083,6 +1086,8 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
                 "bus_elements": bus_elements,
                 // parameters not evaluated (taken as 1): the counts above are estimates
                 "estimated": guessed,
+                // the unit of each output port, by block (flattened ids), for blocks that have one
+                "units": numera_sim::units::of_model(&model)?,
             }))
         }
         // an FMU block's ports and parameters, for the editor (relative files: from the model's folder)
@@ -1691,9 +1696,34 @@ impl Kernel {
                 let model = model_arg(args, &mut self.interp)?;
                 numera_sim::Compiled::new(&model)?; // report model errors right away
                 let realtime = realtime_arg(args)?;
-                if realtime.is_some() && !model.solver.is_fixed_step() {
-                    return Err("real-time runs need a fixed-step solver (euler, rk4 or ros2): change the solver in the model's properties".into());
+                let fixed_step = || -> Result<(), String> {
+                    match model.solver.is_fixed_step() {
+                        true => Ok(()),
+                        false => Err("real-time runs need a fixed-step solver (euler, rk4 or ros2): change the solver in the model's properties".into()),
+                    }
+                };
+                if realtime.is_some() {
+                    fixed_step()?;
                 }
+                // record a real-time run to a file, or replay a recording (as fast as possible)
+                let record_path = args.get("record").and_then(Json::as_str).filter(|p| !p.is_empty());
+                let replay_path = args.get("replay").and_then(Json::as_str).filter(|p| !p.is_empty());
+                if record_path.is_some() && realtime.is_none() {
+                    return Err("only real-time runs are recorded".into());
+                }
+                if replay_path.is_some() && realtime.is_some() {
+                    return Err("a replay runs as fast as possible: leave out `realtime`".into());
+                }
+                let mut recorder = record_path.map(numera_sim::record::Recorder::to_file).transpose()?;
+                let (replay, replay_end) = match replay_path {
+                    Some(p) => {
+                        fixed_step()?;
+                        let info = numera_sim::record::info(p)?;
+                        let end = info["duration"].as_f64().unwrap_or(0.0);
+                        (Some(numera_sim::record::Recording::open(p)?), Some(end))
+                    }
+                    None => (None, None),
+                };
                 self.next_job += 1;
                 let id = self.next_job;
                 // live data: only in a real-time run, and only as the grant and trust allow
@@ -1709,12 +1739,39 @@ impl Kernel {
                     controls: live::Controls::default(),
                     control_ids,
                     live_status: live::Status::default(),
+                    replay_end,
                 });
                 let mut io = job.realtime.is_some().then(|| live::KernelLive::new(grant, trusted, job.controls.clone(), job.live_status.clone()).with_wires(live::Wires::from_args(args)));
                 self.sim_jobs.insert(id, job.clone());
                 std::thread::Builder::new()
                     .name("numera-sim".into())
                     .spawn(move || {
+                        if let Some(rec) = replay {
+                            let mut last: Option<std::time::Instant> = None;
+                            let mut control = |r: &numera_sim::SimResult, _: &numera_sim::RtStats| {
+                                if last.is_none_or(|l| l.elapsed() >= std::time::Duration::from_millis(100)) {
+                                    last = Some(std::time::Instant::now());
+                                    if let Ok(mut st) = job.state.lock() {
+                                        st.snapshot = Some(r.clone());
+                                    }
+                                }
+                                match job.stop.load(Ordering::Relaxed) {
+                                    true => numera_sim::realtime::Control::Stop,
+                                    false => numera_sim::realtime::Control::Go,
+                                }
+                            };
+                            let keep = numera_sim::RealTime { keep: 60.0, ..Default::default() };
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| numera_sim::record::replay(&job.model, rec, &keep, &mut control)))
+                                .unwrap_or_else(|_| Err("internal error in the simulator (please report this)".into()));
+                            if let Ok(mut st) = job.state.lock() {
+                                st.done = Some(r.map(|(r, s)| {
+                                    st.rt = Some(s);
+                                    r
+                                }));
+                                st.snapshot = None;
+                            }
+                            return;
+                        }
                         if let Some(opts) = &job.realtime {
                             urgent_thread();
                             let mut last: Option<std::time::Instant> = None;
@@ -1735,7 +1792,7 @@ impl Kernel {
                                 }
                             };
                             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                numera_sim::realtime::simulate_realtime_live(&job.model, opts, &mut control, io.as_mut().map(|io| io as &mut dyn numera_sim::live::LiveIo))
+                                numera_sim::realtime::simulate_realtime_with(&job.model, opts, &mut control, io.as_mut().map(|io| io as &mut dyn numera_sim::live::LiveIo), recorder.as_mut())
                             }))
                                 .unwrap_or_else(|_| Err("internal error in the simulator (please report this)".into()));
                             if let Ok(mut st) = job.state.lock() {
@@ -1781,6 +1838,8 @@ impl Kernel {
                 job.controls.lock().map_err(|e| e.to_string())?.insert(block.to_string(), value);
                 Ok(json!({}))
             }
+            // what a recording holds, without replaying it
+            "recording_info" => numera_sim::record::info(str_arg(args, "path")?),
             "live_plan" => {
                 let model = model_arg(args, &mut self.interp)?;
                 live::plan(&model, args.get("path").and_then(Json::as_str), &live::Wires::from_args(args))
@@ -1794,6 +1853,7 @@ impl Kernel {
                     (st.snapshot.clone(), st.done.take(), st.rt.clone())
                 };
                 let speed = job.realtime.as_ref().map(|o| o.speed);
+                let replayed = job.replay_end.and(rt.as_ref()).map(|s| json!({ "events": s.replay_events, "updates": s.replay_updates, "note": s.note }));
                 let rt = rt.zip(speed).map(|(s, speed)| {
                     let mut j = rt_json(&s, speed);
                     j["live"] = json!(job.live_status.lock().map(|l| l.clone()).unwrap_or_default());
@@ -1807,12 +1867,15 @@ impl Kernel {
                     out["saved"] = json!(saved);
                     out["done"] = json!(true);
                     out["realtime"] = json!(rt);
+                    if let Some(r) = replayed {
+                        out["replay"] = r;
+                    }
                     return Ok(out);
                 }
                 // a real-time run until stopped has no end
                 let t_end = match &job.realtime {
                     Some(o) => o.duration.unwrap_or(job.model.t_end),
-                    None => job.model.t_end,
+                    None => job.replay_end.unwrap_or(job.model.t_end),
                 };
                 let Some(r) = snapshot else { return Ok(json!({ "done": false, "time": 0.0, "t_end": t_end, "figures": [], "realtime": rt })) };
                 let time = r.t.last().copied().unwrap_or(0.0);

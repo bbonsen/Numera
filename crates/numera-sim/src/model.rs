@@ -669,11 +669,34 @@ pub struct Block {
     /// (0 ≤ `ts_offset` < ts; before its first hit its outputs are their initial values).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_offset: Option<f64>,
+    /// The unit of the block's output (`"V"`, `"m/s"`, `"°C"`), or one per output port
+    /// (`["V", "A"]`, `""` for none): checked along the connections (see [`crate::units`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<UnitSpec>,
+}
+
+/// The `unit` of a block: one for its (first) output, or one per output port.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum UnitSpec {
+    One(String),
+    Each(Vec<String>),
+}
+
+impl UnitSpec {
+    /// The unit text of output `port` (1-based), if it has one.
+    pub fn of(&self, port: usize) -> Option<&str> {
+        let u = match self {
+            UnitSpec::One(u) => (port == 1).then_some(u.as_str()),
+            UnitSpec::Each(v) => v.get(port.wrapping_sub(1)).map(String::as_str),
+        };
+        u.map(str::trim).filter(|u| !u.is_empty())
+    }
 }
 
 impl Block {
     pub fn new(id: &str, kind: BlockKind) -> Block {
-        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: None, cond: None, ts_offset: None }
+        Block { id: id.to_string(), pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: None, cond: None, ts_offset: None, unit: None }
     }
 }
 
@@ -2178,7 +2201,12 @@ pub fn flatten(model: &Model) -> Result<Model, String> {
                 Some(c) => Some(pre(&c)),
                 None => cond_id.clone().or_else(|| b.cond.clone()),
             };
-            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: ib.bus_type, cond, ts_offset: ib.ts_offset });
+            // a unit on the subsystem is the unit of its outports
+            let unit = match (&ib.unit, &kind, &b.unit) {
+                (None, BlockKind::Mux { .. }, Some(su)) if o_ids.last() == Some(&id) => su.of(o_ids.len()).map(|u| UnitSpec::One(u.to_string())),
+                _ => ib.unit,
+            };
+            blocks.push(Block { id, pos: None, size: None, shape: None, second_in: None, rotation: None, kind, bus_type: ib.bus_type, cond, ts_offset: ib.ts_offset, unit });
         }
         if let (Some(control), Some(cid)) = (control, &cond_id) {
             if let Some(t) = trigger.filter(|_| !control.has_trigger()) {

@@ -1707,7 +1707,9 @@ at the <b>points</b> you list, e.g. <code>0 0.25 0.5</code>. It is discretized i
 <code>pdepe</code>, so the solver integrates the nodes' temperatures, and energy is kept exactly. It linearizes exactly and
 generates C. More nodes are finer but stiffer: a fixed-step <code>rk4</code> needs dt below about 0.7·h²·ρ·cp/k (h the node
 spacing) and says so when it is too large; use <code>rodas4</code>, fewer nodes or a smaller step. See
-<code>examples/heat_rod.nsim</code>.</p>
+<code>examples/heat_rod.nsim</code>. A <b>State space</b> block is checked the same way: under <code>euler</code> or <code>rk4</code>, a step
+too large for its fastest decaying mode (an eigenvalue of A) is refused with the largest step that works, as happens with a
+reduced PDE model of many modes.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
 inputs and parameters, such as <code>temp &gt; hot</code>), decisions in columns with T, F or – (either) per condition (click a cell
 to change it), and per decision the numbered actions it runs (<code>speed = 2;</code>). Each run the first decision whose column
@@ -1779,6 +1781,22 @@ input, and CAN and serial blocks get their live data the same way. The connectio
 out sends to a topic, the live in blocks of that topic read one step later. See <code>examples/live_dashboard.nsim</code>, and in code
 <code>[t, y, names, info] = simulate("live_dashboard.nsim", "RealTime", 1, "Duration", 60)</code>; <code>"Live", false</code> runs
 without live connections, and <code>info</code> counts the live values taken, sent and timed out.</p>
+<p><b>Recording and replay.</b> A real-time run can record what its live points gave it (the controls, live in, CAN and
+serial receive blocks, each value with the step that took it) and the parameter changes made while it ran: start it with
+<b>Record</b>, or in code <code>simulate("m.nsim", "RealTime", 1, "Record", "run.nrec")</code> (<code>"Record", true</code> puts the
+recording in <code>info.recording</code>). <code>simulate("m.nsim", "Replay", "run.nrec")</code> (or <code>info.recording</code>) runs the
+same model on the recording as fast as possible, without opening a connection or sending anything, and gives the signals of the
+live run. A recording holds values, never a connection's address or passwords. It is written as the run goes (a <code>.nrec</code>
+file is JSON Lines), so a long run does not fill the memory; one in <code>info.recording</code> stops at 64 MB. A replay of a model whose
+live blocks changed is refused; one whose parameters changed runs, with a note.</p>
+<p><b>Units on signals.</b> Any block can say what its output is: <b>unit</b> in its properties (<code>"V"</code>, <code>"m/s"</code>,
+<code>"°C"</code>, written as for <code>unit("km/h")</code>; for a block with several outputs a list, <code>["V", "A"]</code>). Units go along
+the connections: a sum, switch, saturation, delay and the ports of subsystems pass theirs on, an integrator multiplies by s, a
+derivative divides by s, a product multiplies; other blocks (a gain, a transfer function) have none unless they say so, which is
+how a model converts (a gain with unit <code>K/s</code> after a heat flow in W). Where units do not fit the model stops with a
+message naming the connection: a temperature into a sum of powers, or km into m (the same kind of quantity on another scale:
+the simulator adds numbers, so it asks for a gain of 1000 rather than converting). A model without units runs exactly as
+before. <code>info.units</code> of <code>simulate</code> has the unit of each signal that has one.</p>
 <p><b>Connections.</b> Live data comes from and goes to <b>connections</b>: an MQTT broker, an HTTP server, a serial port,
 UDP or a CAN bus. Open <b>Connections for live data</b> from the command palette (or from a live block's properties) to add,
 change, test and remove them. A connection is a name, a kind and its settings, stored on this computer only (in
