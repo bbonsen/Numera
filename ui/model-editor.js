@@ -1458,6 +1458,7 @@
     stop: '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>',
     realtime: '<circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4l2.6 2.2M9.5 3h5M12 3v3"/>',
     codegen: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/><path d="M13.5 10.2a2.4 2.4 0 1 0 0 3.6"/>',
+    fit: '<path d="M3 19c4-2 6-9 9-11s6-3 9-4"/><circle cx="5" cy="15" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="13" r="1.3" fill="currentColor" stroke="none"/><circle cx="13" cy="7" r="1.3" fill="currentColor" stroke="none"/><circle cx="18" cy="6.5" r="1.3" fill="currentColor" stroke="none"/>',
     linearize: '<path d="M3 19c3-1 5-4 7-8s4-6 7-7"/><path d="M4 17 20 6" stroke-dasharray="2 2.5"/><circle cx="12" cy="11.5" r="1.8" fill="currentColor" stroke="none"/>',
     tune: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
     popout: '<path d="M14 4h6v6M20 4l-8 8"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
@@ -1519,6 +1520,7 @@
         </span>
         ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
         ${barButton("linearize", "Linearize", "The linear model between the linearization points marked on wires (select a wire to mark one)")}
+        ${barButton("fit", "Fit", "Fit parameters of the model to measured data")}
         ${barButton("tune", "Live tuning", "Change parameters and watch signals while the program runs on the board", "hidden")}
         <span class="sep"></span>
         ${inOwnWindow
@@ -5325,6 +5327,7 @@
       case "replay": return replay();
       case "codegen": return codegen();
       case "linearize": return linearizeModel();
+      case "fit": return openFit();
       case "tune": return openTuning();
       case "close": return close();
       case "popout": return window.ModelView.popOut();
@@ -5421,6 +5424,232 @@
       d.showModal();
       d.querySelector('button[value="yes"]').focus();
     });
+  }
+
+  // ------------------------------------------------------------ parameter fitting (simfit)
+  // A dialog around physical's simfit: workspace parameters with start and bounds, measured data
+  // (a struct or table in the workspace) matched to signals the model records, the fit, and the
+  // values written back. The kernel's fit job is used when it has one; until then the fit runs
+  // as Numera code through `eval`, with its answer as JSON.
+  const FIT = () => window.NumeraSimFit;
+  const FIT_TMP = ["numera_fit_d_", "numera_fit_p_", "numera_fit_i_"];
+  let noFitJob = false;
+  /** Runs a fit: the kernel's job if it has one, else simfit through eval. `onTick(text)` while it runs. */
+  async function runFit(req, onTick, stopper) {
+    if (!noFitJob) {
+      try {
+        const { job } = await call("fit_model_start", req);
+        stopper.stop = () => call("fit_model_stop", { job }).catch(() => {});
+        for (;;) {
+          const p = await call("fit_model_poll", { job });
+          if (p.error) throw new Error(p.error);
+          if (p.done) return p;
+          onTick(p.iteration != null ? `iteration ${p.iteration}${Number.isFinite(p.resnorm) ? ` · residual ${fmt(p.resnorm)}` : ""}` : "");
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      } catch (e) {
+        if (!/unknown command|not a command|no command/i.test(String(e))) throw e;
+        noFitJob = true;
+      }
+    }
+    const t0 = performance.now();
+    const tick = setInterval(() => onTick(`${Math.round((performance.now() - t0) / 1000)} s`), 1000);
+    stopper.stop = () => call("interrupt", {}).catch(() => {});
+    try {
+      const r = await call("eval", { code: FIT().fitCode(req, FIT_TMP) });
+      const out = String(r.output ?? "");
+      if (r.error) throw new Error(r.error.interrupted ? "interrupted" : String(r.error.message || r.error).replace(/^error:\s*/, ""));
+      const line = out.split("\n").reverse().find((l) => l.trim().startsWith("{"));
+      if (!line) throw new Error(out.trim().replace(/^error:\s*/, "") || "simfit gave no answer");
+      const j = JSON.parse(line);
+      return { ...j.info, p: j.p, data: j.data, done: true };
+    } finally {
+      clearInterval(tick);
+      call("eval", { code: `clear ${FIT_TMP.join(" ")}` }).catch(() => {});
+    }
+  }
+  const fitNum = (x) => (Number.isFinite(x) ? +x.toPrecision(6) : x);
+  /** A small plot of measured and simulated values. */
+  function fitPlot(t, meas, simv, name) {
+    const W = 300, H = 110, P = 6;
+    const all = [...meas, ...simv].filter(Number.isFinite);
+    if (!t?.length || !all.length) return "";
+    const lo = Math.min(...all), hi = Math.max(...all), t0 = t[0], t1 = t[t.length - 1] || 1;
+    const X = (v) => P + ((v - t0) / (t1 - t0 || 1)) * (W - 2 * P), Y = (v) => H - P - ((v - lo) / (hi - lo || 1)) * (H - 2 * P);
+    const line = (ys) => ys.map((y, k) => `${k ? "L" : "M"}${X(t[k]).toFixed(1)},${Y(y).toFixed(1)}`).join("");
+    return `<svg viewBox="0 0 ${W} ${H}" class="me-fit-plot" role="img" aria-label="${String(`${name}: measured and fitted`).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`)}"><path class="meas" d="${line(meas)}"/><path class="sim" d="${line(simv)}"/></svg>`;
+  }
+  async function openFit() {
+    if (!st.model) return;
+    if (st.job) return toast("Stop the running simulation first", true);
+    const vars = await call("variables", {}).catch(() => []);
+    const varVal = Object.fromEntries((vars || []).filter((v) => v.size === "1×1" && Number.isFinite(Number(v.preview))).map((v) => [v.name, Number(v.preview)]));
+    const init = FIT().initValues(st.model.init);
+    // a name the workspace holds as more than one number (input data, a table) is not a parameter
+    const big = new Set((vars || []).filter((v) => v.size !== "1×1").map((v) => v.name));
+    const names = [...freeNames(st.model.blocks)].filter((n) => !n.includes("__") && !(big.has(n) && !(n in init))).sort();
+    const datas = (vars || []).filter((v) => /^(struct|table)$/i.test(v.type));
+    const signals = Object.keys(st.result?.signals || {});
+    const fs = (st.fitSettings ??= { params: {}, data: "", time: "t", outputs: {} });
+    const d = document.createElement("dialog");
+    d.className = "nm-dialog me-fit-dialog";
+    d.setAttribute("aria-labelledby", "meFitTitle");
+    d.innerHTML = `<form method="dialog"><h3 id="meFitTitle">Fit parameters to measurements</h3>
+      <p class="hint">Choose the workspace parameters to fit, with a start value and optional limits, and the measured data: a struct or table in the workspace with the sample times and one column per measured signal. Each try simulates the model (simfit).</p>
+      <fieldset><legend>Parameters</legend><table class="me-fit-params"><thead><tr><th scope="col">Fit</th><th scope="col">Name</th><th scope="col">Start</th><th scope="col">Lower</th><th scope="col">Upper</th></tr></thead><tbody></tbody></table></fieldset>
+      <fieldset><legend>Data</legend><div class="me-fit-data"></div></fieldset>
+      <div class="me-fit-run"><button type="button" class="primary" data-fit="run">Fit</button><button type="button" data-fit="stop" disabled>Stop</button><span class="me-fit-status" role="status"></span></div>
+      <div class="me-fit-result"></div>
+      <div class="nm-dialog-buttons"><button type="button" data-fit="write" disabled title="Set the fitted values in the workspace, and in the model's init code where it assigns them">Use these values</button><button value="close">Close</button></div></form>`;
+    const tbody = d.querySelector("tbody");
+    const rows = new Map();
+    for (const n of names) {
+      const tr = el("tr", {}, tbody);
+      const keep = fs.params[n] || {};
+      const start = keep.start ?? init[n] ?? varVal[n];
+      const on = el("input", { type: "checkbox", "aria-label": `Fit ${n}` }, el("td", {}, tr));
+      on.checked = !!keep.on;
+      el("td", {}, tr, n);
+      const inp = (v, label) => el("input", { type: "text", size: "8", value: v == null || v === "" ? "" : String(v), "aria-label": `${label} of ${n}`, placeholder: label === "Start" ? "value" : label === "Lower" ? "−∞" : "∞" }, el("td", {}, tr));
+      rows.set(n, { on, start: inp(start, "Start"), lo: inp(keep.lo ?? "", "Lower"), hi: inp(keep.hi ?? "", "Upper") });
+    }
+    if (!names.length) el("tr", {}, tbody).innerHTML = `<td colspan="5" class="muted">The model's blocks refer to no workspace variables: write a name (such as J) in a parameter to fit it.</td>`;
+    const dataBox = d.querySelector(".me-fit-data");
+    const status = d.querySelector(".me-fit-status");
+    const result = d.querySelector(".me-fit-result");
+    let columns = [];
+    const dataSel = el("select", { "aria-label": "Measured data" }, el("label", {}, dataBox, "Measured data "));
+    el("option", { value: "" }, dataSel, datas.length ? "choose a variable…" : "no struct or table in the workspace");
+    for (const v of datas) el("option", { value: v.name }, dataSel, `${v.name} (${v.type} ${v.size})`);
+    dataSel.value = datas.some((v) => v.name === fs.data) ? fs.data : "";
+    const colBox = el("div", { class: "me-fit-cols" }, dataBox);
+    if (!signals.length) el("p", { class: "hint" }, dataBox, "Simulate the model once, so the signals it records can be matched to the data's columns.");
+    async function loadColumns() {
+      colBox.textContent = "";
+      fs.data = dataSel.value;
+      if (!fs.data) return;
+      const v = datas.find((x) => x.name === fs.data);
+      const expr = /table/i.test(v?.type) ? `${fs.data}.Properties.VariableNames` : `fieldnames(${fs.data})`;
+      try {
+        const r = await call("eval", { code: `disp(jsonencode(${expr}))` });
+        columns = JSON.parse(String(r.output).trim().split("\n").pop());
+      } catch { columns = []; }
+      if (!columns.length) { el("p", { class: "err" }, colBox, `${fs.data} has no columns`); return; }
+      const tSel = el("select", { "aria-label": "Time column" }, el("label", {}, colBox, "Times "));
+      for (const c of columns) el("option", { value: c }, tSel, c);
+      tSel.value = columns.includes(fs.time) ? fs.time : columns.find((c) => /^(t|time)$/i.test(c)) || columns[0];
+      fs.time = tSel.value;
+      const tbl = el("table", { class: "me-fit-map" }, colBox);
+      tbl.innerHTML = `<thead><tr><th scope="col">Fit</th><th scope="col">Column</th><th scope="col">Model signal</th></tr></thead>`;
+      const tb = el("tbody", {}, tbl);
+      const draw = () => {
+        tb.textContent = "";
+        for (const c of columns.filter((c) => c !== tSel.value)) {
+          const tr = el("tr", {}, tb);
+          const keep = fs.outputs[c] || {};
+          const on = el("input", { type: "checkbox", "aria-label": `Fit column ${c}` }, el("td", {}, tr));
+          el("td", {}, tr, c);
+          const sel = el("select", { "aria-label": `Signal for ${c}` }, el("td", {}, tr));
+          for (const s of signals.length ? signals : [c]) el("option", { value: s }, sel, s);
+          sel.value = keep.signal && (signals.includes(keep.signal) || !signals.length) ? keep.signal : signals.includes(c) ? c : sel.options[0]?.value;
+          // ticked when its name is a signal's, or when the data has this one column
+          on.checked = keep.on ?? (signals.includes(c) || !signals.length || columns.length === 2);
+          const save = () => { fs.outputs[c] = { on: on.checked, signal: sel.value }; };
+          on.onchange = sel.onchange = save;
+          save();
+        }
+      };
+      tSel.onchange = () => { fs.time = tSel.value; draw(); };
+      draw();
+    }
+    dataSel.onchange = loadColumns;
+    await loadColumns();
+    const num = (s, dflt) => { const t = String(s).trim().replace(/^−/, "-"); if (t === "") return dflt; const x = parseNum(t); if (!Number.isFinite(x) && !/^-?inf$/i.test(t)) throw new Error(`“${s}” is not a number`); return /^-?inf$/i.test(t) ? (t.startsWith("-") ? -Infinity : Infinity) : x; };
+    const stopper = {};
+    let last = null;
+    const runBtn = d.querySelector('[data-fit="run"]'), stopBtn = d.querySelector('[data-fit="stop"]'), writeBtn = d.querySelector('[data-fit="write"]');
+    runBtn.onclick = async () => {
+      result.textContent = "";
+      let req;
+      try {
+        const params = {};
+        for (const [n, r] of rows) {
+          fs.params[n] = { on: r.on.checked, start: r.start.value, lo: r.lo.value, hi: r.hi.value };
+          if (!r.on.checked) continue;
+          const s = num(r.start.value, NaN);
+          if (!Number.isFinite(s)) throw new Error(`${n} needs a start value`);
+          const lo = num(r.lo.value, -Infinity), hi = num(r.hi.value, Infinity);
+          if (!(lo <= s && s <= hi)) throw new Error(`the start of ${n} must lie between its limits`);
+          params[n] = [s, lo, hi];
+        }
+        if (!Object.keys(params).length) throw new Error("Tick at least one parameter to fit");
+        if (!fs.data) throw new Error("Choose the measured data");
+        const outputs = Object.entries(fs.outputs).filter(([c, o]) => o.on && columns.includes(c) && c !== fs.time).map(([c, o]) => ({ column: c, signal: o.signal }));
+        if (!outputs.length) throw new Error("Tick at least one measured column");
+        if (new Set(outputs.map((o) => o.signal)).size < outputs.length) throw new Error("Each column needs a signal of its own");
+        req = { model: JSON.stringify(st.model), path: st.path || null, data: fs.data, time: fs.time, params, outputs };
+      } catch (e) {
+        status.textContent = "";
+        el("p", { class: "err" }, result, e.message);
+        return;
+      }
+      if (!(await allowRun(st))) return;
+      runBtn.disabled = true; stopBtn.disabled = false; writeBtn.disabled = true;
+      status.textContent = "Fitting…";
+      try {
+        last = await runFit(req, (t) => (status.textContent = `Fitting… ${t}`), stopper);
+        status.textContent = `Done: ${last.iterations ?? "?"} iteration${last.iterations === 1 ? "" : "s"}`;
+        showFit(last, req);
+        writeBtn.disabled = false;
+      } catch (e) {
+        status.textContent = "";
+        el("p", { class: "err" }, result, /interrupt/i.test(String(e)) ? "Stopped." : String(e.message || e));
+      } finally {
+        runBtn.disabled = false; stopBtn.disabled = true;
+      }
+    };
+    stopBtn.onclick = () => stopper.stop?.();
+    function showFit(r, req) {
+      result.textContent = "";
+      const names = r.names || Object.keys(r.p || {});
+      const tbl = el("table", { class: "me-fit-table" }, result);
+      tbl.innerHTML = `<caption>Fitted values</caption><thead><tr><th scope="col">Parameter</th><th scope="col">Value</th><th scope="col">± std</th><th scope="col">95 % interval</th><th scope="col"></th></tr></thead>`;
+      const tb = el("tbody", {}, tbl);
+      for (const n of names) {
+        const tr = el("tr", {}, tb);
+        const ci = r.ci95?.[n] || r.interval?.[n];
+        const det = r.determined?.[n] !== false;
+        el("th", { scope: "row" }, tr, n);
+        el("td", {}, tr, fmt(fitNum(r.p?.[n])));
+        el("td", {}, tr, Number.isFinite(r.std?.[n]) ? fmt(fitNum(r.std[n])) : "–");
+        el("td", {}, tr, ci && Number.isFinite(ci[0]) && Number.isFinite(ci[1]) ? `${fmt(fitNum(ci[0]))} … ${fmt(fitNum(ci[1]))}` : "–");
+        el("td", { class: det ? "muted" : "err" }, tr, det ? "" : "not determined");
+      }
+      const fits = el("p", { class: "me-fit-pct" }, result);
+      fits.textContent = "Fit: " + Object.entries(r.fit || {}).map(([s, f]) => `${s} ${fmt(+f.toFixed(1))} %`).join(", ");
+      for (const n of [].concat(r.notes || [])) if (n) el("p", { class: "me-fit-note" }, result, n);
+      const plots = el("div", { class: "me-fit-plots" }, result);
+      const st_ = r.sim || {}, dt = r.data || {};
+      for (const o of req.outputs) {
+        const fig = el("figure", {}, plots);
+        fig.innerHTML = fitPlot(dt.t || st_.t, [].concat(dt[o.signal] || []), [].concat(st_[o.signal] || []), o.signal);
+        el("figcaption", {}, fig, `${o.signal}: measured (${o.column}) and fitted`);
+      }
+    }
+    writeBtn.onclick = async () => {
+      if (!last?.p) return;
+      const entries = Object.entries(last.p).filter(([, v]) => Number.isFinite(v));
+      let init = st.model.init || "", inInit = [];
+      for (const [n, v] of entries) { const nx = FIT().setInitValue(init, n, String(fitNum(v))); if (nx != null) { init = nx; inInit.push(n); } }
+      if (inInit.length) mutate(() => { st.model.init = init; });
+      try { await call("eval", { code: entries.map(([n, v]) => `${n} = ${v};`).join(" ") }); } catch {}
+      window.NumeraApp?.refreshVariables?.();
+      toast(`${entries.map(([n]) => n).join(", ")} set in the workspace${inInit.length ? ` and in the init code (${inInit.join(", ")})` : ""}`);
+    };
+    d.addEventListener("close", () => { stopper.stop?.(); d.remove(); });
+    document.body.appendChild(d);
+    d.showModal();
+    (tbody.querySelector("input") || dataSel).focus();
   }
 
   async function simulate(opts = {}) {

@@ -2087,6 +2087,16 @@ edit mode each widget is focusable with its type and grid place as its label, it
 `inert`, and a hidden live region (`.db-live`) says what each key did. Pure helpers (layout,
 zones, pages, paste) are tested in `ui/tests/dashboard.test.mjs`.
 
+**Fit in the editor.** *Fit* (toolbar) opens a dialog around physical's `simfit`: the parameters
+are the free names of the blocks (`freeNames`, without names the workspace holds as more than one
+number), started from the init code's plain assignments or the workspace; the data is a struct or
+table variable whose columns are read with `eval`, each measured column matched to a recorded signal
+(from the last run's `signals`). The fit uses the kernel's `fit_model_start`/`_poll`/`_stop` when
+the kernel has them, else simfit as Numera code through `eval` with its answer as JSON (temporary
+variables cleared after; Stop is `interrupt`). *Use these values* assigns the workspace variables and
+rewrites the init code's plain assignments. The code and init helpers are `ui/sim-fit.js`, tested in
+`ui/tests/sim-fit.test.mjs`.
+
 **Record, replay and units in the editor.** With Real time on, *● Record* asks for a `.nrec` path
 and passes `record` to `simulate_model_start` for one run (the poll's `realtime.recording` drives
 the REC count and the summary); *Replay…* shows `recording_info` in a dialog and starts with

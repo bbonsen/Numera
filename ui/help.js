@@ -2083,6 +2083,12 @@ table with <code>t</code> and a column per measured signal, named as the model's
 <code>compare</code>), <code>info.std</code> and <code>info.ci95</code> (from the Jacobian and the residual), <code>info.correlation</code>,
 and <code>info.determined</code> with <code>info.notes</code> saying which parameters the data cannot determine (two inertias on one
 shaft, a parameter the outputs do not depend on) or determine poorly.</p>
+<p><b>Fit in the block editor.</b> <b>Fit</b> in the toolbar opens the same fit as a dialog. Tick the parameters to fit (the names the
+blocks use; start values come from the init code or the workspace) and give limits if you like; choose the measured data, a struct or
+table in the workspace, its time column and, for each measured column, the model signal it matches (simulate once first so the dialog
+knows the signals). <b>Fit</b> runs it (<b>Stop</b> ends it) and shows each value with its standard deviation and 95 % interval, the fit
+percentage per signal, a plot of measured and fitted, and which parameters the data cannot determine. <b>Use these values</b> sets
+them in the workspace and in the model's init code where it assigns them.</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are
