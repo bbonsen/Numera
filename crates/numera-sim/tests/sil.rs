@@ -80,10 +80,15 @@ fn run_generated_c(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64
 
 /// The C outports (in block order) must match the simulation at every step.
 fn check_sil(model: &Model, tag: &str) {
+    check_sil_within(model, tag, 1e-9);
+}
+
+/// `check_sil` with the difference allowed, as a part of each signal's size.
+fn check_sil_within(model: &Model, tag: &str, tol: f64) {
     // the same with parameters that live tuning can change
     if model.target.is_none() {
         let target = serde_json::from_value(serde_json::json!({ "board": "nucleo_f446re", "tuning": true })).unwrap();
-        check_sil(&Model { target: Some(target), ..model.clone() }, &format!("{tag}_tuning"));
+        check_sil_within(&Model { target: Some(target), ..model.clone() }, &format!("{tag}_tuning"), tol);
     }
     let sim = simulate(model).unwrap();
     let Some((outs, rows)) = run_generated_c(model, tag) else { return };
@@ -91,12 +96,12 @@ fn check_sil(model: &Model, tag: &str) {
     assert_eq!(rows.len(), sim.t.len() - 1);
     // the same arithmetic gives the same bits; another C library (Windows' against Rust's)
     // may round a function differently in the last bit, which a stiff model can grow: allow
-    // 1e-9 of the signal's size
+    // `tol` (1e-9) of the signal's size
     let size: Vec<f64> = outs.iter().map(|name| sim.signals[name].iter().fold(1.0f64, |a, v| a.max(v.abs()))).collect();
     for (k, row) in rows.iter().enumerate() {
         for (c, name) in outs.iter().enumerate() {
             let v = sim.signals[name][k];
-            assert!((row[c + 1] - v).abs() < 1e-9 * size[c], "{tag} step {k} `{name}`: C {} vs sim {v}", row[c + 1]);
+            assert!((row[c + 1] - v).abs() < tol * size[c], "{tag} step {k} `{name}`: C {} vs sim {v}", row[c + 1]);
         }
     }
 }
@@ -1718,5 +1723,7 @@ fn generated_c_matches_simulation_pneumatic_cylinder() {
     let s = &r.signals["rod"];
     assert!(s.iter().cloned().fold(f64::MIN, f64::max) > 0.099, "the rod runs out");
     assert!(*s.last().unwrap() < 0.09, "and back");
-    check_sil(&m, "pneumatic_cylinder");
+    // Windows' C library rounds `pow` differently from Rust's, and the stiff gas chambers grow
+    // that: the last bit of every `pow` turned at random moved these signals by up to 3e-8
+    check_sil_within(&m, "pneumatic_cylinder", if cfg!(windows) { 1e-7 } else { 1e-9 });
 }
