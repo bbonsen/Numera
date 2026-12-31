@@ -37,6 +37,7 @@ pub(crate) fn get_column(v: &Value, name: &str) -> Result<Value> {
                 Some(u) => crate::units::quantity(Matrix::col_vec(c.clone()), u.clone()),
                 None => Value::Num(Matrix::col_vec(c.clone())),
             }),
+            Column::Str(c) if t.caldurs.contains(name) => crate::calendar::from_texts(c),
             Column::Str(c) => Ok(match t.categories.get(name) {
                 Some(cats) => super::categorical::from_column(c, cats),
                 None => crate::strings::column(c.clone()),
@@ -87,7 +88,12 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         v => v,
     };
     let cats = super::categorical::column_cats(&v);
+    let cal = crate::calendar::texts(&v);
     let col = match &v {
+        _ if cal.is_some() => {
+            let texts = cal.clone().expect("calendar durations");
+            if texts.len() == 1 && t.ncols() > 0 { Column::Str(vec![texts[0].clone(); t.nrows()]) } else { Column::Str(texts) }
+        }
         _ if cats.is_some() => {
             let texts = cats.as_ref().expect("categories").0.clone();
             if texts.len() == 1 && t.ncols() > 0 { Column::Str(vec![texts[0].clone(); t.nrows()]) } else { Column::Str(texts) }
@@ -128,6 +134,11 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Some((_, c)) => t.categories.insert(name.to_string(), c),
         None => t.categories.remove(name),
     };
+    if cal.is_some() {
+        t.caldurs.insert(name.to_string());
+    } else {
+        t.caldurs.remove(name);
+    }
     Ok(t)
 }
 
@@ -156,6 +167,9 @@ fn split_list(s: &str) -> Vec<String> {
 /// a comma-separated string a text column.
 fn to_column(v: &Value) -> Result<Column> {
     if let Some((texts, _)) = super::categorical::column_cats(v) {
+        return Ok(Column::Str(texts));
+    }
+    if let Some(texts) = crate::calendar::texts(v) {
         return Ok(Column::Str(texts));
     }
     match v {
@@ -222,6 +236,7 @@ pub(super) fn columns_table(values: &[Value], names: Vec<String>) -> Result<Tabl
     let mut t = Table::new(names, cols)?;
     t.zones = t.names.iter().zip(values).filter_map(|(n, v)| Some((n.clone(), zone_of(v)?))).collect();
     t.categories = t.names.iter().zip(values).filter_map(|(n, v)| Some((n.clone(), super::categorical::column_cats(v)?.1))).collect();
+    t.caldurs = t.names.iter().zip(values).filter(|(_, v)| crate::calendar::of(v).is_some()).map(|(n, _)| n.clone()).collect();
     t.units = t.names.iter().zip(values).filter_map(|(n, v)| match v {
         Value::Quantity(q) if !q.unit.is_none() => Some((n.clone(), q.unit.clone())),
         _ => None,
@@ -506,6 +521,7 @@ pub fn register(it: &mut Interpreter) {
             let mut units = std::collections::BTreeMap::new();
             let mut zones = std::collections::BTreeMap::new();
             let mut categories = std::collections::BTreeMap::new();
+            let mut t_caldurs = std::collections::BTreeSet::new();
             for p in a.chunks(2) {
                 let name = str_arg(p, 0, "a column name")?.to_string();
                 // a quantity column keeps its unit: table("v", [50; 90] * unit("km/h"))
@@ -522,12 +538,16 @@ pub fn register(it: &mut Interpreter) {
                 if let Some((_, c)) = super::categorical::column_cats(&p[1]) {
                     categories.insert(name.clone(), c);
                 }
+                if crate::calendar::of(&p[1]).is_some() {
+                    t_caldurs.insert(name.clone());
+                }
                 names.push(name);
             }
             let mut t = Table::new(names, cols)?;
             t.units = units;
             t.zones = zones;
             t.categories = categories;
+            t.caldurs = t_caldurs;
             table_val(t)
         },
     );

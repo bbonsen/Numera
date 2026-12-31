@@ -449,6 +449,22 @@ fn units_struct(t: &Table) -> Option<Value> {
 fn with_units(vars: &[numera_core::data::Var]) -> Vec<numera_core::data::Var> {
     let mut out = Vec::new();
     for (n, v) in vars {
+        // a categorical array: its text (a cell of char, '' for undefined) and a
+        // `<name>_categorical` struct of its categories
+        if let Some(c) = numera_core::data::categorical::of(v) {
+            let texts = c.texts();
+            out.push((n.clone(), numera_core::strings::value(c.codes.rows, c.codes.cols, texts)));
+            let name = format!("{n}{CATEGORICAL_SUFFIX}");
+            if !vars.iter().any(|(m, _)| *m == name) {
+                let f = vec![
+                    ("Version".to_string(), Value::scalar(1.0)),
+                    ("Categories".to_string(), numera_core::strings::value(1, c.cats.names.len(), c.cats.names.clone())),
+                    ("Ordinal".to_string(), Value::scalar(c.cats.ordinal as u8 as f64)),
+                ];
+                out.push((name, numera_core::containers::struct_val(StructArray::scalar(f))));
+            }
+            continue;
+        }
         out.push((n.clone(), v.clone()));
         if let Value::Table(t) = v {
             for (suffix, companion) in [(UNITS_SUFFIX, units_struct(t)), (PROPS_SUFFIX, props_struct(t))] {
@@ -464,6 +480,9 @@ fn with_units(vars: &[numera_core::data::Var]) -> Vec<numera_core::data::Var> {
 
 // ---------------------------------------------------------------- other properties
 
+/// The suffix of the struct that holds a saved categorical array's categories: `c` (its text)
+/// and `c_categorical`.
+const CATEGORICAL_SUFFIX: &str = "_categorical";
 /// The suffix of the struct that holds a saved table's other properties: `T` and `T_props`.
 const PROPS_SUFFIX: &str = "_props";
 /// The struct of properties `writetable` writes beside the columns of a table.
@@ -506,7 +525,63 @@ fn props_struct(t: &Table) -> Option<Value> {
     if !kinds.is_empty() {
         f.push(("TimeKinds".into(), numera_core::containers::struct_val(StructArray::scalar(kinds))));
     }
+    let (cats, ordinal) = categories_fields(t);
+    if !cats.is_empty() {
+        f.push(("Categories".into(), numera_core::containers::struct_val(StructArray::scalar(cats))));
+    }
+    if !ordinal.is_empty() {
+        f.push(("Ordinal".into(), numera_core::containers::struct_val(StructArray::scalar(ordinal))));
+    }
+    let cal: Vec<String> = t.names.iter().filter(|n| t.caldurs.contains(*n)).map(|n| identifier(n)).collect();
+    if !cal.is_empty() {
+        f.push(("CalendarDurations".into(), numera_core::strings::value(1, cal.len(), cal)));
+    }
     (f.len() > 1).then(|| numera_core::containers::struct_val(StructArray::scalar(f)))
+}
+
+/// The fields of a scalar struct, in order.
+type Fields = Vec<(String, Value)>;
+
+/// A categorical column's categories (a string array per column, by its name in the file) and
+/// the ordinal ones (a 1 per column).
+fn categories_fields(t: &Table) -> (Fields, Fields) {
+    let mut cats = Vec::new();
+    let mut ordinal = Vec::new();
+    for n in &t.names {
+        if let Some(c) = t.categories.get(n) {
+            cats.push((identifier(n), numera_core::strings::value(1, c.names.len(), c.names.clone())));
+            if c.ordinal {
+                ordinal.push((identifier(n), Value::scalar(1.0)));
+            }
+        }
+    }
+    (cats, ordinal)
+}
+
+/// The category lists of a `Categories` struct, by field: a struct of text arrays, or the
+/// table it reads as when every list has the same length.
+fn category_lists(v: &Value) -> Option<Vec<(String, Vec<String>)>> {
+    let texts = |v: &Value| -> Option<Vec<String>> {
+        match v {
+            Value::Strs(a) => Some(a.data.clone()),
+            Value::Str(s) | Value::Char(s) => Some(vec![s.clone()]),
+            Value::Cell(c) => c.data.iter().map(|x| x.text().map(String::from)).collect(),
+            _ => None,
+        }
+    };
+    match v {
+        Value::Struct(s) if s.rows * s.cols == 1 => s.fields.iter().zip(&s.elems[0]).map(|(f, v)| Some((f.clone(), texts(v)?))).collect(),
+        Value::Table(t) => t
+            .names
+            .iter()
+            .zip(&t.cols)
+            .map(|(n, c)| match c {
+                Column::Str(v) => Some((n.clone(), v.clone())),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
 }
 
 /// The fields of a properties struct (one with `Version`): a scalar struct, or the one-row
@@ -539,12 +614,40 @@ fn apply_props(t: &mut Table, v: &Value) -> bool {
     let mut zones = Vec::new();
     let mut kinds = Vec::new();
     let mut timetable = None;
+    let mut cats: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut ordinal: Vec<String> = Vec::new();
+    let mut caldurs: Vec<usize> = Vec::new();
     for (n, v) in fields {
         match n.as_str() {
             // a struct of single values reads as a one-row table: give the struct back
             "UserData" => keep.push((n, props_fields_plain(&v).filter(|_| matches!(v, Value::Table(_))).map_or(v, |f| numera_core::containers::struct_val(StructArray::scalar(f))))),
             "RowNames" | "Description" | "VariableDescriptions" | "DimensionNames" => keep.push((n, v)),
             "Timetable" => timetable = v.as_str().ok().map(String::from),
+            "Categories" => {
+                let Some(lists) = category_lists(&v) else { return false };
+                for (f, names) in lists {
+                    let Some(k) = t.names.iter().position(|c| identifier(c) == f) else { return false };
+                    if !matches!(t.cols[k], Column::Str(_)) {
+                        return false;
+                    }
+                    cats.push((k, names));
+                }
+            }
+            "CalendarDurations" => {
+                let names: Vec<String> = match &v {
+                    Value::Strs(a) => a.data.clone(),
+                    Value::Str(s) | Value::Char(s) => vec![s.clone()],
+                    _ => return false,
+                };
+                for f in names {
+                    let Some(k) = t.names.iter().position(|c| identifier(c) == f) else { return false };
+                    if !matches!(t.cols[k], Column::Str(_)) {
+                        return false;
+                    }
+                    caldurs.push(k);
+                }
+            }
+            "Ordinal" => ordinal = props_fields_plain(&v).map(|f| f.into_iter().map(|(n, _)| n).collect()).unwrap_or_default(),
             "TimeKinds" => {
                 let Some(z) = props_fields_plain(&v) else { return false };
                 for (f, kind) in z {
@@ -585,6 +688,13 @@ fn apply_props(t: &mut Table, v: &Value) -> bool {
                     _ => continue,
                 };
                 out.zones.insert(out.names[k].clone(), zone);
+            }
+            for k in caldurs {
+                out.caldurs.insert(out.names[k].clone());
+            }
+            for (k, names) in cats {
+                let ordinal = ordinal.contains(&identifier(&out.names[k]));
+                out.categories.insert(out.names[k].clone(), Rc::new(numera_core::data::categorical::Cats { names, ordinal }));
             }
             if let Some(dim) = timetable.filter(|_| matches!(out.cols.first(), Some(Column::Time(..)))) {
                 out.row_times = true;
@@ -646,6 +756,22 @@ fn apply_units(t: &mut Table, fields: &[(String, String)]) -> bool {
 fn merge_units(mut vars: Vec<numera_core::data::Var>) -> Vec<numera_core::data::Var> {
     let mut used = Vec::new();
     for i in 0..vars.len() {
+        if let Some(base) = vars[i].0.strip_suffix(CATEGORICAL_SUFFIX) {
+            let Some(f) = props_fields(&vars[i].1) else { continue };
+            let Some(names) = f.iter().find(|(n, _)| n == "Categories").and_then(|(_, v)| category_lists(&numera_core::containers::struct_val(StructArray::scalar(vec![("c".into(), v.clone())])))) else { continue };
+            let ordinal = f.iter().any(|(n, v)| n == "Ordinal" && (v.as_scalar().is_ok_and(|x| x != 0.0) || v.as_str() == Ok("1")));
+            let Some(j) = vars.iter().position(|(n, _)| n == base) else { continue };
+            let (rows, cols, texts) = match &vars[j].1 {
+                Value::Strs(a) => (a.rows, a.cols, a.data.clone()),
+                Value::Str(s) | Value::Char(s) => (1, 1, vec![s.clone()]),
+                Value::Num(m) if m.is_empty() => (m.rows, m.cols, Vec::new()),
+                _ => continue,
+            };
+            let cats = Rc::new(numera_core::data::categorical::Cats { names: names.into_iter().next().map(|(_, n)| n).unwrap_or_default(), ordinal });
+            vars[j].1 = numera_core::data::categorical::from_texts(rows, cols, &texts, cats);
+            used.push(i);
+            continue;
+        }
         if let Some(base) = vars[i].0.strip_suffix(PROPS_SUFFIX) {
             let Some(j) = vars.iter().position(|(n, v)| n == base && matches!(v, Value::Table(_))) else { continue };
             let Value::Table(t) = &vars[j].1 else { continue };

@@ -68,14 +68,44 @@ pub fn vcat(ts: &[&Table]) -> Result<Table> {
             agree(name, first.unit(name), t.unit(name))?;
             let col = rezone(column_in(t, name, first.unit(name))?, name, t.zones.get(name), first.zones.get(name))?;
             out.cols[i] = append(&out.cols[i], &col, name)?;
-            // categorical columns: the categories of all the tables, the first's first
-            if let (Some(a), Some(b)) = (out.categories.get(name), t.categories.get(name)) {
-                if a.names != b.names {
-                    if a.ordinal || b.ordinal {
+            // calendar-duration columns: in every table, or in none
+            if out.caldurs.contains(name) != t.caldurs.contains(name) {
+                return Err(Error::msg(format!("column `{name}` holds calendar durations in one table but not in table {}", k + 1)).hint("make both calendar durations, e.g. with caldays(x)"));
+            }
+            // categorical columns: the categories of all the tables, the first's first; a text
+            // column joined to a categorical one gives its values as categories
+            let (a, b) = (out.categories.get(name).cloned(), t.categories.get(name).cloned());
+            if a.is_some() || b.is_some() {
+                let text_names = |col: &Column| -> Vec<String> {
+                    let mut seen: Vec<String> = Vec::new();
+                    if let Column::Str(v) = col {
+                        for s in v.iter().filter(|s| !s.is_empty() && !crate::strings::is_missing(s)) {
+                            if !seen.contains(s) {
+                                seen.push(s.clone());
+                            }
+                        }
+                    }
+                    seen
+                };
+                let a_names = a.as_ref().map_or_else(|| text_names(&out.cols[i]), |c| c.names.clone());
+                let b_names = b.as_ref().map_or_else(|| text_names(&col), |c| c.names.clone());
+                let ordinal = a.as_ref().or(b.as_ref()).is_some_and(|c| c.ordinal);
+                if ordinal {
+                    let fits = match (&a, &b) {
+                        (Some(x), Some(y)) => x == y,
+                        (Some(x), None) => b_names.iter().all(|n| x.names.contains(n)),
+                        (None, Some(y)) => a_names.iter().all(|n| y.names.contains(n)),
+                        (None, None) => true,
+                    };
+                    if !fits {
                         return Err(Error::msg(format!("column `{name}` is ordinal categorical with other categories in table {}", k + 1)).hint("give both the same categories, e.g. with reordercats or addcats"));
                     }
-                    let mut names = a.names.clone();
-                    names.extend(b.names.iter().filter(|n| !a.names.contains(n)).cloned());
+                    if a.is_none() {
+                        out.categories.insert(name.clone(), b.clone().expect("categories"));
+                    }
+                } else if a_names != b_names || a.is_none() {
+                    let mut names = a_names;
+                    names.extend(b_names.into_iter().filter(|n| !names.contains(n)).collect::<Vec<_>>());
                     out.categories.insert(name.clone(), Rc::new(super::categorical::Cats { names, ordinal: false }));
                 }
             }
@@ -133,6 +163,12 @@ pub fn hcat(ts: &[&Table]) -> Result<Table> {
             }
             if let Some(z) = t.zones.get(n) {
                 out.zones.insert(n.clone(), z.clone());
+            }
+            if let Some(c) = t.categories.get(n) {
+                out.categories.insert(n.clone(), c.clone());
+            }
+            if t.caldurs.contains(n) {
+                out.caldurs.insert(n.clone());
             }
         }
     }
