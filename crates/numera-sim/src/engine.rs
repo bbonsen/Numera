@@ -272,17 +272,17 @@ pub struct Compiled {
     pub modes_per_elem: Vec<usize>,
     pub n_modes: usize,
     /// For each physical tap, the network block whose states and modes it reads.
-    pub tap_of: HashMap<usize, usize>,
+    pub tap_of: BlockMap<usize>,
     /// Sample time of each discrete block.
     pub sample_time: Vec<Option<f64>>,
     /// The offset of each discrete block's sample hits (0 for the others).
     pub sample_offset: Vec<f64>,
     /// State-space realisation of `transfer_fn` / `state_space` / `discrete_tf` blocks.
-    pub ss: HashMap<usize, Ss>,
+    pub ss: BlockMap<Ss>,
     /// Axes of the lookup tables (and the time axis of `from_workspace` / `from_file`).
-    pub axes: HashMap<usize, Vec<Axis>>,
+    pub axes: BlockMap<Vec<Axis>>,
     /// Data columns (without the time) of `from_workspace` / `from_file` blocks.
-    pub data_cols: HashMap<usize, Vec<Vec<f64>>>,
+    pub data_cols: BlockMap<Vec<Vec<f64>>>,
     /// State machines.
     pub charts: HashMap<usize, ChartInfo>,
     /// Zero-crossing functions of the discontinuous blocks.
@@ -290,22 +290,44 @@ pub struct Compiled {
     /// For each block in a conditional subsystem, its [`BlockKind::Condition`] block.
     pub cond: Vec<Option<usize>>,
     /// For each condition block, every block it controls (nested ones included).
-    pub members: HashMap<usize, Vec<usize>>,
+    pub members: BlockMap<Vec<usize>>,
     /// Outputs of conditional subsystems (their outport pass-throughs): the initial value
     /// and whether they go back to it while the subsystem does not execute.
-    pub cond_outs: HashMap<usize, (f64, bool)>,
+    pub cond_outs: BlockMap<(f64, bool)>,
     /// `if` blocks: the conditions and the zero-crossing functions.
-    pub if_exprs: HashMap<usize, (Vec<Expr>, Vec<Expr>)>,
+    pub if_exprs: BlockMap<(Vec<Expr>, Vec<Expr>)>,
     /// `merge` blocks: the condition block of the subsystem each input comes from.
-    pub merge_src: HashMap<usize, Vec<Option<usize>>>,
+    pub merge_src: BlockMap<Vec<Option<usize>>>,
     /// The structure of each bus signal (None: not a bus).
     pub bus: Vec<Option<Arc<Bus>>>,
     /// `bus_selector` blocks: the offset of each selected element in the input.
-    pub bus_sel: HashMap<usize, Vec<usize>>,
+    pub bus_sel: BlockMap<Vec<usize>>,
     /// Bus creators and top-level inports of a bus type with elements that are not
     /// `double`: the data type of each value they output.
-    pub bus_cast: HashMap<usize, Vec<DataType>>,
+    pub bus_cast: BlockMap<Vec<DataType>>,
 }
+
+/// The hasher of maps keyed by block index: hashing an index with SipHash cost as much as
+/// evaluating a simple block, and these maps are read in every evaluation.
+#[derive(Default, Clone, Copy)]
+pub struct BlockHasher(u64);
+
+impl std::hash::Hasher for BlockHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (self.0 ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// A map keyed by block index (see [`BlockHasher`]).
+pub type BlockMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<BlockHasher>>;
 
 /// Solver statistics.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1068,13 +1090,13 @@ impl Compiled {
         Ok(Compiled {
             model,
             cond,
-            members,
-            cond_outs,
-            if_exprs,
-            merge_src,
+            members: members.into_iter().collect(),
+            cond_outs: cond_outs.into_iter().collect(),
+            if_exprs: if_exprs.into_iter().collect(),
+            merge_src: merge_src.into_iter().collect(),
             bus,
-            bus_sel,
-            bus_cast,
+            bus_sel: bus_sel.into_iter().collect(),
+            bus_cast: bus_cast.into_iter().collect(),
             inputs: inputs_ok,
             outs,
             sig_off,
@@ -1088,12 +1110,12 @@ impl Compiled {
             mode_offset,
             modes_per_elem,
             n_modes,
-            tap_of,
+            tap_of: tap_of.into_iter().collect(),
             sample_time,
             sample_offset,
-            ss,
-            axes,
-            data_cols,
+            ss: ss.into_iter().collect(),
+            axes: axes.into_iter().collect(),
+            data_cols: data_cols.into_iter().collect(),
             charts,
             zcs,
         })
@@ -1932,7 +1954,9 @@ impl Compiled {
                 BlockKind::Sine { amplitude, frequency, phase, bias } => crate::sources::sine(t, *amplitude, *frequency, *phase, *bias),
                 BlockKind::Ramp { slope, start } => crate::sources::ramp(t, *slope, *start),
                 BlockKind::Inport { value } => {
-                    let v = rs.inports.get(&b.id).and_then(|v| v.get(k).copied()).unwrap_or_else(|| value.get(k));
+                    // (live values, if any: most runs have none, and then no lookup by name)
+                    let live = if rs.inports.is_empty() { None } else { rs.inports.get(&b.id).and_then(|v| v.get(k).copied()) };
+                    let v = live.unwrap_or_else(|| value.get(k));
                     self.bus_cast.get(&i).map_or(v, |d| d[k].cast(v))
                 }
                 BlockKind::Gain { k: g } => g.get(k) * u(0),
@@ -2177,7 +2201,9 @@ impl Compiled {
 
     /// Continuous state derivatives given outputs y.
     pub fn derivatives(&self, x: &[f64], y: &[f64], rs: &RunState, dx: &mut [f64]) {
-        for (i, b) in self.model.blocks.iter().enumerate() {
+        // only blocks with states write any (each its own)
+        for i in (0..self.model.blocks.len()).filter(|&i| self.block_states(i) > 0) {
+            let b = &self.model.blocks[i];
             let o = self.state_offset[i];
             if !self.integrates(i, y, rs) {
                 // a disabled subsystem holds its states
@@ -2990,6 +3016,10 @@ struct Sim<'a> {
     stage: Upd,
     /// Recorded signals: (name, position in `y`).
     rec: Vec<(String, usize)>,
+    /// The positions in `y` of the recorded signals in the order of their names (the order of
+    /// `out.signals`), when each name is one signal: a step then records without looking up
+    /// names.
+    rec_sorted: Option<Vec<usize>>,
     out: SimResult,
     /// Called after every recorded point; returning false stops the simulation.
     observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>,
@@ -3023,7 +3053,12 @@ impl<'a> Sim<'a> {
                 })
                 .collect(),
         };
-        Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.ny], stage, rec, out, observer, stopped: false }
+        let rec_sorted = (out.signals.len() == rec.len()).then(|| {
+            let mut by_name: Vec<&(String, usize)> = rec.iter().collect();
+            by_name.sort_by(|a, b| a.0.cmp(&b.0));
+            by_name.into_iter().map(|r| r.1).collect()
+        });
+        Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.ny], stage, rec, rec_sorted, out, observer, stopped: false }
     }
 
     fn eval(&mut self, t: f64, x: &[f64], upd: Upd) {
@@ -3033,8 +3068,17 @@ impl<'a> Sim<'a> {
     /// Record the current outputs `y` at time t.
     fn record(&mut self, t: f64) {
         self.out.t.push(t);
-        for (name, at) in &self.rec {
-            self.out.signals.get_mut(name).unwrap().push(self.y[*at]);
+        match &self.rec_sorted {
+            Some(pos) if pos.len() == self.out.signals.len() => {
+                for (v, &at) in self.out.signals.values_mut().zip(pos) {
+                    v.push(self.y[at]);
+                }
+            }
+            _ => {
+                for (name, at) in &self.rec {
+                    self.out.signals.get_mut(name).unwrap().push(self.y[*at]);
+                }
+            }
         }
         for (&i, info) in &self.c.charts {
             let n = info.size();
