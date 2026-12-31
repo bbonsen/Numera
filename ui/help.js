@@ -1886,6 +1886,15 @@ slid, switched and pressed right in the diagram: drag a knob up or down, a slide
 <p><b>Edit layout</b> places the widgets on a grid of 12 columns: <b>Add</b> one, click it to set what it shows in the properties, drag it
 to move it and its corner to resize it. With the keyboard, Tab to a widget: the arrow keys move it, Shift with the arrow keys resizes it,
 Delete removes it. Press <b>Done</b> to use the widgets again.</p>
+<p><b>Quicker to build.</b> Select a block or a wire in the diagram and choose in <b>Show on dashboard</b> in its properties: a dial,
+number, bar or LED for its output, a scope for a scope block, a knob, slider or number entry for a number parameter, and the matching
+widget for a control block. In edit mode, <b>Ctrl/⌘ C</b>, <b>X</b> and <b>V</b> copy, cut and paste widgets (also to another page or
+another model's dashboard) and <b>Ctrl/⌘ D</b> duplicates one. A <b>Text</b> widget (Add ▸ Text or heading) is a heading or a note, to
+name parts of a panel.</p>
+<p><b>Pages.</b> <b>+ Page</b> in edit mode adds a page; the pages then show as tabs above the dashboard (the arrow keys go from tab to
+tab). With no widget selected, the properties name the page shown, move it left or right, or remove it with its widgets (undo brings
+it back); a widget's properties move it to another page. A dashboard of one page is saved as before, so older files are not
+changed.</p>
 <p><b>Using the controls.</b> Knobs: drag up or right to turn up, or the mouse wheel; with the keyboard the arrows go one step, Page Up and
 Page Down ten steps, Home and End to the ends. Sliders, switches, buttons and number entries work as usual with mouse, touch and keyboard,
 and every widget has a name and value for screen readers.</p>
