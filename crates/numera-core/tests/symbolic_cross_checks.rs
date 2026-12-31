@@ -333,9 +333,7 @@ fn risch_proves_non_elementary() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
     // with a numeric constant whose relations are unknown (log(3)): no proof is claimed
-    for s in ["exp(log(3)*x^2)"] {
-        assert!(matches!(risch(&e(s), &x()), Verdict::Unknown), "{s}");
-    }
+    assert!(matches!(risch(&e("exp(log(3)*x^2)"), &x()), Verdict::Unknown));
     // with a symbolic parameter: a proof for generic values, with its condition
     match risch(&e("exp(a*x^2)"), &x()) {
         Verdict::NonElementary(c) => assert_eq!(c, vec![e("a")]),

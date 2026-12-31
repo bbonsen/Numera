@@ -807,7 +807,7 @@ fn scaled_component(field: &Field, ctx: &mut Ctx, f: &Expr, x: &Expr, a: &R, k: 
     let mut seen: Vec<Num> = Vec::new();
     for v in values {
         let Some(s) = power_free(&v, n) else { continue };
-        if s.is_one() || seen.contains(&s) || (n % 2 == 0 && s.is_negative()) {
+        if s.is_one() || seen.contains(&s) || (n.is_multiple_of(2) && s.is_negative()) {
             continue;
         }
         seen.push(s.clone());
@@ -835,7 +835,7 @@ fn power_free(q: &Num, n: usize) -> Option<Num> {
         return None;
     }
     // q = u/v = u·vⁿ⁻¹/vⁿ
-    let mut s = q.numer().mul(&q.denom().powi(n as i64 - 1)).as_integer()?;
+    let mut s = q.numer().mul(q.denom().powi(n as i64 - 1)).as_integer()?;
     let sign = s.signum();
     s = s.abs();
     let mut out: i128 = 1;
