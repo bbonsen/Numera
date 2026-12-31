@@ -857,14 +857,14 @@ fn label_from_names(fig: &mut Figure, names: &[String], one_is_x: bool) {
 fn push_series(fig: &mut Figure, x: &Matrix, y: &Matrix, kind: PlotKind) -> Result<()> {
     let n = x.numel();
     if y.numel() == n {
-        fig.series.push(Series { x: x.data.clone(), y: y.data.clone(), label: None, kind });
+        fig.series.push(Series { x: x.data.to_vec(), y: y.data.to_vec(), label: None, kind });
     } else if y.cols == n {
         for r in 0..y.rows {
-            fig.series.push(Series { x: x.data.clone(), y: (0..n).map(|c| y.get(r, c)).collect(), label: None, kind });
+            fig.series.push(Series { x: x.data.to_vec(), y: (0..n).map(|c| y.get(r, c)).collect(), label: None, kind });
         }
     } else if y.rows == n {
         for c in 0..y.cols {
-            fig.series.push(Series { x: x.data.clone(), y: (0..n).map(|r| y.get(r, c)).collect(), label: None, kind });
+            fig.series.push(Series { x: x.data.to_vec(), y: (0..n).map(|r| y.get(r, c)).collect(), label: None, kind });
         }
     } else {
         return Err(Error::msg(format!("x has {n} elements but y is {}×{}", y.rows, y.cols)).hint("x and y must have matching lengths"));
@@ -1021,7 +1021,7 @@ pub(crate) fn bubbles_figure(a: Vec<Value>) -> Result<Figure> {
     let sizes = match s.numel() {
         0 => vec![36.0],
         1 => vec![s.data[0]],
-        k if k == n => s.data,
+        k if k == n => s.data.to_vec(),
         k => return Err(Error::msg(format!("{k} marker sizes for {n} points")).hint("give one size, or one per point (areas in points², 36 is the usual size)")),
     };
     if sizes.iter().any(|v| *v < 0.0) {
@@ -1052,7 +1052,7 @@ pub(crate) fn bubbles_figure(a: Vec<Value>) -> Result<Figure> {
                 layer_color = Some(hex(c.data[0], c.data[1], c.data[2])?);
                 BubbleColors::One
             } else if c.numel() == n {
-                BubbleColors::Values(c.data)
+                BubbleColors::Values(c.data.to_vec())
             } else {
                 return Err(Error::msg(format!("{} colours for {n} points", c.numel())).hint("give one colour, one value per point, or an N×3 matrix of RGB rows"));
             };
@@ -1087,7 +1087,7 @@ pub(crate) fn bubbles_figure(a: Vec<Value>) -> Result<Figure> {
         k += 1;
     }
     let mut fig = Figure { grid: true, ..Default::default() };
-    fig.layers.push(Layer::Bubbles(Bubbles { x: x.data, y: y.data, sizes, colors, filled, marker, label, colorbar: false }));
+    fig.layers.push(Layer::Bubbles(Bubbles { x: x.data.to_vec(), y: y.data.to_vec(), sizes, colors, filled, marker, label, colorbar: false }));
     fig.layer_styles.push(Style { color: layer_color, ..Default::default() });
     apply_image_options(&mut fig, &opts)?;
     Ok(fig)
@@ -1200,7 +1200,7 @@ fn bins_from(data: &[f64], v: Option<&Value>) -> Result<Vec<f64>> {
                 }
                 Ok(bin_edges(data, Some(n as usize)))
             } else if m.data.windows(2).all(|w| w[1] > w[0]) && m.numel() >= 2 {
-                Ok(m.data.clone())
+                Ok(m.data.to_vec())
             } else {
                 Err(Error::msg("bin edges must be increasing").hint("give a bin count, or edges such as 0:0.5:10"))
             }
@@ -1265,11 +1265,11 @@ fn errorbar(a: Vec<Value>) -> Result<Figure> {
     if x.numel() != y.numel() {
         return Err(Error::msg(format!("x has {} elements but y has {}", x.numel(), y.numel())));
     }
-    let err = if e.is_scalar() { vec![e.data[0]; y.numel()] } else if e.numel() == y.numel() { e.data.clone() } else {
+    let err = if e.is_scalar() { vec![e.data[0]; y.numel()] } else if e.numel() == y.numel() { e.data.to_vec() } else {
         return Err(Error::msg(format!("err has {} elements but y has {}", e.numel(), y.numel())).hint("give one error per point, or one for all"));
-    };
+    }.to_vec().to_vec();
     let mut fig = Figure { grid: true, ..Default::default() };
-    fig.layers.push(Layer::ErrorBar(ErrorBar { x: x.data, y: y.data, err, label: None }));
+    fig.layers.push(Layer::ErrorBar(ErrorBar { x: x.data.to_vec(), y: y.data.to_vec(), err, label: None }));
     apply_options(&mut fig, &a[split..], no_extra)?;
     Ok(fig)
 }
@@ -1318,7 +1318,7 @@ fn pie(a: Vec<Value>) -> Result<Figure> {
         }
         Ok(false)
     })?;
-    fig.layers.push(Layer::Pie(Pie { values, labels: lbls }));
+    fig.layers.push(Layer::Pie(Pie { values: values.to_vec(), labels: lbls }));
     Ok(fig)
 }
 
@@ -1332,7 +1332,7 @@ fn boxplot(a: Vec<Value>, violin: bool) -> Result<Figure> {
         [x] => {
             let m = x.to_matrix()?;
             if m.is_vector() {
-                vec![m.data.clone()]
+                vec![m.data.to_vec()]
             } else {
                 (0..m.cols).map(|c| m.data[c * m.rows..(c + 1) * m.rows].to_vec()).collect()
             }
@@ -1405,8 +1405,8 @@ fn grid_args(data: &[Matrix]) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     let (x, y, z) = match data {
         [z] => ((1..=z.cols).map(|i| i as f64).collect::<Vec<_>>(), (1..=z.rows).map(|i| i as f64).collect::<Vec<_>>(), z),
         [x, y, z] => {
-            let xv = if x.is_vector() { x.data.clone() } else if x.rows == z.rows && x.cols == z.cols { (0..x.cols).map(|c| x.get(0, c)).collect() } else { vec![] };
-            let yv = if y.is_vector() { y.data.clone() } else if y.rows == z.rows && y.cols == z.cols { (0..y.rows).map(|r| y.get(r, 0)).collect() } else { vec![] };
+            let xv = if x.is_vector() { x.data.to_vec() } else if x.rows == z.rows && x.cols == z.cols { (0..x.cols).map(|c| x.get(0, c)).collect() } else { vec![] };
+            let yv = if y.is_vector() { y.data.to_vec() } else if y.rows == z.rows && y.cols == z.cols { (0..y.rows).map(|r| y.get(r, 0)).collect() } else { vec![] };
             (xv, yv, z)
         }
         _ => return Err(Error::msg("give Z, or X, Y and Z").hint("e.g. [X, Y] = meshgrid(-2:0.1:2); contour(X, Y, X.^2 - Y.^2)")),
@@ -1442,7 +1442,7 @@ fn field_figure(a: Vec<Value>, kind: FieldKind) -> Result<Figure> {
             }
             nlev = Some(n.max(1.0) as usize);
         } else {
-            levels = l.data.clone();
+            levels = l.data.to_vec();
         }
     }
     let (x, y, z) = grid_args(&data)?;
@@ -1460,7 +1460,7 @@ fn field_figure(a: Vec<Value>, kind: FieldKind) -> Result<Figure> {
                 let n = m.data[0].max(1.0) as usize;
                 (1..=n).map(|k| lo + (hi - lo) * k as f64 / (n + 1) as f64).collect()
             } else {
-                m.data.clone()
+                m.data.to_vec()
             };
             return Ok(true);
         }
@@ -1561,7 +1561,7 @@ fn plot3_figure(a: Vec<Value>) -> Result<Figure> {
         }
         let [x, y, z] = <[Matrix; 3]>::try_from(std::mem::take(nums)).map_err(|v| Error::msg(format!("plot3 takes x, y and z together; got {} data argument(s) here", v.len())).hint("e.g. plot3(x, y, z) or plot3(x, y, z, \"r--\")"))?;
         let cols = |m: &Matrix| -> Vec<Vec<f64>> {
-            if m.rows == 1 || m.cols == 1 { vec![m.data.clone()] } else { (0..m.cols).map(|c| m.data[c * m.rows..(c + 1) * m.rows].to_vec()).collect() }
+            if m.rows == 1 || m.cols == 1 { vec![m.data.to_vec()] } else { (0..m.cols).map(|c| m.data[c * m.rows..(c + 1) * m.rows].to_vec()).collect() }
         };
         let (cx, cy, cz) = (cols(&x), cols(&y), cols(&z));
         let n = cx.len().max(cy.len()).max(cz.len());
@@ -1663,7 +1663,7 @@ fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
             if !(m.numel() == 1 || m.numel() == n || m.numel() == 0) {
                 return Err(Error::msg(format!("give one marker size or one per point ({n}), got {}", m.numel())));
             }
-            m.data
+            m.data.into_vec()
         }
         None => vec![],
     };
@@ -1680,7 +1680,7 @@ fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
                 })
                 .collect();
         } else if m.numel() == n && !(m.rows == 1 && m.cols == 3 && n != 3) {
-            values = m.data;
+            values = m.data.to_vec();
         } else {
             color = Some(colors_of(c)?.into_iter().next().map(|c| c.0).ok_or_else(|| Error::msg("give one colour or one value per point"))?);
         }
@@ -1693,9 +1693,9 @@ fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
     }
     spec.dash = None;
     let mut fig = Figure { grid: true, xtime: times.xtime, ytime: times.ytime, ztime: times.ztime, ..Default::default() };
-    fig.series.push(Series { x, y, label: None, kind: PlotKind::Scatter });
+    fig.series.push(Series { x: x.to_vec(), y: y.to_vec(), label: None, kind: PlotKind::Scatter });
     fig.styles.push(spec);
-    let mut out = curves_from_series(fig, vec![z], &a[i..], false)?;
+    let mut out = curves_from_series(fig, vec![z.to_vec()], &a[i..], false)?;
     if let Some(Layer::Surface(sf)) = out.layers.last_mut() {
         let c = &mut sf.curves[0];
         (c.sizes, c.values, c.rgb, c.filled) = (sizes, values, rgb, filled);
@@ -1791,7 +1791,7 @@ pub(crate) fn fill_figure(a: &[Value]) -> Result<Figure> {
     }
     let o = polygon_options(rest)?;
     let shapes = if x.rows == 1 || x.cols == 1 {
-        vec![(x.data, y.data)]
+        vec![(x.data.into_vec(), y.data.into_vec())]
     } else {
         (0..x.cols).map(|c| (x.data[c * x.rows..(c + 1) * x.rows].to_vec(), y.data[c * y.rows..(c + 1) * y.rows].to_vec())).collect()
     };
@@ -1956,7 +1956,7 @@ fn trisurf(a: Vec<Value>, mesh: bool) -> Result<Figure> {
     let a = expand_triangulation(a);
     let (d, split) = leading_numbers(&a)?;
     let (t, x, y, z) = match d.as_slice() {
-        [t, x, y, z] => (t, x, y, z.data.clone()),
+        [t, x, y, z] => (t, x, y, z.data.to_vec()),
         [t, x, y] if mesh => (t, x, y, vec![0.0; x.numel()]),
         _ => return Err(Error::msg(format!("give {name}(T, x, y, z)")).hint(format!("x = rand(30, 1); y = rand(30, 1); {name}(delaunay(x, y), x, y, x .* y)"))),
     };
@@ -1965,7 +1965,7 @@ fn trisurf(a: Vec<Value>, mesh: bool) -> Result<Figure> {
         return Err(Error::msg(format!("x, y and z must have the same number of points ({n}, {} and {})", y.numel(), z.len())));
     }
     let tri = triangles_of(&Value::Num(t.clone()), n)?;
-    let mut sf = Surface { x: x.data.clone(), y: y.data.clone(), z, mesh, az: -37.5, el: 30.0, tri, ..Default::default() };
+    let mut sf = Surface { x: x.data.to_vec(), y: y.data.to_vec(), z, mesh, az: -37.5, el: 30.0, tri, ..Default::default() };
     let mut fig = Figure::default();
     apply_options(&mut fig, &a[split..], |_, key, val| {
         if key == "view" {
@@ -2002,7 +2002,7 @@ fn tetramesh(a: Vec<Value>) -> Result<Figure> {
     // one value per point, or per tetrahedron (each drawn flat in its value); a point count wins a tie
     let (c, flat): (Vec<f64>, bool) = match c {
         None => (vec![], false),
-        Some(c) if c.numel() == n => (c.data.clone(), false),
+        Some(c) if c.numel() == n => (c.data.to_vec(), false),
         Some(c) if c.numel() == t.rows => ((0..tets.len()).map(|k| c.data[k / per]).collect(), true),
         Some(c) => return Err(Error::msg(format!("give one value per point ({n}) or per tetrahedron ({}), got {}", t.rows, c.numel()))),
     };
@@ -2229,7 +2229,7 @@ pub(crate) fn solid_plot(a: &[Value], which: &str) -> Option<Result<Figure>> {
             Some(u) => {
                 let u = u.to_matrix()?;
                 if u.numel() == n {
-                    u.data
+                    u.data.to_vec()
                 } else if u.numel() == rows.len() {
                     // one value per element (a material, an error estimate), each drawn flat
                     parts.flat = true;
@@ -2375,7 +2375,7 @@ fn quiver(a: Vec<Value>) -> Result<Figure> {
         }
         Ok(false)
     })?;
-    fig.layers.push(Layer::Quiver(Quiver { x: x.data.clone(), y: y.data.clone(), u: u.data.clone(), v: v.data.clone(), scale: scale.max(0.0), label: None }));
+    fig.layers.push(Layer::Quiver(Quiver { x: x.data.to_vec(), y: y.data.to_vec(), u: u.data.to_vec(), v: v.data.to_vec(), scale: scale.max(0.0), label: None }));
     Ok(fig)
 }
 

@@ -163,7 +163,7 @@ fn directions(f: &Matrix, spacing: &[Value], name: &str) -> Result<Vec<(usize, V
             let x: Vec<f64> = if h.numel() == 1 {
                 (0..n).map(|i| i as f64 * h.data[0]).collect()
             } else if h.numel() == n && (spacing.len() > 1 || vector) {
-                h.data.clone()
+                h.data.to_vec()
             } else {
                 return Err(Error::msg(format!("{name}: the spacing for direction {} must be a scalar or {n} coordinates", k + 1)));
             };
@@ -332,7 +332,7 @@ fn findpeaks(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<V
             if x.len() != n {
                 return Err(Error::msg("findpeaks(y, x) needs x as long as y, or a sample rate Fs"));
             }
-            x
+            x.to_vec()
         }
         _ => (1..=n).map(|i| i as f64).collect(),
     };
@@ -744,7 +744,7 @@ fn resample(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
     // the filter: given, or designed
     let given = a.get(3).map(|v| v.to_matrix()).transpose()?.filter(|m| m.numel() > 1);
     let h: Vec<f64> = match given {
-        Some(b) => b.data,
+        Some(b) => b.data.to_vec(),
         None => {
             let n = a.get(3).map_or(Ok(10.0), |v| v.as_scalar())?;
             let beta = a.get(4).map_or(Ok(5.0), |v| v.as_scalar())?;
@@ -824,7 +824,7 @@ fn sample_points(v: &Value, name: &str) -> Result<Vec<f64>> {
     if !t.is_vector() || t.data.iter().any(|v| !v.is_finite()) || t.data.windows(2).any(|w| w[1] <= w[0]) {
         return Err(Error::msg(format!("{name}: the sample points must be finite and increasing")));
     }
-    Ok(t.data)
+    Ok(t.data.to_vec())
 }
 
 /// A moving window in sample-point units: a length k gives [t − k/2, t + k/2) (equal steps
@@ -1032,7 +1032,7 @@ fn find_outliers(a: &[Value], m: &Matrix, from: usize) -> Result<Outliers> {
     let shape_of = |vals: Vec<f64>| -> Matrix {
         if window.is_some() || span.is_some() {
             let mut out = tf.clone();
-            out.data = reorder_lines(&tf.dims(), dim, vals);
+            out.data = reorder_lines(&tf.dims(), dim, vals).into();
             out
         } else {
             let mut d = tf.dims();
@@ -1165,7 +1165,7 @@ fn histcounts2(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value
         if e.len() < 2 || !e.windows(2).all(|w| w[1] > w[0]) {
             return Err(Error::msg("bin edges must be increasing").hint("give a bin count, or edges such as 0:0.5:10"));
         }
-        Ok(e)
+        Ok(e.to_vec())
     };
     let (ex, ey) = match (a.get(2), a.get(3)) {
         (None, _) => (crate::plot_cmds::bin_edges(&xs, None), crate::plot_cmds::bin_edges(&ys, None)),
@@ -1203,7 +1203,7 @@ fn histcounts2(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value
     let xm = mat(&a, 0)?;
     let reshape = |v: Vec<f64>| {
         let mut r = xm.clone();
-        r.data = v;
+        r.data = v.into();
         r
     };
     Ok(vec![num(counts), num(Matrix::row_vec(ex)), num(Matrix::row_vec(ey)), num(reshape(bx)), num(reshape(by))])
@@ -1493,7 +1493,7 @@ fn griddata3(a: &[Value]) -> Result<Vec<Value>> {
     }
     let q: Vec<[f64; 3]> = (0..xq.numel()).map(|i| [xq.data[i], yq.data[i], zq.data[i]]).collect();
     let mut out = xq.clone();
-    out.data = it.eval(&pv, &method, "none", &q);
+    out.data = it.eval(&pv, &method, "none", &q).into();
     Ok(vec![num(out)])
 }
 
@@ -1531,7 +1531,7 @@ fn griddata(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> 
         "linear" | "natural" | "cubic" | "nearest" => {
             // NaN outside the convex hull, as MATLAB's griddata
             let tri = crate::scattered::Tri2::new(px, py);
-            out.data = crate::scattered::interpolate(&tri, &pv, None, &method, "none", &xq.data, &yq.data);
+            out.data = crate::scattered::interpolate(&tri, &pv, None, &method, "none", &xq.data, &yq.data).into();
         }
         "v4" => {
             // Sandwell's biharmonic spline: Green's function r² (ln r − 1)
@@ -1650,7 +1650,7 @@ fn multcompare(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
         "anova1" => {
             let ns = field("n")?.to_matrix()?.data;
             let s = field("s")?.as_scalar()?;
-            (field("means")?.to_matrix()?.data, diag(ns.iter().map(|n| s * s / n).collect()), field("df")?.as_scalar()?, field("gnames")?)
+            (field("means")?.to_matrix()?.data.into_vec(), diag(ns.iter().map(|n| s * s / n).collect()), field("df")?.as_scalar()?, field("gnames")?)
         }
         "kruskalwallis" => {
             // mean ranks, with the variance of the ranks (corrected for ties) and normal quantiles
@@ -1658,7 +1658,7 @@ fn multcompare(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
             let sumt = st.get(0, "sumt").map_or(Ok(0.0), |v| v.as_scalar())?;
             let nn: f64 = ns.iter().sum();
             let mse = nn * (nn + 1.0) / 12.0 - sumt / (12.0 * (nn - 1.0));
-            (field("meanranks")?.to_matrix()?.data, diag(ns.iter().map(|n| mse / n).collect()), f64::INFINITY, field("gnames")?)
+            (field("meanranks")?.to_matrix()?.data.into_vec(), diag(ns.iter().map(|n| mse / n).collect()), f64::INFINITY, field("gnames")?)
         }
         "anovan" => {
             let dims: Vec<usize> = match find_opt(&opts, "dimension") {

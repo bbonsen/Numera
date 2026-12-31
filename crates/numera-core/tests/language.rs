@@ -8,7 +8,7 @@ fn run(src: &str) -> Interpreter {
     it
 }
 fn num(it: &Interpreter, n: &str) -> Vec<f64> {
-    it.get_var(n).unwrap().to_matrix().unwrap().data
+    it.get_var(n).unwrap().to_matrix().unwrap().data.into_vec()
 }
 fn close(a: &[f64], b: &[f64]) {
     assert_eq!(a.len(), b.len(), "{a:?} vs {b:?}");

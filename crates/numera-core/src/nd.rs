@@ -372,7 +372,7 @@ pub fn along(m: &Matrix, dim: usize, mut f: impl FnMut(&mut [f64])) -> Matrix {
             }
         }
     }
-    m.same_shape(out)
+    m.same_shape(out.to_vec())
 }
 
 // ---------------- reshaping ----------------

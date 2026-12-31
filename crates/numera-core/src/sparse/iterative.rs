@@ -62,12 +62,12 @@ fn call_vec(it: &mut Interpreter, f: &Function, x: &[f64], what: &str) -> Result
     if v.numel() != x.len() {
         return Err(Error::msg(format!("{what} returned {} values for a vector of length {}", v.numel(), x.len())));
     }
-    Ok(v.data)
+    Ok(v.data.to_vec())
 }
 
 fn call_vec_flag(it: &mut Interpreter, f: &Function, x: &[f64], flag: &str, what: &str) -> Result<Vec<f64>> {
     let out = it.call_function(f, vec![Value::Num(Matrix::col_vec(x.to_vec())), Value::Char(flag.into())], 1)?;
-    Ok(out.into_iter().next().ok_or_else(|| Error::msg(format!("{what} returned nothing")))?.to_matrix()?.data)
+    Ok(out.into_iter().next().ok_or_else(|| Error::msg(format!("{what} returned nothing")))?.to_matrix()?.data.to_vec())
 }
 
 /// One preconditioner factor: applying it solves M y = r.
@@ -120,7 +120,7 @@ impl Pre {
                 lu.solve_in_place(x.as_mut());
                 (0..n).map(|i| x[(i, 0)]).collect()
             }
-            Pre::Dense(m) => m.solve(&Matrix::col_vec(r.to_vec()))?.data,
+            Pre::Dense(m) => m.solve(&Matrix::col_vec(r.to_vec()))?.data.to_vec(),
         })
     }
 }
@@ -210,12 +210,12 @@ fn common(a: &[Value], name: &str, tol_at: usize, pre_at: usize) -> Result<Commo
             }
             x.data
         }
-        None => vec![0.0; n],
+        None => vec![0.0; n].into(),
     };
     if a.len() > pre_at + 3 {
         return Err(Error::msg(format!("{name}: too many arguments")).hint("extra parameters for afun are not supported; capture them in an anonymous function, e.g. @(x) afun(x, p)"));
     }
-    Ok(Common { op, b: bm.data, tol, pre: Precond(m1, m2), x0 })
+    Ok(Common { op, b: bm.data.to_vec(), tol, pre: Precond(m1, m2), x0: x0.into_vec() })
 }
 
 fn maxit_arg(a: &[Value], i: usize, default: usize) -> Result<usize> {
@@ -762,7 +762,7 @@ fn lsqr(it: &mut Interpreter, a: &[Value], nargout: usize) -> Result<Vec<Value>>
         Ok(y)
     };
     let n2b = norm(&b);
-    let x0 = x0.unwrap_or_else(|| vec![0.0; n]);
+    let x0 = x0.unwrap_or_else(|| vec![0.0; n].into());
     if x0.len() != n {
         return Err(Error::msg(format!("lsqr: x0 must have {n} elements, got {}", x0.len())));
     }
@@ -779,7 +779,7 @@ fn lsqr(it: &mut Interpreter, a: &[Value], nargout: usize) -> Result<Vec<Value>>
     let mut beta = norm(&u);
     let mut resvec = vec![beta];
     if beta <= tol * n2b {
-        return lsout(it, x0, 0, beta / n2b, 0, resvec, vec![]);
+        return lsout(it, x0.to_vec(), 0, beta / n2b, 0, resvec, vec![]);
     }
     u.iter_mut().for_each(|t| *t /= beta);
     let atu = op.mul(it, &u, m, true)?;
@@ -787,7 +787,7 @@ fn lsqr(it: &mut Interpreter, a: &[Value], nargout: usize) -> Result<Vec<Value>>
     let mut alfa = norm(&v);
     if alfa == 0.0 {
         // b − A·x0 is orthogonal to the range of A: x0 already solves the problem
-        return lsout(it, x0, 0, beta / n2b, 0, resvec, vec![0.0]);
+        return lsout(it, x0.to_vec(), 0, beta / n2b, 0, resvec, vec![0.0]);
     }
     v.iter_mut().for_each(|t| *t /= alfa);
     let mut w = v.clone();

@@ -65,7 +65,7 @@ pub(crate) fn real_vec(v: &Value, what: &str) -> Result<Vec<f64>> {
             if !m.is_vector() && !m.is_empty() {
                 return Err(Error::msg(format!("{what} must be a vector, got a {}×{} matrix", m.rows, m.cols)));
             }
-            Ok(m.data)
+            Ok(m.data.to_vec())
         }
     }
 }

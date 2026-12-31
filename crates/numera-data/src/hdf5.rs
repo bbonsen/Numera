@@ -1185,7 +1185,7 @@ impl<'a> Reader<'a> {
 fn column_of(v: &Value) -> Option<Column> {
     let vector = |r: usize, c: usize| r <= 1 || c <= 1;
     match v {
-        Value::Num(m) | Value::Bool(m) if vector(m.rows, m.cols) && m.cols == 1 => Some(Column::Num(m.data.clone())),
+        Value::Num(m) | Value::Bool(m) if vector(m.rows, m.cols) && m.cols == 1 => Some(Column::Num(m.data.to_vec())),
         Value::Strs(s) if vector(s.rows, s.cols) && s.cols == 1 => Some(Column::Str(s.data.clone())),
         _ => None,
     }

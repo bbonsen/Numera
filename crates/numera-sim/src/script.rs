@@ -73,7 +73,7 @@ pub fn elements(v: &Value, n: usize, what: &str) -> Result<Vec<f64>, String> {
     if m.data.len() != n {
         return Err(format!("{what} must have {n} element(s), not {}", m.data.len()));
     }
-    Ok(m.data)
+    Ok(m.data.into_vec())
 }
 
 /// Runs user code with the Numera interpreter. Each piece of code becomes a function of

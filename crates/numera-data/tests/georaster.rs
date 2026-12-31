@@ -10,7 +10,7 @@ fn interp() -> Interpreter {
 }
 
 fn mat(it: &Interpreter, name: &str) -> Vec<f64> {
-    it.get_var(name).unwrap_or_else(|| panic!("no {name}")).to_matrix().unwrap().data
+    it.get_var(name).unwrap_or_else(|| panic!("no {name}")).to_matrix().unwrap().data.into_vec()
 }
 
 fn text(it: &Interpreter, name: &str) -> String {

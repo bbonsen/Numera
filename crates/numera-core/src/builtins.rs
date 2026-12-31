@@ -62,7 +62,7 @@ pub(crate) fn dims_class(a: &[Value]) -> Result<(Vec<usize>, Option<NumClass>)> 
             }
             m.data
         }
-        _ => a.iter().map(Value::as_scalar).collect::<Result<Vec<f64>>>()?,
+        _ => a.iter().map(Value::as_scalar).collect::<Result<Vec<f64>>>()?.into(),
     };
     let sizes = sizes.into_iter().enumerate().map(|(i, v)| whole(v, i)).collect::<Result<Vec<usize>>>()?;
     crate::alloc::numel(&sizes)?;
@@ -1586,7 +1586,7 @@ fn ode45(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<Val
         if d.numel() != n {
             return Err(Error::msg(format!("f(t, x) returned {} values but the state has {n}", d.numel())));
         }
-        Ok(d.data)
+        Ok(d.data.to_vec())
     };
     // Dormand–Prince 5(4) coefficients
     const C: [f64; 7] = [0.0, 1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0, 1.0];
@@ -1635,7 +1635,7 @@ fn ode45(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Vec<Val
             / (n as f64).sqrt();
         if err <= 1.0 || h.abs() < 1e-14 {
             t += h;
-            x = xn;
+            x = xn.into();
             k1 = k[6].clone(); // FSAL
             ts.push(t);
             xs.push(x.clone());

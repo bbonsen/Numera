@@ -43,13 +43,13 @@ fn fminsearch(it: &mut Interpreter, a: Vec<Value>, _nargout: usize) -> Result<Ve
     let mut c = Ctx::new(it, f, (x0.rows, x0.cols), opts, "fminsearch");
     let (tolx, tolf, maxfun, maxiter) = (c.opts.tol_x, c.opts.tol_fun, c.opts.max_fev, c.opts.max_iter);
     let (rho, chi, psi, sigma) = (1.0, 2.0, 0.5, 0.5);
-    let mut v: Vec<Vec<f64>> = vec![x0.data.clone()];
+    let mut v: Vec<Vec<f64>> = vec![x0.data.to_vec()];
     let mut fv = vec![c.scalar(&x0.data)?];
     for j in 0..n {
         let mut y = x0.data.clone();
         y[j] = if y[j] != 0.0 { 1.05 * y[j] } else { 0.00025 };
         fv.push(c.scalar(&y)?);
-        v.push(y);
+        v.push(y.to_vec());
     }
     let sort = |v: &mut Vec<Vec<f64>>, fv: &mut Vec<f64>| {
         let mut idx: Vec<usize> = (0..fv.len()).collect();

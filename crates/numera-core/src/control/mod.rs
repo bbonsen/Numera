@@ -163,7 +163,7 @@ fn apply_opts(g: Lti, opts: &[Value]) -> Result<Lti> {
     while i < opts.len() {
         let key = opts[i].as_str()?.to_lowercase();
         let v = opts.get(i + 1).ok_or_else(|| Error::msg(format!("option \"{key}\" needs a value")))?.to_matrix()?.data;
-        g = set_delay(g, &key, v)?;
+        g = set_delay(g, &key, v.to_vec())?;
         i += 2;
     }
     Ok(g)
@@ -278,7 +278,7 @@ pub fn set_field(g: &Lti, name: &str, v: &Value) -> Result<Value> {
     if !["inputdelay", "outputdelay", "iodelay"].contains(&key.as_str()) {
         return Err(Error::msg(format!("the property \"{name}\" cannot be set")).hint("settable: InputDelay, OutputDelay, IODelay"));
     }
-    Ok(sys_val(set_delay(g.clone(), &key, v.to_matrix()?.data)?))
+    Ok(sys_val(set_delay(g.clone(), &key, v.to_matrix()?.data.to_vec())?))
 }
 
 /// Builtins that also accept systems: `exp(-T*s)` is a time delay.
@@ -579,7 +579,7 @@ fn freq_vector(gs: &[&Lti], spec: Option<&Value>) -> Result<Vec<f64>> {
                 let (lo, hi) = (m.data[0].log10(), m.data[1].log10());
                 return Ok(analysis::logspace(lo, hi, ((hi - lo).abs() * 80.0).max(200.0) as usize));
             }
-            Ok(m.data)
+            Ok(m.data.to_vec())
         }
     }
 }
@@ -698,11 +698,11 @@ fn rlocus(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Val
     let g = sys_arg(&a, 0)?;
     let ks = match a.get(1) {
         Some(v) => v.to_matrix()?.data,
-        None => analysis::rlocus_gains(&g)?,
+        None => analysis::rlocus_gains(&g)?.into(),
     };
     let (re, im) = analysis::rlocus(&g, &ks)?;
     if nargout > 0 {
-        return Ok(vec![num(re), num(im), Value::Num(Matrix::row_vec(ks))]);
+        return Ok(vec![num(re), num(im), Value::Num(Matrix::row_vec(ks.to_vec()))]);
     }
     let mut fig = axes("Root locus", "real axis", "imaginary axis");
     for i in 0..re.rows {
@@ -801,7 +801,7 @@ fn stepinfo(_: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
             let d = v.to_matrix()?.data;
             match d.len() {
                 1 => Ok(Some(vec![d[0]; m])),
-                l if l == m => Ok(Some(d)),
+                l if l == m => Ok(Some(d.to_vec())),
                 _ => Err(Error::msg(format!("stepinfo: {what} is one value, or one per response ({m})"))),
             }
         };
@@ -1039,7 +1039,7 @@ pub fn register(it: &mut Interpreter) {
                 .collect();
             let mut out = vec![response(&g, &pts)?];
             if nargout > 1 {
-                out.push(num(Matrix::col_vec(w.data.clone())));
+                out.push(num(Matrix::col_vec(w.data.to_vec())));
             }
             Ok(out)
         },
@@ -2469,7 +2469,7 @@ fn register_frd(it: &mut Interpreter) {
                     (r.data.iter().map(|x| Matrix::scalar(*x)).collect(), i.data.iter().map(|x| Matrix::scalar(*x)).collect())
                 }
             };
-            Ok(vec![sys_val(frd::new(w, re, im, ts)?)])
+            Ok(vec![sys_val(frd::new(w.to_vec(), re, im, ts)?)])
         },
     );
     it.register(

@@ -660,7 +660,7 @@ pub fn value_json(v: &Value, rows: bool) -> Result<serde_json::Value, String> {
     } else if m.rows == 1 && m.cols == 1 {
         json!(m.data[0])
     } else if m.rows == 1 || m.cols == 1 {
-        json!(m.data)
+        json!(m.data.as_slice())
     } else {
         as_rows()
     })

@@ -8,7 +8,7 @@ fn run_in(it: &mut Interpreter, src: &str) -> String {
     it.eval(src).unwrap_or_else(|e| panic!("{src}\n{e}"))
 }
 fn num(it: &Interpreter, n: &str) -> Vec<f64> {
-    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data
+    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data.into_vec()
 }
 fn text(it: &Interpreter, n: &str) -> String {
     match it.get_var(n) {
@@ -148,4 +148,17 @@ fn missing_strings_in_csv_files() {
     run_in(&mut it, &format!(r#"T = table(["a"; missing; "c"], [1; 2; 3], "VariableNames", {{"Name", "X"}}); writetable(T, '{}');"#, f.display()));
     // an empty field, not the internal marker
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "Name,X\na,1\n,2\nc,3\n");
+    // read back as missing with "TextType", "string", as "" without it
+    run_in(&mut it, &format!(r#"R = readtable('{}', "TextType", "string"); m = double(ismissing(R.Name)'); D = readtable('{}'); d = double(ismissing(D.Name)');"#, f.display(), f.display()));
+    assert_eq!(num(&it, "m"), [0.0, 1.0, 0.0]);
+    assert_eq!(num(&it, "d"), [0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn string_of_a_mixed_cell() {
+    let mut it = Interpreter::new();
+    run_in(&mut it, r#"u = string({"a", NaN; 2, "b"}); m = double(ismissing(u)); w = string({"x", true});"#);
+    assert_eq!(num(&it, "m"), [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(strs(&it, "w"), ["x", "true"]);
+    assert!(err_in(&mut it, "string({\"a\", [1 2]})").contains("in a cell array"));
 }

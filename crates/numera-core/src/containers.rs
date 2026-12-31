@@ -705,7 +705,7 @@ pub fn register(it: &mut Interpreter) {
             let mut row = Vec::new();
             for col in 0..c.cols {
                 let m = c.get(r, col).to_matrix()?;
-                row.push((m.rows, m.cols, m.data));
+                row.push((m.rows, m.cols, m.data.into_vec()));
             }
             blocks.push(row);
         }

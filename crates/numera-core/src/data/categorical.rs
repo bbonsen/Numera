@@ -475,7 +475,7 @@ pub(crate) fn assign(c: &Categorical, keys: &[Value], rhs: &Value) -> Result<Val
             if r.cats.names.iter().any(|x| !c.cats.names.contains(x)) && r.codes.data.iter().any(|&v| v > 0.0 && !c.cats.names.contains(&r.cats.names[v as usize - 1])) {
                 return Err(Error::msg("the values are not all categories of the array").hint("add them first with addcats"));
             }
-            r.recode(c.cats.clone()).codes.data
+            r.recode(c.cats.clone()).codes.data.to_vec()
         }
         None => {
             let (t, _, _) = texts(rhs).ok_or_else(|| Error::msg(format!("assign text to a categorical array, not a {}", rhs.type_name())))?;
@@ -504,7 +504,7 @@ pub(crate) fn assign(c: &Categorical, keys: &[Value], rhs: &Value) -> Result<Val
         data[i] = values[if values.len() == 1 { 0 } else { j }];
     }
     let len = data.len();
-    let codes = if c.codes.cols == 1 && c.codes.rows > 1 { Matrix::col_vec(data) } else if len == n { Matrix::new(c.codes.rows, c.codes.cols, data) } else { Matrix::new(1, len, data) };
+    let codes = if c.codes.cols == 1 && c.codes.rows > 1 { Matrix::col_vec(data.to_vec()) } else if len == n { Matrix::new(c.codes.rows, c.codes.cols, data.to_vec()) } else { Matrix::new(1, len, data.to_vec()) };
     Ok(val(c.with_codes(codes)))
 }
 

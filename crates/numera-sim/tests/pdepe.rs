@@ -16,7 +16,7 @@ fn run(it: &mut Interpreter, code: &str) {
 
 fn num(it: &Interpreter, var: &str) -> Vec<f64> {
     match it.get_var(var) {
-        Some(Value::Num(m)) | Some(Value::Bool(m)) => m.data.clone(),
+        Some(Value::Num(m)) | Some(Value::Bool(m)) => m.data.to_vec(),
         v => panic!("{var} = {v:?}"),
     }
 }

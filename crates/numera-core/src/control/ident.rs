@@ -25,7 +25,7 @@ fn check_data(y: &[f64], u: &[f64], ts: f64, nparam: usize) -> Result<()> {
 /// Simulated output of `g` (SISO) for input `u` sampled every `ts`.
 fn sim(g: &Lti, u: &[f64], ts: f64) -> Result<Vec<f64>> {
     let t: Vec<f64> = (0..u.len()).map(|k| k as f64 * ts).collect();
-    Ok(analysis::simulate(g, &Matrix::col_vec(u.to_vec()), &t, None)?.data)
+    Ok(analysis::simulate(g, &Matrix::col_vec(u.to_vec()), &t, None)?.data.to_vec())
 }
 
 /// Fit in percent: 100 (1 - |y - ŷ| / |y - mean(y)|).

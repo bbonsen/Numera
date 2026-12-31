@@ -356,7 +356,7 @@ fn fitlm(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
         let x = if x.rows == 1 && x.cols > 1 { x.transpose() } else { x };
         let y = a[1].to_matrix()?.data;
         let mut vars: Vec<Var> = (0..x.cols).map(|c| Var::Num(x.data[c * x.rows..(c + 1) * x.rows].to_vec())).collect();
-        vars.push(Var::Num(y));
+        vars.push(Var::Num(y.to_vec()));
         let names = (1..=x.cols).map(|k| format!("x{k}")).chain(std::iter::once("y".to_string())).collect();
         (names, vars)
     };

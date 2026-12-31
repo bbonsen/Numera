@@ -12,7 +12,7 @@ fn interp() -> Interpreter {
 fn num(it: &mut Interpreter, code: &str, var: &str) -> Vec<f64> {
     it.eval(code).unwrap_or_else(|e| panic!("{code}: {e}"));
     match it.get_var(var) {
-        Some(Value::Num(m)) | Some(Value::Bool(m)) => m.data.clone(),
+        Some(Value::Num(m)) | Some(Value::Bool(m)) => m.data.to_vec(),
         v => panic!("{var} = {v:?}"),
     }
 }

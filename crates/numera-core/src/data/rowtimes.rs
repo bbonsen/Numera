@@ -33,7 +33,7 @@ pub fn with_row_times(mut t: Table, c: usize, f: &str) -> Result<Table> {
 /// A time value as a column of clock times, its zone, and its length.
 fn time_column(v: &Value, what: &str) -> Result<(Column, Option<Rc<crate::tz::Zone>>)> {
     match v {
-        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok((Column::Time(t.kind, t.local().data), t.zone.clone())),
+        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok((Column::Time(t.kind, t.local().data.to_vec()), t.zone.clone())),
         Value::Time(t) => Err(Error::msg(format!("{what} must be a vector, got a {}×{} {} array", t.secs.rows, t.secs.cols, t.kind.name()))),
         v => Err(Error::msg(format!("{what} must be datetimes or durations, got a {}", v.type_name())).hint("e.g. datetime(2024, 1, 1) + hours(0:9)' or seconds(0:9)'")),
     }
@@ -358,7 +358,7 @@ pub fn rows_by_time(t: &Table, v: &Value) -> Option<Result<Vec<usize>>> {
     }
     let want = match t.zones.get(&t.names[0]) {
         Some(z) if times.zone.is_some() => times.secs.data.iter().map(|&x| z.to_local(x)).collect::<Vec<_>>(),
-        _ => times.local().data,
+        _ => times.local().data.to_vec(),
     };
     Some(Ok(want.iter().flat_map(|&w| (0..col.len()).filter(move |&r| (col[r] - w).abs() < 1e-6)).collect()))
 }

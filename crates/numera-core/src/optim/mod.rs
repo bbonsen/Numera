@@ -510,7 +510,7 @@ pub(crate) fn opt_mat(a: &[Value], i: usize) -> Result<Option<Matrix>> {
 pub(crate) fn bounds(a: &[Value], i: usize, n: usize, fill: f64, what: &str) -> Result<Vec<f64>> {
     match opt_mat(a, i)? {
         None => Ok(vec![fill; n]),
-        Some(m) if m.numel() == n => Ok(m.data),
+        Some(m) if m.numel() == n => Ok(m.data.to_vec()),
         Some(m) if m.numel() == 1 => Ok(vec![m.data[0]; n]),
         Some(m) => Err(Error::msg(format!("{what} has {} values but there are {n} variables", m.numel()))),
     }
@@ -593,7 +593,7 @@ impl<'a> Ctx<'a> {
         let f0 = self.scalar(x)?;
         let central = self.opts.central;
         let jac = fd_jacobian(x, &[f0], lb, ub, central, |xx| Ok(vec![self.scalar(xx)?]))?;
-        Ok((f0, jac.data))
+        Ok((f0, jac.data.to_vec()))
     }
 
     /// F(x) for a vector-valued function, as a flat list.
@@ -606,7 +606,7 @@ impl<'a> Ctx<'a> {
     fn shifted(&mut self, m: Matrix) -> Result<Vec<f64>> {
         self.out_shape = (m.rows, m.cols);
         match &self.shift {
-            None => Ok(m.data),
+            None => Ok(m.data.to_vec()),
             Some(y) if y.len() == m.numel() => Ok(m.data.iter().zip(y).map(|(a, b)| a - b).collect()),
             Some(y) => Err(Error::msg(format!("fun(x, xdata) returned {} values but ydata has {}", m.numel(), y.len()))),
         }
@@ -700,7 +700,7 @@ fn to_scalar(v: &Value) -> Result<f64> {
 }
 
 fn to_vec(v: &Value, what: &str) -> Result<Vec<f64>> {
-    Ok(to_matrix(v, what)?.data)
+    Ok(to_matrix(v, what)?.data.to_vec())
 }
 
 /// Finite-difference Jacobian: forward differences (backward next to an upper bound), or
@@ -789,7 +789,7 @@ pub(crate) fn fmt(x: f64) -> String {
 pub(crate) fn solve_or_pinv(a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
     let rhs = Matrix::col_vec(b.to_vec());
     match a.solve(&rhs) {
-        Ok(x) if x.data.iter().all(|v| v.is_finite()) => Ok(x.data),
+        Ok(x) if x.data.iter().all(|v| v.is_finite()) => Ok(x.data.to_vec()),
         _ => Ok(mv(&a.pinv()?, b)),
     }
 }

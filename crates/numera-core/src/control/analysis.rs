@@ -91,7 +91,7 @@ pub fn time_vector(g: &Lti, spec: Option<&Matrix>) -> Result<Vec<f64>> {
         if g.is_discrete() && (dt - g.ts).abs() > 1e-9 * g.ts {
             return Err(Error::msg(format!("the time step ({dt}) must equal the sample time ({})", g.ts)).hint("e.g. t = 0:Ts:5"));
         }
-        return Ok(t);
+        return Ok(t.to_vec());
     }
     let tf = match spec {
         Some(m) => m.as_scalar().filter(|v| *v > 0.0).ok_or_else(|| Error::msg("the final time must be a positive number"))?,

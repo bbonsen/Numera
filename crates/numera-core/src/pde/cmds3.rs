@@ -99,7 +99,7 @@ pub fn register(it: &mut Interpreter) {
                 if m.data.is_empty() || m.data.iter().any(|x| !x.is_finite() || *x <= 0.0) {
                     return Err(Error::msg(format!("multicuboid: {what} must be positive numbers")));
                 }
-                Ok(m.data)
+                Ok(m.data.to_vec())
             };
             let (w, d, h) = (vals(&a[0], "W")?, vals(&a[1], "D")?, vals(&a[2], "H")?);
             let z0 = match o.get("ZOffset") {
@@ -108,7 +108,7 @@ pub fn register(it: &mut Interpreter) {
                     if m.data.iter().any(|x| !x.is_finite()) {
                         return Err(Error::msg("multicuboid: ZOffset must be finite numbers"));
                     }
-                    Some(m.data)
+                    Some(m.data.into_vec())
                 }
                 None => None,
             };
@@ -246,7 +246,7 @@ fn initial(it: &mut Interpreter, m: &TetMesh, ic: Option<&(Coef, Option<Coef>)>,
                 match r.data.len() {
                     1 => Ok(vec![r.data[0]; dim]),
                     n if n == dim && (neq == 1 || r.rows == neq) => Ok((0..neq).flat_map(|c| (0..np).map(move |j| (c, j))).map(|(c, j)| r.data[j * neq + c]).collect()),
-                    n if n == dim && r.rows == np => Ok(r.data),
+                    n if n == dim && r.rows == np => Ok(r.data.to_vec()),
                     n => Err(Error::msg(format!("the initial {what} function returned {n} values for {np} nodes and {neq} equation{}", if neq == 1 { "" } else { "s" })).hint("return an N×M matrix: one column per point")),
                 }
             }
@@ -336,7 +336,7 @@ pub fn solvepde(it: &mut Interpreter, m: &PdeModel, a: &[Value]) -> Result<Vec<V
         ("XGradients".into(), arr(gx)),
         ("YGradients".into(), arr(gy)),
         ("ZGradients".into(), arr(gz)),
-        ("SolutionTimes".into(), mat(1, nt, tlist)),
+        ("SolutionTimes".into(), mat(1, nt, tlist.to_vec())),
         ("Mesh".into(), mesh_value(mesh)),
     ])))
 }
@@ -406,7 +406,7 @@ pub fn adaptmesh(it: &mut Interpreter, m: &PdeModel, o: Adapt) -> Result<Vec<Val
     let mut guess: Option<Vec<f64>> = match &o.init {
         None => None,
         Some(v) if v.numel() == 1 || v.numel() == neq => Some((0..neq).flat_map(|k| std::iter::repeat_n(v.data[k.min(v.numel() - 1)], np0)).collect()),
-        Some(v) if v.numel() == np0 * neq => Some(v.data.clone()),
+        Some(v) if v.numel() == np0 * neq => Some(v.data.to_vec()),
         Some(v) => return Err(Error::msg(format!("adaptmesh: Init has {} values; give 1, {neq} or one per node ({})", v.numel(), np0 * neq))),
     };
     // new nodes are edge midpoints: they start from the mean of the edge's ends

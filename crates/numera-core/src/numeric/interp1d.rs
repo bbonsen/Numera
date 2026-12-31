@@ -122,9 +122,9 @@ pub fn register(it: &mut Interpreter) {
                 coefs
             } else {
                 // a row-major list of coefficients, as MATLAB reshapes it
-                Matrix::new(order, rows, coefs.data).transpose()
+                Matrix::new(order, rows, coefs.data.to_vec()).transpose()
             };
-            num_pp(Pp { breaks, coefs: c, dim: d })
+            num_pp(Pp { breaks: breaks.to_vec(), coefs: c, dim: d })
         },
     );
     it.register(
@@ -196,7 +196,7 @@ impl Pp {
         if breaks.len() < 2 || dim == 0 || coefs.rows != (breaks.len() - 1) * dim {
             return Err(Error::msg("the piecewise polynomial's breaks, coefs and dim do not match"));
         }
-        Ok(Pp { breaks, coefs, dim })
+        Ok(Pp { breaks: breaks.to_vec(), coefs, dim })
     }
 
     /// Component `l` at x: the piece containing x, the end pieces outside.
@@ -546,7 +546,7 @@ fn interp1(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
             return Err(Error::msg("interp1(..., \"pp\") supports the linear, spline, pchip and makima methods"));
         }
         let x = x.expect("x");
-        let vv = if v.rows == 1 || v.cols == 1 { Matrix::row_vec(v.data.clone()) } else { v.transpose() };
+        let vv = if v.rows == 1 || v.cols == 1 { Matrix::row_vec(v.data.to_vec()) } else { v.transpose() };
         if method == Method::Linear {
             check_points(&x.data)?;
             let n = x.numel();
@@ -555,7 +555,7 @@ fn interp1(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
                 coefs.set(j, 0, (vv.data[j + 1] - vv.data[j]) / (x.data[j + 1] - x.data[j]));
                 coefs.set(j, 1, vv.data[j]);
             }
-            return num_pp(Pp { breaks: x.data, coefs, dim: 1 });
+            return num_pp(Pp { breaks: x.data.to_vec(), coefs, dim: 1 });
         }
         return num_pp(make_pp(&x.data, &vv, method)?);
     };
@@ -598,7 +598,7 @@ fn interp1(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
 /// Grid vectors from vectors or meshgrid matrices.
 fn grid_vec(m: &Matrix, along_cols: bool) -> Vec<f64> {
     if m.rows == 1 || m.cols == 1 {
-        m.data.clone()
+        m.data.to_vec()
     } else if along_cols {
         (0..m.cols).map(|c| m.get(0, c)).collect()
     } else {
@@ -672,7 +672,7 @@ fn interp2(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
         if xq.rows != yq.rows || xq.cols != yq.cols {
             return Err(Error::msg(format!("Xq is {}×{} but Yq is {}×{}", xq.rows, xq.cols, yq.rows, yq.cols)).hint("give query points of the same size, or a row of x values and a column of y values for a grid"));
         }
-        (xq.data.clone(), yq.data.clone(), xq.rows, xq.cols)
+        (xq.data.to_vec(), yq.data.to_vec(), xq.rows, xq.cols)
     };
     num(Matrix::new(rows, cols, interp2_points(&xs, &ys, &vs, &qx, &qy, method, ex)))
 }
@@ -790,7 +790,7 @@ fn gridded(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
             })?;
             let _ = m;
             cap.insert("gi_x".to_string(), Value::Num(grids[0].clone()));
-            cap.insert("gi_v".to_string(), Value::Num(Matrix::col_vec(v.data.clone())));
+            cap.insert("gi_v".to_string(), Value::Num(Matrix::col_vec(v.data.to_vec())));
             "@(xq) interp1(gi_x, gi_v, xq, gi_method, gi_extrap)"
         }
         2 => {

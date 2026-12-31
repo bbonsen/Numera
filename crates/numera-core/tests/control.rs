@@ -13,7 +13,7 @@ fn run(src: &str) -> Interpreter {
 fn num(it: &Interpreter, n: &str) -> Vec<f64> {
     match it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")) {
         Value::Complex(z) => z.re.data.iter().chain(&z.im.data).copied().collect(),
-        v => v.to_matrix().unwrap().data,
+        v => v.to_matrix().unwrap().data.into_vec(),
     }
 }
 fn scalar(it: &Interpreter, n: &str) -> f64 {

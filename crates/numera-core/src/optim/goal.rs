@@ -54,7 +54,7 @@ fn vector_arg(a: &[Value], i: usize, m: usize, what: &str) -> Result<Vec<f64>> {
     let v = a.get(i).ok_or_else(|| Error::msg(format!("missing {what}")))?.to_matrix()?.data;
     match v.len() {
         1 => Ok(vec![v[0]; m]),
-        k if k == m => Ok(v),
+        k if k == m => Ok(v.to_vec()),
         k => Err(Error::msg(format!("{what} has {k} values but the function has {m}"))),
     }
 }
@@ -102,7 +102,7 @@ fn solve(it: &mut Interpreter, a: &[Value], f: Rc<Function>, x0: Matrix, goal: V
     let mut z0 = x0.data.clone();
     z0.push(if gamma0.is_finite() { gamma0 } else { 0.0 });
     let attain = Rc::new(Attain { goal, weight, abs });
-    let out = sqp(it, f.clone(), (x0.rows, x0.cols), z0, p, nonlcon, opts, solver, Some(attain))?;
+    let out = sqp(it, f.clone(), (x0.rows, x0.cols), z0.to_vec(), p, nonlcon, opts, solver, Some(attain))?;
     let x = out[0].to_matrix()?;
     let fx = values(it, &f, &x)?;
     Ok((out, fx))

@@ -878,5 +878,5 @@ fn fn_vec(it: &mut Interpreter, f: &crate::value::Function, x: &[f64]) -> Result
     if v.numel() != x.len() {
         return Err(Error::msg(format!("the eigs function returned {} values for a vector of length {}", v.numel(), x.len())));
     }
-    Ok(v.data)
+    Ok(v.data.to_vec())
 }

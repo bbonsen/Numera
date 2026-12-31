@@ -27,8 +27,8 @@ fn is_integer(v: &Value) -> bool {
 /// The numbers in a numeric or logical value (complex values by magnitude are not used).
 fn numbers(v: &Value) -> Option<Vec<f64>> {
     match v {
-        Value::Num(m) | Value::Bool(m) => Some(m.data.clone()),
-        Value::Typed(t) => Some(t.m.data.clone()),
+        Value::Num(m) | Value::Bool(m) => Some(m.data.to_vec()),
+        Value::Typed(t) => Some(t.m.data.to_vec()),
         _ => None,
     }
 }

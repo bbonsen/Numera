@@ -14,7 +14,7 @@ fn run(src: &str) -> Interpreter {
     it
 }
 fn num(it: &Interpreter, n: &str) -> Vec<f64> {
-    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data
+    it.get_var(n).unwrap_or_else(|| panic!("no variable {n}")).to_matrix().unwrap().data.into_vec()
 }
 fn text(it: &Interpreter, n: &str) -> String {
     match it.get_var(n) {

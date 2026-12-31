@@ -130,10 +130,10 @@ pub fn eval(it: &mut Interpreter, c: &Coef, loc: &Loc, st: &State, what: &str) -
             }
             if m.cols == n {
                 // rows × n, column k for point k: already in the layout we use
-                return Ok((m.rows, m.data));
+                return Ok((m.rows, m.data.to_vec()));
             }
             if m.rows == n && m.cols == 1 {
-                return Ok((1, m.data));
+                return Ok((1, m.data.to_vec()));
             }
             Err(Error::msg(format!("the {what} function returned a {}×{} matrix for {n} points", m.rows, m.cols)).hint("return one column per point: a row vector the size of location.x"))
         }

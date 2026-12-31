@@ -97,7 +97,7 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
         Value::Strs(a) => Column::Str(a.data.clone()),
         // table columns hold clock times: a zoned datetime keeps its local time
         Value::Time(tm) if tm.secs.is_scalar() && t.ncols() > 0 => Column::Time(tm.kind, vec![tm.local().data[0]; t.nrows()]),
-        Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.local().data),
+        Value::Time(tm) if tm.secs.is_vector() || tm.secs.is_empty() => Column::Time(tm.kind, tm.local().data.to_vec()),
         Value::Time(tm) => return Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", tm.secs.rows, tm.secs.cols, tm.kind.name()))),
         Value::Complex(z) if z.re.is_scalar() && t.ncols() > 0 => Column::Complex(vec![z.re.data[0]; t.nrows()], vec![z.im.data[0]; t.nrows()]),
         Value::Complex(_) => complex_column(&v)?,
@@ -106,7 +106,7 @@ pub(crate) fn with_column(mut t: Table, name: &str, v: Value) -> Result<Table> {
             if m.is_scalar() && t.ncols() > 0 {
                 Column::Num(vec![m.data[0]; t.nrows()])
             } else if m.is_vector() || m.is_empty() {
-                Column::Num(m.data.clone())
+                Column::Num(m.data.to_vec())
             } else {
                 return Err(Error::msg(format!("a column must be a vector, got a {}×{} matrix", m.rows, m.cols)));
             }
@@ -145,7 +145,7 @@ fn complex_column(v: &Value) -> Result<Column> {
     if !z.re.is_vector() && !z.re.is_empty() {
         return Err(Error::msg(format!("a column must be a vector, got a {}×{} complex matrix", z.re.rows, z.re.cols)));
     }
-    Ok(Column::Complex(z.re.data.clone(), z.im.data.clone()))
+    Ok(Column::Complex(z.re.data.to_vec(), z.im.data.to_vec()))
 }
 
 fn split_list(s: &str) -> Vec<String> {
@@ -162,7 +162,7 @@ fn to_column(v: &Value) -> Result<Column> {
         Value::Str(s) => Ok(Column::Str(split_list(s))),
         Value::Strs(a) if a.rows == 1 || a.cols == 1 => Ok(Column::Str(a.data.clone())),
         Value::Strs(a) => Err(Error::msg(format!("a column must be a vector, got a {}×{} string array", a.rows, a.cols))),
-        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.local().data)),
+        Value::Time(t) if t.secs.is_vector() || t.secs.is_empty() => Ok(Column::Time(t.kind, t.local().data.to_vec())),
         Value::Time(t) => Err(Error::msg(format!("a column must be a vector, got a {}×{} {} array", t.secs.rows, t.secs.cols, t.kind.name()))),
         Value::Complex(_) => complex_column(v),
         _ => {
@@ -170,7 +170,7 @@ fn to_column(v: &Value) -> Result<Column> {
             if !m.is_vector() && !m.is_empty() {
                 return Err(Error::msg(format!("a column must be a vector, got a {}×{} matrix", m.rows, m.cols)).hint("use array2table(M) to turn each matrix column into a table column"));
             }
-            Ok(Column::Num(m.data.clone()))
+            Ok(Column::Num(m.data.to_vec()))
         }
     }
 }
@@ -312,6 +312,43 @@ fn take_units(a: &[Value]) -> Result<(Vec<Value>, Option<Vec<String>>)> {
     Ok((rest, units))
 }
 
+/// `readtable`'s "TextType" option taken out of the arguments after the file name: true
+/// for "string", false for "char" (the default).
+fn take_text_type(a: &[Value]) -> Result<(Vec<Value>, bool)> {
+    let mut rest = Vec::new();
+    let mut strings = false;
+    let mut i = 0;
+    while i < a.len() {
+        if matches!(&a[i], Value::Str(k) | Value::Char(k) if k.eq_ignore_ascii_case("texttype")) {
+            strings = match a.get(i + 1).and_then(Value::text).map(str::to_ascii_lowercase).as_deref() {
+                Some("string") => true,
+                Some("char") => false,
+                _ => return Err(Error::msg("\"TextType\" is \"string\" or \"char\"").hint("readtable(\"f.csv\", \"TextType\", \"string\") reads empty text fields as missing strings")),
+            };
+            i += 2;
+        } else {
+            rest.push(a[i].clone());
+            i += 1;
+        }
+    }
+    Ok((rest, strings))
+}
+
+/// Empty cells of text columns (not categorical ones) become missing strings, as
+/// `readtable` gives them with "TextType", "string".
+fn empty_text_as_missing(t: &mut Table) {
+    for (name, col) in t.names.iter().zip(t.cols.iter_mut()) {
+        if t.categories.contains_key(name) {
+            continue;
+        }
+        if let Column::Str(v) = col {
+            for s in v.iter_mut().filter(|s| s.is_empty()) {
+                *s = crate::strings::MISSING.to_string();
+            }
+        }
+    }
+}
+
 /// Give the columns of `t` the units in `units` (one per column, "" for none).
 pub(crate) fn set_units(t: &mut Table, units: &[String]) -> Result<()> {
     if units.len() != t.ncols() {
@@ -441,13 +478,17 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "readtable",
-        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Options: \"delimiter\", \";\" (auto-detected by default); \"ReadRowNames\", true takes the first column as row names.\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files; they keep units too\n  (a units row under an Excel header, a VariableUnits struct in a MAT file, field metadata in Parquet and Arrow).",
+        "readtable(\"file.csv\") — read a CSV file with a header row into a table.\n  Numeric columns become numbers (empty cells are NaN), dates and hh:mm:ss datetimes and durations, the rest text.\n  Options: \"delimiter\", \";\" (auto-detected by default); \"ReadRowNames\", true takes the first column as row names;\n  \"TextType\", \"string\" reads empty text fields as missing strings (\"char\", the default, as \"\").\n  Units: a header \"v (km/h)\" or a row of units under the header gives a column a unit (T.v is then a quantity);\n  or say them: \"VariableUnits\", [\"s\" \"km/h\" \"\"] (\"\" for none).\n  Also reads Excel (.xlsx; option \"Sheet\", name or number), MAT (.mat: equal-length vectors become columns),\n  Parquet (.parquet) and Arrow IPC / Feather (.arrow, .feather, .ipc) files; they keep units too\n  (a units row under an Excel header, a VariableUnits struct in a MAT file, field metadata in Parquet and Arrow).",
         |_, a, _| {
             let path = str_arg(&a, 0, "the file name")?;
             let (rest, row_names) = take_flag(&a[1..], "ReadRowNames")?;
             let (rest, units) = take_units(&rest)?;
+            let (rest, strings) = take_text_type(&rest)?;
             let a: Vec<Value> = std::iter::once(a[0].clone()).chain(rest).collect();
             let with_units = |mut t: Table| -> Result<Vec<Value>> {
+                if strings {
+                    empty_text_as_missing(&mut t);
+                }
                 if row_names {
                     t = super::reshape::first_column_as_row_names(t)?;
                 }
