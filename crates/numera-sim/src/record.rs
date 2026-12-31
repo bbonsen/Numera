@@ -622,3 +622,79 @@ pub fn replay(model: &Model, recording: Recording, opts: &RealTime, control: &mu
     }
     Ok((r, stats))
 }
+
+/// A recording as data: the time of every step and, for each served input, its values as the
+/// steps used them (held from one message to the next). Before its first message a control
+/// has the setting it started from and any other input NaN (nothing measured yet).
+pub struct RecordedData {
+    pub header: Header,
+    /// k·dt for k = 0 … the last step.
+    pub t: Vec<f64>,
+    /// (column name, values per step): `block` for a point with one value, `block_name` for
+    /// each signal of a CAN or serial block and `block_k` for each element of a vector.
+    pub columns: Vec<(String, Vec<f64>)>,
+    pub events: u64,
+    pub updates: u64,
+    pub complete: bool,
+}
+
+/// Read a recording into [`RecordedData`] (line by line; the data itself is one value per step
+/// and column).
+pub fn read_data(mut r: Recording) -> Result<RecordedData, String> {
+    let h = r.header.clone();
+    // the columns of each served input point
+    let mut cols: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut first: Vec<Option<usize>> = vec![None; h.points.len()];
+    let mut cur: Vec<f64> = Vec::new();
+    for (i, p) in h.points.iter().enumerate().filter(|(_, p)| p.input && p.served) {
+        first[i] = Some(cols.len());
+        let n = p.names.len().max(1);
+        for (j, name) in p.names.iter().enumerate().take(n) {
+            let col = if n == 1 {
+                p.block.clone()
+            } else if name.starts_with("value[") {
+                format!("{}_{}", p.block, j + 1)
+            } else {
+                format!("{}_{name}", p.block)
+            };
+            cols.push((col, Vec::new()));
+            cur.push(p.setting.unwrap_or(f64::NAN));
+        }
+    }
+    let mut rows = 0usize; // rows filled so far: steps 0 … rows-1
+    let fill = |cols: &mut Vec<(String, Vec<f64>)>, cur: &[f64], upto: usize, rows: &mut usize| {
+        if upto > *rows {
+            for (c, v) in cols.iter_mut().zip(cur) {
+                c.1.resize(upto, *v);
+            }
+            *rows = upto;
+        }
+    };
+    let (mut events, mut updates) = (0u64, 0u64);
+    while let Some(l) = r.next.take() {
+        match l {
+            Line::Event(k, p, v) => {
+                // the steps before k keep the old values; step k takes the new one
+                fill(&mut cols, &cur, k as usize, &mut rows);
+                if let Some(c0) = first[p] {
+                    for (j, x) in v.iter().enumerate() {
+                        if let Some(slot) = cur.get_mut(c0 + j) {
+                            *slot = *x;
+                        }
+                    }
+                }
+                events += 1;
+            }
+            Line::Update(..) => updates += 1,
+            Line::End(_) => break,
+        }
+        r.advance();
+    }
+    if let Some(e) = r.error.take() {
+        return Err(e);
+    }
+    let last = r.end.unwrap_or(r.last_k) as usize;
+    fill(&mut cols, &cur, last + 1, &mut rows);
+    let t = (0..rows.max(last + 1)).map(|k| k as f64 * h.dt).collect();
+    Ok(RecordedData { complete: r.end.is_some(), header: h, t, columns: cols, events, updates })
+}

@@ -263,3 +263,33 @@ fn a_replay_starts_the_controls_where_the_recorded_run_started_them() {
     assert_eq!(s.note, None);
     same_signals(&live, &again);
 }
+
+#[test]
+fn a_recording_reads_as_data_for_simfit_and_iddata() {
+    let m = parse_model(PLANT).unwrap();
+    let mut rec = Recorder::in_memory();
+    live_run(&m, &mut rec);
+    let text = rec.text().unwrap();
+    let d = record::read_data(Recording::from_text(text.clone()).unwrap()).unwrap();
+    assert_eq!(d.t.len(), 101);
+    assert!((d.t[100] - 1.0).abs() < 1e-12);
+    let col = |n: &str| &d.columns.iter().find(|c| c.0 == n).unwrap_or_else(|| panic!("no column {n}")).1;
+    // the knob: its starting setting, 7.3 from step 3, NaN at 11 (as the dashboard gave it), 99 at 70
+    let k = col("k");
+    assert_eq!((k[0], k[2], k[3], k[10]), (2.0, 2.0, 7.3, 7.3));
+    assert!(k[11].is_nan() && k[69].is_nan());
+    assert_eq!(k[70], 99.0);
+    // the live input: nothing measured before step 10
+    let rx = col("rx");
+    assert!(rx[9].is_nan());
+    assert_eq!((rx[10], rx[11], rx[39], rx[40], rx[100]), (2.5, -1.0, -1.0, 3.0, 3.0));
+    assert_eq!(d.columns.len(), 3); // k, tg, rx; not the live_out
+    assert_eq!((d.events, d.updates, d.complete), (8, 1, true));
+
+    // from the language
+    let mut it = numera_core::Interpreter::new();
+    numera_sim::register(&mut it);
+    it.set_var("txt", numera_core::Value::Str(text));
+    let out = it.eval("[r, info] = nrecread(txt); disp([numel(r.t), r.rx(41), r.tg(11), info.events, info.complete])").unwrap();
+    assert_eq!(out.split_whitespace().collect::<Vec<_>>(), vec!["101", "3", "1", "8", "1"], "{out}");
+}

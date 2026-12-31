@@ -582,6 +582,15 @@ gave the steps (and the parameter changes made while running); `simulate(m, "Rep
 the model on it as fast as possible, with no connection, and gives the same signals. The file is JSON
 Lines, written as the run goes; it never holds addresses or passwords.
 
+`nrecread("run.nrec")` gives a recording as data: a struct with `t` (one per step) and a field per
+recorded input, held between its messages, for `simfit`, `iddata` or `compare`; `[d, info] = nrecread(...)`
+also gives the model, `dt`, the steps and whether the recording is complete.
+
+**A 2-D PDE as a block.** A `pde2d` block runs a PDE model built in `init` (`createpde`, geometry, mesh,
+constant coefficients) reduced by `pdeReduce` to its lowest modes: inputs on edges (a value or a flux) and
+faces (a source), outputs at points or the mean over edges and faces. It becomes a state-space block when
+the model runs, so it linearizes and generates C. See `examples/heated_plate.nsim`.
+
 **Units on signals.** A block's `unit` (`"V"`, `"m/s"`, or a list per output port) is carried along the
 connections and checked: units that do not fit stop the model with a message naming the connection, and
 km into m asks for a gain of 1000 instead of converting. Models without units are not checked.
