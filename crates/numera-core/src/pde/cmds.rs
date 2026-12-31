@@ -36,6 +36,8 @@ pub struct ModelData {
 
 #[path = "cmds3.rs"]
 mod three;
+#[path = "reduce.rs"]
+mod reduce;
 pub use three::{boundary_surface, geometry_surface, Surface3};
 
 impl ModelData {
@@ -266,6 +268,7 @@ fn ids(v: &Value, what: &str, max: usize) -> Result<Vec<usize>> {
 
 pub fn register(it: &mut Interpreter) {
     three::register(it);
+    reduce::register(it);
     it.register(
         "createpde",
         "model = createpde() — a PDE model for one equation  m u'' + d u' − ∇·(c∇u) + a u = f  on a 2-D region (or a 3-D solid:\n  model.Geometry = multicuboid(…), multicylinder(…), multisphere(…) or importGeometry(model, \"part.stl\"), with tetrahedra);\n  createpde(N) for a system of N equations (u has N components; m, d, a N×N, c N×N blocks of 2×2, f N×1).\n  Then geometryFromEdges(model, decsg(…)), generateMesh(model, \"Hmax\", h), applyBoundaryCondition, specifyCoefficients,\n  setInitialConditions and solvepde / solvepdeeig. The model is a handle: functions change it in place.\n  model.Mesh, model.Geometry, model.SolverOptions (RelativeTolerance, AbsoluteTolerance, MaxSteps; settable).",

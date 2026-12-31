@@ -144,6 +144,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "geometryFromEdges" | "setInitialConditions" => 3,
         "generateMesh" | "applyBoundaryCondition" | "specifyCoefficients" | "pdeplot" | "pdemesh" => return Some(None),
         "solvepde" | "solvepdeeig" => 2,
+        "pdeReduce" => return Some(None),
         "findNodes" => 4,
         "interpolateSolution" | "evaluateGradient" => 5,
         "assema" => 5,

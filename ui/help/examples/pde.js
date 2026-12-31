@@ -225,6 +225,16 @@ inner = find(dl(6, :) &gt; 0 &amp; dl(7, :) &gt; 0);    % the borders x = 1 and 
 at1 = inner(dl(2, inner) == 1);
 dl1 = csgdel(dl, [], at1);
 max(max(dl1(6:7, :)))      % two faces left</pre>
+<pre class="ex" data-fig="fn-pdeReduce">% a plate heated through its right edge, left edge held at a temperature: 2 inputs,
+% the temperature in the middle as the output, reduced to its 12 lowest modes
+model = createpde();
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.1, "GeometricOrder", "linear");
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+sys = pdeReduce(model, "ValueInputs", 4, "FluxInputs", 2, "OutputPoints", [0.5; 0.5], "Modes", 12);
+[A, B, C, D] = ssdata(sys);  % 12 states, for the simulator's state_space block
+size(A)
+step(ss(A, B(:, 2), C, D(:, 2)), 3)   % the middle warming under a unit flux</pre>
 <pre class="ex" data-fn="geometryFromEdges">model = createpde();
 gd = [2 3 0 1 0 0 0 1]';     % a triangle (polygon with 3 corners)
 gm = geometryFromEdges(model, decsg(gd));
