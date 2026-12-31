@@ -256,6 +256,20 @@ sys = pdeReduce(model, "ValueInputs", 4, "FluxInputs", 2, "OutputPoints", [0.5; 
 [A, B, C, D] = ssdata(sys);  % 12 states, for the simulator's state_space block
 size(A)
 step(ss(A, B(:, 2), C, D(:, 2)), 3)   % the middle warming under a unit flux</pre>
+<pre class="ex" data-fn="pdeReduce">% a 3-D block: bottom held at 0, a flux into the top; the centre and the top's mean
+model = createpde(); model.Geometry = multicuboid(1, 1, 1);
+generateMesh(model, "Hmax", 0.3, "GeometricOrder", "linear");
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", 0);
+sys = pdeReduce(model, "FluxInputs", 2, "OutputPoints", [0; 0; 0.5], "OutputFaces", 2);
+dcgain(sys)                  % steady state u = z: 0.5 at the centre, 1 on top</pre>
+<pre class="ex" data-fn="pdeReduce">% a system: equation 2 is heated only through its exchange with equation 1
+model = createpde(2); geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.15, "GeometricOrder", "linear");
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", [1; -1; -1; 1], "f", [0; 0]);
+applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", [0 0]);
+sys = pdeReduce(model, "SourceInputs", 1, "OutputPoints", [0.5 0.5; 0.5 0.5], "OutputEquations", [1 2]);
+dcgain(sys)                  % u1 and u2 in the middle under a unit source in equation 1</pre>
 <pre class="ex" data-fn="geometryFromEdges">model = createpde();
 gd = [2 3 0 1 0 0 0 1]';     % a triangle (polygon with 3 corners)
 gm = geometryFromEdges(model, decsg(gd));

@@ -1,4 +1,4 @@
-//! `pdeReduce`: a linear 2-D model reduced to its lowest modes, against the full transient
+//! `pdeReduce`: a linear model (2-D, 3-D, systems) reduced to its lowest modes, against the full transient
 //! solution (heat with a value and a flux input; a membrane driven by a source) and its steady
 //! state, the static correction and the feedthrough it gives, and its errors.
 
@@ -127,5 +127,110 @@ fn what_it_cannot_reduce_is_an_error() {
         .unwrap();
         let e = it.eval(&format!("pdeReduce(m, {call})")).unwrap_err().to_string();
         assert!(e.contains(want), "{setup} {call}: {e}");
+    }
+}
+
+#[test]
+fn a_system_of_two_equations_follows_the_full_model() {
+    // two temperatures exchanging heat: u1' = Δu1 − (u1 − u2) + w, u2' = Δu2 + (u1 − u2), both 0 on
+    // the boundary; the source w = 1 heats equation 1 only; outputs u1 and u2 in the middle
+    let it = run(&format!(
+        r#"{HEAT}
+        function m = pair(f1)
+            m = createpde(2); geometryFromEdges(m, decsg([3 4 0 1 1 0 0 0 1 1]'));
+            generateMesh(m, "Hmax", 0.1, "GeometricOrder", "linear");
+            specifyCoefficients(m, "m", 0, "d", 1, "c", 1, "a", [1; -1; -1; 1], "f", [f1; 0]);
+            applyBoundaryCondition(m, "dirichlet", "Edge", 1:4, "u", [0 0]);
+        end
+        full = pair(1); setInitialConditions(full, [0; 0]);
+        full.SolverOptions.RelativeTolerance = 1e-6; full.SolverOptions.AbsoluteTolerance = 1e-9;
+        t = [0.02 0.05 0.1 0.3];
+        res = solvepde(full, [0 t]);
+        ref = squeeze(interpolateSolution(res, 0.5, 0.5, [1 2], 2:5));     % 2 × 4
+        sys = pdeReduce(pair(0), "SourceInputs", 1, "OutputPoints", [0.5 0.5; 0.5 0.5], "OutputEquations", [1 2], "Modes", 30);
+        [A, B, C, D] = ssdata(sys); lam = -diag(A);
+        y = zeros(2, numel(t));
+        for k = 1:numel(t), y(:, k) = C*(B .* (1 - exp(-lam*t(k))) ./ lam) + D; end
+        err = max(abs(y(:) - ref(:))); scale = max(abs(ref(:)));
+        steady = C*(B ./ lam) + D;
+        % the steady state of the full model
+        st = solvepde(pair(1)); ust = interpolateSolution(st, 0.5, 0.5, [1 2]);
+        serr = max(abs(steady - ust(:)));
+        nx = size(A, 1); nin = size(B, 2); nout = size(C, 1);
+    "#
+    ));
+    assert_eq!((scalar(&it, "nx"), scalar(&it, "nin"), scalar(&it, "nout")), (30.0, 1.0, 2.0));
+    let (err, scale) = (scalar(&it, "err"), scalar(&it, "scale"));
+    eprintln!("system: err {err:.2e} of {scale:.3e}, steady err {:.2e}", scalar(&it, "serr"));
+    assert!(err < 1e-3 * scale, "err {err} scale {scale}");
+    assert!(scalar(&it, "serr") < 1e-6 * scale);
+    // equation 2 is only heated through the exchange: it lags equation 1
+    let y = num(&it, "y");
+    assert!(y[1] < y[0] && y[1] > 0.0, "{y:?}");
+}
+
+#[test]
+fn a_3d_block_follows_the_full_model() {
+    // a unit cube, its bottom (face 1) held at 0, a flux w = 1 into the top (face 2): outputs
+    // u at the centre and the mean over the top face; steady state u = z
+    let it = run(
+        r#"
+        function m = cube()
+            m = createpde(); m.Geometry = multicuboid(1, 1, 1);
+            generateMesh(m, "Hmax", 0.3, "GeometricOrder", "linear");
+            specifyCoefficients(m, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+            applyBoundaryCondition(m, "dirichlet", "Face", 1, "u", 0);
+        end
+        full = cube(); applyBoundaryCondition(full, "neumann", "Face", 2, "g", 1);
+        setInitialConditions(full, 0);
+        full.SolverOptions.RelativeTolerance = 1e-6; full.SolverOptions.AbsoluteTolerance = 1e-9;
+        t = [0.05 0.2 0.5 2];
+        res = solvepde(full, [0 t]);
+        ref = interpolateSolution(res, 0, 0, 0.5, 2:5); ref = ref(:)';
+        sys = pdeReduce(cube(), "FluxInputs", 2, "OutputPoints", [0; 0; 0.5], "OutputFaces", 2);
+        [A, B, C, D] = ssdata(sys); lam = -diag(A);
+        y = zeros(2, numel(t));
+        for k = 1:numel(t), y(:, k) = C*(B .* (1 - exp(-lam*t(k))) ./ lam) + D; end
+        err = max(abs(y(1, :) - ref));
+        steady = C*(B ./ lam) + D;
+        nx = size(A, 1);
+    "#,
+    );
+    assert_eq!(scalar(&it, "nx"), 20.0);
+    let s = num(&it, "steady");
+    // linear elements reproduce u = z exactly
+    assert!((s[0] - 0.5).abs() < 1e-6 && (s[1] - 1.0).abs() < 1e-6, "{s:?}");
+    let err = scalar(&it, "err");
+    eprintln!("3-D: err {err:.2e}");
+    assert!(err < 1e-4, "err {err}");
+}
+
+#[test]
+fn errors_of_systems_and_3d() {
+    for (src, want) in [
+        (
+            "m = createpde(2); geometryFromEdges(m, decsg([3 4 0 1 1 0 0 0 1 1]')); generateMesh(m, \"Hmax\", 0.3); specifyCoefficients(m, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", [0; 0]); pdeReduce(m, \"FluxInputs\", 1, \"OutputPoints\", [0.5; 0.5], \"InputEquations\", 3)",
+            "equation 3 does not exist",
+        ),
+        (
+            "m = createpde(2); geometryFromEdges(m, decsg([3 4 0 1 1 0 0 0 1 1]')); generateMesh(m, \"Hmax\", 0.3); specifyCoefficients(m, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", [0; 0]); pdeReduce(m, \"FluxInputs\", {1, 2}, \"OutputPoints\", [0.5; 0.5], \"InputEquations\", [1 2 1])",
+            "InputEquations has 3 entries for 2",
+        ),
+        (
+            "m = createpde(); m.Geometry = multicuboid(1, 1, 1); generateMesh(m, \"Hmax\", 0.5); specifyCoefficients(m, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", 0); pdeReduce(m, \"FluxInputs\", 2, \"OutputEdges\", 1)",
+            "no edges",
+        ),
+        (
+            "m = createpde(); m.Geometry = multicuboid(1, 1, 1); generateMesh(m, \"Hmax\", 0.5); specifyCoefficients(m, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", 0); pdeReduce(m, \"FluxInputs\", 7, \"OutputCells\", 1)",
+            "face 7 does not exist",
+        ),
+        (
+            "m = createpde(); m.Geometry = multicuboid(1, 1, 1); generateMesh(m, \"Hmax\", 0.5); specifyCoefficients(m, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", 0); pdeReduce(m, \"FluxInputs\", 2, \"OutputPoints\", [0.5; 0.5])",
+            "[x; y; z]",
+        ),
+    ] {
+        let mut it = Interpreter::new();
+        let e = it.eval(src).unwrap_err().to_string();
+        assert!(e.contains(want), "{src}\n{e}");
     }
 }
