@@ -95,7 +95,7 @@ fn sample(r: &SimResult, name: &str, t: &[f64]) -> Result<Vec<f64>> {
 
 fn numbers(v: &Value, what: &str) -> Result<Vec<f64>> {
     let m = v.to_matrix().map_err(|_| Error::msg(format!("simfit: {what} must be numbers")))?;
-    Ok(m.data.clone())
+    Ok(m.data.to_vec())
 }
 
 /// The data's columns: a struct of column vectors or a table, with `t` (or `time`) and one

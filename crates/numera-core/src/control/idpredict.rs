@@ -60,7 +60,7 @@ fn lsq_columns(cols: &[Vec<f64>], r: &[f64]) -> Vec<f64> {
     for i in 0..n {
         m.set(i, i, m.get(i, i) + 1e-12 * tr / n as f64);
     }
-    m.solve(&rhs).map(|x| x.data).unwrap_or_else(|_| vec![0.0; n])
+    m.solve(&rhs).map(|x| x.data.into_vec()).unwrap_or_else(|_| vec![0.0; n])
 }
 
 /// The predicted (k = Some) or simulated (k = None) outputs of g for the data, one vector per
@@ -105,7 +105,7 @@ fn simulate_from(g: &Lti, u: &[Vec<f64>], ts: f64, n: usize, init: &Init, y: &[V
             for j in 0..nx {
                 let mut e = vec![0.0; nx];
                 e[j] = 1.0;
-                phi.push(analysis::simulate(g, &zero, &t, Some(&e))?.data);
+                phi.push(analysis::simulate(g, &zero, &t, Some(&e))?.data.into_vec());
             }
             lsq_columns(&phi, &r)
         }
@@ -251,7 +251,7 @@ fn init_arg(v: &Value) -> Result<Init> {
             other => Err(Error::msg(format!("unknown initial condition \"{other}\"")).hint("\"e\" (estimate, the default), \"z\" (zero) or a vector of initial states")),
         };
     }
-    Ok(Init::Given(v.to_matrix()?.data))
+    Ok(Init::Given(v.to_matrix()?.data.into_vec()))
 }
 
 /// The horizon: a positive whole number, or Inf (simulation).

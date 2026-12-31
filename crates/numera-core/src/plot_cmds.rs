@@ -3373,7 +3373,7 @@ pub fn register(it: &mut Interpreter) {
                         if t.windows(2).any(|w| w[1] <= w[0]) {
                             return Err(Error::msg("the colorbar ticks must rise, e.g. [0 0.5 1]"));
                         }
-                        it.current_axes()?.cbar.ticks = Some(t);
+                        it.current_axes()?.cbar.ticks = Some(t.into_vec());
                     }
                     "ticklabels" => {
                         let (_, _, l) = crate::strings::to_strings(val).map_err(|_| Error::msg("TickLabels are texts, e.g. [\"low\" \"high\"]"))?;

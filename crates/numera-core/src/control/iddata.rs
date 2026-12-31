@@ -301,7 +301,7 @@ fn delay_arg(v: &Value, ny: usize, nu: usize, what: &str) -> Result<Vec<f64>> {
         return Ok(vec![m.data[0]; nu]);
     }
     if m.rows * m.cols == nu && (m.rows == 1 || m.cols == 1) && (what == "InputDelay" || ny == 1) {
-        return Ok(m.data.clone());
+        return Ok(m.data.to_vec());
     }
     if m.rows == ny && m.cols == nu {
         if (0..nu).any(|j| (1..ny).any(|i| !same(m.get(i, j), m.get(0, j)))) {
