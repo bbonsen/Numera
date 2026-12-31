@@ -112,7 +112,7 @@ fn a_replay_gives_the_signals_of_the_live_run() {
     assert!(text.contains("\"NaN\""));
     assert!(text.lines().last().unwrap().contains("\"end\":100"));
     // the live run saw the tuned gain and the knob on its range
-    assert!(live.signals["o_late"].iter().any(|&v| v == 1.0));
+    assert!(live.signals["o_late"].contains(&1.0));
 
     let (again, rs) = record::replay(&m, Recording::from_text(text.clone()).unwrap(), &RealTime::default(), &mut |_, _| Control::Go).unwrap();
     same_signals(&live, &again);

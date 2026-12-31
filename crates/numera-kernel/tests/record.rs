@@ -60,3 +60,18 @@ fn a_recorded_real_time_run_replays_with_the_same_signals() {
     assert!(k.handle("simulate_model_start", &json!({ "model": model(), "replay": p, "realtime": 1 })).unwrap_err().contains("as fast as possible"));
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn check_model_gives_the_units_of_the_signals() {
+    let mut k = Kernel::new();
+    let mut m = model();
+    m["blocks"][0]["unit"] = json!("m/s");
+    let c = k.handle("check_model", &json!({ "model": m })).unwrap();
+    assert_eq!(c["units"]["x"], json!(["m"]), "{c}");
+    assert_eq!(c["units"]["knob"], json!(["m/s"]));
+    m["blocks"][2]["unit"] = json!("s");
+    let e = k.handle("check_model", &json!({ "model": m })).unwrap_err();
+    assert!(e.contains("does not fit"), "{e}");
+    // without units: none
+    assert_eq!(k.handle("check_model", &json!({ "model": model() })).unwrap()["units"], json!({}));
+}

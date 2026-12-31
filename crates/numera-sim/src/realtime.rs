@@ -135,7 +135,7 @@ fn run(model: &Model, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtSt
     if !model.solver.is_fixed_step() {
         return Err(format!("real-time runs need a fixed-step solver (euler, rk4 or ros2), not {:?}", model.solver).to_lowercase());
     }
-    if !(opts.speed > 0.0) {
+    if opts.speed.is_nan() || opts.speed <= 0.0 {
         return Err("the speed of a real-time run must be a number above 0".into());
     }
     let paced = opts.speed.is_finite();

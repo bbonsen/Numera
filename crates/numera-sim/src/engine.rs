@@ -511,7 +511,9 @@ impl Compiled {
         if !(model.dt > 0.0 && model.dt.is_finite()) || !(model.t_end >= 0.0 && model.t_end.is_finite()) {
             return Err("dt must be > 0 and t_end >= 0".into());
         }
-        let flat = crate::live::lower(&flatten(model)?, &Default::default())?;
+        let flat = flatten(model)?;
+        crate::units::check(&flat)?;
+        let flat = crate::live::lower(&flat, &Default::default())?;
         let mut model = crate::firmware::lower_for_simulation(&crate::physical::lower(&flat)?)?;
         load_data_files(&mut model.blocks)?;
         lower_signal_builders(&mut model.blocks)?;
