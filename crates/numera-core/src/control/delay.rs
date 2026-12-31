@@ -51,6 +51,9 @@ pub fn parts(g: &Lti) -> Result<Parts> {
         let (p, m) = g.io();
         return Ok(Parts { a: a.clone(), b: b.clone(), c: c.clone(), d: d.clone(), tau: tau.clone(), m, p });
     }
+    if g.has_io_delay() {
+        return pair_parts(g);
+    }
     let (a, b, c, d) = g.without_delays().ss_data()?;
     let (n, m, p) = (a.rows, b.cols, c.rows);
     let ind: Vec<(usize, f64)> = g.in_delays().into_iter().enumerate().filter(|x| x.1 > 0.0).collect();
@@ -82,6 +85,48 @@ pub fn parts(g: &Lti) -> Result<Parts> {
         m,
         p,
     })
+}
+
+/// A system whose input-output pairs have their own delays, as an LFT: each pair (i, j) is
+/// realized on its own, and a pair with a delay reads its input through a delay channel.
+fn pair_parts(g: &Lti) -> Result<Parts> {
+    let (p, m) = g.io();
+    let total = g.total_delays();
+    let core = g.without_delays();
+    let mut entries = Vec::new();
+    for j in 0..m {
+        for i in 0..p {
+            let (a, b, c, d) = lti::index(&core, &[i], &[j])?.to_kind(lti::Kind::Ss)?.ss_data()?;
+            entries.push((i, j, a, b, c, d.get(0, 0), total[j * p + i]));
+        }
+    }
+    let n: usize = entries.iter().map(|e| e.2.rows).sum();
+    let q = entries.iter().filter(|e| e.6 > 0.0).count();
+    let (mut a, mut b, mut c, mut d) = (Matrix::zeros(n, n), Matrix::zeros(n, m + q), Matrix::zeros(p + q, n), Matrix::zeros(p + q, m + q));
+    let mut tau = Vec::new();
+    let mut k = 0;
+    for (i, j, ea, eb, ec, ed, t) in entries {
+        let nk = ea.rows;
+        // the pair's input: u_j itself, or its delayed copy w = u_j(t - τ)
+        let col = if t > 0.0 {
+            let ch = tau.len();
+            tau.push(t);
+            d.set(p + ch, j, 1.0); // z_ch = u_j
+            m + ch
+        } else {
+            j
+        };
+        for r in 0..nk {
+            for cc in 0..nk {
+                a.set(k + r, k + cc, ea.get(r, cc));
+            }
+            b.set(k + r, col, eb.get(r, 0));
+            c.set(i, k + r, ec.get(0, r));
+        }
+        d.set(i, col, d.get(i, col) + ed);
+        k += nk;
+    }
+    Ok(Parts { a, b, c, d, tau, m, p })
 }
 
 fn build(pt: Parts, ts: f64) -> Result<Lti> {

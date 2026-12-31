@@ -18,7 +18,7 @@ fn nice_ceil(x: f64) -> f64 {
 /// A rational stand-in for a system with internal delays (Padé), for picking time
 /// spans and frequency ranges; the system itself otherwise.
 fn rational(g: &Lti, n: usize) -> Result<std::borrow::Cow<'_, Lti>> {
-    Ok(if g.is_lft() { std::borrow::Cow::Owned(lti::pade(g, n)?) } else { std::borrow::Cow::Borrowed(g) })
+    Ok(if g.lft_like() { std::borrow::Cow::Owned(lti::pade(g, n)?) } else { std::borrow::Cow::Borrowed(g) })
 }
 
 fn s_poles(g: &Lti) -> Result<Vec<C>> {
@@ -73,8 +73,7 @@ pub fn default_tfinal(g: &Lti) -> Result<f64> {
     } else {
         10.0
     };
-    let delay = g.in_delays().iter().fold(0.0f64, |a, b| a.max(*b))
-        + g.out_delays().iter().fold(0.0f64, |a, b| a.max(*b))
+    let delay = g.max_io_delay()
         + 3.0 * g.internal_delays().iter().fold(0.0f64, |a, b| a.max(*b));
     let tf = nice_ceil(tf + delay);
     Ok(if g.is_discrete() { (tf / g.ts).ceil().max(20.0) * g.ts } else { tf })
@@ -149,7 +148,7 @@ pub(crate) fn zoh_parts(a: &Matrix, b: &Matrix, h: f64) -> Result<(Matrix, Matri
 /// Input delays are exact (also fractions of the time step); output delays
 /// shift the output by interpolation. Returns the N×p output.
 pub fn simulate(g: &Lti, u: &Matrix, t: &[f64], x0: Option<&[f64]>) -> Result<Matrix> {
-    if g.is_lft() {
+    if g.lft_like() {
         return super::delay::simulate(g, u, t, x0);
     }
     let (a, b, c, d) = g.without_delays().ss_data()?;
@@ -577,7 +576,7 @@ pub fn all_margins(g: &Lti) -> Result<Crossings> {
     if g.is_discrete() {
         e1 = e1.min((std::f64::consts::PI / g.ts).log10());
     }
-    let d: f64 = g.in_delays().iter().chain(&g.out_delays()).chain(&g.internal_delays()).sum();
+    let d: f64 = g.in_delays().iter().chain(&g.out_delays()).chain(&g.internal_delays()).sum::<f64>() + g.io_delays().iter().fold(0.0, |a: f64, b| a.max(*b));
     if d > 0.0 {
         // a delay's phase turns ever faster: stop while the grid still follows it
         e1 = e1.min((50.0 / d).log10()).max(e0 + 1.0);
@@ -755,7 +754,7 @@ pub fn freq_matrix(g: &Lti, w: f64) -> Result<(Matrix, Matrix)> {
         return Ok(f.matrix_at(w));
     }
     let pt = if g.is_discrete() { C::new(0.0, w * g.ts).exp() } else { C::new(0.0, w) };
-    if g.is_lft() {
+    if g.lft_like() {
         let h = super::delay::freq(&super::delay::parts(g)?, pt);
         for (i, row) in h.iter().enumerate() {
             for (j, v) in row.iter().enumerate() {

@@ -278,3 +278,108 @@ fn helpful_errors() {
     assert!(err("normpdf()").contains("needs"));
     assert!(err("gamma(1, 2)").contains("takes one argument"));
 }
+
+/// Burr, Birnbaum–Saunders, inverse Gaussian, generalized extreme value and generalized
+/// Pareto: the closed forms, and their pdf, cdf, mean and variance agree with integrals.
+#[test]
+fn round15_distribution_families() {
+    let close = |src: &str, want: f64, tol: f64| {
+        let v = value(src);
+        assert!((v - want).abs() <= tol * want.abs().max(1.0), "{src}: {v} vs {want}");
+    };
+    // special cases with known closed forms
+    close("cdf(makedist('GeneralizedExtremeValue', 'k', 0, 'sigma', 2, 'mu', 1), 2.5)", (-(-0.75f64).exp()).exp(), 1e-14);
+    close("cdf(makedist('GeneralizedPareto', 'k', 0, 'sigma', 2, 'theta', 0), 3)", 1.0 - (-1.5f64).exp(), 1e-14);
+    close("cdf(makedist('Burr', 'alpha', 2, 'c', 1, 'k', 1), 3)", 0.6, 1e-14); // log-logistic
+    close("icdf(makedist('BirnbaumSaunders', 'beta', 2, 'gamma', 0.5), 0.5)", 2.0, 1e-14); // the median is beta
+    close("cdf(makedist('InverseGaussian', 'mu', 2, 'lambda', 3), 1.5)", 0.495_690_124_841_629_55, 1e-10);
+    let fams = [
+        "makedist('Burr', 'alpha', 2, 'c', 3, 'k', 1.5)",
+        "makedist('BirnbaumSaunders', 'beta', 2, 'gamma', 0.5)",
+        "makedist('InverseGaussian', 'mu', 2, 'lambda', 3)",
+        "makedist('gev', 'k', -0.3, 'sigma', 1, 'mu', 0)",
+        "makedist('gev', 'k', 0.2, 'sigma', 1.5, 'mu', 1)",
+        "makedist('gp', 'k', -0.25, 'sigma', 2, 'theta', 1)",
+    ];
+    for f in fams {
+        let p = format!("pd = {f}; lo = icdf(pd, 1e-12); hi = icdf(pd, 1 - 1e-12); ");
+        close(&format!("integral(@(x) pdf({f}, x), icdf({f}, 1e-12), icdf({f}, 1 - 1e-12))"), 1.0, 1e-7);
+        let mut it = Interpreter::new();
+        it.eval(&format!(
+            "{p} m = integral(@(x) x.*pdf(pd, x), lo, hi); v = integral(@(x) (x - m).^2.*pdf(pd, x), lo, hi); \
+             q = icdf(pd, 0.3); c = integral(@(x) pdf(pd, x), lo, q); r = [m - mean(pd), v / var(pd) - 1, cdf(pd, q) - 0.3, c - 0.3];"
+        ))
+        .unwrap_or_else(|e| panic!("{f}: {e}"));
+        let Some(Value::Num(r)) = it.get_var("r") else { panic!("{f}") };
+        // the variance misses the tail beyond the 1 − 1e-12 quantile (about 1e-6 of it for the Burr law)
+        assert!(r.data.iter().all(|v| v.abs() < 1e-5), "{f}: {:?}", r.data);
+    }
+}
+
+/// Maximum-likelihood fits of the new families: the inverse Gaussian in closed form, the
+/// others by Newton's method (checked against fminsearch and simulated data).
+#[test]
+fn round15_fits() {
+    // inverse Gaussian: mu = mean, 1/lambda = mean(1/x − 1/mu)
+    let x = "[1.2 0.7 3.1 2.2 0.9 1.8 4.0 1.1]";
+    let mut it = Interpreter::new();
+    it.eval(&format!(
+        "x = {x}; f = fitdist(x', 'InverseGaussian'); r = [f.mu - mean(x), f.lambda - 1/mean(1./x - 1/mean(x))]; \
+         rng(7); b = random(makedist('Burr', 'alpha', 2, 'c', 3, 'k', 1.5), 3000, 1); fb = fitdist(b, 'Burr'); \
+         nll = @(p) -sum(log(pdf(makedist('Burr', 'alpha', p(1), 'c', p(2), 'k', p(3)), b))); \
+         p1 = fminsearch(nll, [2 3 1.5], optimset('TolX', 1e-10, 'TolFun', 1e-10, 'MaxFunEvals', 4000, 'MaxIter', 4000)); \
+         db = max(abs(fb.ParameterValues - p1) ./ p1); \
+         g = random(makedist('gev', 'k', 0.2, 'sigma', 1.5, 'mu', 1), 3000, 1); fg = fitdist(g, 'GeneralizedExtremeValue'); \
+         s = random(makedist('BirnbaumSaunders', 'beta', 2, 'gamma', 0.5), 3000, 1); fs = fitdist(s, 'BirnbaumSaunders'); \
+         e = 1 + random(makedist('gp', 'k', 0.25, 'sigma', 2, 'theta', 0), 3000, 1); fe = fitdist(e, 'GeneralizedPareto', 'Theta', 1); \
+         ce = fe.ParameterCovariance; pc = paramci(fe); vg = fg.ParameterValues; vs = fs.ParameterValues; ve = fe.ParameterValues;"
+    ))
+    .unwrap();
+    let get = |n: &str| match it.get_var(n) {
+        Some(Value::Num(m)) => m.data.to_vec(),
+        other => panic!("{n}: {other:?}"),
+    };
+    assert!(get("r").iter().all(|v| v.abs() < 1e-12), "{:?}", get("r"));
+    assert!(get("db")[0] < 1e-4, "Burr fit is the likelihood maximum: {:?}", get("db"));
+    let near = |got: Vec<f64>, want: &[f64], tol: f64| {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < tol * w.abs().max(1.0)), "{got:?} vs {want:?}");
+    };
+    near(get("vg"), &[0.2, 1.5, 1.0], 0.1);
+    near(get("vs"), &[2.0, 0.5], 0.05);
+    near(get("ve"), &[0.25, 2.0, 1.0], 0.1);
+    // the threshold is fixed: no variance, and its interval is the value itself
+    let ce = get("ce");
+    assert!(ce[2] == 0.0 && ce[5] == 0.0 && ce[8] == 0.0, "{ce:?}");
+    let pc = get("pc");
+    assert_eq!((pc[4], pc[5]), (1.0, 1.0));
+    assert!(err("fitdist([1 2 3], 'Pareto')").contains("GeneralizedPareto"));
+    assert!(err("fitdist([1 2 3], 'gp', 'Theta', 2)").contains("threshold"));
+}
+
+/// ksdensity of two columns: a product-kernel estimate with MATLAB's bivariate bandwidth.
+#[test]
+fn round15_bivariate_ksdensity() {
+    let mut it = Interpreter::new();
+    it.eval(
+        "rng(5); n = 200; x = [randn(n, 1), 0.5*randn(n, 1) + 1]; [f, xi, bw] = ksdensity(x); sz = [size(f) size(xi)]; \
+         sig = median(abs(x - median(x))) / 0.6745; dbw = max(abs(bw - sig * n^(-1/6))); \
+         p = [0.3 1.2; -1 0.5]; f2 = ksdensity(x, p); fref = zeros(2, 1); \
+         for r = 1:2, fref(r) = mean(normpdf(p(r, 1), x(:, 1), bw(1)) .* normpdf(p(r, 2), x(:, 2), bw(2))); end; df = max(abs(f2 - fref)); \
+         g1 = unique(xi(:, 1)); g2 = unique(xi(:, 2)); tot = trapz(g2, trapz(g1, reshape(f, 30, 30)', 1)); \
+         c = ksdensity(x, [10 10; 0 1], 'Function', 'cdf'); cref = mean(normcdf(0, x(:, 1), bw(1)) .* normcdf(1, x(:, 2), bw(2))); \
+         dc = [c(1) - 1, c(2) - cref]; ok = xi(2, 1) == xi(1, 1) && xi(31, 1) > xi(1, 1);",
+    )
+    .unwrap();
+    let get = |n: &str| match it.get_var(n) {
+        Some(Value::Num(m)) | Some(Value::Bool(m)) => m.data.to_vec(),
+        other => panic!("{n}: {other:?}"),
+    };
+    assert_eq!(get("sz"), vec![900.0, 1.0, 900.0, 2.0]);
+    assert!(get("dbw")[0] < 1e-12 && get("df")[0] < 1e-12);
+    assert!((get("tot")[0] - 1.0).abs() < 2e-3, "{:?}", get("tot"));
+    assert!(get("dc").iter().all(|v| v.abs() < 1e-12), "{:?}", get("dc"));
+    assert_eq!(get("ok"), vec![1.0], "the second column varies fastest, as [x1(:) x2(:)] of meshgrid");
+    it.eval("ksdensity(x);").unwrap();
+    assert_eq!(it.take_figures().len(), 1);
+    assert!(err("ksdensity([1 2; 3 4; 5 6], 'Function', 'icdf')").contains("bivariate"));
+}

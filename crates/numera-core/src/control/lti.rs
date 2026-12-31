@@ -60,6 +60,10 @@ pub struct Lti {
     /// The noise model H of an identified model (y = G u + H e, H discrete, ny×ny, H(∞) = I),
     /// kept by `arx` and `armax` for `predict` and `resid`. Other operations drop it.
     pub noise: Option<std::rc::Rc<Lti>>,
+    /// Delays of the single input-output pairs (seconds, column-major ny×nu like `TfMat`), on top
+    /// of the input and output delays; empty means none. Only continuous systems with at least two
+    /// inputs and two outputs keep them, when they do not reduce to input and output delays.
+    pub io_delay: Vec<f64>,
 }
 
 pub type ZpkData = (Vec<(f64, f64)>, Vec<(f64, f64)>, f64);
@@ -73,10 +77,6 @@ fn siso_only(what: &str, (p, m): (usize, usize)) -> Error {
         .hint("pick one channel with G(i, j)")
 }
 
-fn delay_error(what: &str) -> Error {
-    Error::msg(format!("{what} with a time delay is not a rational system"))
-        .hint("approximate the delay first with pade(sys), e.g. feedback(pade(G, 3), 1)")
-}
 
 pub fn is_frd(g: &Lti) -> bool {
     matches!(g.model, Model::Frd(_))
@@ -93,7 +93,7 @@ fn internal_error(what: &str) -> Error {
 }
 
 fn new(model: Model, ts: f64) -> Lti {
-    Lti { model, ts, in_delay: Vec::new(), out_delay: Vec::new(), noise: None }
+    Lti { model, ts, in_delay: Vec::new(), out_delay: Vec::new(), noise: None, io_delay: Vec::new() }
 }
 
 impl Lti {
@@ -279,14 +279,106 @@ impl Lti {
         if self.out_delay.is_empty() { vec![0.0; self.io().0] } else { self.out_delay.clone() }
     }
     pub fn has_delay(&self) -> bool {
-        self.is_lft() || self.in_delay.iter().chain(&self.out_delay).any(|d| *d != 0.0)
+        self.is_lft() || self.in_delay.iter().chain(&self.out_delay).chain(&self.io_delay).any(|d| *d != 0.0)
+    }
+    /// Whether the system has delays of single input-output pairs (an IODelay matrix).
+    pub fn has_io_delay(&self) -> bool {
+        !self.io_delay.is_empty()
+    }
+    /// Internal delays, or delays of single input-output pairs: the system goes through the
+    /// LFT machinery of `delay.rs` (exact responses) instead of input/output delay shortcuts.
+    pub fn lft_like(&self) -> bool {
+        self.is_lft() || self.has_io_delay()
+    }
+    /// The IODelay matrix, column-major ny×nu (zeros when there is none).
+    pub fn io_delays(&self) -> Vec<f64> {
+        let (p, m) = self.io();
+        if self.io_delay.is_empty() { vec![0.0; p * m] } else { self.io_delay.clone() }
+    }
+    /// The whole delay of each input-output pair (input + output + pair delay), column-major.
+    pub fn total_delays(&self) -> Vec<f64> {
+        let (p, m) = self.io();
+        let (ind, outd, io) = (self.in_delays(), self.out_delays(), self.io_delays());
+        (0..m).flat_map(|j| (0..p).map(move |i| (i, j))).map(|(i, j)| outd[i] + ind[j] + io[j * p + i]).collect()
+    }
+    /// The longest delay from any input to any output (for picking time spans and frequency grids).
+    pub fn max_io_delay(&self) -> f64 {
+        self.total_delays().into_iter().fold(0.0, f64::max)
+    }
+    /// Set the IODelay matrix (column-major ny×nu, or one value for every pair), keeping the
+    /// input and output delays, as given. A discrete system takes the delays into its transfer
+    /// functions (z^-k, exact).
+    pub fn with_io_delay(self, io: Vec<f64>) -> Result<Lti> {
+        self.set_io_delay(io, false)
+    }
+    /// [`Lti::with_io_delay`] for delays that come out of an operation (concatenation, indexing):
+    /// whole delays that reduce to input and output delays become those.
+    pub(crate) fn with_pair_delays(self, io: Vec<f64>) -> Result<Lti> {
+        self.set_io_delay(io, true)
+    }
+    fn set_io_delay(self, io: Vec<f64>, split: bool) -> Result<Lti> {
+        let (p, m) = self.io();
+        let io = if io.len() == 1 { vec![io[0]; p * m] } else { io };
+        if io.len() != p * m {
+            return Err(Error::msg(format!("IODelay must be one value or a {p}×{m} matrix (one delay per input-output pair)")));
+        }
+        if io.iter().any(|d| *d < 0.0 || !d.is_finite()) {
+            return Err(Error::msg("time delays must be zero or positive"));
+        }
+        if io.iter().all(|d| *d == 0.0) {
+            return Ok(Lti { io_delay: Vec::new(), ..self });
+        }
+        if (p, m) == (1, 1) {
+            let d = self.siso_delay() + io[0];
+            return self.without_delays().with_delays(vec![d], vec![]);
+        }
+        if self.is_lft() || self.is_unc() || is_frd(&self) {
+            return Err(Error::msg("IODelay matrices are supported for transfer-function, zero-pole-gain and state-space models").hint("set InputDelay and OutputDelay instead"));
+        }
+        let core = self.without_delays();
+        let mut total = self.io_delays();
+        total.iter_mut().zip(io.iter()).for_each(|(t, d)| *t = *d);
+        let total: Vec<f64> = {
+            let me = Lti { io_delay: total, ..self.clone() };
+            me.total_delays()
+        };
+        if self.is_discrete() {
+            return absorb_discrete(&core, &total);
+        }
+        if !split {
+            return Ok(Lti { io_delay: io, ..self });
+        }
+        // pairs whose transfer function is zero do not count when splitting into input and output delays
+        let live: Vec<bool> = (0..m).flat_map(|j| (0..p).map(move |i| (i, j))).map(|(i, j)| core.tf_entry(i, j).map(|(n, _)| !poly::is_zero(&n)).unwrap_or(true)).collect();
+        let mut ind = vec![0.0; m];
+        for (j, d) in ind.iter_mut().enumerate() {
+            *d = (0..p).filter(|&i| live[j * p + i]).map(|i| total[j * p + i]).fold(f64::INFINITY, f64::min);
+            if !d.is_finite() {
+                *d = 0.0;
+            }
+        }
+        let mut outd = vec![0.0; p];
+        for (i, d) in outd.iter_mut().enumerate() {
+            *d = (0..m).filter(|&j| live[j * p + i]).map(|j| total[j * p + i] - ind[j]).fold(f64::INFINITY, f64::min);
+            if !d.is_finite() {
+                *d = 0.0;
+            }
+        }
+        let tol = 1e-12 * total.iter().fold(1.0, |a: f64, b| a.max(*b));
+        let rest: Vec<f64> = (0..m).flat_map(|j| (0..p).map(move |i| (i, j))).map(|(i, j)| if live[j * p + i] { total[j * p + i] - ind[j] - outd[i] } else { 0.0 }).collect();
+        if rest.iter().all(|r| r.abs() <= tol) {
+            return core.with_delays(ind, outd);
+        }
+        let (keep_in, keep_out) = (self.in_delays(), self.out_delays());
+        let out = core.with_delays(keep_in, keep_out)?;
+        Ok(Lti { io_delay: io, ..out })
     }
     /// Total delay of a SISO system.
     pub fn siso_delay(&self) -> f64 {
         self.in_delays().iter().sum::<f64>() + self.out_delays().iter().sum::<f64>()
     }
     pub fn without_delays(&self) -> Lti {
-        Lti { in_delay: Vec::new(), out_delay: Vec::new(), ..self.clone() }
+        Lti { in_delay: Vec::new(), out_delay: Vec::new(), io_delay: Vec::new(), ..self.clone() }
     }
     /// Set the delays (seconds). SISO systems keep their whole delay on the input.
     pub fn with_delays(mut self, input: Vec<f64>, output: Vec<f64>) -> Result<Lti> {
@@ -349,7 +441,7 @@ impl Lti {
         Ok(self)
     }
     fn copy_delays(self, from: &Lti) -> Lti {
-        Lti { in_delay: from.in_delay.clone(), out_delay: from.out_delay.clone(), ..self }
+        Lti { in_delay: from.in_delay.clone(), out_delay: from.out_delay.clone(), io_delay: from.io_delay.clone(), ..self }
     }
 
     // ------------------------------------------------------------ data
@@ -546,6 +638,9 @@ impl Lti {
         if self.is_lft() {
             return super::delay::zero_delay(self)?.dcgain();
         }
+        if self.has_io_delay() {
+            return self.without_delays().dcgain();
+        }
         if let (Model::Ss { a, b, c, d }, true) = (&self.model, self.is_siso()) {
             // straight from the realization: G(0) = D - C A⁻¹ B (G(1) when discrete)
             let (a, b, c) = la::minreal_ss(a, b, c, MINREAL_TOL)?;
@@ -602,10 +697,22 @@ impl Lti {
         if !self.out_delay.is_empty() {
             s.push_str(&format!("  Output delays: [{}] s\n", list(&self.out_delay)));
         }
+        if self.has_io_delay() && !matches!(self.model, Model::TfMat { .. }) {
+            let p = self.io().0;
+            let rows: Vec<String> = (0..p).map(|i| self.io_delay.iter().skip(i).step_by(p).map(|x| fmt_c(*x)).collect::<Vec<_>>().join(" ")).collect();
+            s.push_str(&format!("  I/O delays: [{}] s\n", rows.join("; ")));
+        }
         s
     }
 
     pub fn display(&self, name: &str) -> String {
+        if let (Some(h), 0) = (&self.noise, self.io().1) {
+            // a time-series model: no inputs, only the noise model
+            let lead = if name.is_empty() { String::new() } else { format!("{name} = ") };
+            let hd = h.display("H");
+            let body: Vec<&str> = hd.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("Sample time")).collect();
+            return format!("{lead}time-series model y = H e\n  {}\n  Sample time: {} s\n", body.join("\n  "), fmt_c(self.ts));
+        }
         let s = self.display_model(name);
         match &self.noise {
             Some(h) => {
@@ -643,7 +750,9 @@ impl Lti {
                 let mut s = format!("{lead}{rows}×{cols} transfer function matrix ({time})\n");
                 for i in 0..*rows {
                     for j in 0..*cols {
-                        s.push_str(&format!("  {nm}({},{}) = {}\n", i + 1, j + 1, tf_str(&num[j * rows + i], &den[j * rows + i], v)));
+                        let d = self.io_delay.get(j * rows + i).copied().unwrap_or(0.0);
+                        let pre = if d > 0.0 { format!("exp(-{} s) * ", fmt_c(d)) } else { String::new() };
+                        s.push_str(&format!("  {nm}({},{}) = {pre}{}\n", i + 1, j + 1, tf_str(&num[j * rows + i], &den[j * rows + i], v)));
                     }
                 }
                 s.push_str(&self.delay_lines());
@@ -1032,7 +1141,7 @@ pub fn series(g1: &Lti, g2: &Lti) -> Result<Lti> {
     // delays between the two systems must be equal on every channel, so they can move to the input
     let internal: Vec<f64> = g1.out_delays().iter().zip(g2.in_delays()).map(|(a, b)| a + b).collect();
     let dly = internal.first().copied().unwrap_or(0.0);
-    if g1.is_lft() || g2.is_lft() || internal.iter().any(|x| (x - dly).abs() > 1e-12 * dly.max(1.0)) {
+    if g1.lft_like() || g2.lft_like() || internal.iter().any(|x| (x - dly).abs() > 1e-12 * dly.max(1.0)) {
         return delay_connect(super::delay::Op::Series, g1, g2, ts);
     }
     let in_d: Vec<f64> = g1.in_delays().iter().map(|x| x + dly).collect();
@@ -1073,10 +1182,11 @@ pub fn parallel(g1: &Lti, g2: &Lti, sign: f64) -> Result<Lti> {
         return Err(Error::msg(format!("parallel: the systems have different sizes ({p1}×{m1} and {p2}×{m2} outputs × inputs)")));
     }
     let same = |a: Vec<f64>, b: Vec<f64>| a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-12 * x.max(1.0));
-    if g1.is_lft() || g2.is_lft() || !same(g1.in_delays(), g2.in_delays()) || !same(g1.out_delays(), g2.out_delays()) {
+    // equal delays (input, output and pair delays) stay outside the sum
+    if g1.is_lft() || g2.is_lft() || !same(g1.in_delays(), g2.in_delays()) || !same(g1.out_delays(), g2.out_delays()) || !same(g1.io_delays(), g2.io_delays()) {
         return delay_connect(super::delay::Op::Parallel(sign), g1, g2, ts);
     }
-    let (in_d, out_d) = (g1.in_delays(), g1.out_delays());
+    let (in_d, out_d, io_d) = (g1.in_delays(), g1.out_delays(), g1.io_delay.clone());
     let (g1, g2) = (g1.without_delays(), g2.without_delays());
     let kind = result_kind(&g1, &g2);
     let core = if kind == Kind::Ss || !g1.is_siso() {
@@ -1096,7 +1206,8 @@ pub fn parallel(g1: &Lti, g2: &Lti, sign: f64) -> Result<Lti> {
         };
         Lti::tf(&num, &den, ts)?.to_kind(kind)?
     };
-    core.with_delays(in_d, out_d)
+    let out = core.with_delays(in_d, out_d)?;
+    if io_d.is_empty() { Ok(out) } else { out.with_io_delay(io_d) }
 }
 
 /// Closed loop of `g` with `h` in the feedback path: u = r + sign · h(y).
@@ -1226,6 +1337,24 @@ pub fn append(gs: &[Lti]) -> Result<Lti> {
     }
     let ind: Vec<f64> = gs.iter().flat_map(|g| g.in_delays()).collect();
     let outd: Vec<f64> = gs.iter().flat_map(|g| g.out_delays()).collect();
+    if gs.iter().any(Lti::has_io_delay) {
+        // the pair delays of each block on the diagonal; the zero blocks off it have none
+        let (p, m) = (c.rows, b.cols);
+        let mut io = vec![0.0; p * m];
+        let (mut r0, mut c0) = (0, 0);
+        for g in gs {
+            let (gp, gm) = g.io();
+            let gio = g.io_delays();
+            for j in 0..gm {
+                for i in 0..gp {
+                    io[(c0 + j) * p + r0 + i] = gio[j * gp + i];
+                }
+            }
+            r0 += gp;
+            c0 += gm;
+        }
+        return Lti::ss(a, b, c, d, ts)?.with_delays(ind, outd)?.with_pair_delays(io);
+    }
     Lti::ss(a, b, c, d, ts)?.with_delays(ind, outd)
 }
 
@@ -1237,6 +1366,12 @@ pub fn index(g: &Lti, rows: &[usize], cols: &[usize]) -> Result<Lti> {
     }
     if g.is_lft() {
         return super::delay::index(g, rows, cols);
+    }
+    if g.has_io_delay() {
+        let p = g.io().0;
+        let io: Vec<f64> = cols.iter().flat_map(|&j| rows.iter().map(move |&i| g.io_delay[j * p + i])).collect();
+        let g0 = Lti { io_delay: Vec::new(), ..g.clone() };
+        return index(&g0, rows, cols)?.with_pair_delays(io);
     }
     if is_frd(g) {
         return super::frd::index(g, rows, cols);
@@ -1305,16 +1440,40 @@ pub fn concat(blocks: &[Vec<Lti>]) -> Result<Lti> {
             }
         }
     }
-    // delays: only input delays shared down each block column are supported
+    if blocks.iter().flatten().any(Lti::is_lft) {
+        return Err(Error::msg("a block matrix of systems with internal delays is not supported").hint("approximate the delays with pade(sys, N) first"));
+    }
+    let (p, m): (usize, usize) = (heights.iter().sum(), widths.iter().sum());
+    // delays: input delays shared down each block column stay input delays; anything else
+    // becomes the delays of the single input-output pairs (IODelay)
     let mut in_d = Vec::new();
+    let mut shared = true;
     for bj in 0..widths.len() {
         let col: Vec<Vec<f64>> = blocks.iter().map(|r| r[bj].in_delays()).collect();
-        if col.iter().any(|d| *d != col[0]) || blocks.iter().any(|r| r[bj].out_delays().iter().any(|d| *d != 0.0)) {
-            return Err(delay_error("a block matrix of systems with different delays"));
+        if col.iter().any(|d| *d != col[0]) || blocks.iter().any(|r| r[bj].out_delays().iter().any(|d| *d != 0.0) || r[bj].has_io_delay()) {
+            shared = false;
         }
         in_d.extend(col[0].clone());
     }
-    let (p, m): (usize, usize) = (heights.iter().sum(), widths.iter().sum());
+    if !shared {
+        let mut total = vec![0.0; p * m];
+        let mut i0 = 0;
+        for (bi, row) in blocks.iter().enumerate() {
+            let mut j0 = 0;
+            for (bj, g) in row.iter().enumerate() {
+                let t = g.total_delays();
+                for j in 0..widths[bj] {
+                    for i in 0..heights[bi] {
+                        total[(j0 + j) * p + i0 + i] = t[j * heights[bi] + i];
+                    }
+                }
+                j0 += widths[bj];
+            }
+            i0 += heights[bi];
+        }
+        let plain: Vec<Vec<Lti>> = blocks.iter().map(|r| r.iter().map(Lti::without_delays).collect()).collect();
+        return concat(&plain)?.with_pair_delays(total);
+    }
     let any_ss = blocks.iter().flatten().any(|g| g.kind() == Kind::Ss);
     let core = if any_ss {
         let data: Vec<Vec<SsData>> =
@@ -1419,7 +1578,7 @@ pub fn pade(g: &Lti, n: usize) -> Result<Lti> {
     if !g.has_delay() {
         return Ok(g.clone());
     }
-    if g.is_lft() {
+    if g.lft_like() {
         return super::delay::pade(g, n);
     }
     let block = |d: f64| -> Result<Lti> {
@@ -1470,6 +1629,23 @@ pub fn c2d_with(g: &Lti, ts: f64, method: &str, prewarp: f64) -> Result<Lti> {
             return Err(Error::msg("the sample time must be a positive number"));
         }
         return super::delay::c2d(g, ts, method);
+    }
+    if g.has_io_delay() {
+        // each pair on its own, its whole delay with it; the discrete pairs then take their
+        // delays into the transfer functions
+        let (p, m) = g.io();
+        let total = g.total_delays();
+        let core = g.without_delays();
+        let mut rows = Vec::new();
+        for i in 0..p {
+            let mut row = Vec::new();
+            for j in 0..m {
+                let e = index(&core, &[i], &[j])?.with_delays(vec![total[j * p + i]], vec![])?;
+                row.push(c2d_with(&e, ts, method, prewarp)?);
+            }
+            rows.push(row);
+        }
+        return concat(&rows);
     }
     if g.is_unc() {
         return super::uncertain::map_plant(g, |p| c2d_with(p, ts, method, prewarp));
@@ -1629,4 +1805,26 @@ pub fn d2c(g: &Lti, method: &str) -> Result<Lti> {
         other => return Err(Error::msg(format!("unknown conversion method \"{other}\"")).hint("use \"zoh\" or \"tustin\"")),
     };
     out.to_kind(kind)?.with_delays(g.in_delays(), g.out_delays())
+}
+
+/// A discrete system whose input-output pairs have their own delays (seconds, whole samples,
+/// column-major): each delay becomes z^-k in that pair's transfer function, which is exact.
+fn absorb_discrete(core: &Lti, total: &[f64]) -> Result<Lti> {
+    let (p, m) = core.io();
+    let ts = core.ts;
+    let (mut nums, mut dens) = (Vec::new(), Vec::new());
+    for j in 0..m {
+        for i in 0..p {
+            let d = total[j * p + i];
+            let k = d / ts;
+            if (k - k.round()).abs() > 1e-9 * k.max(1.0) {
+                return Err(Error::msg(format!("the delay {} is not a whole number of samples (Ts = {})", fmt_c(d), fmt_c(ts))).hint("discrete-time delays must be multiples of the sample time"));
+            }
+            let (n, mut de) = core.tf_entry(i, j)?;
+            de.extend(std::iter::repeat_n(0.0, k.round() as usize));
+            nums.push(n);
+            dens.push(de);
+        }
+    }
+    Lti::tf_matrix(p, m, nums, dens, ts)
 }

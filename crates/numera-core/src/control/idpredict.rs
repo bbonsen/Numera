@@ -123,7 +123,8 @@ fn innovations(g: &Lti, h: &Lti) -> Result<Innovations> {
     }
     let (ny, nu) = g.io();
     let plain = Lti { noise: None, ..g.clone() };
-    let both = lti::concat(&[vec![plain, Lti { noise: None, ..h.clone() }]])?;
+    let hn = Lti { noise: None, ..h.clone() };
+    let both = if nu == 0 { hn } else { lti::concat(&[vec![plain, hn]])? };
     let ss = lti::minreal(&both.to_kind(Kind::Ss)?, 1e-9)?;
     let (a, b, c, d) = ss.ss_data()?;
     let part = |m: &Matrix, c0: usize, c1: usize| {
@@ -315,9 +316,12 @@ type Compared = (Vec<Vec<f64>>, Vec<f64>, Vec<f64>);
 pub(crate) fn compare_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
     let d = data_arg(a.first(), "compare")?;
     let mut gs: Vec<Rc<Lti>> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     let mut i = 1;
     while let Some(Value::Sys(g)) = a.get(i) {
         gs.push(g.clone());
+        // the legend names a model by its variable, as MATLAB does
+        names.push(it.input_name(i).map_or_else(|| format!("model {i}"), str::to_string));
         i += 1;
     }
     if gs.is_empty() {
@@ -352,7 +356,7 @@ pub(crate) fn compare_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usiz
             p.series.push(Series { x: t.clone(), y: y[o].clone(), label: Some(format!("data ({name})")), kind: PlotKind::Line });
             p.styles.push(Style { color: Some("#7f7f7f".into()), ..Default::default() });
             for (m, (yh, fit, _)) in results.iter().enumerate() {
-                let who = if gs.len() > 1 { format!("model {}", m + 1) } else { "model".to_string() };
+                let who = if gs.len() > 1 || it.input_name(m + 1).is_some() { names[m].clone() } else { "model".to_string() };
                 p.series.push(Series { x: t.clone(), y: yh[o].clone(), label: Some(format!("{who}: {:.2} %", fit[o])), kind: PlotKind::Line });
                 p.styles.push(Style::default());
             }

@@ -51,7 +51,7 @@ pub fn h2norm(g: &Lti) -> Result<f64> {
 /// Peak gain over frequency (H∞ norm) and the frequency where it occurs
 /// (Bruinsma–Steinbuch two-step algorithm on the Hamiltonian).
 pub fn hinfnorm(g: &Lti) -> Result<(f64, f64)> {
-    if g.is_lft() {
+    if g.lft_like() {
         return hinf_by_search(g);
     }
     let core = g.without_delays(); // input/output delays do not change the gain

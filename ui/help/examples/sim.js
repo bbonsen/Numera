@@ -373,6 +373,27 @@ y = filter([0 0.5], [1 -0.7], u) + filter([1 0.5], [1 -0.7], e);
     H(z) = (z + 0.48325) / (z - 0.71213)
   Sample time: 1 s
 fit = 49.3865</pre>
+<pre class="ex" data-fn="bj">rng(5);
+u = sign(randn(600, 1));
+e = randn(600, 1);
+y = filter([0 0.5 0.3], [1 -0.6], u) + filter([1 0.4], [1 -0.9], 0.3*e);
+[G, fit] = bj(iddata(y, u, 1), [2 1 1 1 1])</pre>
+<pre class="out">G(z) = (0.5109 z + 0.31777) / (z^2 - 0.64704 z)
+  Noise model (y = G u + H e):
+    H(z) = (z + 0.35466) / (z - 0.92327)
+  Sample time: 1 s
+fit = 24.9334</pre>
+<pre class="ex" data-fn="ar">rng(2);
+y = filter(1, [1 -1.5 0.7], randn(500, 1));
+[m, fit] = ar(y, 2)
+m2 = armax(iddata(y, [], 1), [2 1])   % ARMA: a time series with a moving average</pre>
+<pre class="out">m = time-series model y = H e
+  H(z) = z^2 / (z^2 - 1.5096 z + 0.70036)
+  Sample time: 1 s
+fit = 67.0358
+m2 = time-series model y = H e
+  H(z) = (z^2 + 0.045545 z) / (z^2 - 1.4872 z + 0.68032)
+  Sample time: 1 s</pre>
 <pre class="ex" data-fig="fn-compare">rng(6);
 t = (0:0.1:39.9)';
 u = kron(sign(randn(40, 1)), ones(10, 1));
@@ -397,6 +418,18 @@ e = 0.2*randn(500, 1);
 y = filter([0 0.5], [1 -0.7], u) + filter([1 0.5], [1 -0.7], e);
 data = iddata(y, u, 1);
 resid(data, arx(data, [1 1 1]))   % ARX leaves the MA part: bars outside the bands</pre>
+<pre class="ex" data-fn="tf">s = tf("s");
+G = [exp(-1*s)/(s + 1), exp(-2*s)/(s + 2); exp(-0.5*s)/(s + 3), 1/(s + 4)]
+G.IODelay</pre>
+<pre class="out">G = 2×2 transfer function matrix (continuous)
+  G(1,1) = exp(-1 s) * 1 / (s + 1)
+  G(1,2) = exp(-2 s) * 1 / (s + 2)
+  G(2,1) = exp(-0.5 s) * 1 / (s + 3)
+  G(2,2) = 1 / (s + 4)
+ans =
+
+        1        2
+   0.5000        0</pre>
 <pre class="ex" data-fn="hinfnorm">[n, w] = hinfnorm(tf(1, [1 0.2 1]))</pre>
 <pre class="out">n = 5.0252
 w = 0.9899</pre>

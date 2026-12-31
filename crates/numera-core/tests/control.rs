@@ -978,19 +978,94 @@ fn tfest_with_input_delays() {
 #[test]
 fn wcdiskmargin_multiloop() {
     let it = run(
+        // one loop: the multiloop bounds bracket the exact worst margin (the smallest over a grid of k,
+        // as the loop-at-a-time wcdiskmargin test above finds); two loops: a small plant with integral
+        // control keeps the test quick in debug builds
         "s = tf(\"s\"); k = ureal(\"k\", 2, \"Percentage\", 40); L1 = k/(s^3 + 10*s^2 + 10*s + 10); \
-         W1 = wcdiskmargin(L1); W2 = wcdiskmargin(L1, \"mimo\"); b1 = [W1.LowerBound W1.UpperBound]; b2 = [W2.LowerBound W2.UpperBound]; \
-         a = ureal(\"a\", 1, \"Percentage\", 30); P = [a/(s + 1), 0.4/(s + 2); 0.3/(s + 3), 2/(s + 1)]; \
+         W2 = wcdiskmargin(L1, \"mimo\"); b2 = [W2.LowerBound W2.UpperBound]; \
+         m1 = Inf; for v = linspace(1.2, 2.8, 17), [~, M] = diskmargin(usubs(L1, \"k\", v)); m1 = min(m1, M.DiskMargin); end; \
+         a = ureal(\"a\", 1, \"Percentage\", 30); P = [a/(s + 1), 0.4; 0.3, 2/(s + 1)]; \
          C = [3/s + 1, 0; 0, 1/s + 0.5]; L = P*C; Wm = wcdiskmargin(L, \"mimo\", 0); bm = [Wm.LowerBound Wm.UpperBound]; \
          wa = Wm.WorstPerturbation.a; [~, MM] = diskmargin(L.NominalValue); nom = MM.DiskMargin; \
          mins = Inf; for v = linspace(0.7, 1.3, 13), [~, M] = diskmargin(usubs(L, \"a\", v)); mins = min(mins, M.DiskMargin); end",
     );
-    let (b1, b2) = (num(&it, "b1"), num(&it, "b2"));
-    assert!((b2[0] - b1[0]).abs() < 5e-3 * b1[0] && (b2[1] - b1[1]).abs() < 5e-3 * b1[1], "{b1:?} {b2:?}");
+    let (b2, m1) = (num(&it, "b2"), scalar(&it, "m1"));
+    assert!(b2[0] <= b2[1] && b2[0] > 0.99 * m1 && (b2[1] - m1).abs() < 5e-3 * m1, "{b2:?} vs {m1}");
     let bm = num(&it, "bm");
     let mins = scalar(&it, "mins");
     assert!(bm[0] > 0.8 * mins && bm[0] <= mins + 1e-9 && bm[1] <= mins + 1e-6 && bm[1] >= bm[0], "{bm:?} vs {mins}");
     assert!(bm[1] <= scalar(&it, "nom") + 1e-9);
     let wa = scalar(&it, "wa");
     assert!((0.7 - 1e-9..=1.3 + 1e-9).contains(&wa), "{wa}");
+}
+
+/// Box–Jenkins, time-series AR and ARMA models, and compare legends with the models' names.
+#[test]
+fn bj_ar_arma_and_compare_names() {
+    let mut it = run(
+        "rng(21); N = 3000; e = randn(N, 1); y = filter(1, [1 -1.5 0.7], e); \
+         [m, f] = ar(y, 2); [~, a1] = tfdata(m.NoiseModel); \
+         r = zeros(3, 1); for l = 0:2, r(l + 1) = sum(y(l + 1:end).*y(1:end - l))/N; end; ayw = (toeplitz(r(1:2)) \\ -r(2:3))'; \
+         [~, a2] = tfdata(ar(y, 2, \"yw\").NoiseModel); dyw = max(abs(a2(2:3) - ayw)); \
+         [~, a3] = tfdata(ar(y, 2, \"burg\").NoiseModel); [~, a4] = tfdata(ar(y, 2, \"ls\").NoiseModel); \
+         y2 = filter([1 0.5], [1 -0.8], e); ma = armax(iddata(y2, [], 1), [1 1]); [c2, d2] = tfdata(ma.NoiseModel); \
+         u = sign(randn(N, 1)); yb = filter([0 0.5 0.3], [1 -0.6], u) + filter([1 0.4], [1 -0.9], 0.3*e); d = iddata(yb, u, 1); \
+         bj1 = bj(d, [2 1 1 1 1]); [nb, fb] = tfdata(bj1); [ch, dh] = tfdata(bj1.NoiseModel); oe1 = oe(d, [2 1 1]); \
+         yp = predict(m, iddata(y, [], 1), 1, \"InitialCondition\", \"z\"); yp = yp.OutputData; \
+         dp = max(abs(yp(3:end) - (-a1(2)*y(2:end-1) - a1(3)*y(1:end-2))));",
+    );
+    let near = |got: &[f64], want: &[f64], tol: f64| assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < tol), "{got:?} vs {want:?}");
+    near(&num(&it, "a1"), &[1.0, -1.5, 0.7], 0.03);
+    assert!(scalar(&it, "dyw") < 1e-10, "Yule–Walker is the Toeplitz solve");
+    near(&num(&it, "a3"), &[1.0, -1.5, 0.7], 0.03);
+    near(&num(&it, "a4"), &[1.0, -1.5, 0.7], 0.03);
+    near(&num(&it, "c2"), &[1.0, 0.5], 0.05);
+    near(&num(&it, "d2"), &[1.0, -0.8], 0.03);
+    // tfdata trims leading zeros: B/F = (0.5 z + 0.3)/(z² − 0.6 z)
+    near(&num(&it, "nb"), &[0.5, 0.3], 0.03);
+    near(&num(&it, "fb"), &[1.0, -0.6, 0.0], 0.05);
+    near(&num(&it, "ch"), &[1.0, 0.4], 0.08);
+    near(&num(&it, "dh"), &[1.0, -0.9], 0.03);
+    assert!(scalar(&it, "dp") < 1e-9, "the one-step AR prediction is the regression");
+    assert!(scalar(&it, "f") > 60.0);
+    it.eval("compare(d, oe1, bj1); compare(d, oe(d, [2 1 1]));").unwrap();
+    let figs = it.take_figures();
+    let label = |k: usize, s: usize| figs[k].series[s].label.clone().unwrap_or_default();
+    assert!(label(0, 1).starts_with("oe1: ") && label(0, 2).starts_with("bj1: "), "{} {}", label(0, 1), label(0, 2));
+    assert!(label(1, 1).starts_with("model"), "{}", label(1, 1));
+    let shown = it.run("m").0;
+    assert!(shown.contains("time-series model"), "{shown}");
+}
+
+/// IODelay matrices: one delay per input-output pair, exact in lsim, step, freqresp and c2d.
+#[test]
+fn io_delay_matrices() {
+    let mut it = run(
+        "s = tf(\"s\"); G = [exp(-1*s)/(s+1), exp(-2*s)/(s+2); exp(-0.5*s)/(s+3), 1/(s+4)]; io = G.IODelay; \
+         t = (0:0.25:5)'; y1 = step(G(:, 1), t); y2 = step(G(:, 2), t); \
+         r1 = [(t >= 1).*(1 - exp(-(t - 1))), (t >= 0.5).*(1 - exp(-3*(t - 0.5)))/3]; \
+         r2 = [(t >= 2).*(1 - exp(-2*(t - 2)))/2, (1 - exp(-4*t))/4]; ds = max(max(abs([y1 - r1, y2 - r2]))); \
+         yl = lsim(G, ones(numel(t), 2), t); dl = max(max(abs(yl - r1 - r2))); \
+         H = freqresp(G, 2); dh = abs(H(1, 2) - exp(-4i)/(2i + 2)); \
+         Gd = c2d(G, 0.5); dd = abs(freqresp(c2d(exp(-2*s)/(s+2), 0.5), 1.1) - freqresp(Gd(1, 2), 1.1)); \
+         W = G + G; D = [exp(-1*s)/(s+1), 0; 0, exp(-2*s)/(s+2)]; dio = D.InputDelay'; dz = D.IODelay; \
+         P = [1/(s+1), 2/(s+2); 3/(s+3), 4/(s+4)]; P.IODelay = [1 2; 0.5 0]; pio = P.IODelay; \
+         F = feedback(G, 0.1*eye(2)); w = 1.3; HF = freqresp(F, w); HG = freqresp(G, w); df = max(max(abs(HF - (eye(2) + 0.1*HG) \\ HG))); \
+         rng(3); N = 600; Ts = 0.1; tt = (0:N-1)'*Ts; u = [sign(randn(N, 1)), sign(randn(N, 1))]; \
+         Gt = [exp(-0.3*s)*2/(s+1), exp(-0.8*s)/(s+2); exp(-0.5*s)*3/(s+3), exp(-0.1*s)/(s+0.5)]; dat = iddata(lsim(Gt, u, tt), u, Ts); \
+         [Gg, fg] = tfest(dat, 1, 0, [0.3 0.8; 0.5 0.1]); Ge = tfest(dat, 1, 0, nan(2, 2)); est = Ge.IODelay;",
+    );
+    assert_eq!(num(&it, "io"), vec![1.0, 0.5, 2.0, 0.0]);
+    assert!(scalar(&it, "ds") < 1e-12 && scalar(&it, "dl") < 1e-12, "{} {}", scalar(&it, "ds"), scalar(&it, "dl"));
+    assert!(scalar(&it, "dh") < 1e-14 && scalar(&it, "dd") < 1e-12 && scalar(&it, "df") < 1e-12);
+    // equal delays stay outside a sum; delays that reduce to input delays become input delays
+    let shown = it.run("W").0;
+    assert!(shown.contains("transfer function matrix") && shown.contains("exp(-2 s) * 2 / (s + 2)"), "{shown}");
+    assert_eq!(num(&it, "dio"), vec![1.0, 2.0]);
+    assert_eq!(num(&it, "dz"), vec![0.0; 4]);
+    assert_eq!(num(&it, "pio"), vec![1.0, 0.5, 2.0, 0.0], "an IODelay set by hand stays as given");
+    assert!(num(&it, "fg").iter().all(|f| *f > 99.99));
+    let est = num(&it, "est");
+    assert!(est.iter().zip([0.3, 0.5, 0.8, 0.1]).all(|(e, w)| (e - w).abs() < 0.01), "{est:?}");
+    assert!(it.eval("balred(G, 2)").is_err());
 }
