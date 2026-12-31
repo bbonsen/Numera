@@ -7,11 +7,11 @@ use numera_core::value::Value;
 
 /// A DC motor driven by the voltage `Vin` (rows [t v] from the workspace): R = 1 Ω,
 /// L = 1 mH, k = 0.05 N·m/A, an inertia J and viscous friction b; the speed is `w`.
-const MOTOR: &str = r#"{"name":"motor","dt":0.01,"t_end":1.2,"solver":"rodas4","rtol":1e-9,"atol":1e-12,"init":"J = 1e-3; b = 1e-3; J2 = 0;",
+const MOTOR: &str = r#"{"name":"motor","dt":0.01,"t_end":1.2,"solver":"rodas4","rtol":1e-9,"atol":1e-12,"init":"J = 1e-3; b = 1e-3; J2 = 0; w0 = 0;",
   "blocks":[{"id":"src","type":"from_workspace","data":"Vin"},
     {"id":"SV","type":"SignalVoltage"},{"id":"Rm","type":"Resistor","R":1},{"id":"La","type":"Inductor","L":1e-3},
     {"id":"M","type":"EMF","k":0.05},{"id":"G","type":"Ground"},
-    {"id":"J1","type":"Inertia","J":"J"},{"id":"J2","type":"Inertia","J":"J2"},
+    {"id":"J1","type":"Inertia","J":"J","w0":"w0"},{"id":"J2","type":"Inertia","J":"J2"},
     {"id":"D","type":"RotationalDamper","d":"b"},{"id":"F","type":"RotationalFixed"},
     {"id":"S","type":"AngularSpeedSensor"},{"id":"w","type":"scope"}],
   "connections":[["src","SV"],["S","w"]],
@@ -104,6 +104,60 @@ fn two_inertias_on_one_shaft_cannot_be_told_apart() {
     assert!(notes.contains("cannot determine J and J2 apart") || notes.contains("cannot determine J2 and J apart"), "{notes}");
 }
 
+/// The UI session's case: J and J2 fitted with b fixed by the model's init code, from two
+/// start values close together. With lsqnonlin's own Jacobian (forward differences of about
+/// 1e-8) one start reported J2 alone as undetermined and the other told them apart; now both
+/// say that only their sum is determined.
+#[test]
+fn two_inertias_are_not_told_apart_from_any_start() {
+    let (mut it, _) = setup(0.01);
+    let file = std::env::temp_dir().join(format!("numera_simfit_b_{}.nsim", std::process::id()));
+    std::fs::write(&file, MOTOR.replace("J = 1e-3; b = 1e-3;", "J = 1e-3; b = 4e-4;")).unwrap();
+    let path = file.display().to_string().replace('\\', "/");
+    for j0 in ["0.001999", "0.00199888", "1e-3"] {
+        it.eval(&format!(
+            r#"[p, info] = simfit("{path}", data, struct("J", [{j0} 1e-6 Inf], "J2", [1e-4 0 Inf]));
+               dJ = info.determined.J; dJ2 = info.determined.J2; total = p.J + p.J2; nn = numel(info.notes); notes = join(info.notes, " | ");"#
+        ))
+        .unwrap();
+        let notes = it.get_var("notes").unwrap().as_str().unwrap().to_string();
+        assert_eq!((num(&it, "dJ"), num(&it, "dJ2")), (0.0, 0.0), "start {j0}: {notes}");
+        assert!(notes.contains("cannot determine J and J2 apart") || notes.contains("cannot determine J2 and J apart"), "start {j0}: {notes}");
+        assert!(!notes.contains("do not change"), "start {j0}: {notes}");
+        assert!((num(&it, "total") / 2e-3 - 1.0).abs() < 1e-2, "start {j0}: sum {}", num(&it, "total"));
+    }
+    // the notes are a list even with one note
+    it.eval("c = iscell(info.notes);").unwrap();
+    assert_eq!(num(&it, "c"), 1.0);
+}
+
+/// The editor's progress: an OutputFcn sees each iteration with the parameters in their own
+/// units and the resnorm, and returning true stops the fit with the values so far.
+#[test]
+fn an_output_function_sees_each_iteration_and_can_stop_the_fit() {
+    let (mut it, path) = setup(0.0);
+    it.eval(&format!(
+        r#"function stop = progress(x, ov, state)
+             global seen
+             seen(end + 1, :) = [ov.iteration ov.fval x'];
+             stop = ov.iteration >= 2;
+           end
+           global seen
+           seen = zeros(0, 4);
+           [p, info] = simfit("{path}", data, struct("J", [1e-3 1e-5 1e-1], "b", [1e-3 0 1e-1]), struct("OutputFcn", @progress));
+           ns = size(seen, 1); it2 = seen(end, 1); x1 = seen(1, 3); flag = info.exitflag; J = p.J;
+           stopped = any(contains(string(info.notes), "stopped by OutputFcn"));"#
+    ))
+    .unwrap();
+    // init, then iterations 1 and 2, where it stops
+    assert!(num(&it, "ns") >= 3.0 && num(&it, "it2") == 2.0, "{} calls, last iteration {}", num(&it, "ns"), num(&it, "it2"));
+    // the start, in the parameter's own units
+    assert_eq!(num(&it, "x1"), 1e-3);
+    assert_eq!((num(&it, "flag"), num(&it, "stopped")), (-1.0, 1.0));
+    // the values so far are better than the start, short of the optimum
+    assert!((num(&it, "J") - 2e-3).abs() < 1e-3, "J = {}", num(&it, "J"));
+}
+
 #[test]
 fn simfit_explains_its_mistakes() {
     let (mut it, path) = setup(0.0);
@@ -120,4 +174,43 @@ fn simfit_explains_its_mistakes() {
     assert_eq!(num(&it, "dK"), 0.0);
     let notes = it.get_var("notes").unwrap().as_str().unwrap().to_string();
     assert!(notes.contains("cannot determine K: the outputs do not change with it"), "{notes}");
+}
+
+/// Two experiments: the motor driven by two different voltages, the second one starting at
+/// 100 rad/s. J and b are shared, the initial speed w0 is fitted per experiment.
+#[test]
+fn several_experiments_share_parameters_and_fit_their_initial_conditions() {
+    let file = std::env::temp_dir().join(format!("numera_simfit_multi_{}.nsim", std::process::id()));
+    std::fs::write(&file, MOTOR).unwrap();
+    let path = file.display().to_string().replace('\\', "/");
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    let v: serde_json::Value = serde_json::from_str(MOTOR).unwrap();
+    let col = |v: &[f64]| Value::Num(numera_core::matrix::Matrix::new(v.len(), 1, v.to_vec()));
+    for (e, (vin, w0)) in [("[0 0; 0.1 12; 0.6 12; 0.7 -6; 1.2 -6]", 0.0), ("[0 6; 1.2 6]", 100.0)].iter().enumerate() {
+        it.eval(&format!("Vin = {vin};")).unwrap();
+        let m = numera_sim::prepare_model_setting(&v, &mut it, None, &[("J".into(), 2e-3), ("b".into(), 4e-4), ("w0".into(), *w0)]).unwrap();
+        let r = numera_sim::simulate(&m).unwrap();
+        let keep: Vec<usize> = (0..r.t.len()).filter(|&k| k + 1 == r.t.len() || r.t[k + 1] > r.t[k]).collect();
+        let t: Vec<f64> = keep.iter().map(|&k| r.t[k]).collect();
+        let w: Vec<f64> = keep.iter().map(|&k| r.signals["w"][k]).collect();
+        it.set_var("tt", col(&t));
+        it.set_var("ww", col(&w));
+        // the measured column has its own name; opts.outputs maps the model's w to it
+        it.eval(&format!("run{} = struct(\"t\", tt, \"speed\", ww, \"vars\", struct(\"Vin\", {vin}));", e + 1)).unwrap();
+    }
+    it.eval("clear Vin").unwrap();
+    it.eval(&format!(
+        r#"[p, info] = simfit("{path}", {{run1, run2}}, struct("J", [1e-3 1e-5 1e-1], "b", [1e-3 0 1e-1], "w0", struct("start", 0, "lower", -500, "upper", 500, "each", true)), struct("outputs", struct("w", "speed")));
+           J = p.J; b = p.b; w01 = p.w0(1); w02 = p.w0(2); f1 = info.fit.w(1); f2 = info.fit.w(2); ns = numel(info.sim); nw = numel(p.w0);
+           d = all(info.determined.w0) && info.determined.J && info.determined.b; s2 = size(info.ci95.w0, 1); vin = exist("Vin");"#
+    ))
+    .unwrap();
+    let n = |e: &str| it.get_var(e).unwrap_or_else(|| panic!("no {e}")).as_scalar().unwrap();
+    assert!((n("J") / 2e-3 - 1.0).abs() < 1e-4 && (n("b") / 4e-4 - 1.0).abs() < 1e-3, "J = {}, b = {}", n("J"), n("b"));
+    assert!(n("w01").abs() < 1e-3 && (n("w02") - 100.0).abs() < 1e-2, "w0 = {} {}", n("w01"), n("w02"));
+    assert!(n("f1") > 99.99 && n("f2") > 99.99, "fits {} {}", n("f1"), n("f2"));
+    assert_eq!((n("ns"), n("nw"), n("d"), n("s2")), (2.0, 2.0, 1.0, 2.0));
+    // the experiments' workspace values are not left behind
+    assert_eq!(n("vin"), 0.0);
 }

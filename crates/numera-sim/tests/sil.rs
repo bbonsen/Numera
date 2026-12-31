@@ -1697,6 +1697,61 @@ fn generated_c_matches_simulation_network_in_enabled_subsystem() {
     }
 }
 
+/// Networks in triggered subsystems: an RC driven by a ramp held from the latest trigger, and
+/// a half-wave rectifier driven by a held sine whose diode switches modes between triggers.
+#[test]
+fn generated_c_matches_simulation_network_in_triggered_subsystem() {
+    for solver in ["rk4", "ros2"] {
+        let json = r#"{"name":"triggered_net","dt":0.001,"t_end":2,"solver":"SOLVER",
+          "blocks":[{"id":"tr","type":"pulse","amplitude":1,"period":0.1,"duty":0.5,"delay":0.05},{"id":"ramp","type":"ramp","slope":1},
+            {"id":"rc","type":"subsystem","control":"triggered","trigger":"rising",
+             "blocks":[{"id":"u","type":"inport"},{"id":"V","type":"SignalVoltage"},{"id":"R","type":"Resistor","R":1},{"id":"C","type":"Capacitor","C":0.25},
+               {"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"v","type":"outport"}],
+             "connections":[["u","V"],["VS","v"]],
+             "links":[["V.p","R.p"],["R.n","C.p"],["C.n","G.p"],["V.n","G.p"],["VS.p","C.p"],["VS.n","G.p"]]},
+            {"id":"s","type":"sine","amplitude":5,"frequency":3},
+            {"id":"rect","type":"subsystem","control":"triggered","trigger":"either",
+             "blocks":[{"id":"u","type":"inport"},{"id":"V","type":"SignalVoltage"},{"id":"D","type":"Diode","Ron":1},{"id":"R","type":"Resistor","R":100},
+               {"id":"C","type":"Capacitor","C":1e-3},{"id":"G","type":"Ground"},{"id":"VS","type":"VoltageSensor"},{"id":"y","type":"outport"}],
+             "connections":[["u","V"],["VS","y"]],
+             "links":[["V.p","D.p"],["D.n","R.p"],["D.n","C.p"],["R.n","G.p"],["C.n","G.p"],["V.n","G.p"],["VS.p","C.p"],["VS.n","G.p"]]},
+            {"id":"vc","type":"outport"},{"id":"vr","type":"outport"}],
+          "connections":[["ramp","rc:1"],["tr","rc:2"],["rc","vc"],["s","rect:1"],["tr","rect:2"],["rect","vr"]]}"#;
+        let m = parse_model(&json.replace("SOLVER", solver)).unwrap();
+        check_sil(&m, &format!("phys_triggered_{solver}"));
+    }
+}
+
+/// Round 15's library components in generated C: a Zener clamp on a sine, power and
+/// potential sensors, a flywheel on a flexible coupling slowed by a fan load, bearing friction
+/// that sticks, and a thermal resistor with a fixed heat flow.
+#[test]
+fn generated_c_matches_simulation_msl_components() {
+    for solver in ["rk4", "ros2"] {
+        let json = r#"{"name":"msl15","dt":0.0005,"t_end":3,"solver":"SOLVER",
+          "blocks":[{"id":"s","type":"sine","amplitude":12,"frequency":6},{"id":"V","type":"SignalVoltage"},{"id":"R","type":"Resistor","R":1000},
+            {"id":"Z","type":"ZDiode","Vz":5.1,"Vf":0.6},{"id":"GL","type":"Conductor","G":1e-4},{"id":"GND","type":"Ground"},
+            {"id":"PS","type":"PowerSensor"},{"id":"PH","type":"PotentialSensor"},
+            {"id":"J1","type":"Inertia","J":0.5,"w0":20},{"id":"K","type":"RotationalSpringDamper","c":50,"d":0.5},{"id":"J2","type":"Inertia","J":0.2},
+            {"id":"fan","type":"QuadraticSpeedDependentTorque","tau_nominal":-2,"w_nominal":20},{"id":"lin","type":"LinearSpeedDependentTorque","tau_nominal":-0.2,"w_nominal":20},
+            {"id":"B","type":"RotationalFriction","tau_s":8,"tau_c":6},{"id":"F","type":"RotationalFixed"},{"id":"W","type":"AngularSpeedSensor"},
+            {"id":"Q","type":"FixedHeatFlow","Q_flow":10},{"id":"C","type":"HeatCapacitor","C":100,"T0":300},{"id":"RT","type":"ThermalResistor","R":2},
+            {"id":"A","type":"FixedTemperature","T":300},{"id":"DT","type":"RelativeTemperatureSensor"},
+            {"id":"vz","type":"outport"},{"id":"p","type":"outport"},{"id":"w","type":"outport"},{"id":"dT","type":"outport"}],
+          "connections":[["s","V"],["PH","vz"],["PS","p"],["W","w"],["DT","dT"]],
+          "links":[["V.p","PS.pc"],["PS.nc","R.p"],["R.n","Z.n"],["Z.p","GND.p"],["R.n","GL.p"],["GL.n","GND.p"],["V.n","GND.p"],["PS.pv","V.p"],["PS.nv","GND.p"],["PH.p","R.n"],
+            ["J1.flange_b","K.flange_a"],["K.flange_b","J2.flange_a"],["J2.flange_b","fan.flange"],["J1.flange_a","lin.flange"],["J2.flange_b","B.flange_a"],["B.flange_b","F.flange"],["W.flange","J2.flange_a"],
+            ["Q.port","C.port"],["C.port","RT.port_a"],["RT.port_b","A.port"],["DT.port_a","C.port"],["DT.port_b","A.port"]]}"#;
+        let m = parse_model(&json.replace("SOLVER", solver)).unwrap();
+        let r = simulate(&m).unwrap();
+        // the clamp holds the node between −Vf and Vz, and the friction and loads slow the
+        // shafts from 20 rad/s (the coupling still rings, and the friction catches it now and then)
+        assert!(r.signals["vz"].iter().all(|v| (-0.61..=5.11).contains(v)), "clamp");
+        assert!(r.signals["w"].last().unwrap().abs() < 1.0, "the shafts slow: {}", r.signals["w"].last().unwrap());
+        check_sil(&m, &format!("msl15_{solver}"));
+    }
+}
+
 /// The pneumatic example (a 5/2 valve, a double-acting cylinder, end stops): gas chambers with
 /// choked and subsonic orifices, temperatures that follow compression, in generated C.
 #[test]
@@ -1719,4 +1774,32 @@ fn generated_c_matches_simulation_pneumatic_cylinder() {
     assert!(s.iter().cloned().fold(f64::MIN, f64::max) > 0.099, "the rod runs out");
     assert!(*s.last().unwrap() < 0.09, "and back");
     check_sil(&m, "pneumatic_cylinder");
+}
+
+/// A 4/3 valve (closed centre) driven both ways by a 2 Hz sine, a cylinder whose chamber A
+/// exchanges heat with the room through a wall, a mass and a damper.
+#[test]
+fn generated_c_matches_simulation_pneumatic_four_three_valve_and_heat() {
+    let m = parse_model(
+        r#"{"name":"valve43_heat","dt":1e-4,"t_end":1.0,"solver":"ros2",
+  "blocks":[{"id":"cmd","type":"sine","amplitude":1,"frequency":12.566370614359172},
+    {"id":"valve","type":"GasValve43","A_max":3e-6},
+    {"id":"supply","type":"GasReservoir","p0":6e5},{"id":"exhaust","type":"GasReservoir"},
+    {"id":"cyl","type":"GasCylinder"},{"id":"wall","type":"ThermalConductor","G":0.05},{"id":"room","type":"FixedTemperature","T":293.15},
+    {"id":"load","type":"Mass","m":1},{"id":"fr","type":"Damper","d":400},{"id":"ground","type":"Fixed"},
+    {"id":"stops","type":"HardStop","s_min":0,"s_max":0.1},{"id":"pos","type":"PositionSensor"},{"id":"pa","type":"GasPressureSensor"},
+    {"id":"rod","type":"outport"},{"id":"p_a","type":"outport"},{"id":"T_a","type":"outport"}],
+  "connections":[["cmd","valve"],["pos","rod"],["pa:1","p_a"],["pa:2","T_a"]],
+  "links":[["supply.port","valve.P"],["valve.E","exhaust.port"],["valve.A","cyl.port_a"],["valve.B","cyl.port_b"],
+    ["cyl.heat_a","wall.port_a"],["wall.port_b","room.port"],
+    ["cyl.flange","load.flange_a"],["load.flange_b","fr.flange_a"],["fr.flange_b","ground.flange"],["pos.flange","load.flange_a"],["stops.flange","load.flange_a"],["pa.port","cyl.port_a"]]}"#,
+    )
+    .unwrap();
+    let r = simulate(&m).unwrap();
+    // the rod moves out, stepping back when the spool swaps (chamber A's larger area makes it
+    // creep outwards over the cycles)
+    let s = &r.signals["rod"];
+    assert!(*s.last().unwrap() > 0.02, "the rod moves");
+    assert!(s.windows(2).any(|w| w[1] < w[0] - 1e-6), "and steps back");
+    check_sil(&m, "pneumatic_valve43_heat");
 }

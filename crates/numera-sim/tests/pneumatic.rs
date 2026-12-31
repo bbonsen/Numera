@@ -160,3 +160,72 @@ fn a_sealed_cylinder_is_an_isentropic_gas_spring() {
     let vmin = r.signals["v"].iter().cloned().fold(f64::MAX, f64::min);
     assert!(smax > 0.06 && vmin < -0.1, "s max {smax}, v min {vmin}");
 }
+
+const CLAMPED: &str = r#"{"name":"clamped","dt":0.01,"t_end":20,"solver":"rodas4","rtol":1e-10,"atol":1e-12,
+  "blocks":[{"id":"C","type":"GasCylinder","A_a":8e-4,"A_b":6e-4,"L":0.1,"V0":5e-6,"p_a0":3e5,"p_b0":2e5,"T0":350},
+    {"id":"X","type":"Fixed","s0":0.05},
+    {"id":"W","type":"ThermalConductor","G":0.02},{"id":"A","type":"FixedTemperature","T":300},
+    {"id":"PA","type":"GasPressureSensor"},{"id":"PB","type":"GasPressureSensor"},
+    {"id":"pa","type":"scope"},{"id":"Ta","type":"scope"},{"id":"pb","type":"scope"},{"id":"Tb","type":"scope"}],
+  "connections":[["PA:1","pa"],["PA:2","Ta"],["PB:1","pb"],["PB:2","Tb"]],
+  "links":[["C.flange","X.flange"],["C.heat_a","W.port_a"],["W.port_b","A.port"],["PA.port","C.port_a"],["PB.port","C.port_b"]]}"#;
+
+/// A cylinder clamped at mid-stroke, both chambers sealed, chamber A cooling through its heat
+/// port to 300 K: cv m dT/dt = G (300 − T) with τ = cv m_a / G, its pressure following; chamber
+/// B, whose heat port is open, stays as it was (adiabatic).
+#[test]
+fn a_cylinder_chamber_exchanges_heat_through_its_port() {
+    let r = sim(CLAMPED);
+    let va = 5e-6 + 8e-4 * 0.05;
+    let m = 3e5 * va / (R * 350.0);
+    let tau = CV * m / 0.02;
+    for (k, &t) in r.t.iter().enumerate() {
+        let want = 300.0 + 50.0 * (-t / tau).exp();
+        assert!((r.signals["Ta"][k] - want).abs() < 1e-6, "T_a({t}) = {}, expected {want}", r.signals["Ta"][k]);
+        assert!((r.signals["pa"][k] - m * R * want / va).abs() < 1e-3);
+        assert!((r.signals["Tb"][k] - 350.0).abs() < 1e-9 && (r.signals["pb"][k] - 2e5).abs() < 1e-6);
+    }
+}
+
+const VALVE43: &str = r#"{"name":"valve43","dt":0.001,"t_end":0.6,"solver":"rodas4","rtol":1e-10,"atol":1e-12,
+  "blocks":[{"id":"u","type":"constant","value":U},
+    {"id":"V","type":"GasValve43","A_max":1e-6,"A_leak":LEAK},
+    {"id":"S","type":"GasReservoir","p0":6e5},{"id":"E","type":"GasReservoir","p0":101325},
+    {"id":"F","type":"GasFlowSensor"},
+    {"id":"VA","type":"GasVolume","V":1e-3,"p0":1.5e5},{"id":"VB","type":"GasVolume","V":1e-3,"p0":3e5},
+    {"id":"PA","type":"GasPressureSensor"},{"id":"PB","type":"GasPressureSensor"},
+    {"id":"m","type":"scope"},{"id":"pa","type":"scope"},{"id":"pb","type":"scope"},{"id":"Tb","type":"scope"}],
+  "connections":[["u","V"],["F","m"],["PA:1","pa"],["PB:1","pb"],["PB:2","Tb"]],
+  "links":[["S.port","V.P"],["V.E","E.port"],["V.A","F.port_a"],["F.port_b","VA.port"],["V.B","VB.port"],["PA.port","VA.port"],["PB.port","VB.port"]]}"#;
+
+/// The 4/3 valve at u = 1 fills chamber A from the 6 bar supply (choked: the mass flow of the
+/// textbook formula) and lets chamber B out through E to the atmosphere: the gas left in B expands
+/// isentropically, p/p0 = (T/T0)^(γ/(γ−1)). At u = −1 the paths swap; at u = 0 (closed
+/// centre) only the leaks flow.
+#[test]
+fn a_four_three_valve_fills_one_chamber_and_vents_the_other() {
+    // without leaks (a closed path would otherwise take its leak flow, here 2e-5 of the flow)
+    let r = sim(&VALVE43.replace("U", "1").replace("LEAK", "0"));
+    let mch = choked(0.8, 1e-6, 6e5, 293.15);
+    let pcr = (2.0 / (G + 1.0)).powf(G / (G - 1.0));
+    let mut n = 0;
+    for (k, &t) in r.t.iter().enumerate() {
+        let (m, pa, pb, tb) = (r.signals["m"][k], r.signals["pa"][k], r.signals["pb"][k], r.signals["Tb"][k]);
+        if pa < 0.99 * pcr * 6e5 {
+            assert!((m - mch).abs() < 1e-5 * mch, "ṁ_A({t}) = {m}, expected {mch}");
+            n += 1;
+        }
+        let want = 3e5 * (tb / 293.15).powf(G / (G - 1.0));
+        assert!((pb - want).abs() < 1e-6 * 3e5, "p_B({t}) = {pb}, isentropic {want}");
+    }
+    assert!(n > 100, "{n} choked points");
+    assert!(*r.signals["pb"].last().unwrap() < 2.8e5, "B vents");
+    // u = −1: A vents, B fills
+    let r = sim(&VALVE43.replace("U", "-1").replace("LEAK", "0"));
+    assert!(r.signals["m"][1] < 0.0 && *r.signals["pb"].last().unwrap() > 3e5);
+    // the closed centre: only the leak areas, 1e-10 m²
+    let r = sim(&VALVE43.replace("U", "0").replace("LEAK", "1e-10"));
+    let leak = choked(0.8, 1e-10, 6e5, 293.15);
+    assert!(r.signals["m"].iter().all(|m| m.abs() <= 1.0001 * leak), "closed centre");
+    assert!((r.signals["pb"].last().unwrap() - 3e5).abs() < 50.0);
+}

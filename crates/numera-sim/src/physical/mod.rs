@@ -277,21 +277,10 @@ pub fn lower(model: &Model) -> Result<Model, String> {
                 shown(inside), shown(outside), shown(inside), shown(outside)
             ));
         }
-        // a triggered subsystem runs its blocks only at its triggers, while a network's
-        // states move continuously (between triggers it would need the network solved with
-        // its inputs held, which is not built)
-        let mut c = first.cond.clone();
-        while let Some(id) = c {
-            let Some(g) = model.blocks.iter().find(|b| b.id == id) else { break };
-            if matches!(g.kind, BlockKind::Condition { control, .. } if control.has_trigger()) {
-                let sub = id.rsplit_once(PATH_SEP).map_or(id.as_str(), |(p, _)| p).replace(PATH_SEP, "/");
-                return Err(format!(
-                    "{}: a physical network cannot be in a triggered subsystem ({sub}): use an enabled subsystem, or keep the network outside and sample its outputs there",
-                    first.id.replace(PATH_SEP, "/")
-                ));
-            }
-            c = g.cond.clone();
-        }
+        // in a triggered subsystem a network is a continuous system sampled at the triggers,
+        // like an integrator there: its states move all the time with the inputs held from the
+        // latest trigger, its modes switch when they must, and its outputs are taken at the
+        // triggers
         let net = Arc::new(net);
         let mut nb = Block::new(&net_id, BlockKind::PhysicalNetwork(net.clone()));
         nb.pos = first.pos;

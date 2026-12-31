@@ -611,9 +611,10 @@ impl Compiled {
             }
             let shown = b.id.replace(crate::model::PATH_SEP, "/");
             // a triggered subsystem's blocks run only at its trigger: a chart that also runs at
-            // its own triggers in between would break that. (A Model Exchange FMU is a
-            // continuous state: it integrates between triggers like an integrator, with its own
-            // events, and its outputs are taken at the triggers.)
+            // its own triggers in between would break that. (A Model Exchange FMU or a
+            // physical network is a continuous state: it integrates between triggers like an
+            // integrator, with its inputs held and its own events, and its outputs are taken at
+            // the triggers.)
             if triggered(i) && matches!(b.kind, BlockKind::Chart { exact: true, .. }) {
                 return Err(format!(
                     "{shown}: a chart with exact triggers cannot be inside a triggered subsystem (they would run it between \
@@ -622,9 +623,6 @@ impl Compiled {
             }
             if triggered(i) && matches!(b.kind, BlockKind::RandomNumber { .. }) {
                 return Err(format!("{shown}: a random number block cannot be inside a triggered subsystem"));
-            }
-            if triggered(i) && matches!(b.kind, BlockKind::PhysicalNetwork(_)) {
-                return Err(format!("{shown}: a physical network cannot be inside a triggered subsystem"));
             }
         }
         // signals: one per output port
