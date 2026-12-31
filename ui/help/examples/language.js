@@ -1018,4 +1018,184 @@ ans = valve
 ans = 1×2 string array
 
     "pump1"    "pump2"</pre>
+<pre class="ex" data-fn="erase">erase("2026-12-31", "-")
+erase({'a.txt', 'b.csv'}, [".txt" ".csv"])</pre>
+<pre class="out">ans = 20261231
+ans =
+  1×2 cell array
+    {'a'}    {'b'}</pre>
+<pre class="ex" data-fn="deblank">name = deblank("pump   ");
+"[" + name + "]"</pre>
+<pre class="out">ans = [pump]</pre>
+<pre class="ex" data-fn="strjust">strjust(['a  '; 'bb '], 'right')</pre>
+<pre class="out">ans =
+
+  a
+ bb</pre>
+<pre class="ex" data-fn="isstrprop">isstrprop('R2 d2', 'digit')
+sum(isstrprop('Hello World', 'upper'))</pre>
+<pre class="out">ans =
+
+   0   1   0   0   1
+
+ans = 2</pre>
+<pre class="ex" data-fn="regexptranslate">files = {'a.m', 'b.txt', 'run.m'};
+files(~cellfun(@isempty, regexp(files, ['^' regexptranslate('wildcard', '*.m') '\$'])))
+regexptranslate('escape', '1+1=2?')</pre>
+<pre class="out">ans =
+  1×2 cell array
+    {'a.m'}    {'run.m'}
+ans = 1\\+1=2\\?</pre>
+<pre class="ex" data-fn="isvarname">isvarname("speed_2"), isvarname("2speed")</pre>
+<pre class="out">ans = 1
+ans = 0</pre>
+<pre class="ex" data-fn="matlab.lang.makeValidName">matlab.lang.makeValidName(["flow rate" "2nd" "end" "kg/s"])</pre>
+<pre class="out">ans = 1×4 string array
+
+    "flowRate"    "x2nd"    "xEnd"    "kg_s"</pre>
+<pre class="ex" data-fn="matlab.lang.makeUniqueStrings">matlab.lang.makeUniqueStrings(["x" "y" "x" "x"])</pre>
+<pre class="out">ans = 1×4 string array
+
+    "x"    "y"    "x_1"    "x_2"</pre>
+<pre class="ex" data-fn="dec2base">dec2base(255, 16)
+dec2base([5 12], 3)</pre>
+<pre class="out">ans = FF
+ans =
+
+012
+110</pre>
+<pre class="ex" data-fn="base2dec">base2dec("ff", 16)
+base2dec(["101"; "111"], 2)</pre>
+<pre class="out">ans = 255
+ans =
+
+   5
+   7</pre>
+<pre class="ex" data-fn="readlines">f = fullfile(tempdir, "notes.txt");
+writelines(["first" "" "third"], f);
+readlines(f)
+readlines(f, "EmptyLineRule", "skip")</pre>
+<pre class="out">ans = 3×1 string array
+
+    "first"
+    ""
+    "third"
+
+ans = 2×1 string array
+
+    "first"
+    "third"</pre>
+<pre class="ex" data-fn="writelines">f = fullfile(tempdir, "log.txt");
+writelines("started", f);
+writelines(["step 1" "step 2"], f, "WriteMode", "append");
+type(f)</pre>
+<pre class="out">started
+step 1
+step 2</pre>
+<pre class="ex" data-fn="MException">ME = MException("pump:speed", "speed %d is too high", 3200);
+try
+  throw(ME)
+catch err
+  disp(err.identifier)
+  disp(err.message)
+end</pre>
+<pre class="out">pump:speed
+speed 3200 is too high</pre>
+<pre class="ex" data-fn="throw">try
+  throw(MException("tool:empty", "no data"))
+catch err
+  err.identifier
+end</pre>
+<pre class="out">ans = tool:empty</pre>
+<pre class="ex" data-fn="throwAsCaller">try
+  throwAsCaller(MException("tool:arg", "bad argument"))
+catch err
+  err.message
+end</pre>
+<pre class="out">ans = bad argument</pre>
+<pre class="ex" data-fn="getReport">try
+  error("calc:zero", "division by zero")
+catch err
+  getReport(err)
+end</pre>
+<pre class="out">ans = division by zero</pre>
+<pre class="ex" data-fn="lastwarn">warning("pump:hot", "temperature above %d C", 80);
+[msg, id] = lastwarn</pre>
+<pre class="out">Warning: temperature above 80 C
+msg = temperature above 80 C
+id = pump:hot</pre>
+<pre class="ex" data-fn="builtin">builtin("max", [3 9 4])</pre>
+<pre class="out">ans = 9</pre>
+<pre class="ex" data-fn="nthargout">nthargout(2, @max, [3 9 4])          % where the maximum is
+nthargout([1 2], @size, ones(2, 5))</pre>
+<pre class="out">ans = 2
+ans =
+  1×2 cell array
+    {2}    {5}</pre>
+<pre class="ex" data-fn="getenv">setenv("PUMP_MODE", "test");
+getenv("PUMP_MODE")</pre>
+<pre class="out">ans = test</pre>
+<pre class="ex" data-fn="setenv">setenv("RUN_ID", "42");
+str2double(getenv("RUN_ID")) + 1</pre>
+<pre class="out">ans = 43</pre>
+<pre class="ex" data-fn="ispc">if ispc
+  disp("Windows")
+else
+  disp("Linux or macOS")
+end</pre>
+<pre class="ex" data-fn="isunix">isunix</pre>
+<pre class="ex" data-fn="ismac">ismac</pre>
+<pre class="ex" data-fn="computer">computer</pre>
+<pre class="ex" data-fn="version">version</pre>
+<pre class="ex" data-fn="celldisp">parts = {'pump', [1 2 3]};
+celldisp(parts)</pre>
+<pre class="out">parts{1} = pump
+
+parts{2} =
+
+   1   2   3</pre>
+<pre class="ex" data-fn="orderfields">s = struct("speed", 3, "area", 2, "flow", 1);
+[t, p] = orderfields(s)</pre>
+<pre class="out">t =
+  struct with fields:
+     area: 2
+     flow: 1
+    speed: 3
+p =
+
+   2
+   3
+   1</pre>
+<pre class="ex" data-fn="validateattributes">n = 12;
+validateattributes(n, {'numeric'}, {'positive', 'integer', '&lt;=', 100})
+try
+  validateattributes(-1, {'numeric'}, {'positive'}, 'setSpeed', 'speed')
+catch err
+  disp(err.message)
+end</pre>
+<pre class="out">Error using setSpeed
+Expected speed to be positive.</pre>
+<pre class="ex" data-fn="isequaln">isequal([1 NaN], [1 NaN])
+isequaln([1 NaN], [1 NaN])</pre>
+<pre class="out">ans = 0
+ans = 1</pre>
+<pre class="ex" data-fn="colon">colon(1, 4)
+colon(10, -3, 1)</pre>
+<pre class="out">ans =
+
+   1   2   3   4
+
+ans =
+
+   10    7    4    1</pre>
+<pre class="ex" data-fn="now">d = now;
+d &gt; 739000              % days since year 0: 739252 is 1 January 2024</pre>
+<pre class="out">ans = 1</pre>
+<pre class="ex" data-fn="date">length(date)          % dd-mmm-yyyy, e.g. 31-Dec-2026</pre>
+<pre class="out">ans = 11</pre>
+<pre class="ex" data-fn="clock">t0 = clock;
+numel(t0)             % year month day hour minute seconds</pre>
+<pre class="out">ans = 6</pre>
+<pre class="ex" data-fn="etime">etime([2026 12 31 10 0 30], [2026 12 31 9 58 0])</pre>
+<pre class="out">ans = 150</pre>
 `);

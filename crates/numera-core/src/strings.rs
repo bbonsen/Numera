@@ -208,7 +208,8 @@ pub(crate) fn concat(rows: &[Vec<Expr>], vals: &[Vec<Value>]) -> Option<Result<V
 pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
     // a string compared with a string or characters compares whole texts; two char rows
     // compare character by character (the numeric code handles that)
-    let both_text = matches!((a, b), (Value::Str(_), Value::Str(_) | Value::Char(_)) | (Value::Char(_), Value::Str(_))) && matches!(op, BinOp::Eq | BinOp::Ne);
+    let both_text = matches!((a, b), (Value::Str(_), Value::Str(_) | Value::Char(_)) | (Value::Char(_), Value::Str(_)))
+        && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
     // "total: " + 6 joins the number as text, as string(6) gives it
     let number = |v: &Value| matches!(v, Value::Num(_) | Value::Bool(_));
     let joins_number = op == BinOp::Add && ((matches!(a, Value::Str(_)) && number(b)) || (number(a) && matches!(b, Value::Str(_))));
@@ -255,7 +256,12 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Option<Result<Value>> {
                     })
                     .collect(),
             )),
-            _ => Err(Error::msg("This operator does not work on string arrays").hint("strings support ==, ~= and + (joining)")),
+            // order by character code; a missing string is in no order
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let data = (0..n).map(|k| crate::string_order::ordered(op, &pick(&ad, k), &pick(&bd, k)) as u8 as f64).collect();
+                Ok(Value::Bool(Matrix::new(rows, cols, data)))
+            }
+            _ => Err(Error::msg("This operator does not work on string arrays").hint("strings support ==, ~=, <, <=, >, >= and + (joining)")),
         }
     })())
 }

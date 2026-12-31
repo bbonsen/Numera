@@ -1071,6 +1071,7 @@ fn warning(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> 
     }
     let is_id = a.len() > 1 && first.contains(':') && !first.contains(char::is_whitespace) && !first.contains('%');
     let msg = message(&a[if is_id { 1 } else { 0 }..])?;
+    it.last_warning = (msg.clone(), if is_id { first.to_string() } else { String::new() });
     it.print(&format!("Warning: {msg}\n"));
     Ok(vec![])
 }

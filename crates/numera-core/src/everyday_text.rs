@@ -41,6 +41,18 @@ const SPECS: &[Spec] = &[
     spec("replaceBetween", Some(6), "replaceBetween(str, startPat, endPat, new) — put new in place of the text between startPat and the next endPat (every such piece)\n  replaceBetween(str, startPos, endPos, new) — in place of characters startPos to endPos, both included\n  Option \"Boundaries\": \"exclusive\" (the default for patterns) or \"inclusive\" (the default for positions)", replace_between),
     spec("insertBefore", Some(3), "insertBefore(str, pat, new) — put new before every pat; insertBefore(str, pos, new) — before the character at pos", insert_before),
     spec("insertAfter", Some(3), "insertAfter(str, pat, new) — put new after every pat; insertAfter(str, pos, new) — after the character at pos", insert_after),
+    spec("erase", Some(2), "erase(str, pat) — str with every pat removed; pat may be several texts (a string array or cell array)\n  Example: erase(\"a-b-c\", \"-\") gives \"abc\"", erase),
+    spec("deblank", Some(1), "deblank(str) — str without trailing white space and null characters (each element of a string or cell array)", deblank),
+    spec("strjust", Some(2), "strjust(str, \"right\") — move the text to the right of its own width, the spaces to the left; \"left\" and \"center\" too (\"right\" is the default)", strjust),
+    spec("isstrprop", Some(4), "isstrprop(str, category) — true for each character of that category: \"alpha\", \"alphanum\", \"digit\", \"lower\", \"upper\",\n  \"wspace\", \"punct\", \"cntrl\", \"graphic\", \"print\", \"xdigit\", \"ascii\". A string array or cell array gives a cell array of logical rows\n  (also for one text with \"ForceCellOutput\", true)", isstrprop),
+    spec("regexptranslate", Some(2), "regexptranslate(\"escape\", str) — str with the characters special to regexp escaped, so it matches itself;\n  regexptranslate(\"wildcard\", str) — a wildcard pattern (*, ?, .) as a regular expression", regexptranslate),
+    spec("isvarname", Some(1), "isvarname(s) — true if s can be a variable name: a letter, then letters, digits or _, at most 63 characters, not a keyword", isvarname),
+    spec("matlab.lang.makeValidName", Some(1), "matlab.lang.makeValidName(s) — s made into a valid variable name: spaces removed (the next letter in capitals),\n  other characters that cannot be in a name become _, an x in front when it does not start with a letter or is a keyword", make_valid_name),
+    spec("matlab.lang.makeUniqueStrings", Some(2), "matlab.lang.makeUniqueStrings(s) — s with _1, _2, … added to repeated texts so that all differ;\n  makeUniqueStrings(s, exclude) also keeps them different from the texts in exclude", make_unique_strings),
+    spec("dec2base", Some(3), "dec2base(d, base) — whole numbers d ≥ 0 written in base 2 to 36 (characters, one row per number); dec2base(d, base, n) pads to n digits", dec2base),
+    spec("base2dec", Some(2), "base2dec(s, base) — text of digits in base 2 to 36 read as numbers (one per row or element)", base2dec),
+    spec("readlines", Some(3), "readlines(name) — the lines of a text file as a string array (a column), without their line ends;\n  readlines(name, \"EmptyLineRule\", \"skip\") leaves out empty lines (\"read\", the default, keeps them)", readlines),
+    spec("writelines", Some(4), "writelines(lines, name) — write each text of lines as one line of a text file (replacing it);\n  writelines(lines, name, \"WriteMode\", \"append\") adds them at its end", writelines),
     spec("splitlines", Some(1), "splitlines(str) — split a text at its line ends (\\n, \\r\\n or \\r) into a column\n  A string gives a string array; characters give a cell array.", splitlines),
     spec("newline", Some(0), "newline — the new-line character, char(10), e.g. [\"one\" newline \"two\"]", newline),
     spec("isStringScalar", Some(1), "isStringScalar(x) — true for one string (\"abc\"); false for characters ('abc') and string arrays", is_string_scalar),
@@ -83,6 +95,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
 pub(crate) const RAW_TEXT: &[&str] = &[
     "extractBefore", "extractAfter", "extractBetween", "insertBefore", "insertAfter", "splitlines", "isStringScalar",
     "convertStringsToChars", "convertCharsToStrings", "count", "reverse", "validatestring", "eraseBetween", "replaceBetween",
+    "erase", "deblank", "strjust", "isstrprop", "regexptranslate", "isvarname", "matlab.lang.makeValidName", "matlab.lang.makeUniqueStrings", "base2dec", "readlines", "writelines",
 ];
 
 pub(crate) fn register(it: &mut Interpreter) {
@@ -794,7 +807,7 @@ fn listing(name: &str) -> Vec<(String, std::path::PathBuf)> {
 }
 
 /// The local time zone's offset from UTC now, in seconds (0 when it cannot be found).
-fn local_offset(it: &mut Interpreter) -> f64 {
+pub(crate) fn local_offset(it: &mut Interpreter) -> f64 {
     let now = it.call_named("datetime", vec![Value::Char("now".into()), Value::Char("TimeZone".into()), Value::Char("local".into())], 1);
     now.and_then(|t| it.call_named("tzoffset", t, 1))
         .and_then(|d| it.call_named("seconds", d, 1))
@@ -1145,4 +1158,319 @@ fn set_mode(p: &Path, meta: &std::fs::Metadata, mode: &str, users: &str) -> Resu
         perm.set_readonly(new & 0o222 == 0);
         std::fs::set_permissions(p, perm).map_err(|e| Error::msg(format!("fileattrib: {e}")))
     }
+}
+
+// ---------------------------------------------------------------- more text: erase, deblank, …
+
+fn erase(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let t = texts(arg(&a, 0)?, "the text")?;
+    let pats: Vec<String> = texts(arg(&a, 1)?, "the pattern")?.data.into_iter().filter(|p| !p.is_empty()).collect();
+    let out = t
+        .data
+        .iter()
+        .map(|s| {
+            if crate::strings::is_missing(s) {
+                return s.clone();
+            }
+            // the longest pattern first where several match at one place, as MATLAB does
+            let mut out = String::new();
+            let mut i = 0;
+            while i < s.len() {
+                match pats.iter().filter(|p| s[i..].starts_with(p.as_str())).max_by_key(|p| p.len()) {
+                    Some(p) => i += p.len(),
+                    None => {
+                        let c = s[i..].chars().next().unwrap_or(' ');
+                        out.push(c);
+                        i += c.len_utf8();
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    Ok(vec![t.back(out)])
+}
+
+fn deblank(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    if let Some(Value::CharMat(m)) = a.first() {
+        // a character matrix: drop the columns of blanks at the end of every row
+        let blank = |c: f64| c == 0.0 || char::from_u32(c as u32).is_some_and(char::is_whitespace);
+        let keep = (0..m.cols).rev().find(|&c| (0..m.rows).any(|r| !blank(m.get(r, c)))).map_or(0, |c| c + 1);
+        let data = (0..keep).flat_map(|c| (0..m.rows).map(move |r| (r, c))).map(|(r, c)| m.get(r, c)).collect();
+        return Ok(vec![crate::value::char_value(&Matrix::new(m.rows, keep, data))]);
+    }
+    let t = texts(arg(&a, 0)?, "the text")?;
+    let out = t.data.iter().map(|s| if crate::strings::is_missing(s) { s.clone() } else { s.trim_end_matches(|c: char| c.is_whitespace() || c == '\0').to_string() }).collect();
+    Ok(vec![t.back(out)])
+}
+
+fn strjust(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let how = match a.get(1) {
+        Some(v) => texts(v, "the justification")?.data.first().cloned().unwrap_or_default().to_ascii_lowercase(),
+        None => "right".into(),
+    };
+    let just = |s: &str| -> Result<String> {
+        let width = s.chars().count();
+        let body = s.trim_matches(' ');
+        let pad = width - body.chars().count();
+        Ok(match how.as_str() {
+            "right" => format!("{}{body}", " ".repeat(pad)),
+            "left" => format!("{body}{}", " ".repeat(pad)),
+            "center" => format!("{}{body}{}", " ".repeat(pad / 2), " ".repeat(pad - pad / 2)),
+            other => return Err(Error::msg(format!("strjust: the justification is \"left\", \"right\" or \"center\", not \"{other}\""))),
+        })
+    };
+    if let Some(Value::CharMat(m)) = a.first() {
+        let rows: Vec<String> = crate::value::char_rows(m);
+        let out = rows.iter().map(|r| just(r)).collect::<Result<Vec<_>>>()?;
+        let data = (0..m.cols).flat_map(|c| out.iter().map(move |r| r.chars().nth(c).map_or(32.0, |ch| ch as u32 as f64))).collect();
+        return Ok(vec![crate::value::char_value(&Matrix::new(m.rows, m.cols, data))]);
+    }
+    let t = texts(arg(&a, 0)?, "the text")?;
+    let out = t.data.iter().map(|s| just(s)).collect::<Result<Vec<_>>>()?;
+    Ok(vec![t.back(out)])
+}
+
+fn isstrprop(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let t = texts(arg(&a, 0)?, "the text")?;
+    let cat = texts(arg(&a, 1)?, "the category")?.data.first().cloned().unwrap_or_default().to_ascii_lowercase();
+    let force = match (a.get(2), a.get(3)) {
+        (Some(k), Some(v)) if k.text().is_some_and(|k| k.eq_ignore_ascii_case("forcecelloutput")) => v.as_scalar()? != 0.0,
+        (None, None) => false,
+        _ => return Err(Error::msg("isstrprop: the only option is \"ForceCellOutput\", true or false")),
+    };
+    let test: fn(char) -> bool = match cat.as_str() {
+        "alpha" => char::is_alphabetic,
+        "alphanum" => char::is_alphanumeric,
+        "digit" => |c| c.is_ascii_digit(),
+        "lower" => char::is_lowercase,
+        "upper" => char::is_uppercase,
+        "wspace" => char::is_whitespace,
+        "punct" => |c| c.is_ascii_punctuation() || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control()),
+        "cntrl" => char::is_control,
+        "graphic" | "graph" => |c| !c.is_whitespace() && !c.is_control(),
+        "print" => |c| !c.is_control(),
+        "xdigit" => |c| c.is_ascii_hexdigit(),
+        "ascii" => |c| c.is_ascii(),
+        other => return Err(Error::msg(format!("isstrprop: unknown category \"{other}\"")).hint("alpha, alphanum, digit, lower, upper, wspace, punct, cntrl, graphic, print, xdigit, ascii")),
+    };
+    let row = |s: &str| Value::Bool(Matrix::row_vec(s.chars().map(|c| test(c) as u8 as f64).collect()));
+    if matches!(t.kind, Kind::Char | Kind::Str) && !force {
+        return Ok(vec![row(&t.data[0])]);
+    }
+    Ok(vec![Value::Cell(Rc::new(CellArray::new(t.rows, t.cols, t.data.iter().map(|s| row(s)).collect())))])
+}
+
+fn regexptranslate(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let op = texts(arg(&a, 0)?, "the operation")?.data.first().cloned().unwrap_or_default().to_ascii_lowercase();
+    let t = texts(arg(&a, 1)?, "the text")?;
+    let out = t
+        .data
+        .iter()
+        .map(|s| match op.as_str() {
+            "escape" => Ok(s.chars().fold(String::new(), |mut o, c| {
+                if "\\^$.|?*+()[]{}".contains(c) {
+                    o.push('\\');
+                }
+                o.push(c);
+                o
+            })),
+            "wildcard" => Ok(s.chars().fold(String::new(), |mut o, c| {
+                match c {
+                    '*' => o.push_str(".*"),
+                    '?' => o.push('.'),
+                    '.' => o.push_str("\\."),
+                    c => o.push(c),
+                }
+                o
+            })),
+            other => Err(Error::msg(format!("regexptranslate: the operation is \"escape\" or \"wildcard\", not \"{other}\""))),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(vec![t.back(out)])
+}
+
+/// MATLAB's keywords, which cannot be variable names.
+const KEYWORDS: &[&str] = &[
+    "break", "case", "catch", "classdef", "continue", "else", "elseif", "end", "for", "function", "global", "if", "otherwise", "parfor", "persistent", "return", "spmd", "switch", "try", "while",
+];
+
+fn valid_name(s: &str) -> bool {
+    let mut cs = s.chars();
+    cs.next().is_some_and(|c| c.is_ascii_alphabetic()) && cs.all(|c| c.is_ascii_alphanumeric() || c == '_') && s.len() <= 63 && !KEYWORDS.contains(&s)
+}
+
+fn isvarname(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let ok = match arg(&a, 0)? {
+        v @ (Value::Char(_) | Value::Str(_)) => valid_name(v.text().unwrap_or_default()),
+        _ => false,
+    };
+    Ok(vec![Value::boolean(ok)])
+}
+
+fn make_valid(s: &str) -> String {
+    if valid_name(s) {
+        return s.to_string();
+    }
+    // spaces go, and the letter after them becomes a capital
+    let mut out = String::new();
+    let mut cap = false;
+    for c in s.trim().chars() {
+        if c.is_whitespace() {
+            cap = !out.is_empty();
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            out.extend(if cap { c.to_uppercase().collect::<Vec<_>>() } else { vec![c] });
+            cap = false;
+        } else {
+            out.push('_');
+            cap = false;
+        }
+    }
+    if KEYWORDS.contains(&out.as_str()) {
+        let mut cs = out.chars();
+        out = format!("x{}{}", cs.next().map(|c| c.to_ascii_uppercase()).unwrap_or('_'), cs.as_str());
+    } else if !out.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        out = format!("x{out}");
+    }
+    out.chars().take(63).collect()
+}
+
+fn make_valid_name(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let t = texts(arg(&a, 0)?, "the text")?;
+    let out = t.data.iter().map(|s| make_valid(s)).collect();
+    Ok(vec![t.back(out)])
+}
+
+fn make_unique_strings(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let t = texts(arg(&a, 0)?, "the texts")?;
+    let mut taken: std::collections::HashSet<String> = match a.get(1) {
+        Some(Value::Num(_)) => return Err(Error::msg("makeUniqueStrings: only texts to exclude are supported, not positions")),
+        Some(v) => texts(v, "the texts to exclude")?.data.into_iter().collect(),
+        None => Default::default(),
+    };
+    let mut out = Vec::with_capacity(t.data.len());
+    for s in &t.data {
+        let mut name = s.clone();
+        let mut k = 1;
+        while taken.contains(&name) {
+            name = format!("{s}_{k}");
+            k += 1;
+        }
+        taken.insert(name.clone());
+        out.push(name);
+    }
+    Ok(vec![t.back(out)])
+}
+
+const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+fn base_arg(a: &[Value], i: usize) -> Result<u32> {
+    let b = arg(a, i)?.as_scalar()?;
+    if b.fract() != 0.0 || !(2.0..=36.0).contains(&b) {
+        return Err(Error::msg(format!("the base must be a whole number from 2 to 36, got {b}")));
+    }
+    Ok(b as u32)
+}
+
+fn dec2base(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let d = arg(&a, 0)?.to_matrix()?;
+    let base = base_arg(&a, 1)? as u64;
+    let width = match a.get(2) {
+        Some(v) => v.as_scalar()? as usize,
+        None => 0,
+    };
+    let rows = d
+        .data
+        .iter()
+        .map(|&x| {
+            if x < 0.0 || x.fract() != 0.0 || x > 2f64.powi(53) {
+                return Err(Error::msg(format!("dec2base: {x} is not a whole number from 0 to 2^53")));
+            }
+            let (mut n, mut digits) = (x as u64, Vec::new());
+            loop {
+                digits.push(DIGITS[(n % base) as usize] as char);
+                n /= base;
+                if n == 0 {
+                    break;
+                }
+            }
+            Ok(digits.into_iter().rev().collect::<String>())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // one row per number, padded with zeros on the left to the same width
+    let w = rows.iter().map(String::len).max().unwrap_or(0).max(width);
+    let rows: Vec<String> = rows.into_iter().map(|r| format!("{}{r}", "0".repeat(w - r.len()))).collect();
+    if rows.len() == 1 {
+        return Ok(vec![Value::Char(rows.into_iter().next().unwrap_or_default())]);
+    }
+    let data = (0..w).flat_map(|c| rows.iter().map(move |r| r.as_bytes()[c] as f64)).collect();
+    Ok(vec![crate::value::char_value(&Matrix::new(rows.len(), w, data))])
+}
+
+fn base2dec(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let base = base_arg(&a, 1)?;
+    let rows: Vec<String> = match arg(&a, 0)? {
+        Value::CharMat(m) => crate::value::char_rows(m),
+        v => texts(v, "the text")?.data,
+    };
+    let vals = rows
+        .iter()
+        .map(|r| {
+            let r = r.trim();
+            if r.is_empty() {
+                return f64::NAN;
+            }
+            r.chars().try_fold(0.0f64, |acc, c| c.to_digit(base).map(|d| acc * base as f64 + d as f64)).unwrap_or(f64::NAN)
+        })
+        .collect();
+    Ok(vec![Value::Num(Matrix::col_vec(vals))])
+}
+
+fn readlines(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let name = name_arg(&a, 0).map_err(|_| Error::msg("readlines: the file name must be one text"))?;
+    let skip = match (a.get(1), a.get(2)) {
+        (None, None) => false,
+        (Some(k), Some(v)) if k.text().is_some_and(|k| k.eq_ignore_ascii_case("emptylinerule")) => match v.text().map(str::to_ascii_lowercase).as_deref() {
+            Some("skip") => true,
+            Some("read") => false,
+            _ => return Err(Error::msg("readlines: \"EmptyLineRule\" is \"read\" or \"skip\"")),
+        },
+        _ => return Err(Error::msg("readlines: the only option is \"EmptyLineRule\"")),
+    };
+    let text = std::fs::read_to_string(&name).map_err(|e| Error::msg(format!("readlines: cannot read `{name}`: {e}")))?;
+    let mut lines: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
+    // a final line end does not start another line
+    if text.ends_with('\n') {
+        lines.pop();
+    }
+    if skip {
+        lines.retain(|l| !l.is_empty());
+    }
+    let n = lines.len();
+    Ok(vec![if n == 0 { Value::Strs(Rc::new(crate::strings::StrArray { rows: 0, cols: 1, data: vec![] })) } else { crate::strings::value(n, 1, lines) }])
+}
+
+fn writelines(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let lines = texts(arg(&a, 0)?, "the lines")?.data;
+    let name = name_arg(&a, 1).map_err(|_| Error::msg("writelines: the file name must be one text"))?;
+    let append = match (a.get(2), a.get(3)) {
+        (None, None) => false,
+        (Some(k), Some(v)) if k.text().is_some_and(|k| k.eq_ignore_ascii_case("writemode")) => match v.text().map(str::to_ascii_lowercase).as_deref() {
+            Some("append") => true,
+            Some("overwrite") => false,
+            _ => return Err(Error::msg("writelines: \"WriteMode\" is \"overwrite\" or \"append\"")),
+        },
+        _ => return Err(Error::msg("writelines: the only option is \"WriteMode\"")),
+    };
+    let mut body = String::new();
+    for l in &lines {
+        if !crate::strings::is_missing(l) {
+            body.push_str(l);
+        }
+        body.push('\n');
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(&name).map_err(|e| Error::msg(format!("writelines: cannot write `{name}`: {e}")))?;
+    f.write_all(body.as_bytes()).map_err(|e| Error::msg(format!("writelines: cannot write `{name}`: {e}")))?;
+    Ok(vec![])
 }

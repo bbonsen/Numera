@@ -56,7 +56,16 @@ impl Data {
         matches!(&self.0, Repr::Many(v) if Rc::strong_count(v) > 1)
     }
 
+    /// Append one element. Amortized O(1): the `Vec` grows by doubling, and an unshared
+    /// one is pushed to directly.
+    #[inline]
     pub fn push(&mut self, x: f64) {
+        if let Repr::Many(v) = &mut self.0 {
+            if let Some(v) = Rc::get_mut(v) {
+                v.push(x);
+                return;
+            }
+        }
         self.vec_mut().push(x)
     }
     pub fn extend_from_slice(&mut self, s: &[f64]) {

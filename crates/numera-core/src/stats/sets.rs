@@ -38,7 +38,8 @@ fn cmp_k(a: &K, b: &K) -> Ordering {
 fn eq_k(a: &K, b: &K) -> bool {
     match (a, b) {
         (K::N(x), K::N(y)) => x == y,
-        (K::S(x), K::S(y)) => x == y,
+        // a missing string, like NaN, equals nothing (so unique keeps each one)
+        (K::S(x), K::S(y)) => x == y && !crate::strings::is_missing(x),
         _ => false,
     }
 }
