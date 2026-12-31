@@ -2091,9 +2091,11 @@ zones, pages, paste) are tested in `ui/tests/dashboard.test.mjs`.
 are the free names of the blocks (`freeNames`, without names the workspace holds as more than one
 number), started from the init code's plain assignments or the workspace; the data is a struct or
 table variable whose columns are read with `eval`, each measured column matched to a recorded signal
-(from the last run's `signals`). The fit uses the kernel's `fit_model_start`/`_poll`/`_stop` when
-the kernel has them, else simfit as Numera code through `eval` with its answer as JSON (temporary
-variables cleared after; Stop is `interrupt`). *Use these values* assigns the workspace variables and
+(from the last run's `signals`), passed as `opts.outputs` (signal → column). simfit runs as Numera
+code through `eval`, its answer printed as JSON (temporary variables cleared after; Stop is
+`interrupt`); an `OutputFcn` defined in that code prints a line per iteration, which the dialog
+reads with `eval_progress` while the call blocks. A fit job off the interpreter's thread waits for
+a kernel that can run the interpreter there. *Use these values* assigns the workspace variables and
 rewrites the init code's plain assignments. The code and init helpers are `ui/sim-fit.js`, tested in
 `ui/tests/sim-fit.test.mjs`.
 

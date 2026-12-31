@@ -5457,40 +5457,33 @@
   // values written back. The kernel's fit job is used when it has one; until then the fit runs
   // as Numera code through `eval`, with its answer as JSON.
   const FIT = () => window.NumeraSimFit;
-  const FIT_TMP = ["numera_fit_d_", "numera_fit_p_", "numera_fit_i_"];
-  let noFitJob = false;
-  /** Runs a fit: the kernel's job if it has one, else simfit through eval. `onTick(text)` while it runs. */
+  const FIT_TMP = ["numera_fit_d_", "numera_fit_p_", "numera_fit_i_", "numera_fit_out_"];
+  /** Runs simfit through eval (blocking); `onTick(text)` while it runs, from its output function's lines. */
   async function runFit(req, onTick, stopper) {
-    if (!noFitJob) {
-      try {
-        const { job } = await call("fit_model_start", req);
-        stopper.stop = () => call("fit_model_stop", { job }).catch(() => {});
-        for (;;) {
-          const p = await call("fit_model_poll", { job });
-          if (p.error) throw new Error(p.error);
-          if (p.done) return p;
-          onTick(p.iteration != null ? `iteration ${p.iteration}${Number.isFinite(p.resnorm) ? ` · residual ${fmt(p.resnorm)}` : ""}` : "");
-          await new Promise((r) => setTimeout(r, 300));
-        }
-      } catch (e) {
-        if (!/unknown command|not a command|no command/i.test(String(e))) throw e;
-        noFitJob = true;
-      }
-    }
     const t0 = performance.now();
-    const tick = setInterval(() => onTick(`${Math.round((performance.now() - t0) / 1000)} s`), 1000);
+    let polling = true, last = null;
+    const secs = () => `${Math.round((performance.now() - t0) / 1000)} s`;
+    (async () => {
+      while (polling) {
+        await new Promise((r) => setTimeout(r, 400));
+        const r = polling ? await call("eval_progress", {}).catch(() => null) : null;
+        const p = FIT().fitProgress(r?.output).filter((x) => x.state === "iter").pop();
+        if (p) last = p;
+        if (polling) onTick(last ? `iteration ${last.iteration} · residual ${fmt(fitNum(last.resnorm))} · ${secs()}` : secs());
+      }
+    })();
     stopper.stop = () => call("interrupt", {}).catch(() => {});
     try {
       const r = await call("eval", { code: FIT().fitCode(req, FIT_TMP) });
       const out = String(r.output ?? "");
-      if (r.error) throw new Error(r.error.interrupted ? "interrupted" : String(r.error.message || r.error).replace(/^error:\s*/, ""));
+      if (r.error) throw new Error(r.error.interrupted || /interrupt/i.test(String(r.error.message || r.error)) ? (last ? `interrupted at iteration ${last.iteration}` : "interrupted") : String(r.error.message || r.error).replace(/^error:\s*/, ""));
       const line = out.split("\n").reverse().find((l) => l.trim().startsWith("{"));
       if (!line) throw new Error(out.trim().replace(/^error:\s*/, "") || "simfit gave no answer");
       const j = JSON.parse(line);
       return { ...j.info, p: j.p, data: j.data, done: true };
     } finally {
-      clearInterval(tick);
-      call("eval", { code: `clear ${FIT_TMP.join(" ")}` }).catch(() => {});
+      polling = false;
+      call("eval", { code: `clear ${FIT_TMP.slice(0, 3).join(" ")}` }).catch(() => {});
     }
   }
   const fitNum = (x) => (Number.isFinite(x) ? +x.toPrecision(6) : x);
@@ -5628,7 +5621,7 @@
         writeBtn.disabled = false;
       } catch (e) {
         status.textContent = "";
-        el("p", { class: "err" }, result, /interrupt/i.test(String(e)) ? "Stopped." : String(e.message || e));
+        el("p", { class: "err" }, result, /interrupt/i.test(String(e)) ? `Stopped${(/at iteration \d+/.exec(String(e)) || [""])[0] ? ` ${/at iteration \d+/.exec(String(e))[0]}` : ""}: no values were kept.` : String(e.message || e));
       } finally {
         runBtn.disabled = false; stopBtn.disabled = true;
       }
@@ -5657,7 +5650,7 @@
       const st_ = r.sim || {}, dt = r.data || {};
       for (const o of req.outputs) {
         const fig = el("figure", {}, plots);
-        fig.innerHTML = fitPlot(dt.t || st_.t, [].concat(dt[o.signal] || []), [].concat(st_[o.signal] || []), o.signal);
+        fig.innerHTML = fitPlot(dt.t || st_.t, [].concat(dt[FIT().fieldFor(o)] || []), [].concat(st_[o.signal] || []), o.signal);
         el("figcaption", {}, fig, `${o.signal}: measured (${o.column}) and fitted`);
       }
     }

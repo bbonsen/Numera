@@ -2112,7 +2112,7 @@ signal to the data column measuring it (<code>struct("w", "speed")</code>); <cod
 <p><b>Fit in the block editor.</b> <b>Fit</b> in the toolbar opens the same fit as a dialog. Tick the parameters to fit (the names the
 blocks use; start values come from the init code or the workspace) and give limits if you like; choose the measured data, a struct or
 table in the workspace, its time column and, for each measured column, the model signal it matches (simulate once first so the dialog
-knows the signals). <b>Fit</b> runs it (<b>Stop</b> ends it) and shows each value with its standard deviation and 95 % interval, the fit
+knows the signals). <b>Fit</b> runs it, showing each iteration and its residual (<b>Stop</b> ends it, keeping no values), and shows each value with its standard deviation and 95 % interval, the fit
 percentage per signal, a plot of measured and fitted, and which parameters the data cannot determine. <b>Use these values</b> sets
 them in the workspace and in the model's init code where it assigns them.</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
