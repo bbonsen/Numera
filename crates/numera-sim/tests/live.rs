@@ -354,7 +354,8 @@ fn the_live_dashboard_example_runs_without_hardware_or_network() {
 
 #[test]
 fn simulate_in_real_time_from_the_language_takes_the_loopback_connection() {
-    let path = format!("{}/../../examples/live_dashboard.nsim", env!("CARGO_MANIFEST_DIR"));
+    // forward slashes: in double quotes, a backslash of a Windows path starts an escape such as \n
+    let path = format!("{}/../../examples/live_dashboard.nsim", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
     let mut it = numera_core::Interpreter::new();
     numera_sim::register(&mut it);
     // 20 model seconds at 400 times real time: about 0.05 s

@@ -739,7 +739,9 @@ mod tests {
         assert_eq!(l["reads"], json!(["plant/temp"]));
         assert_eq!(l["writes"], json!(["plant/cmd"]));
         assert!(l["warnings"][0].as_str().unwrap().contains("unencrypted"));
-        let p = plan(&model("Missing", "a", "b", 1.0), Some("/private/tmp/x/model.nsim"), &Wires::default()).unwrap();
+        // the system's own temporary folder, by its real name: the file itself doesn't exist
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap().join("x").join("model.nsim");
+        let p = plan(&model("Missing", "a", "b", 1.0), temp.to_str(), &Wires::default()).unwrap();
         assert_eq!(p["links"][0]["exists"], false);
         assert_eq!(p["trusted"], false);
         assert!(p["reason"].as_str().unwrap().contains("temporary"));
