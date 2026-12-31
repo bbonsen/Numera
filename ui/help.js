@@ -1936,6 +1936,12 @@ slid, switched and pressed right in the diagram: drag a knob up or down, a slide
 <p><b>Edit layout</b> places the widgets on a grid of 12 columns: <b>Add</b> one, click it to set what it shows in the properties, drag it
 to move it and its corner to resize it. With the keyboard, Tab to a widget: the arrow keys move it, Shift with the arrow keys resizes it,
 Delete removes it. Press <b>Done</b> to use the widgets again.</p>
+<p><b>Keyboard and screen readers.</b> Outside edit mode, <b>Tab</b> reaches the controls: arrow keys turn a knob or move a slider,
+<b>Space</b> flips a switch or holds a button down. Dials and bars are read as meters, with their name, range and value. In edit mode,
+<b>Tab</b> goes from widget to widget; the arrow keys move the one in focus, <b>Shift</b> and the arrow keys resize it, <b>Delete</b>
+removes it, <b>Ctrl/⌘ D</b> duplicates it and <b>Escape</b> ends editing. A screen reader names each widget with its place and says
+what each key did. Copied widgets go to the system clipboard as text, so they paste into a dashboard in another window or another
+Numera too.</p>
 <p><b>Quicker to build.</b> Select a block or a wire in the diagram and choose in <b>Show on dashboard</b> in its properties: a dial,
 number, bar or LED for its output, a scope for a scope block, a knob, slider or number entry for a number parameter, and the matching
 widget for a control block. In edit mode, <b>Ctrl/⌘ C</b>, <b>X</b> and <b>V</b> copy, cut and paste widgets (also to another page or

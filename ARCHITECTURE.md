@@ -2080,8 +2080,12 @@ over all pages. Values come from hidden `display` blocks added to the model sent
 (`probeModel`), or from the poll's `signals`; widgets redraw at screen rate, only when a value
 changed. Copy, cut and paste of widgets share the editor's clipboard path (events and keys),
 marked `numera-widgets` beside the blocks' `numera-blocks`. *Show on dashboard* in a block's or
-wire's properties adds the matching widget (`dashChoices`). Pure helpers (layout, zones, pages,
-paste) are tested in `ui/tests/dashboard.test.mjs`.
+wire's properties adds the matching widget (`dashChoices`); the panel's Copy button also writes
+the system clipboard (`navigator.clipboard`), as the copy event does. Keyboard and screen readers:
+dials and bars are `role="meter"`, controls are sliders, switches and buttons with their names; in
+edit mode each widget is focusable with its type and grid place as its label, its own controls are
+`inert`, and a hidden live region (`.db-live`) says what each key did. Pure helpers (layout,
+zones, pages, paste) are tested in `ui/tests/dashboard.test.mjs`.
 
 **Record, replay and units in the editor.** With Real time on, *● Record* asks for a `.nrec` path
 and passes `record` to `simulate_model_start` for one run (the poll's `realtime.recording` drives

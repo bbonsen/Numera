@@ -391,8 +391,14 @@
         <span class="grow"></span>
         <button type="button" class="db-full-btn" title="Show only the dashboard (Esc to leave)">Full screen</button>
       </div>
-      <div class="db-scroll"><div class="db-grid" role="list"></div><div class="db-empty hidden"></div></div>`;
+      <div class="db-scroll"><div class="db-grid" role="list" aria-label="Widgets" tabindex="-1"></div><div class="db-empty hidden"></div></div>
+      <div class="db-live" aria-live="polite" role="status"></div>`;
     const grid = host.querySelector(".db-grid");
+    const live = host.querySelector(".db-live");
+    /** Said by a screen reader (and shown nowhere): what a key in edit mode did. */
+    const say = (text) => { live.textContent = ""; setTimeout(() => (live.textContent = text), 30); };
+    const nameOf = (w) => (w.type === "text" ? w.text || "text" : w.label || api.name(w) || TYPES[w.type]?.label || w.type);
+    const placeOf = (w) => `column ${w.x + 1}, row ${w.y + 1}, ${w.w} wide and ${w.h} high`;
     const editBtn = host.querySelector(".db-edit-btn");
     const add = host.querySelector(".db-add");
     const note = host.querySelector(".db-note");
@@ -452,6 +458,7 @@
       st.editing = on;
       editBtn.setAttribute("aria-pressed", String(on));
       editBtn.textContent = on ? "Done" : "Edit layout";
+      if (on !== st.saidEditing) { st.saidEditing = on; say(on ? "Editing the layout. Tab to a widget; arrow keys move it, Shift and arrow keys resize it, Delete removes it, Escape ends." : "Layout done."); }
       host.classList.toggle("db-editing", on);
       host.querySelector(".db-add-wrap").classList.toggle("hidden", !on);
       host.querySelector(".db-page-add").classList.toggle("hidden", !on);
@@ -505,6 +512,12 @@
         n.el.classList.toggle("h1", b.h === 1);
         n.el.classList.toggle("sel", st.sel === w.id);
         n.el.tabIndex = st.editing ? 0 : -1;
+        // while editing, a widget's own controls do nothing: out of the Tab order, the widget's label says what it is
+        const inner = n.el.querySelector(".db-body");
+        if (inner) inner.inert = st.editing;
+        if (st.editing) n.el.setAttribute("aria-label", `${nameOf(w)}, ${TYPES[w.type]?.label || w.type}, ${placeOf(b)}`);
+        else if (w.type === "text") n.el.setAttribute("aria-label", w.text || "text");
+        else n.el.removeAttribute("aria-label");
         if (n.el.parentNode !== grid || grid.children[i] !== n.el) grid.insertBefore(n.el, grid.children[i] || null);
       });
       for (const [id, n] of st.nodes) if (!seen.has(id)) { n.el.remove(); st.nodes.delete(id); }
@@ -552,6 +565,15 @@
         el.setAttribute("aria-label", w.text || "text");
       }
       const [lo, hi] = rangeOf(w);
+      // a dial or bar is a meter for a screen reader: its name, range and value
+      const meter = (box, v, w) => {
+        box.setAttribute("role", "meter");
+        box.setAttribute("aria-label", name);
+        box.setAttribute("aria-valuemin", String(lo));
+        box.setAttribute("aria-valuemax", String(hi));
+        box.setAttribute("aria-valuenow", String(finite(v) ? Math.min(hi, Math.max(lo, v)) : lo));
+        box.setAttribute("aria-valuetext", v == null ? "no value" : fmtValue(v, w));
+      };
       const setVal = (v, phase) => { if (!st.editing) api.setControl(w, v, phase); };
       const step = finite(w.step) && w.step > 0 ? w.step : (hi - lo) / 100;
       const snap = (v) => Math.min(hi, Math.max(lo, Math.round((v - lo) / step) * step + lo));
@@ -569,6 +591,7 @@
           fill.style.stroke = c || "";
           val.textContent = fmtValue(v, w);
           val.style.color = c || "";
+          if (w.type === "dial") meter(body, v, w);
           if (w.type === "knob") { knobEl.setAttribute("aria-valuenow", String(v ?? lo)); knobEl.setAttribute("aria-valuetext", fmtValue(v, w)); }
         };
         let knobEl = null;
@@ -622,6 +645,7 @@
           const c = zoneColor(v, w.zones);
           fillEl.style.fill = c || "";
           val.textContent = fmtValue(v, w);
+          meter(body, v, w);
         };
       } else if (w.type === "number") {
         body.innerHTML = `<div class="db-big" aria-live="off"></div>`;
@@ -646,7 +670,7 @@
           val.textContent = w.unit || Number.isInteger(w.digits) ? fmtValue(v, w) : "";
         };
       } else if (w.type === "scope") {
-        body.innerHTML = `<div class="db-plot"></div>`;
+        body.innerHTML = `<div class="db-plot" role="img" aria-label="${esc(`Plot: ${name}`)}"></div>`;
         const plot = body.firstChild;
         n.show = (svgText) => {
           if (svgText) plot.innerHTML = svgText; // Numera's own SVG renderer
@@ -774,6 +798,11 @@
         editPage((ws) => { const x = ws.find((o) => o.id === w.id); if (x) Object.assign(x, b); });
         render();
         st.nodes.get(w.id)?.el.focus();
+        say(`${nameOf(w)}: ${placeOf(b)}`);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        setEditing(false);
+        editBtn.focus();
       } else if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
         removeSel();
@@ -781,6 +810,7 @@
         e.preventDefault();
         e.stopPropagation();
         duplicate(w.id);
+        say(`${nameOf(w)} duplicated`);
       }
     }
     // copy, cut, paste and duplicate: the editor's clipboard calls these (see model-editor.js)
@@ -791,10 +821,14 @@
     function removeSel() {
       const id = st.sel;
       if (!st.editing || !id) return;
-      editPage((ws) => { const k = ws.findIndex((o) => o.id === id); if (k >= 0) ws.splice(k, 1); });
+      const gone = widgets().find((o) => o.id === id);
+      let k = -1;
+      editPage((ws) => { k = ws.findIndex((o) => o.id === id); if (k >= 0) ws.splice(k, 1); });
       select(null);
       render();
-      grid.focus?.();
+      const next = widgets()[Math.min(k, widgets().length - 1)];
+      if (next) st.nodes.get(next.id)?.el.focus(); else grid.focus?.();
+      if (gone) say(`${nameOf(gone)} removed`);
     }
     function paste(clip) {
       if (!clip?.[CLIP_MARK]) return [];
@@ -802,7 +836,7 @@
       let made = [];
       api.edit((d) => { made = pasteWidgets(d, page(), clip.widgets, st.cols); });
       render();
-      if (made.length) { select(made[made.length - 1].id); st.nodes.get(st.sel)?.el.focus(); }
+      if (made.length) { select(made[made.length - 1].id); st.nodes.get(st.sel)?.el.focus(); say(made.length === 1 ? `${nameOf(made[0])} pasted` : `${made.length} widgets pasted`); }
       return made;
     }
     function duplicate(id) {

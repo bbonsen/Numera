@@ -138,3 +138,6 @@
 .db-text { margin: 0; color: var(--text); overflow: hidden; overflow-wrap: anywhere; width: 100%; }
 .db-text-heading { font-size: 18px; font-weight: 650; line-height: 1.25; }
 .db-text-note { font-size: 13px; line-height: 1.4; color: var(--muted); white-space: pre-wrap; }
+/* what a key in edit mode did, for screen readers only */
+.db-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.db-grid:focus { outline: none; }
