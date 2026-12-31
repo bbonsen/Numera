@@ -40,7 +40,7 @@ impl<'a> Plan<'a> {
         let (has_can, _) = check_can(model, ios, &mut errors);
         // live tuning goes over UDP here, so it leaves the serial port to the blocks
         let without_tuning = Model { target: Some(Target { tuning: false, ..target.clone() }), ..model.clone() };
-        let has_serial = check_serial(&without_tuning, ios, &mut errors);
+        let has_serial = check_serial(&without_tuning, ios, &mut errors).any();
         for io in ios {
             let id = &io.id;
             match io.kind {
@@ -190,7 +190,7 @@ fn main_c(model: &Model, name: &str, plan: &Plan, c: &crate::Compiled) -> String
     let none = |_: &str| String::new();
     let none2 = |_: &str, _: &str| String::new();
     let IoCode { tables: io_tables, reads, writes, n_receive, .. } =
-        io_code(model, name, plan.ios, &Access { read_pin: &none, write_pin: &none2, read_volts: &none, write_duty: &none2, read_counts: &none });
+        io_code(model, name, plan.ios, &Access { read_pin: &none, write_pin: &none2, read_volts: &none, write_duty: &none2, read_counts: &none, read_counts_index: &none });
     let (can, serial, tuning) = (plan.has_can, plan.has_serial, plan.target.tuning);
     let inputs = elements(c, name, true, plan.ios, true);
     let outputs = elements(c, name, false, plan.ios, false);

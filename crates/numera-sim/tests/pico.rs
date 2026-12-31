@@ -223,7 +223,7 @@ fn on_fake_pico(model: &Model, tag: &str, body: &str) -> Option<String> {
     run(cmd.arg("-Dmain=firmware_main").arg("-c").arg(d.join("src/main.c")).arg("-o").arg(d.join("main.o")));
     let mut cmd = Command::new(cc);
     cmd.args(flags).arg(d.join("fake.h")).arg("-I").arg(d.join("src"));
-    for f in ["board.c", "serial.c", "tuning.c", "bus.c", "user.c", &format!("{name}.c")] {
+    for f in ["board.c", "serial.c", "tuning_serial.c", "tuning.c", "bus.c", "user.c", &format!("{name}.c")] {
         if d.join("src").join(f).exists() {
             cmd.arg(d.join("src").join(f));
         }
@@ -542,4 +542,48 @@ fn the_device_presets_work_on_the_pico() {
         -21555.0 * std::f64::consts::PI / 180.0 / 131.0
     );
     assert_eq!(lines.last().unwrap(), &want, "{out}");
+}
+
+#[test]
+fn the_pico_takes_the_count_at_the_index_pulse() {
+    let m = model(
+        r#"{"id":"e","type":"encoder","pin":"GP2","pin_b":"GP3","index":"GP4","counts":400},{"id":"a","type":"outport"},{"id":"h","type":"outport"}"#,
+        r#"["e:1","a"],["e:3","h"]"#,
+        "",
+    )
+    .unwrap();
+    let body = r#"
+    void IO_IRQ_BANK0_Handler(void);
+    static const uint32_t forward[] = { 1u << 2, 3u << 2, 2u << 2, 0u };  /* A leads */
+    int k;
+    board_init(); m_init(); board_start();
+    printf("inte %08X\n", (unsigned)get(0x40014100u));
+    for (k = 0; k < 10; ++k) {
+        *raw(0xD0000004u) = forward[k % 4] | (k >= 6 && k < 8 ? 1u << 4 : 0u);  /* the index from the 7th edge */
+        IO_IRQ_BANK0_Handler();
+    }
+    step(1); printf("%.6f %g\n", (double)m_U.e__angle, (double)m_U.e__homed);
+    for (k = 9; k >= 4; --k) { *raw(0xD0000004u) = forward[k % 4]; IO_IRQ_BANK0_Handler(); }
+    step(1); printf("%.6f\n", (double)m_U.e__angle);"#;
+    let Some(out) = on_fake_pico(&m, "index", body) else { return };
+    let lines: Vec<&str> = out.lines().collect();
+    // edge interrupts of GP2, GP3 and GP4
+    assert_eq!(lines[0], "inte 000CCC00");
+    let q = std::f64::consts::TAU / 400.0;
+    assert_eq!(lines[1], format!("{:.6} 1", 3.0 * q));
+    assert_eq!(lines[2], format!("{:.6}", -2.0 * q));  /* 5 back */
+}
+
+#[test]
+fn the_pico_builds_with_a_port_for_live_tuning() {
+    let m = model(
+        r#"{"id":"r","type":"serial_receive","signals":[{"name":"x"}]},{"id":"g","type":"gain","k":2},{"id":"t","type":"serial_transmit","signals":[{"name":"y"}],"period":0.1}"#,
+        r#"["r","g"],["g","t"]"#,
+        r#","tuning":true,"serial_pins":"GP5/GP4","tuning_pins":"GP1/GP0""#,
+    )
+    .unwrap();
+    let Some(out) = on_fake_pico(&m, "two_ports", "    board_init(); m_init(); board_start(); step(1); printf(\"ok\\n\");") else { return };
+    assert!(out.ends_with("ok\n"), "{out}");
+    let e = numera_sim::generate(&model(r#"{"id":"r","type":"serial_receive","signals":[{"name":"x"}]},{"id":"o","type":"outport"}"#, r#"["r","o"]"#, r#","tuning":true,"serial_pins":"GP1/GP0","tuning_pins":"GP17/GP16""#).unwrap()).unwrap_err();
+    assert!(e.contains("would both use UART0"), "{e}");
 }

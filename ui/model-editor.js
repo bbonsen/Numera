@@ -426,6 +426,7 @@
     interp: [["linear", "linear"], ["nearest", "nearest"], ["previous", "previous (staircase)"]],
     extrap: [["clip", "clip (hold the end values)"], ["linear", "linear (linear interpolation only)"]],
     pull: [["none", "none"], ["up", "pull-up"], ["down", "pull-down"]],
+    index_mode: [["reset", "angle 0 at every pulse"], ["first", "angle 0 at the first pulse (homing)"], ["latch", "latch the angle at each pulse (at_index)"]],
     "relational.op": ["<", "<=", ">", ">=", "==", "!="].map((o) => [o, o]),
     "logic.op": ["and", "or", "xor", "not", "nand", "nor"].map((o) => [o, o]),
     "led.style": [["onoff", "on/off"], ["levels", "a colour per value"]],
@@ -667,7 +668,7 @@
     if (["scope", "xy_scope", "terminator", "to_workspace", "to_file", "display", "led", "outport", "connection_port", "digital_out", "pwm_out", "can_transmit", "serial_transmit", "i2c_write", "spi_write", "live_out"].includes(b.type)) return 0;
     if (b.type === "live_in") return b.status ? 3 : 1;
     if (["can_receive", "serial_receive", "i2c_read", "spi_read"].includes(b.type)) return (b.signals || []).length + (b.status ? 2 : 0);
-    if (b.type === "encoder") return 2;
+    if (b.type === "encoder") return b.index ? (b.index_mode === "latch" ? 4 : 3) : 2;
     if (b.type === "subsystem") return (b.blocks || []).filter((x) => x.type === "outport").length;
     if (b.type === "library_block") return libPorts(b, "outport").length;
     if (b.type === "demux") return b.outputs ?? 2;
@@ -703,7 +704,7 @@
     if (isComp(b)) return (comp(b)?.outputs || []).map((x) => x.name);
     if (b.type === "subsystem") return b.blocks.filter((x) => x.type === "outport").map((x) => x.id);
     if (b.type === "library_block") return libPorts(b, "outport");
-    if (b.type === "encoder") return ["angle", "speed"];
+    if (b.type === "encoder") return ["angle", "speed", "homed", "at_index"].slice(0, nOutputs(b));
     if (b.type.endsWith("_receive")) return [...(b.signals || []).map((x) => x.name), ...(b.status ? ["new", "late"] : [])];
     if (b.type === "live_in" && b.status) return ["value", "new", "late"];
     if (b.type === "script" || b.type === "truth_table") return b.outputs || [];
@@ -804,7 +805,7 @@
       case "library_block": return libSummary(b);
       case "digital_in": case "digital_out": case "analog_in": return b.pin || "no pin";
       case "pwm_out": return `${b.pin || "no pin"} ${b.frequency >= 1000 ? fmt(b.frequency / 1000) + "k" : fmt(b.frequency ?? 20000)}Hz`;
-      case "encoder": return b.pin && b.pin_b ? `${b.pin} ${b.pin_b}` : "no pins";
+      case "encoder": return b.pin && b.pin_b ? [b.pin, b.pin_b, b.index].filter(Boolean).join(" ") : "no pins";
       case "serial_receive": case "serial_transmit": return (b.signals || []).map((x) => x.name).join(",");
       case "can_receive": case "can_transmit": return "0x" + Number(b.message).toString(16).toUpperCase();
       case "i2c_read": case "i2c_write": return "0x" + Number(b.address).toString(16).toUpperCase().padStart(2, "0") + (b.register != null ? ` reg ${b.register}` : "");
@@ -2356,25 +2357,25 @@
   /** Ids of the blocks on each pin, in the whole model. */
   function pinUsers(blocks, map = new Map()) {
     for (const b of blocks) {
-      for (const p of [b.pin, b.pin_b, b.cs]) if (p) map.set(p, [...(map.get(p) || []), b]);
+      for (const p of [b.pin, b.pin_b, b.index, b.cs]) if (typeof p === "string" && p) map.set(p, [...(map.get(p) || []), b]);
       if (b.blocks) pinUsers(b.blocks, map);
     }
     return map;
   }
-  function pinField(box, b, key = "pin", label = "Pin") {
+  function pinField(box, b, key = "pin", label = "Pin", use = PIN_USE[b.type] || "digital", none = "choose a pin") {
     const bd = board();
     if (!bd) {
       field(box, label, b[key] || "", (s) => mutate(() => (b[key] = s.trim().toUpperCase())), { placeholder: "PA5 or GPIO17", hint: "Choose a board in the model's settings (click the background) to pick from its pins." });
       return;
     }
     const users = pinUsers(st.model.blocks);
-    const options = [["", "choose a pin"]];
-    for (const p of bd.pins.filter((p) => p.can.includes(PIN_USE[b.type] || "digital"))) {
+    const options = [["", none]];
+    for (const p of bd.pins.filter((p) => p.can.includes(use))) {
       const other = (users.get(p.name) || []).find((x) => x !== b);
       options.push([p.name, [p.name, p.label, other && `used by ${other.id}`].filter(Boolean).join(" · ")]);
     }
     if (b[key] && !options.some((o) => o[0] === b[key])) options.push([b[key], `${b[key]} · not possible on this board`]);
-    field(box, label, b[key] || "", (v) => mutate(() => (b[key] = v)), { options, hint: options.length === 1 ? `The ${bd.name} has no pins for this.` : undefined });
+    field(box, label, b[key] || "", (v) => mutate(() => { if (v || key !== "index") b[key] = v; else { delete b.index; delete b.index_mode; } }), { options, hint: options.length === 1 ? `The ${bd.name} has no pins for this.` : undefined });
   }
   /** CAN signals as in a DBC file: "speed : 0|16@1+ (0.1,0)". */
   const signalsText = (v) => (v || []).map((x) =>
@@ -2499,7 +2500,7 @@
   function boardProps(box, m) {
     if (!boards) { loadBoards(); return; }
     field(box, "Board", m.target?.board || "", (v) => mutate(() => { if (v) m.target = { ...m.target, board: v }; else delete m.target;
-      if (m.target) { delete m.target.can_pins; delete m.target.serial_pins; delete m.target.i2c_pins; delete m.target.spi_pins; }
+      if (m.target) { delete m.target.can_pins; delete m.target.serial_pins; delete m.target.tuning_pins; delete m.target.i2c_pins; delete m.target.spi_pins; }
       if (m.target && !boards.find((x) => x.id === v)?.single) delete m.target.precision;
     }), {
       options: [["", "none: C code only"], ...boards.map((x) => [x.id, `${x.name} (${x.chip})`])],
@@ -2517,7 +2518,7 @@
       options: [["no", "no"], ["yes", desktop ? "yes: over UDP" : "yes: over the serial port"]],
       hint: desktop
         ? "Change parameters and watch signals here while the program runs; it answers on UDP port 17725. The shared library then also offers the parameters."
-        : "Change parameters and watch signals here while the program runs on the board. It needs the serial port for itself.",
+        : "Change parameters and watch signals here while the program runs on the board, over a serial port. With serial blocks too, each has a port of its own.",
     });
     if (desktop) el("div", { class: "hint" }, box, "Generate C makes a program with a real-time loop for macOS, Linux and Windows (inports and outports over UDP, CAN, serial ports) and a shared library with a step function. See its README.md.");
     const uses = (kind, bs) => bs.some((b) => b.type.startsWith(kind) || (b.blocks && uses(kind, b.blocks)));
@@ -2525,6 +2526,19 @@
       field(box, "Serial speed", String(t.serial_baud ?? 115200), (v) => set("serial_baud", 115200)(+v), { options: [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((r) => [String(r), `${r} bit/s`]) });
       const label = (p) => { const l = bd.pins.find((x) => x.name === p.split("/")[0])?.label; return l ? `${p} · ${l}` : p; };
       if (bd.serial_pins.length) field(box, "Serial pins (RX/TX)", t.serial_pins || bd.serial_pins[0], set("serial_pins", bd.serial_pins[0]), { options: bd.serial_pins.map((p) => [p, label(p)]) });
+      // live tuning's own port, next to the serial blocks' one
+      if (t.tuning && !desktop && uses("serial_", m.blocks)) {
+        const speeds = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((r) => [String(r), `${r} bit/s`]);
+        field(box, "Live tuning speed", String(t.tuning_baud ?? t.serial_baud ?? 115200), (v) => mutate(() => setOrDelete(t, "tuning_baud", +v === (t.serial_baud ?? 115200) ? undefined : +v)), { options: speeds });
+        if (bd.serial_pins.length) {
+          field(box, "Live tuning pins (RX/TX)", t.tuning_pins || bd.serial_pins[0], set("tuning_pins", bd.serial_pins[0]), {
+            options: bd.serial_pins.map((p) => [p, label(p)]),
+            hint: "Live tuning and the serial blocks need different ports: choose other pins for one of them.",
+          });
+        } else {
+          el("div", { class: "hint" }, box, "Live tuning uses its own serial device: start the program with --tuning DEVICE (default /dev/ttyUSB0).");
+        }
+      }
     }
     if (uses("i2c_", m.blocks)) {
       field(box, "I²C speed", String(t.i2c_speed ?? 400000), (v) => set("i2c_speed", 400000)(+v), { options: [["100000", "100 kbit/s (standard)"], ["400000", "400 kbit/s (fast)"]] });
@@ -3025,7 +3039,11 @@
       if (b.type === "script" || b.type === "chart") userProps(box, b, d);
       if (b.type === "fmu") return fmuProps(box, b);
       if (b.type in PIN_USE) { if (!boards) loadBoards(); pinField(box, b, "pin", b.type === "encoder" ? "Pin A" : "Pin"); }
-      if (b.type === "encoder") pinField(box, b, "pin_b", "Pin B");
+      if (b.type === "encoder") {
+        pinField(box, b, "pin_b", "Pin B");
+        pinField(box, b, "index", "Index pin", "digital", "none");
+        if (b.index) field(box, "Index pulse", b.index_mode || "reset", (v) => mutate(() => { if (v === "reset") delete b.index_mode; else b.index_mode = v; }), { options: OPTIONS.index_mode });
+      }
       if (b.type.startsWith("serial_")) serialProps(box, b, d);
       if (b.type.startsWith("can_")) canProps(box, b, d);
       if (b.type.startsWith("i2c_") || b.type.startsWith("spi_")) busProps(box, b, d);
@@ -3036,7 +3054,7 @@
       if (LIVE_BLOCKS.has(b.type)) liveProps(box, b);
       // edited above
       const own = new Set([...(b.type === "led" ? ["colors"] : []), "reset", "fixed_point", ...COND_KEYS,
-        ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
+        ...(b.type === "random_number" ? (b.distribution === "uniform" ? ["mean", "variance"] : ["min", "max"]) : []), "pin", "pin_b", "index", "index_mode", "message", "signals", "address", "register", "cs", "command", "setup", "bytes",
         ...(b.type.endsWith("_transmit") || b.type.endsWith("_write") ? ["period", "bytes"] : []),
         ...(LIVE_BLOCKS.has(b.type) ? LIVE_KEYS : []), ...(b.type === "can_transmit" || b.type === "serial_transmit" ? ["safe"] : [])]);
       const keys = b.type === "script" || b.type === "chart" ? [] : Object.keys(DEFAULTS[b.type] || {}).filter((k) => k !== "blocks" && k !== "connections");
@@ -3685,7 +3703,7 @@
 
   // names a parameter refers to (candidates for mask parameters); text keys hold names or code
   const NOT_PARAMS = new Set(["id", "type", "pos", "size", "rotation", "shape", "second_in", "signs", "code", "states", "transitions", "events", "inputs", "outputs", "interp", "extrap",
-    "op", "function", "reset", "file", "pin", "pin_b", "pull", "cs", "style", "colors", "distribution", "name", "initial", "library", "block", "copy", "signals", "message", "left", "right"]);
+    "op", "function", "reset", "file", "pin", "pin_b", "index", "index_mode", "pull", "cs", "style", "colors", "distribution", "name", "initial", "library", "block", "copy", "signals", "message", "left", "right"]);
   const KNOWN_NAMES = new Set(["pi", "e", "i", "j", "Inf", "inf", "NaN", "nan", "eps", "true", "false", "end"]);
   function freeNames(blocks, found = new Set()) {
     const scan = (v) => {

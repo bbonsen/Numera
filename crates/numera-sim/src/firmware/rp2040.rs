@@ -1,7 +1,7 @@
 //! Raspberry Pi Pico (RP2040): a bare-metal project with its own register-level drivers like the
 //! STM32 one, its own second-stage boot loader and a UF2 file to copy onto the board.
 
-use super::{check_bus, check_can, check_serial, io_code, line_of, mcu_main_c, Access, BoardInfo, BusUse, Io, BUS_H, SERIAL_H, USER_C, USER_H};
+use super::{check_bus, check_can, check_serial, io_code, serial_pairs, tuning_baud, tuning_port, line_of, mcu_main_c, Access, BoardInfo, BusUse, Io, BUS_H, SERIAL_H, USER_C, USER_H};
 use crate::codegen::c_num;
 use crate::model::{BlockKind, Model, Precision, Pull, Target};
 use std::collections::HashMap;
@@ -102,9 +102,13 @@ pub struct Plan<'a> {
     pins: HashMap<&'a str, u8>,
     pwm: HashMap<&'a str, Pwm>,
     /// Pins A and B of each encoder, in the order of the blocks.
-    encoders: Vec<(&'a str, u8, u8)>,
+    encoders: Vec<(&'a str, u8, u8, Option<u8>)>,
     /// RX, TX and the UART.
     serial: Option<(u8, u8, u8)>,
+    /// The speed of `serial`.
+    serial_baud: u32,
+    /// Live tuning's own port (RX, TX, UART), when serial blocks use `serial`.
+    pub(super) tuning_serial: Option<(u8, u8, u8)>,
     /// SCL, SDA and the controller.
     i2c: Option<(u8, u8, u8)>,
     spi: Option<SpiPlan<'a>>,
@@ -148,7 +152,7 @@ impl<'a> Plan<'a> {
         if has_can {
             errors.push(format!("the {NAME} has no CAN controller; CAN blocks need another board for now"));
         }
-        let has_serial = check_serial(model, ios, &mut errors);
+        let serial_use = check_serial(model, ios, &mut errors);
         let bus = check_bus(model, ios, &|f| spi_divider(f).2, &mut errors);
         let (mut pins, mut pwm, mut encoders) = (HashMap::new(), HashMap::<&str, Pwm>::new(), Vec::new());
         for io in ios {
@@ -185,10 +189,11 @@ impl<'a> Plan<'a> {
                     }
                     pwm.insert(id, this);
                 }
-                BlockKind::Encoder { pin, pin_b, .. } => {
-                    if let (Some(a), Some(b)) = (claim(pin, id, &mut errors), claim(pin_b, id, &mut errors)) {
+                BlockKind::Encoder { pin, pin_b, index, .. } => {
+                    let z = index.as_deref().map(|z| claim(z, id, &mut errors));
+                    if let (Some(a), Some(b), None | Some(Some(_))) = (claim(pin, id, &mut errors), claim(pin_b, id, &mut errors), z) {
                         pins.insert(id, a);
-                        encoders.push((id, a, b));
+                        encoders.push((id, a, b, z.flatten()));
                     }
                 }
                 _ => {}
@@ -203,12 +208,23 @@ impl<'a> Plan<'a> {
                 None
             }
         };
-        let mut serial = None;
-        if has_serial {
-            if let Some(p) = pair(SERIAL_PINS, &target.serial_pins, "serial", &mut errors) {
-                if let (Some(rx), Some(tx)) = (claim(&p[0], "the serial port", &mut errors), claim(&p[1], "the serial port", &mut errors)) {
-                    serial = Some((rx, tx, ((tx + 4) >> 3) & 1));
-                }
+        let (first, second) = serial_pairs(target, SERIAL_PINS, NAME, serial_use, &mut errors);
+        let mut port = |pair: &str, who: &str, errors: &mut Vec<String>| -> Option<(u8, u8, u8)> {
+            let (rx, tx) = pair.split_once('/')?;
+            let (rx, tx) = (claim(rx, who, errors)?, claim(tx, who, errors)?);
+            Some((rx, tx, ((tx + 4) >> 3) & 1))
+        };
+        let (who, serial_baud) = if serial_use.blocks { ("the serial port", target.serial_baud) } else { ("live tuning", tuning_baud(target)) };
+        let serial = first.and_then(|p| port(p, who, &mut errors));
+        let tuning_serial = second.and_then(|p| port(p, "live tuning", &mut errors));
+        if let (Some(a), Some(b)) = (serial, tuning_serial) {
+            if a.2 == b.2 {
+                errors.push(format!(
+                    "the serial blocks and live tuning would both use UART{} ({} and {}); choose pins of the other UART for one of them",
+                    a.2,
+                    first.unwrap_or(""),
+                    second.unwrap_or("")
+                ));
             }
         }
         let mut i2c = None;
@@ -238,7 +254,7 @@ impl<'a> Plan<'a> {
             }
         }
         if errors.is_empty() {
-            Ok(Plan { target, ios, pins, pwm, encoders, serial, i2c, spi, dt_us: dt_us as u32 })
+            Ok(Plan { target, ios, pins, pwm, encoders, serial, serial_baud, tuning_serial, i2c, spi, dt_us: dt_us as u32 })
         } else {
             Err(errors.join("\n"))
         }
@@ -293,7 +309,11 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
     }
     if let Some((_, _, uart)) = plan.serial {
         add("src/serial.h", head.clone() + &SERIAL_H.replace("@init@", "void serial_init(void);\nvoid serial_interrupt(void);"));
-        add("src/serial.c", head.clone() + &serial_c(plan, uart));
+        add("src/serial.c", head.clone() + &serial_c(plan.serial_baud, uart));
+    }
+    if let Some((_, _, uart)) = plan.tuning_serial {
+        add("src/tuning_serial.h", head.clone() + &tuning_port(&SERIAL_H.replace("@init@", "void serial_init(void);\nvoid serial_interrupt(void);")));
+        add("src/tuning_serial.c", head.clone() + &tuning_port(&serial_c(tuning_baud(plan.target), uart)));
     }
     add("src/startup.c", head.clone() + &startup_c(plan));
     add("src/rp2040.h", head.clone() + REGISTERS_H);
@@ -320,6 +340,7 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
                 format!("board_write_duty({}u, {}u, {}u, {duty})", p.slice, p.channel, p.top)
             },
             read_counts: &|id| format!("board_read_counts({}u)", plan.encoders.iter().position(|e| e.0 == id).unwrap_or(0)),
+            read_counts_index: &|id| format!("board_read_counts_index({}u, &at, &index)", plan.encoders.iter().position(|e| e.0 == id).unwrap_or(0)),
         },
     );
     let mut headers = Vec::new();
@@ -380,9 +401,12 @@ fn board_c(model: &Model, plan: &Plan) -> String {
                 );
             }
             BlockKind::Encoder { pull, .. } => {
-                let Some(&(_, a, b)) = plan.encoders.iter().find(|e| e.0 == id) else { continue };
+                let Some(&(_, a, b, z)) = plan.encoders.iter().find(|e| e.0 == id) else { continue };
                 let pads = pads(*pull);
                 let _ = writeln!(setup, "    pin_function({a}u, 5u, 0x{pads:02X}u);  /* {id}: encoder */\n    pin_function({b}u, 5u, 0x{pads:02X}u);");
+                if let Some(z) = z {
+                    let _ = writeln!(setup, "    pin_function({z}u, 5u, 0x{pads:02X}u);  /* {id}: index */");
+                }
             }
             _ => {}
         }
@@ -391,6 +415,10 @@ fn board_c(model: &Model, plan: &Plan) -> String {
     if let Some((rx, tx, uart)) = plan.serial {
         resets |= 1 << (22 + uart);
         let _ = writeln!(more, "    pin_function({rx}u, 2u, 0x5Au);  /* serial RX */\n    pin_function({tx}u, 2u, 0x52u);  /* serial TX */\n    serial_init();");
+    }
+    if let Some((rx, tx, uart)) = plan.tuning_serial {
+        resets |= 1 << (22 + uart);
+        let _ = writeln!(more, "    pin_function({rx}u, 2u, 0x5Au);  /* live tuning RX */\n    pin_function({tx}u, 2u, 0x52u);  /* live tuning TX */\n    tuning_serial_init();");
     }
     if let Some((scl, sda, port)) = plan.i2c {
         resets |= 1 << (3 + port);
@@ -411,9 +439,9 @@ fn board_c(model: &Model, plan: &Plan) -> String {
     }
     let mut counters = String::new();
     let mut edges = String::new();
-    for (id, a, b) in &plan.encoders {
-        let _ = writeln!(counters, "    {{ {a}u, {b}u, 0u, 0 }},  /* {id} */");
-        for p in [a, b] {
+    for (id, a, b, z) in &plan.encoders {
+        let _ = writeln!(counters, "    {{ {a}u, {b}u, 0u, 0, {}u, 0u, 0, 0u }},  /* {id} */", z.unwrap_or(0xFF));
+        for p in [Some(a), Some(b), z.as_ref()].into_iter().flatten() {
             // both edges
             let _ = writeln!(edges, "    IO_PROC0_INTE({}u) |= 0xCu << {};", p / 8, 4 * (p % 8));
         }
@@ -427,6 +455,9 @@ fn board_c(model: &Model, plan: &Plan) -> String {
     let mut s = String::from("#include \"board.h\"\n");
     if plan.serial.is_some() {
         s.push_str("#include \"serial.h\"\n");
+    }
+    if plan.tuning_serial.is_some() {
+        s.push_str("#include \"tuning_serial.h\"\n");
     }
     if plan.i2c.is_some() || plan.spi.is_some() {
         s.push_str("#include \"bus.h\"\n");
@@ -465,8 +496,9 @@ fn board_c(model: &Model, plan: &Plan) -> String {
     s
 }
 
-fn serial_c(plan: &Plan, uart: u8) -> String {
-    let baud = plan.target.serial_baud as f64;
+fn serial_c(baud: u32, uart: u8) -> String {
+    let bits = baud;
+    let baud = baud as f64;
     // as the PL011 divides: 64ths of a step of 16 clocks
     let div = (8.0 * CLOCK / baud).floor() as u32;
     let (ibrd, fbrd) = (div >> 7, (div & 0x7F).div_ceil(2));
@@ -475,7 +507,7 @@ fn serial_c(plan: &Plan, uart: u8) -> String {
         .replace("@irq@", &format!("{}u", 20 + uart as u32))
         .replace("@ibrd@", &format!("{ibrd}u"))
         .replace("@fbrd@", &format!("{fbrd}u"))
-        .replace("@baud@", &plan.target.serial_baud.to_string())
+        .replace("@baud@", &bits.to_string())
 }
 
 fn bus_c(plan: &Plan) -> String {
@@ -522,6 +554,10 @@ fn startup_c(plan: &Plan) -> String {
         decl.push_str("void serial_interrupt(void);\n");
         let _ = writeln!(vec, "    [16 + {}] = serial_interrupt,", 20 + uart);
     }
+    if let Some((_, _, uart)) = plan.tuning_serial {
+        decl.push_str("void tuning_serial_interrupt(void);\n");
+        let _ = writeln!(vec, "    [16 + {}] = tuning_serial_interrupt,", 20 + uart);
+    }
     if !plan.encoders.is_empty() {
         decl.push_str("void IO_IRQ_BANK0_Handler(void);\n");
         vec.push_str("    [16 + 13] = IO_IRQ_BANK0_Handler,\n");
@@ -534,6 +570,9 @@ fn cmake(name: &str, plan: &Plan) -> String {
     let mut drivers = String::new();
     if plan.serial.is_some() {
         drivers.push_str(" src/serial.c");
+    }
+    if plan.tuning_serial.is_some() {
+        drivers.push_str(" src/tuning_serial.c");
     }
     if plan.target.tuning {
         drivers.push_str(" src/tuning.c");
@@ -569,9 +608,10 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
                 let p = plan.pwm[io.id.as_str()];
                 (pin.as_str(), format!("PWM, {frequency} Hz (slice {}{})", p.slice, ["A", "B"][p.channel as usize]))
             }
-            BlockKind::Encoder { pin, pin_b, counts, .. } => {
-                both = format!("{pin}, {pin_b}");
-                (both.as_str(), format!("encoder, {counts} counts per turn (edge interrupts)"))
+            BlockKind::Encoder { pin, pin_b, counts, index, index_mode, .. } => {
+                both = format!("{pin}, {pin_b}") + &index.as_ref().map(|z| format!(", {z}")).unwrap_or_default();
+                let z = super::index_text(index.is_some(), *index_mode);
+                (both.as_str(), format!("encoder{z}, {counts} counts per turn (edge interrupts)"))
             }
             BlockKind::SerialReceive { signals, .. } => ("serial", format!("receives {}", line_of(signals))),
             BlockKind::SerialTransmit { signals, .. } => ("serial", format!("sends {}", line_of(signals))),
@@ -597,12 +637,14 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
         let [k, mi, mo] = sp.pins;
         let _ = writeln!(s, "\nSPI (SPI{}) has SCK on GP{k}, MISO on GP{mi} and MOSI on GP{mo}; each device has its own chip select pin.", sp.port);
     }
-    if let Some((rx, tx, uart)) = plan.serial {
+    let ports = [(plan.serial, plan.serial_baud, plan.tuning_serial.is_none() && plan.target.tuning), (plan.tuning_serial, tuning_baud(plan.target), true)];
+    for (p, baud, tuning) in ports {
+        let Some((rx, tx, uart)) = p else { continue };
+        let which = if plan.tuning_serial.is_some() && tuning { "Live tuning's serial port" } else { "The serial port" };
         let _ = writeln!(
             s,
-            "\nThe serial port (UART{uart}) runs at {} bit/s with RX on GP{rx} and TX on GP{tx}. The Pico's USB port is not a serial\nport for this program: connect a 3.3 V serial adapter, or the Raspberry Pi Debug Probe's UART, to GP{rx}\n(to the adapter's TX), GP{tx} (to its RX) and ground.\n{}",
-            plan.target.serial_baud,
-            super::serial_readme(plan.target)
+            "\n{which} (UART{uart}) runs at {baud} bit/s with RX on GP{rx} and TX on GP{tx}. The Pico's USB port is not a serial\nport for this program: connect a 3.3 V serial adapter, or the Raspberry Pi Debug Probe's UART, to GP{rx}\n(to the adapter's TX), GP{tx} (to its RX) and ground.\n{}",
+            super::serial_readme(tuning)
         );
     }
     s + &README.replace("@name@", name)
@@ -630,6 +672,8 @@ double board_read_volts(uint32_t channel);
 void board_write_duty(uint32_t slice, uint32_t channel, uint32_t top, double duty);
 /* Counts of encoder k since the last call. */
 int32_t board_read_counts(uint32_t k);
+/* The same for an encoder with an index pin; *index: a pulse came, *at counts after the last call. */
+int32_t board_read_counts_index(uint32_t k, int32_t *at, int32_t *index);
 
 extern volatile uint32_t steps;     /* steps done */
 extern volatile uint32_t overruns;  /* steps that took longer than the sample time */
@@ -909,10 +953,14 @@ void board_write_duty(uint32_t slice, uint32_t channel, uint32_t top, double dut
 "#;
 
 const BOARD_C_ENCODER: &str = r#"
-/* Pins A and B, their last state and the counts not yet read. */
+/* Pins A and B, their last state and the counts not yet read; the index pin (0xFF: none), its
+ * level, and the counts not yet read at its last pulse. */
 static struct {
     uint8_t a, b, state;
     volatile int32_t count;
+    uint8_t z, z_level;
+    volatile int32_t at;
+    volatile uint8_t index;
 } encoders[] = {
 @counters@};
 
@@ -929,6 +977,14 @@ static void encoder_states(void)
         const uint8_t now = (uint8_t)(((in >> encoders[k].a) & 1u) << 1 | ((in >> encoders[k].b) & 1u));
         encoders[k].count += STEPS[encoders[k].state << 2 | now];
         encoders[k].state = now;
+        if (encoders[k].z != 0xFFu) {
+            const uint8_t level = (uint8_t)((in >> encoders[k].z) & 1u);
+            if (level && !encoders[k].z_level) {  /* the index pulse begins */
+                encoders[k].at = encoders[k].count;
+                encoders[k].index = 1u;
+            }
+            encoders[k].z_level = level;
+        }
     }
 }
 
@@ -936,7 +992,7 @@ static void encoder_init(void)
 {
     uint32_t k;
     encoder_states();
-    for (k = 0; k < N_ENCODERS; ++k) encoders[k].count = 0;
+    for (k = 0; k < N_ENCODERS; ++k) encoders[k].count = 0, encoders[k].index = 0u;
     irq_enable(13u, 0u);
 }
 
@@ -953,6 +1009,18 @@ int32_t board_read_counts(uint32_t k)
     const uint32_t lock = irq_lock();
     const int32_t moved = encoders[k].count;
     encoders[k].count = 0;
+    irq_unlock(lock);
+    return moved;
+}
+
+int32_t board_read_counts_index(uint32_t k, int32_t *at, int32_t *index)
+{
+    const uint32_t lock = irq_lock();
+    const int32_t moved = encoders[k].count;
+    *at = encoders[k].at;
+    *index = encoders[k].index;
+    encoders[k].count = 0;
+    encoders[k].index = 0u;
     irq_unlock(lock);
     return moved;
 }

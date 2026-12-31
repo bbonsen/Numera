@@ -78,6 +78,12 @@ esp_err_t gpio_set_pull_mode(gpio_num_t pin, gpio_pull_mode_t pull)
 }
 esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level) { fake_pins[pin] = (int)level; return ESP_OK; }
 int gpio_get_level(gpio_num_t pin) { return fake_pins[pin]; }
+static gpio_isr_t isr[40];
+static void *isr_context[40];
+esp_err_t gpio_set_intr_type(gpio_num_t pin, gpio_int_type_t type) { printf("pin %d interrupt %d\n", pin, (int)type); return ESP_OK; }
+esp_err_t gpio_install_isr_service(int flags) { printf("isr service %d\n", flags); return ESP_OK; }
+esp_err_t gpio_isr_handler_add(gpio_num_t pin, gpio_isr_t handler, void *context) { isr[pin] = handler; isr_context[pin] = context; return ESP_OK; }
+void fake_gpio_interrupt(gpio_num_t pin) { if (isr[pin]) isr[pin](isr_context[pin]); }
 
 /* GPTimer */
 static int timer_made;

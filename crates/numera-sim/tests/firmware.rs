@@ -265,7 +265,7 @@ fn on_fake_chip(model: &Model, tag: &str, body: &str) -> Option<String> {
     run(&mut cmd);
     let mut cmd = Command::new(cc);
     cmd.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O1", "-include"]).arg(d.join("fake.h")).arg("-I").arg(d.join("src"));
-    for f in ["board.c", "can.c", "serial.c", "tuning.c", "bus.c", "user.c", &format!("{name}.c")] {
+    for f in ["board.c", "can.c", "serial.c", "tuning_serial.c", "tuning.c", "bus.c", "user.c", &format!("{name}.c")] {
         if d.join("src").join(f).exists() {
             cmd.arg(d.join("src").join(f));
         }
@@ -594,10 +594,87 @@ fn live_tuning_belongs_to_one_version_of_a_model() {
     off.target.as_mut().unwrap().tuning = false;
     let code = generate(&off).unwrap();
     assert!(code.files.iter().all(|(n, c)| !n.contains("tuning") && !c.contains("pi_P") && !c.contains("tuning")));
-    // the serial port cannot do two things at once
+    // the serial blocks and live tuning cannot share a port
     let mut both = example("servo");
     both.target.as_mut().unwrap().tuning = true;
-    assert!(generate(&both).unwrap_err().contains("live tuning needs the serial port for itself, but command uses it too"));
+    let e = generate(&both).unwrap_err();
+    assert!(e.contains("the serial blocks and live tuning need a serial port each, but both would use PA3/PA2") && e.contains("(PA10/PA9 or PC11/PC10)"), "{e}");
+}
+
+/// The servo example (serial blocks) with live tuning on its own port.
+fn servo_tuned(blocks: &str, tuning: &str) -> Model {
+    let mut m = example("servo");
+    let t = m.target.as_mut().unwrap();
+    t.tuning = true;
+    t.serial_pins = Some(blocks.into());
+    t.tuning_pins = Some(tuning.into());
+    t.tuning_baud = Some(921_600);
+    m
+}
+
+#[test]
+fn serial_blocks_and_live_tuning_get_a_port_each() {
+    let m = servo_tuned("PA10/PA9", "PA3/PA2");
+    let code = generate(&m).unwrap();
+    let tuning = file(&code, "src/tuning.c");
+    assert!(tuning.contains("#include \"tuning_serial.h\"") && tuning.contains("tuning_serial_read()") && !tuning.contains(" serial_read()"));
+    assert!(file(&code, "src/tuning_serial.c").contains("void tuning_serial_interrupt(void)"));
+    assert!(file(&code, "src/tuning_serial.c").contains("921600 bit/s"));
+    assert!(file(&code, "src/serial.c").contains("void serial_interrupt(void)"));
+    let startup = file(&code, "src/startup.c");
+    assert!(startup.contains("[16 + 37] = serial_interrupt") && startup.contains("[16 + 38] = tuning_serial_interrupt"), "{startup}");
+    assert!(file(&code, "CMakeLists.txt").contains("src/tuning_serial.c"));
+    let readme = file(&code, "README.md");
+    assert!(readme.contains("Live tuning's serial port (USART2) runs at 921600 bit/s") && readme.contains("The serial port (USART1) runs at 115200"), "{readme}");
+    assert_eq!(TuningInfo::new(&m).unwrap().baud, 921_600);
+    // it builds and runs: the blocks read their lines on USART1, live tuning answers on USART2
+    let body = format!(
+        r#"
+    const char *text = "\n1.25\n", *tune = "{}";
+    void serial_interrupt(void);
+    void tuning_serial_interrupt(void);
+    int k;
+    board_init(); servo_init(); board_start();
+    printf("usart1 %u usart2 %u\n", (unsigned)(get(0x4001100Cu) & 0x2000u), (unsigned)(get(0x4000440Cu) & 0x2000u));
+    *raw(0x40011000u) = 0x20u;
+    for (; *text; ++text) {{ *raw(0x40011004u) = (uint8_t)*text; serial_interrupt(); }}
+    *raw(0x40011000u) = 0u;
+    *raw(0x40004400u) = 0x20u;
+    for (; *tune; ++tune) {{ *raw(0x40004404u) = (uint8_t)*tune; tuning_serial_interrupt(); }}
+    step(1); printf("%g\n", (double)servo_U.command__angle);
+    *raw(0x40004400u) = 0x80u;
+    for (k = 0; k < 600 && (get(0x4000440Cu) & 0x80u); ++k) {{ tuning_serial_interrupt(); putchar((int)get(0x40004404u)); }}
+    putchar('\n');"#,
+        to_board(&["cBEEF".into()])
+    );
+    let Some(out) = on_fake_chip(&m, "two_ports", &body) else { return };
+    assert!(out.starts_with("usart1 8192 usart2 8192\n1.25\n"), "{out}");
+    let v = TuningInfo::new(&m).unwrap().version;
+    let answer = from_board(&out).first().copied().unwrap_or_default();
+    assert!(answer.starts_with(&format!("i{v:08X}")) && answer.ends_with("BEEF"), "{out}");
+    // two ports on one USART, or on the same pins, are refused
+    let e = generate(&servo_tuned("PA3/PA2", "PD6/PD5")).unwrap_err();
+    assert!(e.contains("not possible on the Nucleo-F446RE") || e.contains("both use USART2"), "{e}");
+    let mut m = parse_model(PI_SERIAL).unwrap();
+    m.target.as_mut().unwrap().tuning = true;
+    let code = generate(&m).unwrap();
+    let main = file(&code, "src/main.c");
+    assert!(main.contains("--tuning DEVICE") && main.contains("tuning_serial_init(tuning)") && main.contains("strcmp(serial, tuning) == 0"), "{main}");
+    for board in ["raspberry_pi_pico", "esp32_devkitc"] {
+        let (blocks, tuning) = if board == "esp32_devkitc" { ("GPIO16/GPIO17", "GPIO3/GPIO1") } else { ("GP5/GP4", "GP1/GP0") };
+        let m = parse_model(&format!(
+            r#"{{"name":"m","dt":0.01,"t_end":1,"target":{{"board":"{board}","tuning":true,"serial_pins":"{blocks}","tuning_pins":"{tuning}"}},"blocks":[
+            {{"id":"r","type":"serial_receive","signals":[{{"name":"x"}}]}},{{"id":"g","type":"gain","k":2}},{{"id":"t","type":"serial_transmit","signals":[{{"name":"y"}}],"period":0.1}}],
+            "connections":[["r","g"],["g","t"]]}}"#
+        ))
+        .unwrap();
+        let code = generate(&m).unwrap();
+        let dir = if board == "esp32_devkitc" { "main" } else { "src" };
+        assert!(file(&code, &format!("{dir}/tuning.c")).contains("tuning_serial_read()"), "{board}");
+        assert!(file(&code, &format!("{dir}/tuning_serial.c")).contains("tuning_serial_write"), "{board}");
+        let same = generate(&parse_model(&serde_json::to_string(&m).unwrap().replace(tuning, blocks)).unwrap()).unwrap_err();
+        assert!(same.contains("need a serial port each"), "{board}: {same}");
+    }
 }
 
 #[cfg(unix)]
@@ -892,7 +969,7 @@ fn on_fake_pi(model: &str, tag: &str, user: &str) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         cmd.arg("-I").arg(fakes.join("macos")); // stand-ins for the Linux headers
     }
-    for f in ["main.c", "board.c", "can.c", "serial.c", "tuning.c", "bus.c", "user.c", "pi.c"] {
+    for f in ["main.c", "board.c", "can.c", "serial.c", "tuning_serial.c", "tuning.c", "bus.c", "user.c", "pi.c"] {
         if d.join("src").join(f).exists() {
             cmd.arg(d.join("src").join(f));
         }
@@ -1182,4 +1259,173 @@ fn a_model_without_pins_builds_with_werror() {
     assert!(file(&generate(&example("blink")).unwrap(), "src/board.c").contains("static void pin_mode("));
     let Some(out) = on_fake_chip(&m, "nopins", "    board_init(); nopins_init(); board_start(); step(3); printf(\"ok\\n\");") else { return };
     assert_eq!(out, "ok\n");
+}
+
+/// A shaft that turns a bit over a turn and a half forward and back, read by an encoder with an
+/// index pulse in each mode.
+fn index_run(mode: &str) -> numera_sim::SimResult {
+    let latch = mode == "latch";
+    let ports = if latch { r#"["e:1","a"],["e:2","s"],["e:3","h"],["e:4","at"],["e:1","a2"]"# } else { r#"["e:1","a"],["e:2","s"],["e:3","h"],["e:1","at"],["e:1","a2"]"# };
+    simulate(
+        &parse_model(&format!(
+            r#"{{"name":"m","dt":0.001,"t_end":4,"blocks":[
+            {{"id":"theta","type":"sine","amplitude":10,"frequency":0.25}},
+            {{"id":"e","type":"encoder","pin":"PA0","pin_b":"PA1","index":"PA2","index_mode":"{mode}","counts":400,"sim_input":true}},
+            {{"id":"a","type":"outport"}},{{"id":"s","type":"outport"}},{{"id":"h","type":"outport"}},{{"id":"at","type":"outport"}},{{"id":"a2","type":"outport"}},
+            {{"id":"q","type":"outport"}}],
+            "connections":[["theta","e"],["theta","q"],{ports}]}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_encoder_index_in_simulation() {
+    let tau = std::f64::consts::TAU;
+    let q = tau / 400.0;
+    for mode in ["reset", "first", "latch"] {
+        let r = index_run(mode);
+        let (theta, a, s, h) = (&r.signals["q"], &r.signals["a"], &r.signals["s"], &r.signals["h"]);
+        // the board's count: the angle in whole counts, sampled
+        let count = |k: usize| (theta[k] / q).round();
+        // the index: where the count passes a whole turn (400 counts): first going up through 400
+        let first = (1..theta.len()).find(|&k| count(k) >= 400.0).unwrap();
+        assert!(h[..first].iter().all(|v| *v == 0.0) && h[first..].iter().all(|v| *v == 1.0), "{mode}: homed");
+        for k in 1..theta.len() {
+            assert!((s[k] - (count(k) - count(k - 1)) * q / 0.001).abs() < 1e-6, "{mode}: speed at {k}");
+            let expect = match mode {
+                // after the first pulse the angle starts at 0 there
+                "first" if k >= first => (count(k) - 400.0) * q,
+                "latch" | "first" => count(k) * q,
+                // on every pulse; between pulses it moves with the shaft
+                _ => a[k - 1] + (count(k) - count(k - 1)) * q,
+            };
+            if mode != "reset" || (count(k) / 400.0).floor() == (count(k - 1) / 400.0).floor() {
+                assert!((a[k] - expect).abs() < 1e-9, "{mode}: angle at {k}: {} not {expect}", a[k]);
+            }
+            if mode == "reset" {
+                assert!(a[k].abs() < tau + q, "{mode}: within a turn of the last pulse at {k}");
+            }
+        }
+        if mode == "reset" {
+            // up past 400: 0 there; back down through 400: just below 0 there; and again at 0 counts
+            assert_eq!(a[first], (count(first) - 400.0) * q);
+            let down = (first..theta.len()).find(|&k| count(k) < 400.0).unwrap();
+            assert!((a[down] - (count(down) - 400.0) * q).abs() < 1e-9);
+            let zero = (down..theta.len()).find(|&k| count(k) < 0.0).unwrap();
+            assert!((a[zero] - count(zero) * q).abs() < 1e-9);
+        }
+        if mode == "latch" {
+            let at = &r.signals["at"];
+            assert_eq!(at[first - 1], 0.0);
+            assert!((at[first] - tau).abs() < 1e-9);
+            assert_eq!(r.signals["a2"], *a);
+        }
+    }
+}
+
+#[test]
+fn stm32_encoders_take_the_count_at_the_index_pulse() {
+    let m = parse_model(
+        r#"{"name":"m","dt":0.001,"t_end":1,"target":{"board":"nucleo_f446re"},"blocks":[
+        {"id":"e","type":"encoder","pin":"PB6","pin_b":"PB7","index":"PC4","counts":400},
+        {"id":"l","type":"encoder","pin":"PA6","pin_b":"PA7","index":"PB5","index_mode":"latch","counts":400,"pull":"up"},
+        {"id":"a","type":"outport"},{"id":"h","type":"outport"},{"id":"la","type":"outport"},{"id":"lat","type":"outport"}],
+        "connections":[["e:1","a"],["e:3","h"],["l:1","la"],["l:4","lat"]]}"#,
+    )
+    .unwrap();
+    let body = r#"
+    void EXTI4_IRQHandler(void);
+    void EXTI9_5_IRQHandler(void);
+    board_init(); m_init(); board_start();
+    printf("exticr %X rtsr %X imr %X apb2 %X\n", (unsigned)get(0x4001380Cu), (unsigned)get(0x40013C08u), (unsigned)get(0x40013C00u), (unsigned)(get(0x40023844u) >> 14 & 1u));
+    *raw(0x40000824u) = 100u;                                                  /* TIM4 */
+    step(1); printf("%.6f %g\n", (double)m_U.e__angle, (double)m_U.e__homed);
+    *raw(0x40000824u) = 150u;
+    *raw(0x40013C14u) = 1u << 4; EXTI4_IRQHandler(); *raw(0x40013C14u) = 0u;   /* the index at 150 */
+    *raw(0x40000824u) = 170u;
+    step(1); printf("%.6f %g\n", (double)m_U.e__angle, (double)m_U.e__homed);
+    *raw(0x40000824u) = 65530u;                                                /* back, past 0 */
+    step(1); printf("%.6f\n", (double)m_U.e__angle);
+    *raw(0x40000424u) = 300u;                                                  /* TIM3 */
+    *raw(0x40013C14u) = 1u << 5; EXTI9_5_IRQHandler(); *raw(0x40013C14u) = 0u;
+    *raw(0x40000424u) = 310u;
+    step(1); printf("%.6f %.6f\n", (double)m_U.l__angle, (double)m_U.l__at_index);"#;
+    let Some(out) = on_fake_chip(&m, "index", body) else { return };
+    let lines: Vec<&str> = out.lines().collect();
+    // PC4 and PB5 on lines 4 and 5 (EXTICR2), on the rising edge
+    assert_eq!(lines[0], "exticr 12 rtsr 30 imr 30 apb2 1");
+    let q = std::f64::consts::TAU / 400.0;
+    assert_eq!(lines[1], format!("{:.6} 0", 100.0 * q));
+    assert_eq!(lines[2], format!("{:.6} 1", 20.0 * q));
+    assert_eq!(lines[3], format!("{:.6}", (20.0 - 176.0) * q));
+    assert_eq!(lines[4], format!("{:.6} {:.6}", 310.0 * q, 300.0 * q));
+}
+
+#[test]
+fn index_pins_that_clash_are_refused() {
+    let enc = |id: &str, a: &str, b: &str, z: &str| format!(r#"{{"id":"{id}","type":"encoder","pin":"{a}","pin_b":"{b}","index":"{z}"}},{{"id":"o{id}","type":"outport"}}"#);
+    let two = format!("{},{}", enc("e", "PB6", "PB7", "PC4"), enc("f", "PA6", "PA7", "PB4"));
+    let e = on_board("nucleo_f446re", &two, r#"["e","oe"],["f","of"]"#).err().unwrap();
+    assert!(e.contains("share interrupt line EXTI4"), "{e}");
+    let e = on_board("nucleo_f446re", &enc("e", "PB6", "PB7", "PB6"), r#"["e","oe"]"#).err().unwrap();
+    assert!(e.contains("used by both e and e"), "{e}");
+    let e = on_board("raspberry_pi_pico", &enc("e", "GP2", "GP3", "GP2"), r#"["e","oe"]"#).err().unwrap();
+    assert!(e.contains("used by both e and e"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_pi_takes_the_count_at_the_index_pulse() {
+    let model = r#"{"name":"pi","dt":0.002,"t_end":1,"target":{"board":"raspberry_pi_4"},"blocks":[
+    {"id":"wheel","type":"encoder","pin":"GPIO5","pin_b":"GPIO6","index":"GPIO13","index_mode":"latch","counts":4,"pull":"up"},
+    {"id":"out","type":"serial_transmit","signals":[{"name":"angle"},{"name":"homed"},{"name":"at"}],"period":0.01}],
+    "connections":[["wheel:1","out:1"],["wheel:3","out:2"],["wheel:4","out:3"]]}"#;
+    let user = r#"#include "user.h"
+#include <linux/gpio.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+extern int fake_edges;
+static void edge(unsigned pin, int up)
+{
+    static uint32_t n;
+    struct gpio_v2_line_event e;
+    memset(&e, 0, sizeof e);
+    e.id = up ? GPIO_V2_LINE_EVENT_RISING_EDGE : GPIO_V2_LINE_EVENT_FALLING_EDGE;
+    e.offset = pin;
+    e.seqno = ++n;
+    if (write(fake_edges, &e, sizeof e) != (ssize_t)sizeof e) raise(SIGABRT);
+}
+void user_init(void) { }
+void user_before_step(void) { }
+void user_after_step(void) { printf("%.6f %g %.6f\n", (double)pi_U.wheel__angle, (double)pi_U.wheel__homed, (double)pi_U.wheel__at_index); }
+void user_idle(void)
+{
+    if (steps == 1u) {
+        edge(5, 1); edge(6, 1);      /* two counts forward */
+        edge(13, 1);                 /* the index */
+        edge(5, 0); edge(13, 0);     /* and one more */
+    }
+    if (steps == 2u) raise(SIGTERM);
+}
+"#;
+    let Some(d) = on_fake_pi(model, "piindex", user) else { return };
+    let out = run(&mut Command::new(d.join("pi")));
+    let q = std::f64::consts::TAU / 4.0;
+    assert!(out.starts_with(&format!("{:.6} 0 {:.6}\n{:.6} 1 {:.6}\n", 0.0, 0.0, 3.0 * q, 2.0 * q)), "{out}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_pi_builds_with_a_port_for_live_tuning() {
+    let model = PI_SERIAL.replace(r#""target":{"board":"raspberry_pi_4"}"#, r#""target":{"board":"raspberry_pi_4","tuning":true,"tuning_baud":230400}"#);
+    let user = "#include \"user.h\"\nvoid user_init(void) { }\nvoid user_before_step(void) { }\nvoid user_after_step(void) { }\nvoid user_idle(void) { }\n";
+    let Some(d) = on_fake_pi(&model, "pi_two_ports", user) else { return };
+    let readme = std::fs::read_to_string(d.join("README.md")).unwrap();
+    assert!(readme.contains("Live tuning has a serial port of its own, at 230400 bit/s"), "{readme}");
+    std::fs::remove_dir_all(d).unwrap();
 }

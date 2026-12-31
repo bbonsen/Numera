@@ -1,7 +1,7 @@
 //! Raspberry Pi: a Linux program with a real-time loop. It talks to the kernel's own
 //! interfaces (GPIO character device, PWM in sysfs, SocketCAN), so it needs no libraries.
 
-use super::{check_bus, check_can, check_serial, frame_length, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, BusUse, BUS_H, SERIAL_H, USER_C, USER_H};
+use super::{check_bus, check_can, check_serial, tuning_baud, tuning_port, SerialUse, frame_length, io_code, line_of, message_bytes, Access, BoardInfo, Io, IoCode, BusUse, BUS_H, SERIAL_H, USER_C, USER_H};
 use crate::codegen::c_num;
 use crate::model::{BlockKind, Model, Pull, Target};
 use std::collections::HashMap;
@@ -44,10 +44,14 @@ pub struct Plan<'a> {
     pins: HashMap<&'a str, u8>,
     /// Pin B of each encoder.
     pins_b: HashMap<&'a str, u8>,
+    /// The index pin of each encoder that has one.
+    pins_z: HashMap<&'a str, u8>,
     /// Number of each digital input, digital output, PWM output and encoder in its C table.
     index: HashMap<&'a str, usize>,
     has_can: bool,
     has_serial: bool,
+    /// What the serial ports are for; with both, live tuning has a device of its own.
+    pub(super) serial_use: SerialUse,
     bus: BusUse<'a>,
 }
 
@@ -59,9 +63,10 @@ impl<'a> Plan<'a> {
             errors.push(format!("dt = {} s: the sample time on the {NAME} must be 100 µs to 1 s", model.dt));
         }
         let (has_can, _) = check_can(model, ios, &mut errors);
-        let has_serial = check_serial(model, ios, &mut errors);
+        let serial_use = check_serial(model, ios, &mut errors);
+        let has_serial = serial_use.any();
         let bus = check_bus(model, ios, &|f| f, &mut errors);
-        let (mut pins, mut pins_b, mut index) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let (mut pins, mut pins_b, mut pins_z, mut index) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let mut used: HashMap<u8, &str> = HashMap::new();
         if has_serial {
             used.extend([(14, "the serial port"), (15, "the serial port")]);
@@ -118,8 +123,11 @@ impl<'a> Plan<'a> {
                 Some(n)
             };
             let n = claim(pin);
-            if let BlockKind::Encoder { pin_b, .. } = &io.kind {
+            if let BlockKind::Encoder { pin_b, index: z, .. } = &io.kind {
                 pins_b.extend(claim(pin_b).map(|b| (id, b)));
+                if let Some(z) = z {
+                    pins_z.extend(claim(z).map(|z| (id, z)));
+                }
             }
             let Some(n) = n else { continue };
             if let BlockKind::PwmOut { frequency, .. } = &io.kind {
@@ -139,7 +147,7 @@ impl<'a> Plan<'a> {
             index.insert(id, counts[kind]);
             counts[kind] += 1;
         }
-        if errors.is_empty() { Ok(Plan { target, ios, pins, pins_b, index, has_can, has_serial, bus }) } else { Err(errors.join("\n")) }
+        if errors.is_empty() { Ok(Plan { target, ios, pins, pins_b, pins_z, index, has_can, has_serial, serial_use, bus }) } else { Err(errors.join("\n")) }
     }
 }
 
@@ -156,7 +164,13 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
     if plan.has_serial {
         let init = "/* Returns 0, or -1 after printing what is wrong. */\nint serial_init(const char *device);";
         add("src/serial.h", head.clone() + &SERIAL_H.replace("@init@", init));
-        add("src/serial.c", head.clone() + &SERIAL_C.replace("@baud@", &plan.target.serial_baud.to_string()));
+        let baud = if plan.serial_use.blocks { plan.target.serial_baud } else { tuning_baud(plan.target) };
+        add("src/serial.c", head.clone() + &SERIAL_C.replace("@baud@", &baud.to_string()));
+    }
+    if plan.serial_use.two() {
+        let init = "/* Returns 0, or -1 after printing what is wrong. */\nint serial_init(const char *device);";
+        add("src/tuning_serial.h", head.clone() + &tuning_port(&SERIAL_H.replace("@init@", init)));
+        add("src/tuning_serial.c", head.clone() + &tuning_port(&SERIAL_C.replace("@baud@", &tuning_baud(plan.target).to_string())));
     }
     let has_bus = plan.bus.i2c || !plan.bus.spi.is_empty();
     if has_bus {
@@ -166,7 +180,7 @@ pub fn project(model: &Model, name: &str, plan: &Plan, files: &mut Vec<(String, 
     }
     add("src/user.h", head.clone() + &USER_H.replace("@name@", name));
     add("src/user.c", USER_C.to_string());
-    add("CMakeLists.txt", CMAKE.replace("@name@", name).replace("@can@", &(when(plan.has_can, " src/can.c").to_string() + when(plan.has_serial, " src/serial.c") + when(plan.target.tuning, " src/tuning.c") + when(has_bus, " src/bus.c"))));
+    add("CMakeLists.txt", CMAKE.replace("@name@", name).replace("@can@", &(when(plan.has_can, " src/can.c").to_string() + when(plan.has_serial, " src/serial.c") + when(plan.serial_use.two(), " src/tuning_serial.c") + when(plan.target.tuning, " src/tuning.c") + when(has_bus, " src/bus.c"))));
     add("aarch64-linux-gnu.cmake", TOOLCHAIN_CMAKE.to_string());
     let up = if plan.has_can {
         let loopback = if plan.target.can_loopback { " loopback on" } else { "" };
@@ -194,9 +208,11 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
             read_volts: &|_| unreachable!("the plan refuses analog inputs"),
             write_duty: &|id, duty| format!("board_write_duty({}u, {duty})", plan.index[id]),
             read_counts: &|id| format!("board_read_counts({}u)", plan.index[id]),
+            read_counts_index: &|id| format!("board_read_counts_index({}u, &at, &index)", plan.index[id]),
         },
     );
     let (can, serial, tuning) = (plan.has_can, plan.has_serial, plan.target.tuning);
+    let two = plan.serial_use.two();
     let bus = plan.bus.i2c || !plan.bus.spi.is_empty();
     let encoders = !plan.pins_b.is_empty();
     let both = |a: &'static str, b: &'static str| when(can, a).to_string() + when(serial, b);
@@ -204,21 +220,25 @@ fn main_c(model: &Model, name: &str, plan: &Plan) -> String {
         .replace("@NAME@", &name.to_uppercase())
         .replace("@period@", &format!("{}L", (model.dt * 1e9).round() as i64))
         .replace("@dt@", &c_num(model.dt))
-        .replace("@include@", &(both("#include \"can.h\"\n", "#include \"serial.h\"\n") + when(tuning, "#include \"tuning.h\"\n") + when(bus, "#include \"bus.h\"\n")))
+        .replace("@include@", &(both("#include \"can.h\"\n", "#include \"serial.h\"\n") + when(two, "#include \"tuning_serial.h\"\n") + when(tuning, "#include \"tuning.h\"\n") + when(bus, "#include \"bus.h\"\n")))
         .replace("@tune@", when(tuning, "        tuning_receive();\n"))
         .replace("@show@", when(tuning, "        tuning_send();\n"))
-        .replace("@usage@", &both(" [--can INTERFACE]", " [--serial DEVICE]"))
-        .replace("@var@", &both("    const char *can = \"can0\";\n", "    const char *serial = \"/dev/serial0\";\n"))
+        .replace("@usage@", &(both(" [--can INTERFACE]", " [--serial DEVICE]") + when(two, " [--tuning DEVICE]")))
+        .replace("@var@", &(both("    const char *can = \"can0\";\n", "    const char *serial = \"/dev/serial0\";\n") + when(two, "    const char *tuning = \"/dev/ttyUSB0\";\n")))
         .replace(
             "@arg@",
-            &both(
+            &(both(
                 "        else if (strcmp(argv[i], \"--can\") == 0 && i + 1 < argc) can = argv[++i];\n",
                 "        else if (strcmp(argv[i], \"--serial\") == 0 && i + 1 < argc) serial = argv[++i];\n",
-            ),
+            ) + when(two, "        else if (strcmp(argv[i], \"--tuning\") == 0 && i + 1 < argc) tuning = argv[++i];\n")),
         )
         .replace(
             "@init@",
             &(both("    if (can_init(can) != 0) return 1;\n", "    if (serial_init(serial) != 0) return 1;\n")
+                + when(
+                    two,
+                    "    if (strcmp(serial, tuning) == 0) {\n        fprintf(stderr, \"the serial blocks and live tuning need a serial port each, but both are %s: give live tuning another with --tuning DEVICE\\n\", serial);\n        return 1;\n    }\n    if (tuning_serial_init(tuning) != 0) return 1;\n",
+                )
                 + when(bus, "    if (bus_init() != 0) return 1;\n")
                 + if init.is_empty() { "" } else { "    devices_init();\n" }),
         )
@@ -251,7 +271,8 @@ fn board_c(plan: &Plan) -> String {
             }
             BlockKind::Encoder { pull, .. } => {
                 let (a, b) = (plan.pins[id.as_str()], plan.pins_b[id.as_str()]);
-                let _ = writeln!(encoders, "    {{ {a}u, {b}u, {}, -1, 0, 0, 0u }},  /* {id} */", bias(*pull));
+                let z = plan.pins_z.get(id.as_str()).map_or(-1, |z| *z as i32);
+                let _ = writeln!(encoders, "    {{ {a}u, {b}u, {}, -1, 0, 0, 0u, {z}, 0 }},  /* {id} */", bias(*pull));
             }
             BlockKind::DigitalOut { invert, safe, .. } => {
                 let _ = writeln!(outs, "    {{ {}u, {}, -1 }},  /* {id} */", plan.pins[id.as_str()], ((*safe != 0.0) != *invert) as u8);
@@ -352,9 +373,10 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
                 pwm.extend(PWM_PINS.iter().find(|p| p.0 == plan.pins[io.id.as_str()]));
                 (pin.as_str(), format!("PWM, {frequency} Hz"))
             }
-            BlockKind::Encoder { pin, pin_b, counts, .. } => {
-                both = format!("{pin}, {pin_b}");
-                (both.as_str(), format!("encoder, {counts} counts per turn, 3.3 V at most"))
+            BlockKind::Encoder { pin, pin_b, counts, index, index_mode, .. } => {
+                both = format!("{pin}, {pin_b}") + &index.as_ref().map(|z| format!(", {z}")).unwrap_or_default();
+                let z = super::index_text(index.is_some(), *index_mode);
+                (both.as_str(), format!("encoder{z}, {counts} counts per turn, 3.3 V at most"))
             }
             BlockKind::SerialReceive { signals, .. } => ("serial", format!("receives {}", line_of(signals))),
             BlockKind::SerialTransmit { signals, .. } => ("serial", format!("sends {}", line_of(signals))),
@@ -395,12 +417,21 @@ fn readme(model: &Model, name: &str, plan: &Plan) -> String {
         );
     }
     if plan.has_serial {
+        let two = plan.serial_use.two();
+        let baud = if plan.serial_use.blocks { plan.target.serial_baud } else { tuning_baud(plan.target) };
         let _ = writeln!(
             s,
-            "\nSerial port: it runs at {} bit/s with RX on GPIO15 and TX on GPIO14 (3.3 V). In `sudo raspi-config`, under\nInterface Options, Serial Port: switch the login shell off and the port hardware on, then restart. For a USB\nadapter instead, start the program with `--serial /dev/ttyUSB0`.\n{}",
-            plan.target.serial_baud,
-            super::serial_readme(plan.target)
+            "\nSerial port: it runs at {baud} bit/s with RX on GPIO15 and TX on GPIO14 (3.3 V). In `sudo raspi-config`, under\nInterface Options, Serial Port: switch the login shell off and the port hardware on, then restart. For a USB\nadapter instead, start the program with `--serial /dev/ttyUSB0`.\n{}",
+            super::serial_readme(plan.target.tuning && !two)
         );
+        if two {
+            let _ = writeln!(
+                s,
+                "\nLive tuning has a serial port of its own, at {} bit/s: by default a USB serial adapter, `/dev/ttyUSB0`;\nname another with `--tuning DEVICE`. It must not be the serial blocks' port.\n{}",
+                tuning_baud(plan.target),
+                super::serial_readme(true)
+            );
+        }
     }
     if has_bus {
         let mut lines = String::new();
@@ -553,6 +584,8 @@ void board_write_pin(unsigned k, int high);
 void board_write_duty(unsigned k, double duty);
 /* Counts of encoder k since the last call. */
 int32_t board_read_counts(unsigned k);
+/* The same for an encoder with an index pin; *index: a pulse came, *at counts after the last call. */
+int32_t board_read_counts_index(unsigned k, int32_t *at, int32_t *index);
 
 extern volatile uint32_t encoder_lost;  /* times that edges came too fast to count */
 extern volatile uint32_t steps;     /* steps done */
@@ -631,6 +664,7 @@ static struct {
     int fd;
     int level_a, level_b;
     uint32_t seen;  /* number of the last edge */
+    int z, level_z;  /* the index pin (-1: none) */
 } encoders[] = {
 @table@};
 
@@ -644,11 +678,12 @@ static int encoders_init(void)
         memset(&r, 0, sizeof r);
         r.offsets[0] = encoders[k].a;
         r.offsets[1] = encoders[k].b;
-        r.num_lines = 2;
+        r.offsets[2] = encoders[k].z < 0 ? 0u : (unsigned)encoders[k].z;
+        r.num_lines = encoders[k].z < 0 ? 2u : 3u;
         r.event_buffer_size = 1024;
         strcpy(r.consumer, "numera");
         r.config.flags = GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_RISING | GPIO_V2_LINE_FLAG_EDGE_FALLING | encoders[k].bias;
-        v.mask = 3;
+        v.mask = encoders[k].z < 0 ? 3u : 7u;
         v.bits = 0;
         if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &r) != 0 || fcntl(r.fd, F_SETFL, O_NONBLOCK) != 0
             || ioctl(r.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &v) != 0) {
@@ -658,14 +693,18 @@ static int encoders_init(void)
         encoders[k].fd = r.fd;
         encoders[k].level_a = (int)(v.bits & 1u);
         encoders[k].level_b = (int)(v.bits >> 1 & 1u);
+        encoders[k].level_z = (int)(v.bits >> 2 & 1u);
     }
     return 0;
 }
 
-int32_t board_read_counts(unsigned k)
+/* The index pulses too: *index when one began, after *at of the counts. */
+int32_t board_read_counts_index(unsigned k, int32_t *at, int32_t *index)
 {
     struct gpio_v2_line_event e[64];
     int32_t moved = 0;
+    *at = 0;
+    *index = 0;
     ssize_t n;
     do {
         size_t i;
@@ -676,7 +715,13 @@ int32_t board_read_counts(unsigned k)
                 ++encoder_lost;
                 encoders[k].seen = e[i].seqno;
             }
-            if (e[i].offset == encoders[k].a) {
+            if ((int)e[i].offset == encoders[k].z) {
+                if (level && !encoders[k].level_z) {
+                    *at = moved;
+                    *index = 1;
+                }
+                encoders[k].level_z = level;
+            } else if (e[i].offset == encoders[k].a) {
                 if (level == encoders[k].level_a) continue;
                 encoders[k].level_a = level;
                 moved += level != encoders[k].level_b ? 1 : -1;
@@ -688,6 +733,12 @@ int32_t board_read_counts(unsigned k)
         }
     } while (n == (ssize_t)sizeof e);
     return moved;
+}
+
+int32_t board_read_counts(unsigned k)
+{
+    int32_t at, index;
+    return board_read_counts_index(k, &at, &index);
 }
 "#;
 

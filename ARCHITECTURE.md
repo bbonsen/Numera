@@ -2089,7 +2089,22 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
 - **Encoders and the serial port** (both targets): `encoder` uses a timer in encoder mode on the
   STM32 and edge events on the Pi; in simulation it samples and counts like the board.
   `serial_receive` and `serial_transmit` exchange lines of numbers as text, with conversions of
-  their own (no `printf`); damaged or overrun lines are dropped. Later: index pulses, a second serial port.
+  their own (no `printf`); damaged or overrun lines are dropped. An `index` pin (Z) on the encoder
+  resets the angle on every pulse, on the first (homing) or latches it (`index_mode`), with the
+  outputs `homed` and `at_index`. Every board takes the count at the pulse itself through one
+  function, `board_read_counts_index(k, &at, &index)`: the counts since the last read and those
+  before the pulse, read together; the reset or latch is the same generated C for all boards. The
+  STM32 reads the timer in an EXTI interrupt (one line per pin number, so index pins with equal
+  numbers are refused), the Pico in its edge interrupt, the ESP32 in a GPIO interrupt that reads
+  the PCNT unit, the Pi among the encoder's edge events. In simulation a sampled script block
+  counts like the board and makes the pulse where the angle passes a whole turn.
+- **A second serial port** (STM32, Pico, ESP32, Pi): with serial blocks and live tuning both on,
+  live tuning gets a port of its own (`tuning_pins`, `tuning_baud`; by default the board's first
+  pair, the blocks keep `serial_pins`). `serial_pairs` in `firmware/mod.rs` picks the pairs and
+  refuses equal ones; each board refuses two pairs on one UART and pins in use. The second
+  driver is the board's own serial driver with its names changed (`tuning_port`: `serial_…` →
+  `tuning_serial_…`, `tuning_serial.c/.h`), and `tuning.c` is pointed at it, as the desktop
+  target points it at UDP. On the Pi the second port is a device given at start (`--tuning`).
 - **I²C and SPI** (both targets): `i2c_read`/`i2c_write` and `spi_read`/`spi_write` move up to 32
   bytes per transfer, with signals packed as in CAN messages (the same C helpers) and `setup`
   transfers once at start-up. The STM32 drivers are polled register code (the F4's I²C controller,

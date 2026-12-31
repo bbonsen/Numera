@@ -381,7 +381,7 @@ pub fn prepare_model_setting(v: &serde_json::Value, it: &mut Interpreter, base: 
 
 /// Keys whose text values are names or code, not expressions.
 const TEXT_KEYS: &[&str] = &[
-    "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "pull", "cs", "style", "colors",
+    "id", "type", "name", "solver", "init", "signs", "interp", "extrap", "op", "function", "reset", "file", "code", "initial", "pin", "pin_b", "index", "index_mode", "pull", "cs", "style", "colors",
     "distribution", "control", "trigger", "conditions", "names", "select", "signal", "side", "actions", "decisions", "bus_type", "interface", "left", "right", "connection", "topic", "field", "method",
 ];
 /// Keys that are handled separately (nested diagrams, chart structure, editor data).
