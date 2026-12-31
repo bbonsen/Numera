@@ -513,6 +513,36 @@ two signed 32-bit signals in each, from message 0x600 to the board and from 0x68
 bench uses SocketCAN on Linux (`--can can0`) or CAN frames in UDP datagrams. Live tuning keeps the
 serial port.
 
+Live I/O in the app's own real-time run (`numera-kernel/src/live_links.rs`, round 13). Each
+connection has a thread of its own, so a step only takes what arrived and hands over what to send:
+
+- serial ports (`serial.rs`, now also `COM3` on Windows through kernel32, no extra crate:
+  type-checked for Windows but not yet tried on one), and lines of numbers in UDP datagrams;
+- CAN as 16- or 72-byte datagrams (the desktop target's format), slcan/LAWICEL USB adapters on a
+  serial port (`C`, `S0`–`S8`, `O`, then `t`/`T` frames; classic CAN only), and SocketCAN on Linux.
+
+`LiveLinks` is the engine's `LiveIo` (`numera_sim::live`) for `can_receive`, `can_transmit`,
+`serial_receive` and `serial_transmit`: it decodes and encodes with `firmware::codec`, the
+generated C's DBC packing and number lines (compared bit for bit with that C in its tests), and
+the runner times `new`, `timed_out` and the periods. A run has one serial connection (a stored
+`serial` or `udp` one) and one CAN connection (`can` or `udp`); blocks without one are simulated,
+and nothing is sent anywhere unless the run names it. On stop, error and end each sending block
+with a safe value (its `safe` field, one number per signal, or `set_safe`) sends it once; a port waits (at most 1 s) until those bytes are
+out, then closes. Stored settings: serial `{ port, baud: 115200 }`; udp `{ host: "127.0.0.1",
+port, local_port: 0 }`; can `{ interface }` (SocketCAN) or `{ port, bitrate: 500000 }` (slcan).
+`live_links::test(kind, settings)` opens and closes one without sending anything on a bus;
+`check_settings` and `address_text` check and show the settings for desktop's stored connections. A
+connection that fails for good (`LiveIo::error`) stops the run. `LiveLinks::new(serial, can,
+read, write)` serves receiving blocks only with `read` and sending blocks only with `write`.
+
+Adapters that need their maker's driver are not there yet. PEAK (PCAN-USB) needs PCANBasic
+(`PCANBasic.dll` on Windows, `libPCBUSB` on macOS) loaded at run time: `CAN_Initialize(channel,
+bitrate)`, `CAN_Read`/`CAN_Write` of `TPCANMsg`, `CAN_Uninitialize`; on Linux its adapters are
+SocketCAN interfaces already. Kvaser needs CANlib (`canlib32.dll`, `libcanlib.so`): `canOpenChannel`,
+`canSetBusParams`, `canBusOn`, `canRead`/`canWrite`, `canBusOff`, `canClose`. Both would be a
+`Device` like the others, loading the library with `LoadLibrary`/`dlopen` so Numera needs no
+build-time dependency, and both need the user to install the maker's driver and library.
+
 `--lockstep` makes the board's timer the only clock: the bench (run with `--lockstep`) takes a step
 whenever the board's outputs of a step have arrived, and answers at once, so the board's next step
 has its numbers. Then the delay is exactly one step, on the subsystem's inputs, and `expected.nsim`
@@ -534,6 +564,21 @@ step late now and then; the run then goes on from the present instead of hurryin
 From the language: `[t, y, names] = simulate("motor_speed.nsim")`, and in real time
 `[t, y, names, info] = simulate("motor_speed.nsim", "RealTime", 1, "Duration", 5)`, where `info` holds the
 steps, overruns, latest step and load.
+
+**Live data.** Knobs, sliders, toggles and push buttons are set from the dashboard while a model runs in
+real time; `live_in` and `live_out` blocks take and send values on a live connection of the computer,
+named in the model (its address and passwords stay on the computer), and the CAN and serial blocks use
+the same path. Without a connection they run as in a simulation. The connection `loopback` needs no
+network: `examples/live_dashboard.nsim` runs a room's thermostat whose sensor reading goes through it,
+e.g. `simulate("live_dashboard.nsim", "RealTime", 1, "Duration", 60)`. For programs around the
+simulator: implement `numera_sim::live::LiveIo` and run `realtime::simulate_realtime_live`.
+
+**Connections** for live data are stored on the computer (Connections for live data, in the command
+palette): MQTT (`mqtt://`, or `mqtts://` with TLS) and HTTP (`http://`, `https://`) with a user name and
+password or a token, and later serial, UDP and CAN. A real-time run started from the editor shows first what
+it will read and write, and reading and writing are allowed separately; a model from elsewhere connects to
+nothing until trusted. Runs started from code (`simulate(..., "RealTime", 1)`) use the stored connections
+and may read and write.
 
 More examples: `digital_control.nsim` (a sampled PI controller in a subsystem, with
 code generation), `bouncing_ball.nsim` (adaptive solver, an integrator reset by a

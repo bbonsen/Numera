@@ -1736,7 +1736,8 @@ and that part of the diagram stays out of the firmware. See <code>examples/motor
 while its chip select pin is low and reads the answer; the write blocks send their inputs. Signals are written as in a DBC file, with the
 bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up. See <code>examples/converters.nsim</code>.</p>
 <p><b>Live tuning.</b> Set <b>Live tuning</b> to yes in the model's board settings, generate and flash the program, and press
-<b>Live tuning</b> above the diagram. Choose the serial port and connect: from then on each change of a parameter in the diagram
+<b>Live tuning</b> above the diagram. Choose the serial port (<code>/dev/cu.usb…</code> on macOS, <code>/dev/ttyACM0</code> on Linux,
+<code>COM3</code> and the like on Windows, where it has not been tried on a real computer yet) and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
 appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
 On the command line: <code>numera tune model.nsim</code>. Gains, limits, constants, PID settings and the coefficients of transfer
@@ -1765,6 +1766,58 @@ a step whenever the board's outputs arrive, so its log follows <code>expected.ns
 to the stop time or until Stop. The plots scroll while it runs, and each change of a number in the diagram is taken between two
 steps; other changes wait for the next run. The bar above the plots shows the overruns (steps that ended late) and the load of a step.
 In code: <code>[t, y, names, info] = simulate("model.nsim", "RealTime", 1)</code>.</p>
+<p><b>Live data and dashboard controls.</b> A <b>knob</b> or <b>slider</b> (a value between <b>min</b> and <b>max</b>, in steps of
+<b>step</b>; 0 is any value), a <b>toggle</b> (<b>on</b> or <b>off</b>) and a <b>push button</b> (<b>on</b> while held, else <b>off</b>) are
+sources set from the model's dashboard while it runs in real time; turning one is a write between two steps, not a new start. In a
+simulation and in generated C they are constants (tunable on a board with live tuning). A <b>live in</b> block takes a value from a
+live connection of the computer: <b>connection</b> is its name (its address and passwords are stored on the computer, never in the
+model), <b>topic</b> the MQTT topic or HTTP path, <b>field</b> a field of a JSON message (<code>data.temp</code>). Until the first message it
+puts out its <b>value</b>; with <b>status</b> it also has <b>new</b> (1 in the step that took a message) and <b>timed_out</b> (1 without a
+message for <b>timeout</b> seconds), as the CAN receive block. A <b>live out</b> block sends its input when it changes, or every
+<b>period</b>. Without a live connection (a simulation, or not connected) they run on their value or, with <b>sim input</b>, on their
+input, and CAN and serial blocks get their live data the same way. The connection <code>loopback</code> needs no network: what a live
+out sends to a topic, the live in blocks of that topic read one step later. See <code>examples/live_dashboard.nsim</code>, and in code
+<code>[t, y, names, info] = simulate("live_dashboard.nsim", "RealTime", 1, "Duration", 60)</code>; <code>"Live", false</code> runs
+without live connections, and <code>info</code> counts the live values taken, sent and timed out.</p>
+<p><b>Connections.</b> Live data comes from and goes to <b>connections</b>: an MQTT broker, an HTTP server, a serial port,
+UDP or a CAN bus. Open <b>Connections for live data</b> from the command palette (or from a live block's properties) to add,
+change, test and remove them. A connection is a name, a kind and its settings, stored on this computer only (in
+<code>connections.json</code> in Numera's settings folder, readable by you only). A model holds only the name, so it can be
+shared without its addresses, passwords or tokens; on another computer, add a connection of the same name there.
+Passwords and tokens are never shown again, and never go into a model, notebook, export, log or error message.</p>
+<ul>
+  <li><b>MQTT</b> (3.1.1): an address <code>mqtt://host:1883</code>, an optional user name and password, client id,
+  keep-alive and clean session. Numera subscribes and publishes with QoS 0 or 1, takes retained messages, keeps the connection
+  alive and connects again by itself when the broker goes away (it subscribes again and resends unacknowledged QoS 1
+  messages).</li>
+  <li><b>HTTP</b>: an address <code>http://host:8080/api</code>, with a user name and password (Basic) or a token
+  (<code>Authorization: Bearer</code>). A live block reads with a GET at an interval, or sends with POST or PUT, to a path after the
+  connection's address. A slow server never holds a run up: a value not sent yet is replaced by a newer one.</li>
+  <li><b>Payloads.</b> A message or answer is read as a number (<code>21.5</code>), a text with a number in it
+  (<code>21.5 °C</code>), <code>true</code>/<code>false</code>/<code>on</code>/<code>off</code>, or JSON with a <b>field</b> to pick:
+  <code>temp</code>, <code>sensors.0.value</code> or <code>sensors[0].value</code>. Sent values are a plain number, or
+  <code>{"field": value}</code> with a field.</li>
+  <li><b>Encryption.</b> <code>mqtts://</code> (port 8883) and <code>https://</code> (443) are encrypted with TLS. The server's
+  certificate and name are always checked, against this computer's own certificates; for a broker or server with a CA of its own
+  (such as a Mosquitto with a self-made certificate), give that CA's PEM file as <b>CA file</b>, which is then trusted instead.
+  There is no way to skip the check. For servers that want a client certificate, give <b>client cert.</b> and <b>client key</b>
+  (PEM files; only their paths are stored). A password or token sent to another computer over plain <code>mqtt://</code> or
+  <code>http://</code> can be read by anyone on the network between: the dialog warns before you save one, and before a run.</li>
+  <li><b>Safety.</b> Opening a model never connects to anything. Before a run that uses connections, Numera shows what it will read and
+  where it will write, and you allow <b>reading</b> and <b>writing</b> separately (writing is off until you tick it). A model from
+  elsewhere (see Files from elsewhere) connects to nothing until you trust it. In <code>numera web</code> all of this goes through the
+  session's token, like every other call. A point that is not allowed, or whose connection is missing, runs as in a
+  simulation, and the run's status says why. A real-time run started from code
+  (<code>simulate("model.nsim", "RealTime", 1)</code>) uses the stored connections and may read and write: code runs only when you
+  run it, and a file from elsewhere only once you trust it.</li>
+</ul>
+<p><b>Live CAN and serial.</b> In a real-time run the CAN receive and transmit blocks use the computer's CAN connection chosen for the
+run, and the serial blocks its serial connection: a serial port (<code>COM3</code> on Windows, where it has not been tried on a real
+computer yet), an slcan USB adapter (the usual way to a CAN bus on macOS and Windows; classic CAN, not CAN FD), a SocketCAN
+interface such as <code>can0</code> on Linux, or UDP (a line of numbers, or a CAN frame as the desktop program sends it, in each
+datagram). The messages and lines are read and written exactly as on a board, with the same <b>new</b> and <b>timed out</b>
+outputs; a block without a connection runs as in a simulation. A transmit block's <b>safe</b> (one number per signal) is sent once
+when the run ends, is stopped or fails, before the port closes.</p>
 <p><b>FMUs.</b> A Functional Mock-up Unit (<code>.fmu</code>, FMI 2.0 or 3.0) is a model from another tool. The <b>FMU</b> block
 (under Custom) runs one: set its <b>file</b> (relative to the model file) and its Real, Integer and Boolean inputs and outputs become the block's ports (a Boolean is 0 or 1).
 As a <b>co-simulation</b> the FMU takes a step every <b>ts</b> (by default its own step size) with the inputs held over the step,
@@ -1795,6 +1848,56 @@ makes an FMU of a model from its generated C: its inports are the FMU's inputs, 
 models without sampled blocks, modes or events; the FMU holds its C sources and, with a C compiler, a binary for this computer. A
 co-simulation of it steps whole steps of <b>dt</b> from t = 0; one instance runs at a time. <code>examples/fmu_roundtrip.nm</code>
 exports <code>fmu_plant.nsim</code> and runs it in <code>fmu_host.nsim</code>.</p>`,
+    },
+    {
+      id: "dashboard",
+      title: "Dashboards",
+      html: `
+<p>Every block diagram has a <b>dashboard</b>: dials, bars, numbers, lights and plots that show signals while the model runs, and
+knobs, sliders, switches and buttons that change it. Switch between <b>Diagram</b> and <b>Dashboard</b> above the diagram. The dashboard
+is saved in the <code>.nsim</code> file (under <code>dashboard</code>), so undo, copy and save take it along; older files simply have none.</p>
+<figure class="help-shot help-dash"><svg viewBox="0 0 520 170" role="img" aria-label="A dashboard with a knob, a dial, a switch, a light and a plot">
+  <g fill="none" stroke="var(--line)"><rect x="4" y="4" width="100" height="160" rx="9"/><rect x="112" y="4" width="140" height="160" rx="9"/><rect x="260" y="4" width="90" height="50" rx="9"/><rect x="260" y="62" width="90" height="102" rx="9"/><rect x="358" y="4" width="158" height="160" rx="9"/></g>
+  <g font-family="var(--sans)" font-size="11" font-weight="600" fill="var(--muted)"><text x="14" y="22">Setpoint</text><text x="122" y="22">Room</text><text x="270" y="34">Heater</text><text x="270" y="80">Heating</text><text x="368" y="22">T</text></g>
+  <path d="M33 118A30 30 0 1 1 75 118" fill="none" stroke="var(--line)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M33 118A30 30 0 0 1 70 70" fill="none" stroke="var(--accent)" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="54" cy="97" r="18" fill="var(--bg)" stroke="var(--line)"/><path d="M54 97l9-12" stroke="var(--accent)" stroke-width="3" stroke-linecap="round"/>
+  <text x="54" y="150" text-anchor="middle" font-family="var(--mono)" font-size="13" font-weight="600" fill="var(--text)">21 °C</text>
+  <path d="M146 124A42 42 0 1 1 218 124" fill="none" stroke="var(--line)" stroke-width="7" stroke-linecap="round"/>
+  <path d="M207 63A42 42 0 0 1 218 124" fill="none" stroke="#e03131" stroke-opacity=".4" stroke-width="7"/>
+  <path d="M146 124A42 42 0 0 1 196 56" fill="none" stroke="var(--accent)" stroke-width="7" stroke-linecap="round"/>
+  <path d="M182 94L197 62" stroke="var(--text)" stroke-width="2.5" stroke-linecap="round"/><circle cx="182" cy="94" r="4" fill="var(--text)"/>
+  <text x="182" y="152" text-anchor="middle" font-family="var(--mono)" font-size="13" font-weight="600" fill="var(--text)">22.6 °C</text>
+  <rect x="312" y="18" width="30" height="18" rx="9" fill="var(--accent-soft)" stroke="var(--accent)"/><circle cx="333" cy="27" r="6" fill="var(--accent)"/>
+  <circle cx="305" cy="118" r="17" fill="#2f9e44" style="filter: drop-shadow(0 0 6px #2f9e44)"/>
+  <g fill="none" stroke="var(--line)"><path d="M372 40v108h136"/><path d="M372 70h136M372 100h136M372 130h136" stroke-opacity=".5"/></g>
+  <path d="M372 60h136" stroke="#e03131" stroke-width="1.5"/><path d="M372 138C400 130 430 105 460 85S500 66 508 64" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+</svg><figcaption>A dashboard: a knob sets the setpoint, a dial shows the room's temperature with a red zone, a switch and a light, and the live plot of a scope.</figcaption></figure>
+<p><b>Widgets that show a signal</b>: <b>dial</b>, <b>bar</b> (a level that fills; upright or across, by its shape), <b>number</b>, <b>LED</b>
+and <b>scope</b> (the live plot of a scope block). Any output of any block can be shown, also inside subsystems and also when it goes to
+no scope. Each has a range, a unit, the number of digits and <b>coloured zones</b>, written as <code>70..90 yellow; 90.. red</code>:
+<i>from..to colour</i>, an open end has no limit; colours are green, yellow, orange, red, blue, gray or <code>#rrggbb</code>. An LED is on
+above its threshold (in the colour of its zone, if it has zones).</p>
+<p><b>Widgets that control</b>: <b>knob</b>, <b>slider</b>, <b>switch</b>, <b>push button</b> (on while held) and <b>number entry</b>.
+Link one to a <b>knob</b>, <b>slider</b>, <b>toggle</b> or <b>push button</b> block of the diagram (palette: Live data &amp; controls), or to
+any number parameter of a block, such as the gain of a gain block. While the model runs in <b>Real time</b>, every change goes to the run
+between two steps; otherwise it changes the model, as an edit would (one undo step per drag). The control blocks can also be turned,
+slid, switched and pressed right in the diagram: drag a knob up or down, a slider sideways, click a toggle, hold a push button.</p>
+<p><b>Edit layout</b> places the widgets on a grid of 12 columns: <b>Add</b> one, click it to set what it shows in the properties, drag it
+to move it and its corner to resize it. With the keyboard, Tab to a widget: the arrow keys move it, Shift with the arrow keys resizes it,
+Delete removes it. Press <b>Done</b> to use the widgets again.</p>
+<p><b>Using the controls.</b> Knobs: drag up or right to turn up, or the mouse wheel; with the keyboard the arrows go one step, Page Up and
+Page Down ten steps, Home and End to the ends. Sliders, switches, buttons and number entries work as usual with mouse, touch and keyboard,
+and every widget has a name and value for screen readers.</p>
+<p><b>Full screen</b> shows only the dashboard, for a control panel on a second screen or a tablet; Esc leaves it. In a narrow window the
+widgets are stacked, at least half as wide as the window, in the order of the grid; move them in a wider window.</p>
+<p>The dashboard is drawn at the screen's rate from the run's latest values (about ten times a second), never at every step, so it does
+not slow the simulation. Live blocks (<b>Live in</b>, <b>Live out</b>) read and send values over a connection by its name, MQTT or HTTP
+for example: choose it in the block's properties (<b>Connections…</b>); during a run a dot on the block shows whether it is live
+(green), not live in this run (gray: it runs as in a simulation, for example when reading or writing was not allowed) or failed (red);
+its properties say why. CAN and serial blocks use the connection chosen for real-time runs next to the speed (<b>CAN:</b> and
+<b>serial:</b>, shown when the model has such blocks); kept on this computer, not in the model. With <b>simulated</b> they run as in a
+simulation.</p>`,
     },
     {
       id: "physical",

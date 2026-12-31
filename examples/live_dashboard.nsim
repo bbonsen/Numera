@@ -1,0 +1,55 @@
+{
+  "name": "live_dashboard",
+  "dt": 0.1,
+  "t_end": 600,
+  "solver": "rk4",
+  "notes": [
+    { "text": "A room with a heater, run live: knob, switch and button on the dashboard, the sensor over a live connection", "pos": [20, -110], "size": "large" },
+    { "text": "Run it in real time: turn the setpoint, switch the heater off, hold the window button. The connection \"loopback\" needs no network: what the sensor sends, the controller reads one step later. In a simulation the reading is the room's temperature itself.", "pos": [20, -70] },
+    { "text": "If the sensor goes quiet for 2 s (timed_out), the heater goes off.", "pos": [420, 300] }
+  ],
+  "blocks": [
+    { "id": "setpoint", "type": "knob", "value": 21, "min": 15, "max": 25, "step": 0.5, "pos": [20, 20] },
+    { "id": "enable", "type": "toggle", "value": true, "pos": [20, 110] },
+    { "id": "window", "type": "push_button", "on": 1, "off": 0, "pos": [20, 380] },
+    { "id": "error", "type": "sum", "signs": "+-", "pos": [200, 20] },
+    { "id": "controller", "type": "relay", "on_point": 0.3, "off_point": -0.3, "on_value": 2000, "off_value": 0, "pos": [320, 20] },
+    { "id": "gate", "type": "product", "pos": [460, 60] },
+    { "id": "sensor_ok", "type": "logic", "op": "not", "pos": [320, 200] },
+    { "id": "allowed", "type": "logic", "op": "and", "inputs": 2, "pos": [460, 160] },
+    { "id": "heat_in", "type": "gain", "k": 1, "pos": [600, 60] },
+    { "id": "losses", "type": "gain", "k": -50, "pos": [600, 380] },
+    { "id": "window_loss", "type": "gain", "k": -400, "pos": [200, 380] },
+    { "id": "to_outside", "type": "sum", "signs": "+-", "pos": [460, 450] },
+    { "id": "outside", "type": "constant", "value": 5, "pos": [320, 470] },
+    { "id": "window_flow", "type": "product", "pos": [600, 470] },
+    { "id": "net", "type": "sum", "signs": "+++", "pos": [740, 160] },
+    { "id": "capacity", "type": "gain", "k": 0.000166667, "pos": [860, 160] },
+    { "id": "room", "type": "integrator", "x0": 18, "pos": [980, 160] },
+    { "id": "sensor", "type": "live_out", "connection": "loopback", "topic": "home/room/temp", "period": 0.5, "pos": [1120, 260] },
+    { "id": "reading", "type": "live_in", "connection": "loopback", "topic": "home/room/temp", "value": 18, "status": true, "timeout": 2, "sim_input": true, "pos": [20, 220] },
+    { "id": "heater_on", "type": "led", "threshold": 1, "pos": [740, 40] },
+    { "id": "temperature", "type": "display", "digits": 3, "pos": [1120, 160] },
+    { "id": "both", "type": "mux", "inputs": 2, "pos": [1040, 60] },
+    { "id": "T", "type": "scope", "pos": [1120, 60] }
+  ],
+  "connections": [
+    ["setpoint", "error:1"], ["reading:1", "error:2"],
+    ["error", "controller"], ["controller", "gate:1"],
+    ["reading:3", "sensor_ok"], ["enable", "allowed:1"], ["sensor_ok", "allowed:2"], ["allowed", "gate:2"],
+    ["gate", "heat_in"], ["gate", "heater_on"], ["heat_in", "net:1"],
+    ["room", "to_outside:1"], ["outside", "to_outside:2"],
+    ["to_outside", "losses"], ["losses", "net:2"],
+    ["window", "window_loss"], ["window_loss", "window_flow:1"], ["to_outside", "window_flow:2"], ["window_flow", "net:3"],
+    ["net", "capacity"], ["capacity", "room"],
+    ["room", "sensor"], ["room", "reading"], ["room", "temperature"], ["room", "both:1"], ["setpoint", "both:2"], ["both", "T"]
+  ],
+  "dashboard": { "widgets": [
+    { "id": "w1", "type": "knob", "x": 0, "y": 0, "w": 2, "h": 3, "block": "setpoint", "min": 15, "max": 25, "step": 0.5, "unit": "°C", "label": "Setpoint" },
+    { "id": "w2", "type": "dial", "x": 2, "y": 0, "w": 3, "h": 3, "signal": "room", "min": 10, "max": 30, "unit": "°C", "digits": 1, "zones": [{ "from": 24, "color": "red" }, { "to": 16, "color": "blue" }], "label": "Room" },
+    { "id": "w3", "type": "switch", "x": 5, "y": 0, "w": 2, "h": 1, "block": "enable", "label": "Heater" },
+    { "id": "w4", "type": "button", "x": 5, "y": 1, "w": 2, "h": 1, "block": "window", "label": "Open window" },
+    { "id": "w5", "type": "led", "x": 5, "y": 2, "w": 2, "h": 1, "signal": "gate", "threshold": 1, "label": "Heating" },
+    { "id": "w6", "type": "scope", "x": 7, "y": 0, "w": 5, "h": 4, "scope": "T" }
+  ] }
+}

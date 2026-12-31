@@ -1,0 +1,126 @@
+/* The dashboard of a block diagram (dashboard.js): widgets on a grid, in both themes. */
+
+.db { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); color: var(--text); }
+.db.hidden { display: none; }
+.db-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12.5px; }
+.db-tools .grow { flex: 1; }
+.db-tools button, .db-tools select { font: inherit; font-size: 12.5px; padding: 3px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }
+.db-tools button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.db-tools label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+.db-tools .hidden { display: none; }
+.db-note { color: var(--muted); }
+.db-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
+.db-grid { display: grid; gap: 10px; align-content: start; min-height: 100%; }
+.db-editing .db-grid {
+  background-image: linear-gradient(to right, var(--line) 1px, transparent 1px), linear-gradient(to bottom, var(--line) 1px, transparent 1px);
+  background-size: calc((100% + 10px) / var(--db-cols, 12)) 66px; background-position: -5px -5px;
+}
+.db-empty { color: var(--muted); text-align: center; padding: 40px 20px; font-size: 13.5px; line-height: 1.6; }
+.db-empty.hidden { display: none; }
+
+/* a widget */
+.db-w {
+  position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px 8px;
+}
+.db-label { font-size: 11.5px; font-weight: 600; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }
+.db-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; gap: 8px; position: relative; }
+.db-val { font: 600 13px var(--mono); font-variant-numeric: tabular-nums; text-align: center; white-space: nowrap; }
+.db-none { color: var(--muted); font-size: 12px; text-align: center; }
+
+/* dial and knob */
+.db-t-dial .db-body, .db-t-knob .db-body { flex-direction: column; gap: 0; }
+.db-scale { width: 100%; height: 100%; min-height: 0; flex: 1; overflow: visible; }
+.db-scale .db-track { fill: none; stroke: var(--line); stroke-width: 7; stroke-linecap: round; }
+.db-scale .db-zone { fill: none; stroke-width: 7; opacity: .35; }
+.db-scale .db-fill { fill: none; stroke: var(--accent); stroke-width: 7; stroke-linecap: round; }
+.db-scale .db-ticks { stroke: var(--muted); stroke-width: 1; fill: none; }
+.db-scale .db-end { fill: var(--muted); font: 7px var(--sans); }
+.db-needle { transform-origin: 50px 50px; transition: transform .12s linear; }
+.db-needle line { stroke: var(--text); stroke-width: 2.2; stroke-linecap: round; }
+.db-hub { fill: var(--text); }
+.db-knob-cap { fill: var(--bg); stroke: var(--line); stroke-width: 1.5; }
+.db-t-knob .db-scale { cursor: grab; touch-action: none; }
+.db-t-knob .db-scale:active { cursor: grabbing; }
+.db-t-knob .db-scale:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+.db-knob-mark { stroke: var(--accent) !important; stroke-width: 3.2 !important; }
+.db-t-dial .db-val, .db-t-knob .db-val { margin-top: -6px; font-size: 14px; }
+
+/* bar */
+.db-t-bar.up .db-body { flex-direction: row; }
+.db-t-bar.across .db-body { flex-direction: column; align-items: stretch; }
+.db-bars { flex: 1; min-width: 0; min-height: 0; }
+.db-t-bar.up .db-bars { max-width: 44px; height: 100%; }
+.db-t-bar.across .db-bars { width: 100%; max-height: 28px; }
+.db-btrack { fill: var(--bg); stroke: var(--line); stroke-width: .6; vector-effect: non-scaling-stroke; }
+.db-bfill { fill: var(--accent); transition: all .12s linear; }
+.db-bzone { opacity: .8; }
+
+/* number */
+.db-big { font: 600 clamp(16px, 4.5vw, 34px) var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
+/* LED */
+.db-lamp {
+  --lamp: transparent; width: min(38px, 70%); aspect-ratio: 1; border-radius: 50%; flex: none;
+  background: color-mix(in srgb, var(--muted) 25%, var(--bg)); border: 2px solid var(--line);
+}
+.db-lamp.on { background: var(--lamp); border-color: color-mix(in srgb, var(--lamp) 70%, black); box-shadow: 0 0 12px var(--lamp); }
+
+/* scope */
+.db-plot { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+.db-plot svg { width: 100%; height: 100%; }
+
+/* slider */
+.db-t-slider .db-body { flex-direction: row; }
+.db-t-slider.up .db-body { flex-direction: column; }
+.db-range { flex: 1; min-width: 0; accent-color: var(--accent); touch-action: none; }
+.db-t-slider.up .db-range { writing-mode: vertical-lr; direction: rtl; min-height: 0; height: 100%; width: auto; }
+.db-t-slider .db-val { min-width: 4.5em; }
+
+/* switch */
+.db .db-switch {
+  position: relative; box-sizing: border-box; width: 46px; height: 26px; min-width: 0; min-height: 0; margin: 0; border-radius: 13px;
+  border: 1px solid var(--line); background: var(--bg); padding: 0; cursor: pointer; flex: none; line-height: 0;
+}
+.db-thumb { position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: var(--muted); transition: left .12s, background .12s; }
+.db .db-switch[aria-checked="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.db-switch[aria-checked="true"] .db-thumb { left: 22px; background: var(--accent); }
+.db-switch:focus-visible, .db-push:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* push button */
+.db-push {
+  width: 100%; height: 100%; max-height: 44px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+  font: 600 13px var(--sans); cursor: pointer; touch-action: none; user-select: none;
+}
+.db-push[aria-pressed="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+/* number entry */
+.db .db-entry { flex: 1; width: 100%; min-width: 4.5em; max-width: 12em; font: 13px var(--mono); padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }
+.db-unit { color: var(--muted); font-size: 12px; }
+
+/* a widget one row high: its label beside the control */
+.db-w.h1 { flex-direction: row; align-items: center; gap: 8px; padding: 4px 10px; }
+.db-w.h1 .db-label { flex: 0 0 auto; max-width: 35%; }
+.db-w.h1 .db-val { min-width: 0; }
+.db-w.h1.db-t-switch .db-val { display: none; }
+.db-w.h1 .db-body { justify-content: flex-end; }
+.db-w.h1.db-t-number .db-big { font-size: 20px; }
+
+/* edit mode: the widgets are moved, not used */
+.db-grip { display: none; position: absolute; right: 2px; bottom: 2px; width: 14px; height: 14px; cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 55%, var(--muted) 55%, var(--muted) 65%, transparent 65%, transparent 75%, var(--muted) 75%, var(--muted) 85%, transparent 85%); }
+.db-editing .db-w { cursor: move; border-style: dashed; touch-action: none; user-select: none; }
+.db-editing .db-w .db-body { pointer-events: none; }
+.db-editing .db-grip { display: block; }
+.db-editing .db-w.sel { border-color: var(--accent); border-style: solid; box-shadow: 0 0 0 2px var(--accent-soft); }
+.db-w:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* full screen: the dashboard alone */
+.db.db-full { position: fixed; inset: 0; z-index: 1000; }
+.db.db-full .db-tools { padding: 4px 10px; }
+.db.db-full .db-edit-btn { display: none; }
+
+@media (max-width: 520px) {
+  .db-scroll { padding: 8px; }
+  .db-grid { gap: 8px; }
+}

@@ -4,6 +4,13 @@
 //! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
 
 pub mod ai;
+pub mod connections;
+pub mod http;
+pub mod live;
+pub mod live_links;
+pub mod mqtt;
+pub mod payload;
+pub mod tls;
 pub mod figures;
 pub mod serial;
 pub mod recovery;
@@ -70,6 +77,12 @@ struct SimJob {
     realtime: Option<numera_sim::RealTime>,
     /// A changed model for a real-time run, to take between two steps.
     update: Mutex<Option<numera_sim::Model>>,
+    /// The dashboard's control values waiting for the next step (`live_set`).
+    controls: live::Controls,
+    /// The ids of the model's controls.
+    control_ids: Vec<String>,
+    /// How each live point is doing.
+    live_status: live::Status,
 }
 
 #[derive(Default)]
@@ -124,6 +137,12 @@ fn rt_json(s: &numera_sim::RtStats, speed: f64) -> Json {
         "wall": s.wall,
         "updates": s.updates,
         "note": s.note,
+        "live_points": s.live_points,
+        "live_received": s.live_received,
+        "live_overwritten": s.live_overwritten,
+        "live_rejected": s.live_rejected,
+        "live_timeouts": s.live_timeouts,
+        "live_sent": s.live_sent,
     })
 }
 
@@ -849,8 +868,45 @@ fn result_json(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Json {
         "charts": charts_json(r),
         "stats": { "steps": r.stats.steps, "rejected": r.stats.rejected, "rhs_evals": r.stats.rhs_evals, "jacobians": r.stats.jacobians, "dense_rejected": r.stats.dense_rejected },
         "figures": figures,
+        "figure_ids": figure_ids(c, r),
         "values": sink_values(c, r),
     })
+}
+
+/// The block each of `scope_figures`' figures shows, in the same order ("outports" for the one
+/// of all outports): the dashboard's scope widgets find their scope by it.
+fn figure_ids(c: &numera_sim::Compiled, r: &numera_sim::SimResult) -> Vec<String> {
+    use numera_sim::BlockKind as K;
+    let mut ids = Vec::new();
+    let mut outs = false;
+    for (id, _) in &r.groups {
+        match c.model.blocks.iter().find(|b| &b.id == id).map(|b| &b.kind) {
+            Some(K::Display { .. } | K::Led { .. } | K::ToWorkspace { .. } | K::ToFile { .. }) => {}
+            Some(K::Outport) => outs = true,
+            _ => ids.push(id.clone()),
+        }
+    }
+    if outs {
+        ids.push("outports".to_string());
+    }
+    ids
+}
+
+/// The last value of each recorded signal a poll asks for by name (`signals`): `[v]` for a
+/// scalar, every element for a vector recorded as `name[1]`, `name[2]`, ….
+fn signal_values(args: &Json, r: &numera_sim::SimResult) -> Json {
+    let mut out = serde_json::Map::new();
+    for name in args.get("signals").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str) {
+        let last = |n: &str| r.signals.get(n).and_then(|s| s.last().copied());
+        let v: Vec<f64> = match last(name) {
+            Some(v) => vec![v],
+            None => (1..).map_while(|k| last(&format!("{name}[{k}]"))).collect(),
+        };
+        if !v.is_empty() {
+            out.insert(name.to_string(), json!(v));
+        }
+    }
+    Json::Object(out)
 }
 
 /// The latest value of every display and LED block (one number per element), by block id
@@ -1285,6 +1341,8 @@ fn linearize_model(args: &Json, it: &mut Interpreter) -> Result<Json, String> {
 
 impl Kernel {
     pub fn new() -> Self {
+        // real-time runs from the language use the stored connections (help "Live data")
+        live::install_factory();
         Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default(), live: Default::default() }
     }
 
@@ -1489,6 +1547,11 @@ impl Kernel {
                     }
                 }
             }
+            "connections" => connections::list(),
+            "connection_add" => connections::add(args),
+            "connection_set" => connections::set(args),
+            "connection_remove" => connections::remove(args),
+            "connection_test" => connections::test(args),
             "ai_settings" => Ok(ai::get_settings(args)),
             "ai_settings_set" => ai::set_settings(args),
             "ai_request" => self.ai.start(args),
@@ -1633,7 +1696,21 @@ impl Kernel {
                 }
                 self.next_job += 1;
                 let id = self.next_job;
-                let job = Arc::new(SimJob { model, state: Mutex::default(), stop: AtomicBool::new(false), realtime, update: Mutex::default() });
+                // live data: only in a real-time run, and only as the grant and trust allow
+                let grant = live::Grant::from_args(args);
+                let trusted = args.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).is_none_or(|p| trust::status(p)["trusted"] == true);
+                let control_ids = numera_sim::live::plan(&model)?.into_iter().filter(|p| numera_sim::live::is_control(&p.kind)).map(|p| p.block).collect();
+                let job = Arc::new(SimJob {
+                    model,
+                    state: Mutex::default(),
+                    stop: AtomicBool::new(false),
+                    realtime,
+                    update: Mutex::default(),
+                    controls: live::Controls::default(),
+                    control_ids,
+                    live_status: live::Status::default(),
+                });
+                let mut io = job.realtime.is_some().then(|| live::KernelLive::new(grant, trusted, job.controls.clone(), job.live_status.clone()).with_wires(live::Wires::from_args(args)));
                 self.sim_jobs.insert(id, job.clone());
                 std::thread::Builder::new()
                     .name("numera-sim".into())
@@ -1657,7 +1734,9 @@ impl Kernel {
                                     None => numera_sim::realtime::Control::Go,
                                 }
                             };
-                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| numera_sim::simulate_realtime(&job.model, opts, &mut control)))
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                numera_sim::realtime::simulate_realtime_live(&job.model, opts, &mut control, io.as_mut().map(|io| io as &mut dyn numera_sim::live::LiveIo))
+                            }))
                                 .unwrap_or_else(|_| Err("internal error in the simulator (please report this)".into()));
                             if let Ok(mut st) = job.state.lock() {
                                 st.done = Some(r.map(|(r, s)| {
@@ -1688,6 +1767,24 @@ impl Kernel {
                     .map_err(|e| format!("cannot start the simulation: {e}"))?;
                 Ok(json!({ "job": id }))
             }
+            "live_set" => {
+                let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
+                let job = self.sim_jobs.get(&id).cloned().ok_or("no such simulation")?;
+                let block = str_arg(args, "block")?;
+                let value = args.get("value").and_then(|v| v.as_f64().or_else(|| v.as_bool().map(|b| b as u8 as f64))).ok_or("`value` must be a number or true/false")?;
+                if job.realtime.is_none() {
+                    return Err("controls are set while a model runs in real time".into());
+                }
+                if !job.control_ids.iter().any(|c| c == block) {
+                    return Err(format!("the model has no knob, slider, toggle or push button `{block}`"));
+                }
+                job.controls.lock().map_err(|e| e.to_string())?.insert(block.to_string(), value);
+                Ok(json!({}))
+            }
+            "live_plan" => {
+                let model = model_arg(args, &mut self.interp)?;
+                live::plan(&model, args.get("path").and_then(Json::as_str), &live::Wires::from_args(args))
+            }
             "simulate_model_poll" => {
                 let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
                 let job = self.sim_jobs.get(&id).cloned().ok_or("no such simulation")?;
@@ -1697,7 +1794,11 @@ impl Kernel {
                     (st.snapshot.clone(), st.done.take(), st.rt.clone())
                 };
                 let speed = job.realtime.as_ref().map(|o| o.speed);
-                let rt = rt.zip(speed).map(|(s, speed)| rt_json(&s, speed));
+                let rt = rt.zip(speed).map(|(s, speed)| {
+                    let mut j = rt_json(&s, speed);
+                    j["live"] = json!(job.live_status.lock().map(|l| l.clone()).unwrap_or_default());
+                    j
+                });
                 if let Some(r) = done {
                     self.sim_jobs.remove(&id);
                     let r = r?;
@@ -1719,7 +1820,7 @@ impl Kernel {
                 let window = args.get("window").and_then(Json::as_f64).filter(|w| *w > 0.0).unwrap_or(10.0);
                 let xlim = if speed.is_some() && t_end > window { ((time - window).max(0.0), time.max(window)) } else { (0.0, t_end) };
                 let figures: Vec<String> = numera_sim::scope_figures(&c, &r, Some(xlim), LIVE_POINTS).iter().map(figures::screen_svg).collect();
-                Ok(json!({ "done": false, "time": time, "t_end": if t_end.is_finite() { json!(t_end) } else { Json::Null }, "points": r.t.len(), "figures": figures, "values": sink_values(&c, &r), "charts": charts_json(&r), "realtime": rt }))
+                Ok(json!({ "done": false, "time": time, "t_end": if t_end.is_finite() { json!(t_end) } else { Json::Null }, "points": r.t.len(), "figures": figures, "figure_ids": figure_ids(&c, &r), "values": sink_values(&c, &r), "signal_values": signal_values(args, &r), "charts": charts_json(&r), "realtime": rt }))
             }
             // a real-time run takes the parameters of the edited model between two steps
             "simulate_model_update" => {
@@ -2754,10 +2855,14 @@ mod tests {
         let mut last_time = 0.0;
         for _ in 0..200 {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            let p = k.handle("simulate_model_poll", &json!({ "job": job })).unwrap();
+            // the dashboard asks for recorded signals by name; a vector gives all its elements
+            let p = k.handle("simulate_model_poll", &json!({ "job": job, "signals": ["y", "nothing"] })).unwrap();
             assert_eq!(p["done"], false);
             if let Some(f) = p["figures"].as_array().filter(|f| !f.is_empty()) {
                 assert_eq!(f.len(), 1);
+                assert_eq!(p["figure_ids"], json!(["y"]));
+                assert_eq!(p["signal_values"]["y"].as_array().map(Vec::len), Some(2), "{}", p["signal_values"]);
+                assert!(p["signal_values"].get("nothing").is_none());
                 let t = p["time"].as_f64().unwrap();
                 assert!(t >= last_time);
                 last_time = t;

@@ -159,3 +159,16 @@ fn new_blocks_linearize() {
     assert_eq!(l.outputs.len(), 3);
     assert!(l.notes.iter().any(|n| n.contains("fixed delay of 0.2")), "{:?}", l.notes);
 }
+
+#[test]
+fn a_dashboard_is_the_editors_and_changes_nothing() {
+    // the editor keeps its dashboard in the model; its texts are not expressions
+    let json = r#"{ "name": "d", "t_end": 1, "dt": 0.5,
+        "blocks": [{ "id": "c", "type": "constant", "value": 2 }, { "id": "y", "type": "outport" }],
+        "connections": [["c", "y"]],
+        "dashboard": { "widgets": [{ "id": "w1", "type": "dial", "x": 0, "y": 0, "w": 3, "h": 3, "signal": "c", "unit": "bar",
+            "zones": [{ "from": 1, "color": "red" }] }, { "id": "w2", "type": "knob", "block": "c", "param": "value" }] } }"#;
+    let r = sim(json);
+    assert_eq!(at(&r, "y", 1.0), 2.0);
+    assert_eq!(unknown_keys(&serde_json::from_str(json).unwrap()), Vec::<String>::new());
+}

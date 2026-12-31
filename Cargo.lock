@@ -3921,6 +3921,8 @@ dependencies = [
  "numera-doc",
  "numera-sim",
  "pulldown-cmark",
+ "rustls",
+ "rustls-platform-verifier",
  "serde_json",
 ]
 
