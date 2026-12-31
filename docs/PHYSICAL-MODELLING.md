@@ -1021,6 +1021,53 @@ in the repository.
     against a spring (0.08 m), and a 4/3 valve driving one out at the orifice limit
     (≈ 0.107 m/s), back in, and stopping at the closed centre.
 
+### Round 14 as built: pneumatics and fitting parameters
+
+- **The gas port** (`GasPort`, domain `pneumatic`): across variables the absolute pressure `p` and
+  the temperature `T`, flows the mass flow `mdot` and the enthalpy flow `H`, both positive into
+  the component. A node's temperature is the temperature of the gas there; what flows out of a
+  node carries cp T of that node.
+- **Volumes and chambers** hold mass `m = p V / (R T)` and internal energy `cv m T = cv p V / R`:
+  `V/R (ṗ/T − p Ṫ/T²) = ṁ` and `cv/R V ṗ = H + Q` (Q from the heat port, 0 when it is left
+  open). The cylinder's chambers add the moving piston: `(ṗ V + p A ṡ)/T − p V Ṫ/T² = R ṁ` and
+  `cv/R (ṗ V + p A ṡ) = H − p A ṡ`; the rod's area sees the ambient pressure.
+- **Orifices** (the orifice, the valve and the four paths of the 5/2 valve) are isenthalpic,
+  `H = cp T_up ṁ`, with the compressible flow of a nozzle
+  `ṁ = Cd A p_up √(2 cp / (R² T_up)) F(r)`, `F(r) = r^(2/γ) − r^((γ+1)/γ)` under the square root,
+  `r = max(p_dn/p_up, r_cr)` and `r_cr = (2/(γ+1))^(γ/(γ−1))` (choked below it). Near equal
+  pressures `√F` is replaced by `F / (F² + F_tr²)^¼` with `F_tr = F(pr_lam)`, so the flow is
+  linear in the pressure drop there (no infinite slope at zero flow) and off by about
+  `(F_tr/F)²/4` elsewhere (5e-6 at choking with the default `pr_lam = 0.999`). The direction
+  comes from `sign((p_a − p_b)/p_up)`, which multiplies a flow that is zero where it switches.
+- **Units**: `sign` takes a number without a unit and a square root needs whole powers, which is
+  why the formulas divide by `p_up` and gather `cp`, `R` and `T` under one root.
+- **Editor**: grey ports and links, a Pneumatic palette group and ISO 1219-style symbols (open
+  triangles for air).
+- **A fix in the generated C**: `nm_sign` was defined twice (the network's helper and the
+  scripts') when a network called `sign`; each helper is now taken once (`codegen::insert_helpers`).
+- **`simfit(model, data, params, opts)`** (`fit.rs`): the parameters are workspace variables set
+  after the model's `init` code (as `load_model_setting` does for sweeps); the model runs to the
+  last sample, recording at the samples under an adaptive solver (else interpolated linearly).
+  The residual of each output is `(ŷ − y) / ‖y − mean(y)‖`, so the sum of squares is
+  `Σ (1 − fit/100)²` with `compare`'s fit `100 (1 − ‖y − ŷ‖/‖y − mean(y)‖)`. It calls the
+  existing `lsqnonlin` (Levenberg–Marquardt with bounds) through a residual function registered
+  for the fit, on parameters divided by their start values. At the optimum, from lsqnonlin's
+  Jacobian: `cov = σ² (JᵀJ)⁺` with `σ² = ‖r‖² / (N − n)`, standard deviations, 95% intervals
+  (±1.96 σ) and correlations; a direction of JᵀJ with eigenvalue below 1e-4 (moving the
+  parameters along it by their whole size changes the outputs by less than 1% of their
+  variation) is not determined, and the parameters in it are named. Notes also say when a
+  parameter is poorly determined (σ above half its value), strongly correlated with another,
+  at a bound, or when the optimizer did not converge.
+- **Tests**: `tests/pneumatic.rs` (filling a tank: the choked mass flow, the linear pressure rise
+  γ R T0 ṁ / V while choked, the subsonic flow after, and the temperature from the energy
+  balance at every instant; two tanks keeping their mass and energy and ending at the hand
+  calculated pressure; a sealed tank cooling with τ = cv m / G; a sealed cylinder as an
+  isentropic gas spring keeping p V^γ, T V^(γ−1) and its total energy), `tests/sil.rs` (the
+  pneumatic example in generated C), `tests/fit.rs` (a motor's inertia and friction from its
+  speed, exact without noise and within the reported uncertainty with 1% noise; two inertias
+  on one shaft reported as not separable, their sum and the friction found; an unused
+  parameter reported; mistakes explained).
+
 ### Round 12 as built: networks in conditional subsystems, library ports, start values
 
 - **Networks in conditional subsystems**: `lower` no longer refuses components with a `cond`.

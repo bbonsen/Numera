@@ -1,0 +1,243 @@
+{
+  "name": "pneumatic_cylinder",
+  "dt": 0.001,
+  "t_end": 4,
+  "solver": "rodas4",
+  "notes": [
+    {
+      "text": "A pneumatic cylinder driven by a 5/2 valve: the valve switches every second, the rod runs out to its end stop at 100 mm and back",
+      "pos": [
+        20,
+        -260
+      ],
+      "size": "large"
+    },
+    {
+      "text": "u = 1 sends the 6 bar supply to chamber A and lets chamber B out to the exhaust EB; u = 0 the other way round. The air in each chamber heats as it is compressed and cools as it expands.",
+      "pos": [
+        20,
+        520
+      ]
+    }
+  ],
+  "blocks": [
+    {
+      "id": "command",
+      "type": "pulse",
+      "pos": [
+        20,
+        300
+      ],
+      "amplitude": 1,
+      "period": 2,
+      "duty": 0.5,
+      "delay": 0.1
+    },
+    {
+      "id": "valve",
+      "type": "GasValve52",
+      "pos": [
+        160,
+        280
+      ],
+      "A_max": 4e-06
+    },
+    {
+      "id": "supply",
+      "type": "GasReservoir",
+      "pos": [
+        180,
+        420
+      ],
+      "p0": 600000.0
+    },
+    {
+      "id": "exhaust_a",
+      "type": "GasReservoir",
+      "pos": [
+        60,
+        420
+      ]
+    },
+    {
+      "id": "exhaust_b",
+      "type": "GasReservoir",
+      "pos": [
+        300,
+        420
+      ]
+    },
+    {
+      "id": "cylinder",
+      "type": "GasCylinder",
+      "pos": [
+        170,
+        120
+      ]
+    },
+    {
+      "id": "load",
+      "type": "Mass",
+      "pos": [
+        360,
+        120
+      ],
+      "m": 1
+    },
+    {
+      "id": "friction",
+      "type": "Damper",
+      "pos": [
+        520,
+        200
+      ],
+      "d": 80
+    },
+    {
+      "id": "ground",
+      "type": "Fixed",
+      "pos": [
+        640,
+        260
+      ]
+    },
+    {
+      "id": "stops",
+      "type": "HardStop",
+      "pos": [
+        360,
+        260
+      ],
+      "s_min": 0,
+      "s_max": 0.1
+    },
+    {
+      "id": "position",
+      "type": "PositionSensor",
+      "pos": [
+        520,
+        20
+      ]
+    },
+    {
+      "id": "pa",
+      "type": "GasPressureSensor",
+      "pos": [
+        100,
+        0
+      ]
+    },
+    {
+      "id": "pb",
+      "type": "GasPressureSensor",
+      "pos": [
+        240,
+        0
+      ]
+    },
+    {
+      "id": "rod",
+      "type": "scope",
+      "pos": [
+        680,
+        20
+      ]
+    },
+    {
+      "id": "chamber_A",
+      "type": "scope",
+      "pos": [
+        20,
+        -120
+      ]
+    },
+    {
+      "id": "chamber_B",
+      "type": "scope",
+      "pos": [
+        220,
+        -120
+      ]
+    },
+    {
+      "id": "T_A",
+      "type": "scope",
+      "pos": [
+        420,
+        -120
+      ]
+    }
+  ],
+  "connections": [
+    [
+      "command",
+      "valve"
+    ],
+    [
+      "position",
+      "rod"
+    ],
+    [
+      "pa:1",
+      "chamber_A"
+    ],
+    [
+      "pb:1",
+      "chamber_B"
+    ],
+    [
+      "pa:2",
+      "T_A"
+    ]
+  ],
+  "links": [
+    [
+      "supply.port",
+      "valve.P"
+    ],
+    [
+      "valve.EA",
+      "exhaust_a.port"
+    ],
+    [
+      "valve.EB",
+      "exhaust_b.port"
+    ],
+    [
+      "valve.A",
+      "cylinder.port_a"
+    ],
+    [
+      "valve.B",
+      "cylinder.port_b"
+    ],
+    [
+      "cylinder.flange",
+      "load.flange_a"
+    ],
+    [
+      "load.flange_b",
+      "friction.flange_a"
+    ],
+    [
+      "friction.flange_b",
+      "ground.flange"
+    ],
+    [
+      "stops.flange",
+      "load.flange_a"
+    ],
+    [
+      "position.flange",
+      "load.flange_a"
+    ],
+    [
+      "pa.port",
+      "cylinder.port_a"
+    ],
+    [
+      "pb.port",
+      "cylinder.port_b"
+    ]
+  ]
+}

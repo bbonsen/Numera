@@ -49,7 +49,7 @@
     ["Dates & durations", "datetime duration NaT milliseconds seconds minutes hours days years year month day hour minute second weekday datestr dateshift tzoffset timezones posixtime datenum exceltime isdatetime isduration isnat calyears calquarters calmonths calweeks caldays calendarDuration iscalendarduration between caldiff"],
     ["Symbolic math", "sym syms str2sym simplify expand factor collect coeffs subs numden rewrite combine diff int taylor limit solve dsolve jacobian hessian gbasis gradient divergence curl laplacian laplace ilaplace ztrans iztrans partfrac symsum harmonic pdsolve assume assumeAlso assumptions heaviside dirac kroneckerDelta erf erfc sinint cosint besselj bessely besseli besselk isAlways vpa digits double matlabFunction sym2poly poly2sym symvar"],
     ["Control systems", "tf zpk ss tfdata zpkdata ssdata series parallel feedback minreal cancel pole zero dcgain evalfr freqresp isstable c2d c2dOptions d2c step impulse lsim stepinfo bode nyquist margin rlocus lqr dlqr care dare lyap place acker ctrb obsv tzero sigma nichols pzmap lqe kalman pid pidstd piddata pidstddata pidtune pade allmargin loopsens hsvd balred iddata arx oe armax tfest compare predict resid hinfnorm hankelsv icare idare lft hinfsyn h2syn mixsyn ncfsyn ureal ultidyn uss usample usubs robstab robgain wcgain mussv lqrfinite dlqrfinite wgn awgn colorednoise mvnrnd frd frdata logspace diskmargin wcdiskmargin musyn"],
-    ["Simulation", "simulate findop trim linearize frestimate"],
+    ["Simulation", "simulate findop trim linearize frestimate simfit"],
   ].map(([name, list]) => ({ name, names: list.split(/\s+/) }));
 
   const isMac = navigator.platform.toUpperCase().includes("MAC");
@@ -2000,6 +2000,15 @@ chamber's pressure pushes the rod with <code>p A</code>; the oil in it is compre
 DoubleActingCylinder (chambers A and B: the rod is pushed out with <code>p_a A_a − p_b A_b</code>; chamber B is empty at the
 stroke <code>L</code>), DirectionalValve (a 4/3 valve, closed centre: <code>u</code> from 0 to 1 opens P to A and B to T, from 0 to −1
 P to B and A to T), Accumulator, PressureSensor and FlowSensor.</li>
+<li><b>Pneumatic</b> (an ideal gas, air by default: absolute pressures in Pa, temperatures in K; a port carries the mass flow and the
+energy flow of the gas): GasReservoir (the atmosphere or a supply at <code>p0</code>, <code>T0</code>), GasPressureSource (a pressure
+from a signal), GasMassFlowSource, GasVolume (a rigid tank holding mass and energy; its heat port exchanges heat with the thermal
+library, and it is adiabatic when left open), GasOrifice (compressible flow, choked below the critical pressure ratio 0.528, laminar near
+equal pressures below <code>pr_lam</code>), GasValve (an orifice opened by a signal 0…1), GasValve52 (a 5/2 valve: <code>u</code> = 1
+connects P to A and B to the exhaust EB, <code>u</code> = 0 P to B and A to EA), GasCylinder (double-acting, each chamber with its own
+pressure and temperature; the rod's area sees the ambient pressure), GasPressureSensor (pressure and temperature) and GasFlowSensor.
+Put a volume, a reservoir or a source at every node: a node of orifices alone has no temperature while nothing flows. A port left open
+is sealed.</li>
 <li><b>Thermal</b> (temperatures in kelvin, heat flows in W): HeatCapacitor (a thermal mass, starting at <code>T0</code>),
 ThermalConductor, Convection (<code>h A</code>), Radiation (<code>σ ε A (T_a⁴ − T_b⁴)</code>), FixedTemperature (the surroundings),
 PrescribedTemperature, Heater (a heat flow from a signal), HeatingResistor (an electrical resistor whose power heats its heat port),
@@ -2019,9 +2028,9 @@ coordinates and closed loops (a slider-crank) are solved at every step; probe <c
 its joints put it: set the joints' start values, not the body's.</li>
 </ul>
 <p>Components with ports of two domains join them: the EMF (a circuit and a shaft), the Pump (a shaft and oil), the Cylinder (oil and a
-rod), the HeatingResistor (a circuit and heat) and the RackPinion (a shaft and a rack).</p>
+rod), the GasCylinder (air and a rod), the GasVolume (air and heat), the HeatingResistor (a circuit and heat) and the RackPinion (a shaft and a rack).</p>
 <p><b>Linking.</b> Physical ports are small squares in the colour of their domain: blue for electrical, green for translational, orange for
-rotational, cyan for hydraulic, red for thermal, purple for planar frames. Drag from a square to another to link them; drop onto a link to join the node at its nearer end. A dot marks a port where
+rotational, cyan for hydraulic, grey for pneumatic, red for thermal, purple for planar frames. Drag from a square to another to link them; drop onto a link to join the node at its nearer end. A dot marks a port where
 several links meet. A port cannot be linked to one of another domain: an EMF joins a circuit to a shaft. Select a link to delete it.
 <kbd>R</kbd> turns the selected components a quarter turn.</p>
 <p><b>Signals in and out.</b> Driven sources (SignalVoltage, SignalCurrent, Force, Torque, Position, SignalPressure, SignalFlow, Heater, PrescribedTemperature) and
@@ -2056,9 +2065,18 @@ nothing depends on is left free automatically.</p>
 motor built from R, L, EMF, inertia and friction, with a probe of its current), <code>examples/quarter_car.nsim</code> (a quarter car over a bump),
 <code>examples/buck_converter.nsim</code> (a switching converter), <code>examples/hard_stop.nsim</code> (a mass bouncing on a stop)
 <code>examples/stick_slip.nsim</code> (dry friction), <code>examples/hydraulic_cylinder.nsim</code> (position control of a cylinder
-through a proportional valve) and <code>examples/heated_room.nsim</code> (a room, a wall and a window with a thermostat over two days),
+through a proportional valve), <code>examples/pneumatic_cylinder.nsim</code> (a 5/2 valve driving a pneumatic cylinder between its end stops),
+<code>examples/heated_room.nsim</code> (a room, a wall and a window with a thermostat over two days),
 <code>examples/double_pendulum.nsim</code> (a chaotic double pendulum, its tip on an XY scope) and
 <code>examples/slider_crank.nsim</code> (a motor turning a crank that drives a slider against a spring).</p>
+<p><b>Fitting parameters to measurements.</b> <code>[p, info] = simfit("motor.nsim", data, struct("J", [1e-3 1e-6 1], "b", [1e-3 0 1]))</code>
+fits workspace variables that the model's blocks use (here an inertia and a friction) to measured signals: <code>data</code> is a struct or a
+table with <code>t</code> and a column per measured signal, named as the model's scope or outport; each parameter is
+<code>[start lower upper]</code>. Inputs come from the workspace, for example a From Workspace block reading the measured voltage
+<code>[t v]</code>. It minimizes the misfit with <code>lsqnonlin</code> and reports <code>info.fit</code> (the fit percentage of
+<code>compare</code>), <code>info.std</code> and <code>info.ci95</code> (from the Jacobian and the residual), <code>info.correlation</code>,
+and <code>info.determined</code> with <code>info.notes</code> saying which parameters the data cannot determine (two inertias on one
+shaft, a parameter the outputs do not depend on) or determine poorly.</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are

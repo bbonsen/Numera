@@ -1940,6 +1940,7 @@ pub fn domain_name(connector: &str) -> &str {
         "Flange" => "a translational flange",
         "RotFlange" => "a rotational flange",
         "FluidPort" => "a hydraulic port",
+        "GasPort" => "a pneumatic port",
         "HeatPort" => "a heat port",
         "Frame" => "a planar frame",
         c => c,

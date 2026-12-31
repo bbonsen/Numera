@@ -1995,7 +1995,8 @@ fn insert_helpers(s: String) -> String {
         // one entry per function, named by what precedes its parameter list
         for f in part.split("\nstatic ").map(|f| if f.starts_with("static ") { f.to_string() } else { format!("static {f}") }) {
             let Some(name) = f.split('(').next().and_then(|h| h.split_whitespace().last()) else { continue };
-            if name.starts_with("nm_") {
+            // the first of two equal helpers (nm_sign is in the network's and the scripts')
+            if name.starts_with("nm_") && !all.iter().any(|(n, _)| n == name.trim_start_matches('*')) {
                 all.push((name.trim_start_matches('*').to_string(), f.trim_end().to_string() + "\n"));
             }
         }

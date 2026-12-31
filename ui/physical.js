@@ -14,7 +14,7 @@
   "use strict";
 
   /** The colour of a domain's ports and links. */
-  const DOMAIN_COLOR = { electrical: "#3b82f6", translational: "#16a34a", rotational: "#d97706", hydraulic: "#0891b2", thermal: "#dc2626", planar: "#7c3aed" };
+  const DOMAIN_COLOR = { electrical: "#3b82f6", translational: "#16a34a", rotational: "#d97706", hydraulic: "#0891b2", pneumatic: "#64748b", thermal: "#dc2626", planar: "#7c3aed" };
 
   // ------------------------------------------------------------ drawing pieces
   const f = (x) => Math.round(x * 10) / 10;
@@ -189,6 +189,31 @@
     accumulator: { w: 40, h: 60, ports: { port: [20, 60, B] }, body: `<rect class="sym fill" x="6" y="4" width="28" height="44" rx="14"/>` + path(`M6,26 H34 M20,48 V60`) },
     pressure_sensor: { w: 50, h: 50, ports: { port: [20, 50, B] }, outs: [[50, 20, R]], body: circle(20, 20, 12, "fill") + path(`M20,32 V50 M32,20 H50`), texts: [[20, 20, "p"]] },
     flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "q"]] },
+    // ---- pneumatic (ISO 1219: an open triangle for air where oil has a solid one)
+    gas_reservoir: { w: 40, h: 50, ports: { port: [20, 50, B] }, body: circle(20, 20, 14, "fill") + `<path class="sym" d="M20,9 L28,23 H12 Z"/>` + path(`M20,34 V50`) },
+    gas_pressure_source: { w: 40, h: 50, ports: { port: [20, 50, B] }, ins: [[0, 20, L]], body: path(`M0,20 H6`) + circle(20, 20, 14, "fill") + `<path class="sym" d="M20,9 L28,23 H12 Z"/>` + path(`M20,34 V50`), texts: [[20, 29, "p"]] },
+    gas_flow_source: { w: 40, h: 50, ports: { port: [20, 50, B] }, ins: [[0, 20, L]], body: path(`M0,20 H6`) + circle(20, 20, 14, "fill") + path(`M20,10 V27 M15,22 L20,28 L25,22`) + path(`M20,34 V50`) },
+    gas_volume: {
+      w: 60, h: 50, ports: { port: [30, 50, B], heat: [60, 20, R] },
+      body: `<rect class="sym fill" x="8" y="4" width="44" height="36" rx="10"/>` + path(`M30,40 V50 M52,20 H60`), texts: [[30, 22, "V"]],
+    },
+    gas_orifice: { w: 60, h: 30, ports: fports(60, 30), body: path(`M0,15 H60`) + path(`M23,3 Q31,15 23,27 M37,3 Q29,15 37,27`) + `<path class="sym" d="M46,11 L54,15 L46,19"/>` },
+    gas_valve: {
+      w: 60, h: 44, ports: { port_a: [0, 30, L], port_b: [60, 30, R] }, ins: [[30, 0, T]],
+      body: path(`M0,30 H14 M46,30 H60`) + `<path class="sym fill" d="M14,20 V40 L46,20 V40 Z"/>` + path(`M30,0 V30 M24,10 H36`),
+    },
+    // two cells of a spool: u = 0 (P to B, A to EA) on the right, u = 1 (P to A, B to EB) on the left
+    valve52: {
+      w: 100, h: 60, ports: { A: [40, 0, T], B: [60, 0, T], EA: [30, 60, B], P: [50, 60, B], EB: [70, 60, B] }, ins: [[0, 30, L]],
+      body: path(`M0,30 H10`) + `<rect class="sym fill" x="10" y="14" width="80" height="32"/>` + path(`M50,14 V46 M40,0 V14 M60,0 V14 M30,46 V60 M50,46 V60 M70,46 V60`) +
+        path(`M18,44 L26,16 M42,44 L34,16 M58,16 L82,44 M62,44 L86,16`, "thin"),
+    },
+    gas_cylinder: {
+      w: 90, h: 40, ports: { port_a: [20, 40, B], port_b: [50, 40, B], flange: [90, 20, R] },
+      body: `<rect class="sym fill" x="4" y="6" width="56" height="28"/>` + path(`M35,6 V34`, "thick") + path(`M35,20 H90`, "thick") + path(`M20,34 V40 M50,34 V40`) + `<path class="sym" d="M12,12 L17,20 L12,28"/>`,
+    },
+    gas_pressure_sensor: { w: 50, h: 50, ports: { port: [20, 50, B] }, outs: [[50, 10, R], [50, 30, R]], body: circle(20, 20, 12, "fill") + path(`M20,32 V50 M30,13 L36,10 H50 M30,27 L36,30 H50`), texts: [[20, 20, "p"]] },
+    gas_flow_sensor: { w: 60, h: 40, ports: fports(60, 40), outs: [[30, 40, B]], body: sensorBody(60, 40) + path(`M30,31 V40`), texts: [[30, 20, "ṁ"]] },
     // ---- thermal
     heat_capacitor: { w: 50, h: 50, ports: { port: [25, 50, B] }, body: `<rect class="sym fill" x="5" y="4" width="40" height="32" rx="3"/>` + path(`M25,36 V50`), texts: [[25, 20, "C"]] },
     thermal_conductor: {

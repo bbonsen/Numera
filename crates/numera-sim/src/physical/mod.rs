@@ -36,13 +36,14 @@ pub fn component_info(ty: &str) -> Option<&'static library::Component> {
 }
 
 /// The domain of a connector class: `electrical`, `translational`, `rotational`, `hydraulic`,
-/// `thermal`.
+/// `pneumatic`, `thermal`.
 pub fn connector_domain(connector: &str) -> &str {
     match connector {
         "Pin" => "electrical",
         "Flange" => "translational",
         "RotFlange" => "rotational",
         "FluidPort" => "hydraulic",
+        "GasPort" => "pneumatic",
         "HeatPort" => "thermal",
         "Frame" => "planar",
         other => other,
