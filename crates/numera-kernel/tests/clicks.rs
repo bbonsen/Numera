@@ -94,3 +94,19 @@ fn without_a_window_ginput_fails_at_once() {
     let r = k.handle("eval", &json!({ "code": "gtext(\"a\")" })).unwrap();
     assert!(r["error"]["message"].as_str().unwrap().contains("no figure window"));
 }
+
+#[test]
+fn an_animation_is_not_clicked_or_edited() {
+    // with a window, ginput on an animation fails at once instead of waiting
+    let (live, _, done) = start("plot(1:3); F = getframe; plot(3:-1:1); F(2) = getframe; movie(F); ginput(1)");
+    let r = done.recv_timeout(Duration::from_secs(30)).expect("no wait");
+    assert!(r["error"]["message"].as_str().unwrap().contains("animation"), "{r}");
+    assert!(eval_progress(&live)["click"].is_null());
+    let mut k = Kernel::new();
+    let r = k.handle("eval", &json!({ "code": "plot(1:3); F = getframe; movie(F)" })).unwrap();
+    let id = r["figure_ids"][0].as_u64().unwrap();
+    for cmd in ["figure_props", "figure_edit"] {
+        let e = k.handle(cmd, &json!({ "id": id, "panels": [] })).unwrap_err();
+        assert!(e.contains("animation"), "{cmd}: {e}");
+    }
+}

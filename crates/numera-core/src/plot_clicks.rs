@@ -55,6 +55,10 @@ impl Interpreter {
             .current_figure()
             .map_err(|_| Error::msg("there is no figure to click in").hint("make a plot first, e.g. plot(x, y), then ginput(1)"))?
             .clone();
+        if !figure.frames.is_empty() {
+            return Err(Error::msg("the current figure is an animation, which has no axes to click in")
+                .hint("draw the plot to click in first (figure(n) and a plot), then ginput or gtext"));
+        }
         let ask = ClickAsk { figure, count, prompt };
         let source = self.clicks.as_mut().expect("a click source");
         let got = source(&ask);

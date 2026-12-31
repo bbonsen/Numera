@@ -1594,6 +1594,10 @@ impl Kernel {
                 let id = args.get("id").and_then(Json::as_u64).ok_or("missing the figure id")?;
                 let (_, orig, cur) = self.figures.iter_mut().find(|f| f.0 == id).ok_or("this figure is no longer available; run the code again")?;
                 let scale = args.get("scale").and_then(Json::as_f64).unwrap_or(2.0).clamp(0.25, 8.0);
+                if matches!(cmd, "figure_props" | "figure_edit") && !cur.frames.is_empty() {
+                    // its frames are drawn, not the figure the dialog would change
+                    return Err("an animation (movie) cannot be edited here: change its frames' plots and run the code again".into());
+                }
                 match cmd {
                     "figure_props" => Ok(figures::props(cur)),
                     "figure_edit" => {
