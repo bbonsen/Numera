@@ -1732,6 +1732,16 @@ spacing) and says so when it is too large; use <code>rodas4</code>, fewer nodes 
 <code>examples/heat_rod.nsim</code>. A <b>State space</b> block is checked the same way: under <code>euler</code> or <code>rk4</code>, a step
 too large for its fastest decaying mode (an eigenvalue of A) is refused with the largest step that works, as happens with a
 reduced PDE model of many modes.</p>
+<p><b>A 2-D PDE as a block.</b> A <b>PDE 2-D</b> block (<code>pde2d</code>) runs a linear, time-dependent 2-D model of the PDE
+functions (built by the model's <code>init</code> code with <code>createpde</code>, its geometry, mesh and constant coefficients)
+reduced to its lowest modes by <code>pdeReduce</code>. <b>pde</b> names the model; <b>value inputs</b> (edges held at the input),
+<b>flux inputs</b> (a flux into edges) and <b>source inputs</b> (a source on faces) are lists of sets, each a list of edge or face
+numbers (<code>[[4], [1, 3]]</code>: two inputs), or an expression of a vector (one set) or a cell (several); <b>output points</b>
+are [x, y] pairs (or a 2×n matrix), <b>output edges</b> and <b>output faces</b> give the mean of u over each set. The block has one
+vector input, in the order value, flux, source, and one vector output, in the order points, edges, faces. <b>modes</b> (20,
+at most 200 states) sets the size; with <b>static correction</b> (on) the steady state is exact, through a direct feedthrough.
+When the model runs, the block becomes the state-space block of the reduced model, so it simulates, linearizes and generates
+C like one (and a fixed step too large for its fastest mode is refused the same way). See <code>examples/heated_plate.nsim</code>.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
 inputs and parameters, such as <code>temp &gt; hot</code>), decisions in columns with T, F or – (either) per condition (click a cell
 to change it), and per decision the numbered actions it runs (<code>speed = 2;</code>). Each run the first decision whose column

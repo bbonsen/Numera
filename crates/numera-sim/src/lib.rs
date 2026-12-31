@@ -21,6 +21,7 @@ pub mod live;
 pub mod model;
 pub mod physical;
 pub mod ode;
+mod pde2d;
 mod pdepe;
 pub mod realtime;
 pub mod record;
@@ -276,12 +277,14 @@ pub fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
                 }
                 continue;
             }
+            // a pde2d block's own keys are read by its rewrite; the others as a state_space's
+            let (ty, own): (&str, &[&str]) = if ty == "pde2d" { ("state_space", &pde2d::KEYS) } else { (ty, &[]) };
             let base = serde_json::json!({ "id": id, "type": ty });
             let outcome = |m: &J| serde_json::from_value::<Block>(m.clone()).map_err(|e| e.to_string());
             let plain = outcome(&base);
             // a connection port's side is read by `flatten` and the editor, not by its kind
             let side = |k: &str| ty == "connection_port" && k == "side";
-            for k in obj.keys().filter(|k| !matches!(k.as_str(), "id" | "type") && !EDITOR_KEYS.contains(&k.as_str()) && !side(k)) {
+            for k in obj.keys().filter(|k| !matches!(k.as_str(), "id" | "type") && !EDITOR_KEYS.contains(&k.as_str()) && !side(k) && !own.contains(&k.as_str())) {
                 let mut m = base.clone();
                 m[k.as_str()] = probe.clone();
                 if outcome(&m) == plain {
@@ -516,6 +519,16 @@ impl Resolver<'_> {
                 continue;
             }
             let Some(obj) = b.as_object_mut() else { continue };
+            if ty == "pde2d" {
+                // becomes the state_space block of its reduced model (structurally: of its size)
+                let it = if self.structural {
+                    self.guessed.push(format!("{id}: pde"));
+                    None
+                } else {
+                    Some(self.interp())
+                };
+                pde2d::rewrite(obj, it).map_err(|e| format!("{id} (pde2d): {e}"))?;
+            }
             for (k, val) in obj.iter_mut() {
                 let key = k.as_str();
                 let names = matches!(key, "inputs" | "outputs") && val.is_array();
