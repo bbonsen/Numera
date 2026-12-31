@@ -25,6 +25,9 @@ Usage:
   numera codegen <model.nsim> [-o <dir>]
   numera codegen <model.nsim> --fixed <subsystem> [--word 16] [-o <dir>]   fixed-point C of a subsystem
                                       Generate C code for a microcontroller
+  numera replay <model.nsim> <run.nrec> [-o <dir>] [--tolerance <x>]
+                                      A recorded run through the model's C (as on its board),
+                                      every step compared with the simulator
   numera hil <model.nsim> --dut <subsystem> [-o <dir>] [--lockstep] [--link serial|can]
              [--can-ids <to>,<from>] [--scale <signal>=<step>]...
                                       Test bench: the subsystem as firmware for the model's board,
@@ -132,6 +135,10 @@ fn main() -> ExitCode {
             Some(f) if flag(&args, "--fixed").is_some() => run_fixed(f, &args),
             Some(f) => run_codegen(f, flag(&args, "-o").unwrap_or_else(|| "generated".into())),
             None => Err("usage: numera codegen <model.nsim> [-o <dir>]".into()),
+        },
+        Some("replay") => match (args.get(1).filter(|f| !f.starts_with('-')), args.get(2).filter(|f| !f.starts_with('-'))) {
+            (Some(f), Some(rec)) => run_replay(f, rec, &args),
+            _ => Err("usage: numera replay <model.nsim> <run.nrec> [-o <dir>] [--tolerance <x>]".into()),
         },
         Some("hil") => match (args.get(1).filter(|f| !f.starts_with("-")), flag(&args, "--dut")) {
             (Some(f), Some(dut)) => run_hil(f, &dut, &args),
@@ -603,6 +610,20 @@ fn run_fixed(path: &str, args: &[String]) -> Result<(), String> {
 }
 
 /// Live tuning of the program on a board.
+fn run_replay(path: &str, recording: &str, args: &[String]) -> Result<(), String> {
+    warn_unknown_keys(path);
+    let model = numera_sim::load_model(path)?;
+    let dir = flag(args, "-o").unwrap_or_else(|| "replay".into());
+    let tolerance = match flag(args, "--tolerance") {
+        Some(t) => Some(t.parse::<f64>().ok().filter(|t| *t >= 0.0).ok_or(format!("--tolerance `{t}` is not a number of 0 or more"))?),
+        None => None,
+    };
+    let report = numera_sim::firmware::replay::check(&model, recording, Path::new(&dir), tolerance)?;
+    print!("{}", report.text());
+    println!("(the C, its inputs and outputs are in {dir})");
+    if report.passed() { Ok(()) } else { Err("the C differs from the simulator".into()) }
+}
+
 fn run_tune(path: &str, args: &[String]) -> Result<(), String> {
     use numera_kernel::tuning::{Session, Status};
     use std::time::Duration;

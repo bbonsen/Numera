@@ -1760,7 +1760,8 @@ and that part of the diagram stays out of the firmware. See <code>examples/motor
 and the speed in rad/s. Give it an <b>Index pin</b> for an encoder with an index signal (Z, one pulse per turn), and choose what the pulse does:
 the angle starts again at 0 at <b>every pulse</b>, only at the <b>first pulse</b> (homing: drive slowly until <code>homed</code> is 1), or
 the angle goes on and the angle at the last pulse is <b>latched</b> on the <code>at_index</code> output. The <code>homed</code> output
-is 1 once a pulse has come. The board takes the count at the moment of the pulse, not at the next step. With <b>simulation input</b>,
+is 1 once a pulse has come. The STM32, the Pico and the Pi take the count at the moment of the pulse; the ESP32 takes it at the
+next step, so there the index is up to one step's counts late when the shaft turns fast (exact when homing slowly). With <b>simulation input</b>,
 the pulse comes where the simulated angle passes a whole turn (0, ±2π, …). STM32 index pins need different numbers (PB4 and PC4
 share an interrupt).</p>
 <p><b>I²C and SPI.</b> <b>I²C read</b> reads bytes from a device's address (after a register) every step; <b>SPI read</b> sends a command
@@ -1821,6 +1822,15 @@ same model on the recording as fast as possible, without opening a connection or
 live run. A recording holds values, never a connection's address or passwords. It is written as the run goes (a <code>.nrec</code>
 file is JSON Lines), so a long run does not fill the memory; one in <code>info.recording</code> stops at 64 MB. A replay of a model whose
 live blocks changed is refused; one whose parameters changed runs, with a note.</p>
+<p><b>Replaying a recording through the firmware's C.</b> <code>numera replay model.nsim run.nrec</code> runs a recorded run through the
+model's own C, made as for its board (hardware blocks as inputs and outputs, fixed point where the model has it, <code>float</code> on a
+single-precision board) and compiled on this computer with its C compiler: at every step each input of the C gets what the simulator's
+block gave (the recorded control or <code>live_in</code> value, the CAN or serial signals with their <b>new</b> and <b>timed out</b>, a pin's
+simulated value), and every output of the C (outports, the values for PWM, CAN and serial transmit, <code>live_out</code>) is compared with
+the simulator's. It prints the largest difference of each output and where it is; within 1e-9 (double) or 1e-3 (single precision) of
+the larger of 1 and the value it passes (<code>--tolerance</code> changes that). The C, its inputs and outputs stay in <code>-o DIR</code>
+(default <code>replay</code>). Not covered: the board's drivers (pins, timers, decoding the CAN frames and serial lines, which have tests
+of their own) and recordings with parameter changes (refused).</p>
 <p><b>Units on signals.</b> Any block can say what its output is: <b>unit</b> in its properties (<code>"V"</code>, <code>"m/s"</code>,
 <code>"°C"</code>, written as for <code>unit("km/h")</code>; for a block with several outputs a list, <code>["V", "A"]</code>). Units go along
 the connections: a sum, switch, saturation, delay and the ports of subsystems pass theirs on, an integrator multiplies by s, a

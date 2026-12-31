@@ -323,6 +323,9 @@ a line every 0.1 s with the angle in degrees and `homed`.
       within a count. Turning backward through the index: just below 0 there.
 - [ ] Turning fast (as fast as you can by hand, or on a motor): no lost counts on the STM32 and the ESP32
       (the hardware counts); on the Pico and the Pi a turn may come back a few counts off at high speed.
+- [ ] ESP32 in `reset` mode, turning fast: the zero lies up to one step's worth of turning
+      (speed × dt) after the index mark, because the ESP32 takes the index at the next step. Turning
+      slowly it should sit on the mark. Write down how far off it is at a few speeds.
 
 ## 8. A second serial port for live tuning (`examples/nucleo_encoder.nsim`)
 

@@ -11,6 +11,7 @@ pub mod desktop;
 mod esp32;
 pub mod fixed;
 pub mod hil;
+pub mod replay;
 mod rp2040;
 mod rpi;
 mod stm32;
