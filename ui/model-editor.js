@@ -1208,7 +1208,7 @@
   function widgetButtons(box, w) {
     const row = el("div", { class: "row" }, box);
     el("button", { onclick: () => dash?.duplicate(w.id), title: "Ctrl/⌘ D" }, row, "Duplicate");
-    el("button", { onclick: () => { const c = dash?.copySel(); if (c) { keepClip(c); toast("Copied: paste it on any page or another dashboard with Ctrl/⌘ V."); } }, title: "Ctrl/⌘ C" }, row, "Copy");
+    el("button", { onclick: () => { const c = dash?.copySel(); if (c) { toClipboard(c); toast("Copied: paste it on any page or another dashboard with Ctrl/⌘ V."); } }, title: "Ctrl/⌘ C" }, row, "Copy");
     const pages = DB().pagesOf(st.model.dashboard);
     if (pages.length > 1) {
       const here = DB().pageOf(st.model.dashboard, w.id);
@@ -2057,7 +2057,7 @@
       for (let k = 0; k < nOutputs(b); k++) {
         const [x, y, side] = portAt(b, "out", k);
         svgEl("circle", { class: "me-port out" + (usedOut.has(`${b.id}:${k + 1}`) ? " connected" : ""), cx: x, cy: y, r: 5, "data-port": "out", "data-k": k }, g);
-        if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k], ROUTE_LABELS.has(b.type) ? Math.max(6, Math.round((blockW(b) - 30) / 5.7)) : 6);
+        if (ol[k] && nOutputs(b) > 1) portLabel(g, x, y, side, ol[k], ROUTE_LABELS.has(b.type) || nInputs(b) <= 1 ? Math.max(6, Math.round((blockW(b) - 30) / 5.7)) : 6);
       }
       if (isCport(b) || hasCports(b)) drawPports(g, b, d, linked);
       if (sel) {
@@ -2515,6 +2515,19 @@
     }
     return map;
   }
+  /** The pins the board's ports take (serial, live tuning, CAN, I²C, SPI), as in the board settings. */
+  function portPins(m, bd) {
+    const t = m.target || {}, map = new Map();
+    const uses = (kind, bs) => bs.some((x) => x.type.startsWith(kind) || (x.blocks && uses(kind, x.blocks)));
+    const take = (pair, what) => { if (pair) for (const p of pair.split("/")) if (!map.has(p)) map.set(p, what); };
+    const serial = uses("serial_", m.blocks), first = bd.serial_pins?.[0];
+    if (serial) take(t.serial_pins || first, "the serial blocks");
+    if (t.tuning && t.board !== "desktop") take(serial ? t.tuning_pins || first : t.serial_pins || first, "live tuning");
+    if (uses("can_", m.blocks)) take(t.can_pins || bd.can_pins?.[0], "CAN");
+    if (uses("i2c_", m.blocks)) take(t.i2c_pins || bd.i2c_pins?.[0], "I²C");
+    if (uses("spi_", m.blocks)) take(t.spi_pins || bd.spi_pins?.[0], "SPI");
+    return map;
+  }
   function pinField(box, b, key = "pin", label = "Pin", use = PIN_USE[b.type] || "digital", none = "choose a pin") {
     const bd = board();
     if (!bd) {
@@ -2522,10 +2535,12 @@
       return;
     }
     const users = pinUsers(st.model.blocks);
+    const ports = portPins(st.model, bd);
     const options = [["", none]];
     for (const p of bd.pins.filter((p) => p.can.includes(use))) {
       const other = (users.get(p.name) || []).find((x) => x !== b);
-      options.push([p.name, [p.name, p.label, other && `used by ${other.id}`].filter(Boolean).join(" · ")]);
+      const port = ports.get(p.name);
+      options.push([p.name, [p.name, p.label, other ? `used by ${other.id}` : port && `used by ${port}`].filter(Boolean).join(" · ")]);
     }
     if (b[key] && !options.some((o) => o[0] === b[key])) options.push([b[key], `${b[key]} · not possible on this board`]);
     field(box, label, b[key] || "", (v) => mutate(() => { if (v || key !== "index") b[key] = v; else { delete b.index; delete b.index_mode; } }), { options, hint: options.length === 1 ? `The ${bd.name} has no pins for this.` : undefined });
@@ -3628,7 +3643,7 @@
         const key = `phys:${c.name}`;
         const b = el("button", { class: "item", draggable: "true", title: `${c.name}: ${c.doc}\nDrag it onto the canvas, or click to add it` }, det);
         b.innerHTML = `${PH.iconSvg(c)}<span></span>`;
-        b.querySelector("span").textContent = c.name.replace(/([a-z])([A-Z])/g, "$1 $2");
+        b.querySelector("span").textContent = physName(c.name);
         items.push({ b, text: `${c.name} ${c.doc} ${title} physical`.toLowerCase() });
         b.addEventListener("dragstart", (e) => { e.dataTransfer.setData("application/x-numera-block", key); e.dataTransfer.effectAllowed = "copy"; });
         b.addEventListener("click", () => {
@@ -4061,11 +4076,16 @@
   // Moves a new block `b` (its `pos` is where it was asked for) to the nearest spot, on the
   // 10-unit grid, where it overlaps no other block or block name (the name is drawn under the
   // block). Rings of growing size are tried around the asked-for spot, nearest first.
+  /** A component's name as words: "GasValve52" is "Gas Valve 5/2". */
+  const physName = (n) => n.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/Valve(\d)(\d)$/, "Valve $1/$2").replace(/([a-z])(\d)/g, "$1 $2");
   function placeFree(d, b) {
     const GAP = 20, LABEL = 22;
-    const rects = d.blocks.filter((o) => o !== b && o.pos).map((o) => [o.pos[0], o.pos[1], o.pos[0] + blockW(o), o.pos[1] + blockH(o) + LABEL]);
-    const w = blockW(b), h = blockH(b) + LABEL;
-    const free = (x, y) => rects.every(([x0, y0, x1, y1]) => x + w + GAP <= x0 || x >= x1 + GAP || y + h + GAP <= y0 || y >= y1 + GAP);
+    // a physical component shows its value above its symbol and its name beside it
+    const pad = (o) => (phys?.has(o.type) ? [40, 20, 40] : [0, 0, 0]);
+    const rects = d.blocks.filter((o) => o !== b && o.pos).map((o) => { const [l, t, r] = pad(o); return [o.pos[0] - l, o.pos[1] - t, o.pos[0] + blockW(o) + r, o.pos[1] + blockH(o) + LABEL]; });
+    const [pl, pt, pr] = pad(b);
+    const w = blockW(b) + pl + pr, h = blockH(b) + LABEL + pt;
+    const free = (x, y) => rects.every(([x0, y0, x1, y1]) => x - pl + w + GAP <= x0 || x - pl >= x1 + GAP || y - pt + h + GAP <= y0 || y - pt >= y1 + GAP);
     const [x0, y0] = b.pos;
     if (free(x0, y0)) return;
     for (let r = 1; r <= 60; r++) {
@@ -4229,6 +4249,8 @@
   // text is selected. `clipOp` keeps the two from doing the same thing twice.
   let clipOp = null;
   const keepClip = (clip) => { try { localStorage.setItem("numera.blockClipboard", JSON.stringify(clip)); } catch {} };
+  /** For a button (no copy event): the system clipboard too, so it pastes in another window or Numera. */
+  const toClipboard = (clip) => { keepClip(clip); navigator.clipboard?.writeText(JSON.stringify(clip, null, 1)).catch(() => {}); };
   const keptClip = () => { try { return JSON.parse(localStorage.getItem("numera.blockClipboard") || "null"); } catch { return null; } };
   function pasteClip(clip) {
     pasteCount += 1;
