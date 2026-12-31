@@ -114,6 +114,9 @@ fn z_transforms_against_series() {
             assert!(close(sym, num, 1e-9), "ztrans({f}) at z = {z0}: {sym} vs {num}");
         }
     }
+    // positive powers of z were dropped (iztrans(z) gave 0)
+    assert_eq!(shown(&mut it, "iztrans(z, z, n)"), "ans = kroneckerDelta(n + 1)");
+    assert_eq!(shown(&mut it, "iztrans(z^2/(z - 1), z, n)"), "ans = kroneckerDelta(n + 1) + 1");
     for big_f in [
         "1/(z - 1)", "z^2/((z - 1)*(z - 2))", "z/(z^2 - z + 1)", "(z + 1)/(z - 1)^3", "1", "1/((z - 1)*(z + 1))",
         "z^2/(z^2 + z + 1)", "z/(z - 1)^3", "1/(z^2*(z - 3))",
