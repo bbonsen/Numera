@@ -307,6 +307,9 @@ window.NUMERA_HELP_FIGURES = {
  "fn-ksdensity": [
   "fn-ksdensity.svg"
  ],
+ "fn-ksdensity2": [
+  "fn-ksdensity2.svg"
+ ],
  "fn-ecdf": [
   "fn-ecdf.svg"
  ],
@@ -439,6 +442,15 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-colorbar-2": [
   "fn-colorbar-2.svg"
+ ],
+ "fn-colorbar-3": [
+  "fn-colorbar-3.svg"
+ ],
+ "fn-plot-2": [
+  "fn-plot-2.svg"
+ ],
+ "fn-scatter-2": [
+  "fn-scatter-2.svg"
  ],
  "fn-histogram-2": [
   "fn-histogram-2.svg"
