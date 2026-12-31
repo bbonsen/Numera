@@ -129,7 +129,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
         "hankelsv" | "hinfnorm" | "colormap" | "theme" | "im2double" | "rgb2gray" | "imread" | "viridis" | "plasma" | "inferno" | "magma" | "cividis" | "gray" | "hot" | "cool" | "jet" | "robstab" | "wcgain" | "frdata" => 1,
         "findop" | "trim" => 2,
-        "yyaxis" | "xticks" | "yticks" | "sphere" | "ginput" => 1,
+        "yyaxis" | "xticks" | "yticks" | "sphere" | "ginput" | "drawnow" => 1,
         "cylinder" => 2,
         "ellipsoid" => 7,
         // sparse matrices and iterative solvers (phase 8)
@@ -198,10 +198,10 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "linspace" | "sum" | "mean" | "median" | "eig" | "replace" | "strrep" | "setfield" | "sortrows" | "matches" | "dateshift" |
         "saveas" | "subplot" | "subs" | "coeffs" | "laplace" | "ilaplace" | "ztrans" | "iztrans" | "feedback" | "balred" | "loopsens" | "place" |
         "acker" | "conv2" | "fspecial" | "imresize" | "hinfsyn" | "h2syn" | "ncfsyn" | "colorednoise" | "mvnrnd" | "logspace" | "diskmargin" => 3,
-        "combine" | "symsum" | "gbasis" | "contains" | "exportgraphics" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" | "c2d" | "max" | "min" | "std" | "var" |
+        "combine" | "symsum" | "gbasis" | "contains" | "int" | "limit" | "lqr" | "ureal" | "awgn" | "wgn" | "dlqr" | "care" | "dare" | "tzero" | "pidtune" | "c2d" | "max" | "min" | "std" | "var" |
         "kalman" | "mixsyn" | "frd" | "imrotate" => 4,
         "sort" | "pid" | "pidstd" | "simplify" | "uss" | "imfilter" | "groupsummary" => 5,
-        "lqe" | "idare" | "ultidyn" | "dlqrfinite" | "solve" => 6,
+        "lqe" | "idare" | "ultidyn" | "dlqrfinite" | "solve" | "exportgraphics" => 6,
         "icare" | "lqrfinite" | "musyn" => 7,
         "lsim" => 8,
         "evalfr" | "freqresp" => 2,

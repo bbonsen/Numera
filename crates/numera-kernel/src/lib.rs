@@ -61,6 +61,9 @@ pub struct LiveOutput {
     click_seq: u64,
     /// The app's answer to request `click_seq`: the clicks, in data units.
     clicks: Option<(u64, Vec<numera_core::plot_clicks::Click>)>,
+    /// The figure `drawnow` showed last and the app has not had yet (only the newest is kept;
+    /// it is drawn when the app asks, on its thread, so a fast loop is not held up).
+    figure: Option<numera_core::plot::Figure>,
 }
 
 pub type LiveHandle = Arc<Mutex<LiveOutput>>;
@@ -71,7 +74,19 @@ pub fn eval_progress(live: &LiveHandle) -> Json {
     let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
     let new = l.text.get(l.sent..).unwrap_or("").to_string();
     l.sent = l.text.len();
-    json!({ "output": new, "running": l.running, "click": l.click.clone().unwrap_or(Json::Null) })
+    let figure = l.figure.take();
+    let reply = json!({ "output": new, "running": l.running, "click": l.click.clone().unwrap_or(Json::Null) });
+    drop(l);
+    with_live_figure(reply, figure)
+}
+
+/// The `figure` of an `eval_progress` reply: the figure `drawnow` showed, drawn now, or null.
+fn with_live_figure(mut reply: Json, figure: Option<numera_core::plot::Figure>) -> Json {
+    reply["figure"] = match figure {
+        Some(f) => json!({ "number": f.number, "svg": figures::screen_svg(&f) }),
+        None => Json::Null,
+    };
+    reply
 }
 
 /// `figure_click`: the app's answer to a request for clicks (`click` of `eval_progress`):
@@ -1507,15 +1522,20 @@ impl Kernel {
                 if args.get("clicks").and_then(Json::as_bool).unwrap_or(false) {
                     let (live, stop) = (self.live.clone(), self.interp.interrupt_flag());
                     self.interp.set_click_source(move |ask| wait_for_clicks(&live, &stop, ask));
+                    // and drawnow shows the figure as the code goes on
+                    let live = self.live.clone();
+                    self.interp.set_figure_sink(move |f| live.lock().unwrap_or_else(|e| e.into_inner()).figure = Some(f.clone()));
                 }
                 let (rest, err) = self.interp.run(code);
                 self.interp.clear_output_sink();
                 self.interp.clear_click_source();
+                self.interp.clear_figure_sink();
                 let output = {
                     let mut l = self.live.lock().unwrap_or_else(|e| e.into_inner());
                     l.running = false;
                     l.sent = 0;
                     l.click = None;
+                    l.figure = None;
                     std::mem::take(&mut l.text) + &rest
                 };
                 let figs = self.interp.take_figures();
@@ -1585,7 +1605,7 @@ impl Kernel {
                 let (_, _, cur) = self.figures.iter().find(|f| f.0 == id).ok_or("this figure is no longer interactive; run the cell again")?;
                 let p = cur.pick(path, num("x")?, num("y")?, num("xspan")?, num("yspan")?, 0.08);
                 Ok(match p {
-                    Some(p) => json!({ "x": p.x, "y": p.y, "label": p.label, "series": p.series, "color": p.color, "at_y": p.at_y }),
+                    Some(p) => json!({ "x": p.x, "y": p.y, "label": p.label, "series": p.series, "color": p.color, "at_y": p.at_y, "xname": p.xname, "yname": p.yname }),
                     None => Json::Null,
                 })
             }
@@ -1594,6 +1614,10 @@ impl Kernel {
                 let id = args.get("id").and_then(Json::as_u64).ok_or("missing the figure id")?;
                 let (_, orig, cur) = self.figures.iter_mut().find(|f| f.0 == id).ok_or("this figure is no longer available; run the code again")?;
                 let scale = args.get("scale").and_then(Json::as_f64).unwrap_or(2.0).clamp(0.25, 8.0);
+                if matches!(cmd, "figure_props" | "figure_edit") && !cur.frames.is_empty() {
+                    // its frames are drawn, not the figure the dialog would change
+                    return Err("an animation (movie) cannot be edited here: change its frames' plots and run the code again".into());
+                }
                 match cmd {
                     "figure_props" => Ok(figures::props(cur)),
                     "figure_edit" => {

@@ -106,6 +106,8 @@ pub struct Interpreter {
     /// Who answers `ginput` and `gtext`: a window that shows the figure and waits for clicks
     /// (see [`Interpreter::set_click_source`]); None where there is no window.
     pub(crate) clicks: Option<crate::plot_clicks::ClickSource>,
+    /// Who shows the current figure while code runs (`drawnow`, `pause`); None: nobody.
+    pub(crate) figure_sink: Option<crate::plot_clicks::FigureSink>,
     /// Figures produced by plot commands since the last `take_figures`.
     pub figures: Vec<Figure>,
     /// The code comes line by line from a prompt: `hold` and `subplot` then go on with a plot
@@ -177,6 +179,7 @@ impl Interpreter {
             output: String::new(),
             sink: None,
             clicks: None,
+            figure_sink: None,
             figures: Vec::new(),
             interactive: false,
             end_ctx: Vec::new(),
@@ -431,6 +434,17 @@ impl Interpreter {
     /// and waits. Without one (the command line, scripts, the MCP server) they fail at once.
     pub fn set_click_source(&mut self, source: impl FnMut(&crate::plot_clicks::ClickAsk) -> std::result::Result<Vec<crate::plot_clicks::Click>, String> + 'static) {
         self.clicks = Some(Box::new(source));
+    }
+
+    /// Let `drawnow` (and `pause`) show the current figure while the code runs: `sink` gets it
+    /// each time (the app keeps the latest and draws it when it next asks).
+    pub fn set_figure_sink(&mut self, sink: impl FnMut(&crate::plot::Figure) + 'static) {
+        self.figure_sink = Some(Box::new(sink));
+    }
+
+    /// Nobody shows figures while code runs: `drawnow` does nothing.
+    pub fn clear_figure_sink(&mut self) {
+        self.figure_sink = None;
     }
 
     /// No more clicks: `ginput` fails again.
@@ -1592,6 +1606,9 @@ impl Interpreter {
                     }
                     if let Value::Handle(h) = &b {
                         // h.prop(args) indexes a property; h.method(args) calls method(h, args)
+                        if let Some(p) = self.colorbar_property(&b, name) {
+                            return Ok(vec![self.index_value(&p?, args)?]);
+                        }
                         if let Some(p) = crate::handles::property(&h.borrow(), name) {
                             return Ok(vec![self.index_value(&p, args)?]);
                         }
@@ -1653,7 +1670,11 @@ impl Interpreter {
                     Value::Sys(g) => crate::control::get_field(g, name)?,
                     Value::Time(t) => crate::time::get_field(t, name)?,
                     Value::Handle(h) => {
-                        let p = crate::handles::property(&h.borrow(), name);
+                        // a colorbar handle reads its figure (plot_cbar.rs)
+                        let p = match self.colorbar_property(&v, name) {
+                            Some(p) => Some(p?),
+                            None => crate::handles::property(&h.borrow(), name),
+                        };
                         match p {
                             Some(p) => p,
                             // m.keys, p.parse without parentheses call the method
@@ -2590,6 +2611,19 @@ impl Interpreter {
                     .hint(format!("set one element: s(k).{f} = value")))
             }
             Some(Value::Sys(g)) if rest.is_empty() => return crate::control::set_field(&g, f, &rhs),
+            Some(Value::Handle(h)) if crate::plot_cbar::is_colorbar(&Value::Handle(h.clone())) => {
+                // c.Ticks = v, c.Label.String = v: the colorbar of a figure (plot_cbar.rs)
+                let c = Value::Handle(h);
+                let new = match rest {
+                    [] => rhs,
+                    _ => {
+                        let old = self.colorbar_property(&c, f).transpose()?;
+                        self.assign_path(old, rest, rhs)?
+                    }
+                };
+                self.set_colorbar_property(&c, f, &new).unwrap_or(Ok(()))?;
+                return Ok(c);
+            }
             Some(Value::Handle(h)) => {
                 // h.Prop = v, or h.Prop.field = v on a property that holds a struct
                 let new = if rest.is_empty() {

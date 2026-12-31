@@ -1,4 +1,6 @@
-//! Clicks in a figure while code runs: `ginput` and `gtext`.
+//! Clicks in a figure while code runs: `ginput` and `gtext`; and `drawnow`, which shows the
+//! current figure while the code goes on (a figure sink, [`Interpreter::set_figure_sink`];
+//! `pause` does the same, as in MATLAB). Without a sink `drawnow` does nothing.
 //!
 //! The interpreter cannot show a window itself. A front end with figure windows (the app)
 //! sets a click source ([`Interpreter::set_click_source`]): given the current figure, it
@@ -37,6 +39,24 @@ pub struct Click {
 
 pub type ClickSource = Box<dyn FnMut(&ClickAsk) -> std::result::Result<Vec<Click>, String>>;
 
+/// Shows the current figure while code runs (`drawnow`).
+pub type FigureSink = Box<dyn FnMut(&Figure)>;
+
+impl Interpreter {
+    /// `drawnow`: hand the current figure, as drawn so far, to the figure sink, if there is one
+    /// and a figure. An animation (`movie`) is shown as well; it plays by itself.
+    pub fn draw_now(&mut self) {
+        let Some(mut sink) = self.figure_sink.take() else { return };
+        // the selected figure, else the newest plot (never one shown before: drawnow reopens nothing)
+        let plots = || self.figures.iter().filter(|f| f.math.is_none());
+        let f = self.plot_state.selected.and_then(|n| plots().find(|f| f.number == n)).or_else(|| plots().next_back());
+        if let Some(f) = f {
+            sink(f);
+        }
+        self.figure_sink = Some(sink);
+    }
+}
+
 /// The most clicks one `ginput` without a count takes.
 const MOST: usize = 1000;
 
@@ -55,6 +75,10 @@ impl Interpreter {
             .current_figure()
             .map_err(|_| Error::msg("there is no figure to click in").hint("make a plot first, e.g. plot(x, y), then ginput(1)"))?
             .clone();
+        if !figure.frames.is_empty() {
+            return Err(Error::msg("the current figure is an animation, which has no axes to click in")
+                .hint("draw the plot to click in first (figure(n) and a plot), then ginput or gtext"));
+        }
         let ask = ClickAsk { figure, count, prompt };
         let source = self.clicks.as_mut().expect("a click source");
         let got = source(&ask);
@@ -110,6 +134,21 @@ fn select_panel(it: &mut Interpreter, path: &str) {
 }
 
 pub(crate) fn register(it: &mut Interpreter) {
+    it.register(
+        "drawnow",
+        "drawnow — show the current figure now, while the code goes on: in a loop that changes a plot, the app\n  shows each step (an animation as it is computed). drawnow limitrate (and MATLAB's other options) does the\n  same. pause(t) also shows it. On the command line and in scripts run from a terminal it does nothing.",
+        |it, a, _| {
+            if let Some(v) = a.first() {
+                let o = v.as_str().map_err(|_| Error::msg("drawnow takes an option word, e.g. drawnow limitrate"))?;
+                if !matches!(o.to_ascii_lowercase().as_str(), "limitrate" | "nocallbacks" | "update" | "expose") {
+                    return Err(Error::msg(format!("unknown drawnow option \"{o}\"")).hint("drawnow, drawnow limitrate or drawnow nocallbacks"));
+                }
+            }
+            it.draw_now();
+            it.check_interrupt()?;
+            Ok(vec![])
+        },
+    );
     it.register(
         "ginput",
         "[x, y] = ginput(n) — wait for n clicks in the current figure and give their positions in data units (a column each;\n  dates and durations on a time axis). [x, y, button] = ginput(n) also gives the mouse button (1 left, 2 middle,\n  3 right) or the character of a key pressed over the axes. ginput alone takes points until Enter; Enter also ends\n  ginput(n) early with fewer points. P = ginput(n) gives an n×2 matrix. Stop or Esc ends the run. It needs the\n  Numera app: the command line and the MCP server have no figure window to click in",

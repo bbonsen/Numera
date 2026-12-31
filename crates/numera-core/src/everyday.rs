@@ -1105,6 +1105,8 @@ fn input(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
 }
 
 fn pause(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    // as in MATLAB, the figures are drawn before the wait (a loop of plot and pause animates)
+    it.draw_now();
     let secs = match a.first() {
         None => return Ok(vec![]),
         Some(Value::Str(_) | Value::Char(_)) => return Ok(vec![]),

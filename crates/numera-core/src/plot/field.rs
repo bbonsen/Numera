@@ -187,12 +187,11 @@ fn fmt_value(v: f64) -> String {
 
 /// The ticks of a colorbar and their labels: `Ticks` within the range, or round numbers;
 /// `TickLabels` in order (ticks past the last label get none).
-fn colorbar_ticks(cb: &Colorbar, style: &CbarStyle) -> Vec<(f64, String)> {
+pub(crate) fn colorbar_ticks(cb: &Colorbar, style: &CbarStyle) -> Vec<(f64, String)> {
     let (lo, hi) = (cb.lo.min(cb.hi), cb.lo.max(cb.hi));
-    let at: Vec<f64> = match &style.ticks {
-        Some(t) => t.iter().copied().filter(|v| *v >= lo - 1e-9 * (hi - lo) && *v <= hi + 1e-9 * (hi - lo)).collect(),
-        None => ticks(cb.lo, cb.hi, 6),
-    };
+    let given = style.ticks.is_some();
+    let at: Vec<f64> = style.ticks.clone().unwrap_or_else(|| ticks(cb.lo, cb.hi, 6));
+    // each label goes with its tick, before ticks outside the range are left out
     at.into_iter()
         .enumerate()
         .map(|(i, t)| {
@@ -202,6 +201,7 @@ fn colorbar_ticks(cb: &Colorbar, style: &CbarStyle) -> Vec<(f64, String)> {
             };
             (t, l)
         })
+        .filter(|(t, _)| !given || (*t >= lo - 1e-9 * (hi - lo) && *t <= hi + 1e-9 * (hi - lo)))
         .collect()
 }
 

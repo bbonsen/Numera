@@ -570,14 +570,18 @@ pub(crate) fn interpreter_of_value(v: &Value) -> Result<crate::tex::Interp> {
 /// The options `colorbar` takes as name–value pairs (some only for MATLAB's sake).
 const CBAR_OPTIONS: &[&str] = &["location", "ticks", "ticklabels", "label", "interpreter", "direction", "limits", "fontsize", "color", "ticklabelinterpreter", "box"];
 
-/// A colorbar side by MATLAB's name; the inside places go to the same side, outside.
-fn cbar_loc(w: &str) -> Option<crate::plot::CbarLoc> {
+/// A colorbar location word: the side, and whether it is inside the axes.
+pub(crate) fn cbar_loc(w: &str) -> Option<(crate::plot::CbarLoc, bool)> {
     use crate::plot::CbarLoc::*;
     Some(match w {
-        "eastoutside" | "east" => East,
-        "westoutside" | "west" => West,
-        "northoutside" | "north" => North,
-        "southoutside" | "south" => South,
+        "eastoutside" => (East, false),
+        "westoutside" => (West, false),
+        "northoutside" => (North, false),
+        "southoutside" => (South, false),
+        "east" => (East, true),
+        "west" => (West, true),
+        "north" => (North, true),
+        "south" => (South, true),
         _ => return None,
     })
 }
@@ -1322,6 +1326,41 @@ fn categorical_bar(mut a: Vec<Value>) -> Result<(Vec<Value>, TickLabels)> {
     let labels = (0..seen.len()).filter(|&k| seen[k]).map(|k| (pos[k] as f64, as_typed(&c.cats.names[k]))).collect();
     a[0] = Value::Num(x);
     Ok((a, labels))
+}
+
+/// `plot(C, y)`, `plot(x, C)`, `scatter(C, y)`, `plot(C)`: a categorical x or y becomes its
+/// category numbers 1…n (undefined: a gap), with all the category names on that axis, in
+/// category order, and half a step of room at the ends.
+struct CategoricalAxes {
+    args: Vec<Value>,
+    x: TickLabels,
+    y: TickLabels,
+    xlim: Option<(f64, f64)>,
+    ylim: Option<(f64, f64)>,
+}
+
+fn categorical_xy(mut a: Vec<Value>, what: &str) -> Result<CategoricalAxes> {
+    let positional = a.iter().take_while(|v| !is_text(v)).count();
+    let mut out = CategoricalAxes { args: vec![], x: vec![], y: vec![], xlim: None, ylim: None };
+    for (k, v) in a.iter_mut().enumerate().take(positional) {
+        let Some(c) = crate::data::categorical::of(v) else { continue };
+        // plot(C) alone: the values are y; else the first is x and the second y
+        let is_y = positional == 1 || k == 1;
+        if k > 1 {
+            return Err(Error::msg(format!("{what}: a categorical goes first (x) or second (y)")).hint(format!("{what}(C, y) or {what}(x, C)")));
+        }
+        let n = c.cats.names.len();
+        let labels: TickLabels = c.cats.names.iter().enumerate().map(|(i, name)| ((i + 1) as f64, as_typed(name))).collect();
+        *v = Value::Num(c.codes.map(|code| if code == 0.0 { f64::NAN } else { code }));
+        let lim = Some((0.5, n.max(1) as f64 + 0.5));
+        if is_y {
+            (out.y, out.ylim) = (labels, lim);
+        } else {
+            (out.x, out.xlim) = (labels, lim);
+        }
+    }
+    out.args = a;
+    Ok(out)
 }
 
 fn histogram(a: Vec<Value>) -> Result<Figure> {
@@ -2533,6 +2572,21 @@ fn check_size(w: f64, h: f64) -> Result<()> {
 
 /// `saveas(fig, file)` / `print -dpng file` / `exportgraphics(fig, file)`: write figure
 /// `number`, or the current one.
+/// `exportgraphics(…, "Append", true)`: the figure as a frame at the end of the GIF at `path`.
+fn append_gif_file(it: &mut Interpreter, number: usize, path: &str, dpi: Option<f64>) -> Result<()> {
+    let fig = it.figures.iter().chain(&it.plot_state.shown).find(|f| f.number == number).ok_or_else(|| no_figure(number))?;
+    let scale = dpi.map_or(1.0, |d| d / 96.0);
+    if !(0.25..=10.0).contains(&scale) {
+        return Err(Error::msg("the resolution must be between 24 and 960 dpi"));
+    }
+    let new = export::animated_gif(fig, scale).map_err(Error::msg)?;
+    let bytes = match std::fs::read(path) {
+        Ok(old) if !old.is_empty() => export::append_gif(&old, &new).map_err(|e| Error::msg(e).hint("append to a GIF this loop made, or delete the file first"))?,
+        _ => new,
+    };
+    std::fs::write(path, bytes).map_err(|e| Error::msg(format!("cannot write \"{path}\": {e}")))
+}
+
 fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: Option<ImageFormat>, dpi: Option<f64>) -> Result<()> {
     let n = number
         .or_else(|| it.current_figure_or_formula())
@@ -2642,15 +2696,27 @@ fn register_export(it: &mut Interpreter) {
     );
     it.register(
         "exportgraphics",
-        "exportgraphics(gcf, \"plot.png\") — save a figure (PNG, PDF or SVG by extension); option \"Resolution\", 300 (dpi, PNG)",
+        "exportgraphics(gcf, \"plot.png\") — save a figure (PNG, PDF, SVG or GIF by extension); option \"Resolution\", 300 (dpi, PNG and GIF).\n  exportgraphics(gcf, \"anim.gif\", \"Append\", true) adds the figure as a frame to an animated GIF (made if there is none), in a\n  loop that draws: for k = 1:n, plot(...); exportgraphics(gcf, \"anim.gif\", \"Append\", true); end (12 frames a second)",
         |it, a, _| {
             let index = figure_number(a.first().ok_or_else(|| Error::msg("give exportgraphics(gcf, \"plot.png\")"))?)?;
             let path = str_of(a.get(1).ok_or_else(|| Error::msg("missing the file name"))?, "the file name")?;
-            let dpi = match (a.get(2), a.get(3)) {
-                (Some(k), Some(v)) if str_of(k, "an option")?.eq_ignore_ascii_case("resolution") => Some(v.as_scalar()?),
-                (None, _) => None,
-                _ => return Err(Error::msg("the only option is \"Resolution\", dpi")),
-            };
+            let (mut dpi, mut append) = (None, false);
+            for pair in a[2..].chunks(2) {
+                let [k, v] = pair else { return Err(Error::msg("options come in name/value pairs: \"Resolution\", 300 or \"Append\", true")) };
+                match str_of(k, "an option")?.to_ascii_lowercase().as_str() {
+                    "resolution" => dpi = Some(v.as_scalar()?),
+                    "append" => append = on_off(std::slice::from_ref(v), false)?,
+                    // MATLAB's, with no effect on Numera's output
+                    "contenttype" | "backgroundcolor" | "colorspace" => {}
+                    other => return Err(Error::msg(format!("unknown exportgraphics option \"{other}\"")).hint("the options are \"Resolution\" and \"Append\"")),
+                }
+            }
+            if append {
+                if !path.to_ascii_lowercase().ends_with(".gif") {
+                    return Err(Error::msg("\"Append\" adds frames to a GIF file").hint("give a file name ending in .gif"));
+                }
+                return append_gif_file(it, index, &path, dpi).and_then(|_| none());
+            }
             save_figure(it, Some(index), &path, None, dpi)?;
             none()
         },
@@ -2678,6 +2744,11 @@ pub fn register(it: &mut Interpreter) {
             } else if kind == PlotKind::Bar && a.first().and_then(crate::data::categorical::of).is_some() {
                 let (a, labels) = categorical_bar(a)?;
                 Figure { xticklabels: labels, ..xy_figure(a, kind)? }
+            } else if matches!(kind, PlotKind::Line | PlotKind::Scatter) && a.iter().take_while(|v| !is_text(v)).any(|v| crate::data::categorical::of(v).is_some()) {
+                let c = categorical_xy(strip_filled(a, kind), name)?;
+                let f = xy_figure(c.args, kind)?;
+                // limits given as options win
+                Figure { xticklabels: c.x, yticklabels: c.y, xlim: f.xlim.or(c.xlim), ylim: f.ylim.or(c.ylim), ..f }
             } else {
                 xy_figure(strip_filled(a, kind), kind)?
             };
@@ -3291,6 +3362,16 @@ pub fn register(it: &mut Interpreter) {
                 crate::plot_handles::set(it, hs, &a[1..])?;
                 return none();
             }
+            if let Some(c) = a.first().filter(|c| crate::plot_cbar::is_colorbar(c)) {
+                if a.len() < 3 || a.len() % 2 == 0 {
+                    return Err(Error::msg("set takes the colorbar, then property/value pairs").hint("e.g. set(c, \"Ticks\", [0 1])"));
+                }
+                for kv in a[1..].chunks(2) {
+                    let key = str_of(&kv[0], "the property name")?;
+                    it.set_colorbar_property(c, &key, &kv[1]).unwrap_or(Ok(()))?;
+                }
+                return none();
+            }
             let n = figure_number(a.first().ok_or_else(|| Error::msg("give set(gcf, \"MarkerSize\", 10)"))?)?;
             if a.len() < 3 || a.len() % 2 == 0 {
                 return Err(Error::msg("set takes a figure, then property/value pairs").hint("e.g. set(gcf, \"MarkerSize\", 10, \"YLim\", [0 1])"));
@@ -3314,6 +3395,10 @@ pub fn register(it: &mut Interpreter) {
         "get(h, \"Color\") — a property of the line h = plot(…) gave: Color ([r g b]), LineWidth, LineStyle, Marker, MarkerSize,\n  DisplayName, XData, YData, ZData (plot3, scatter3), Type; get(h) gives them all as a struct. Several handles give a cell, one per line",
         |it, a, _| {
             let Some(h) = a.first() else { return Err(Error::msg("give get(h) or get(h, \"Color\")")) };
+            if crate::plot_cbar::is_colorbar(h) {
+                let key = str_of(a.get(1).ok_or_else(|| Error::msg("give get(c, \"Ticks\")"))?, "the property name")?;
+                return Ok(vec![it.colorbar_property(h, &key).unwrap_or_else(|| Err(Error::msg("not a colorbar")))?]);
+            }
             let hs = it.handles_in(h).ok_or_else(|| Error::msg("get works on line handles").hint("h = plot(x, y); get(h, \"Color\"); for the plot itself use xlim, ylim, …"))?;
             let prop = a.get(1).map(|p| str_of(p, "the property name")).transpose()?;
             Ok(vec![crate::plot_handles::get(it, &hs, prop.as_deref())?])
@@ -3330,8 +3415,8 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register(
         "colorbar",
-        "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity),\n  contours, surfaces, or markers coloured by value (scatter(x, y, s, c), scatter3). colorbar(\"southoutside\") puts it under the\n  plot (also \"westoutside\", \"northoutside\", \"eastoutside\", the default; a 3-D plot keeps it on the right). Options:\n  \"Location\", side; \"Ticks\", [0 0.5 1] (the values marked); \"TickLabels\", [\"low\" \"mid\" \"high\"] (what they say, in order);\n  \"Label\", \"T (°C)\" (beside or under it; \"Interpreter\", \"latex\" for its label). clim([lo hi]) sets its range",
-        |it, a, _| {
+        "colorbar / colorbar off — show or hide the colour scale of the current plot's image (imshow, image, imagesc, geodensity),\n  contours, surfaces, or markers coloured by value (scatter(x, y, s, c), scatter3). colorbar(\"southoutside\") puts it under the\n  plot (also \"westoutside\", \"northoutside\", \"eastoutside\", the default; \"east\", \"west\", \"north\", \"south\" put it inside\n  the plot against that side; a 3-D plot keeps it on the right). Options:\n  \"Location\", side; \"Ticks\", [0 0.5 1] (the values marked); \"TickLabels\", [\"low\" \"mid\" \"high\"] (what they say, in order);\n  \"Label\", \"T (°C)\" (beside or under it; \"Interpreter\", \"latex\" for its label); \"Limits\", [lo hi] (as clim).\n  c = colorbar gives a handle: c.Ticks, c.TickLabels, c.Location, c.Label.String, c.Limits, c.Visible read and change it",
+        |it, a, nargout| {
             let mut on = true;
             let mut k = 0;
             // one word first: on, off or a side
@@ -3344,8 +3429,9 @@ pub fn register(it: &mut Interpreter) {
                         k = 1;
                     }
                     _ => {
-                        if let Some(loc) = cbar_loc(&w) {
-                            it.current_axes()?.cbar.loc = loc;
+                        if let Some((loc, inside)) = cbar_loc(&w) {
+                            let f = it.current_axes()?;
+                            (f.cbar.loc, f.cbar.inside) = (loc, inside);
                             k = 1;
                         } else if !CBAR_OPTIONS.contains(&w.as_str()) {
                             return Err(Error::msg(format!("unknown colorbar mode \"{w}\""))
@@ -3361,9 +3447,11 @@ pub fn register(it: &mut Interpreter) {
                 match key.as_str() {
                     "location" => {
                         let w = str_of(val, "the colorbar location")?;
-                        it.current_axes()?.cbar.loc = cbar_loc(&w.to_lowercase()).ok_or_else(|| {
-                            Error::msg(format!("unknown colorbar location \"{w}\"")).hint("use \"eastoutside\" (the default), \"westoutside\", \"northoutside\" or \"southoutside\"")
+                        let (loc, inside) = cbar_loc(&w.to_lowercase()).ok_or_else(|| {
+                            Error::msg(format!("unknown colorbar location \"{w}\"")).hint("use \"eastoutside\" (the default), \"westoutside\", \"northoutside\", \"southoutside\", or inside the plot \"east\", \"west\", \"north\", \"south\"")
                         })?;
+                        let f = it.current_axes()?;
+                        (f.cbar.loc, f.cbar.inside) = (loc, inside);
                     }
                     "ticks" => {
                         let t = val.to_matrix()?.data;
@@ -3382,6 +3470,9 @@ pub fn register(it: &mut Interpreter) {
                     "label" => {
                         let l = str_of(val, "the colorbar label")?;
                         it.current_axes()?.clabel = Some(marked(l, mode));
+                    }
+                    "limits" => {
+                        apply_option(it.current_axes()?, "clim", val)?;
                     }
                     m if CBAR_OPTIONS.contains(&m) => {}
                     m => {
@@ -3423,6 +3514,10 @@ pub fn register(it: &mut Interpreter) {
         f.colorbar_off = !on;
         if !found && on {
             return Err(Error::msg("the current plot has nothing to show a colour scale for").hint("colorbar goes with grey or indexed images (imshow, image), imagesc, contour and geodensity; a true-colour image has no colour scale"));
+        }
+        // c = colorbar: a handle, c.Ticks, c.Label.String, … (plot_cbar.rs)
+        if nargout > 0 {
+            return Ok(vec![it.colorbar_handle()?]);
         }
         none()
     },

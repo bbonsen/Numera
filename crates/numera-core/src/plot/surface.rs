@@ -520,7 +520,7 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
         let id = super::fnv(data.map(|v| v.to_bits()).chain([index as u64, top.to_bits()]));
         let x = w - 70.0 - if fig.clabel.is_some() { 18.0 } else { 0.0 };
         // a 3-D plot keeps its colorbar on the right; its ticks and labels are as set
-        let style = super::CbarStyle { loc: super::CbarLoc::East, ..fig.cbar.clone() };
+        let style = super::CbarStyle { loc: super::CbarLoc::East, inside: false, ..fig.cbar.clone() };
         colorbar(s, &Colorbar { lo, hi, bands: None }, x, top + head + 10.0, ah, id, &fig.colormap, &style);
         if let Some(l) = &fig.clabel {
             super::field::colorbar_label(s, l, x, top + head + 10.0, ah, super::CbarLoc::East);
