@@ -257,3 +257,47 @@ fn esp32_projects_build() {
         std::fs::remove_dir_all(d).unwrap();
     }
 }
+
+#[test]
+fn the_esp32_takes_the_count_at_the_index_pulse() {
+    let m = model(
+        r#"{"id":"e","type":"encoder","pin":"GPIO32","pin_b":"GPIO33","index":"GPIO25","index_mode":"first","counts":400,"pull":"up"},
+        {"id":"a","type":"outport"},{"id":"h","type":"outport"}"#,
+        r#"["e:1","a"],["e:3","h"]"#,
+        "",
+    )
+    .unwrap();
+    let body = r#"
+    board_init(); m_init(); board_start();
+    fake_count[0] = 10;
+    model_tick();
+    printf("%.6f %g\n", (double)m_U.e__angle, (double)m_U.e__homed);
+    fake_count[0] = 25; fake_gpio_interrupt(25);      /* the index at 25 */
+    fake_count[0] = 30;
+    model_tick();
+    printf("%.6f %g\n", (double)m_U.e__angle, (double)m_U.e__homed);
+    fake_count[0] = 425; fake_gpio_interrupt(25);     /* the next one: no longer 0 there */
+    model_tick();
+    printf("%.6f\n", (double)m_U.e__angle);"#;
+    let Some(out) = on_fake_esp(&m, "index", body) else { return };
+    let lines: Vec<&str> = out.lines().collect();
+    let has = |l: &str| assert!(lines.contains(&l), "no `{l}` in\n{out}");
+    has("pin 25 pull up");
+    has("pin 25 interrupt 1");
+    has("isr service 0");
+    let q = std::f64::consts::TAU / 400.0;
+    let n = lines.len();
+    assert_eq!(&lines[n - 3..], [format!("{:.6} 0", 10.0 * q), format!("{:.6} 1", 5.0 * q), format!("{:.6}", 400.0 * q)]);
+}
+
+#[test]
+fn the_esp32_builds_with_a_port_for_live_tuning() {
+    let m = model(
+        r#"{"id":"r","type":"serial_receive","signals":[{"name":"x"}]},{"id":"g","type":"gain","k":2},{"id":"t","type":"serial_transmit","signals":[{"name":"y"}],"period":0.1}"#,
+        r#"["r","g"],["g","t"]"#,
+        r#","tuning":true,"serial_pins":"GPIO16/GPIO17","tuning_pins":"GPIO3/GPIO1""#,
+    )
+    .unwrap();
+    let Some(out) = on_fake_esp(&m, "two_ports", "    board_init(); m_init(); board_start(); model_tick(); printf(\"ok\\n\");") else { return };
+    assert!(out.contains("uart 2") && out.contains("uart 0") && out.ends_with("ok\n"), "{out}");
+}

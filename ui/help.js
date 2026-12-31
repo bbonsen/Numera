@@ -1756,6 +1756,13 @@ build and start it. Clashes between
 pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>
 <p>Set <b>simulation input</b> on a hardware input to feed it from a model of your machine: the loop closes in the simulator,
 and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nsim</code>.</p>
+<p><b>Encoders.</b> An <b>Encoder</b> counts the two signals A and B of a quadrature encoder; its outputs are the angle in rad (0 at start-up)
+and the speed in rad/s. Give it an <b>Index pin</b> for an encoder with an index signal (Z, one pulse per turn), and choose what the pulse does:
+the angle starts again at 0 at <b>every pulse</b>, only at the <b>first pulse</b> (homing: drive slowly until <code>homed</code> is 1), or
+the angle goes on and the angle at the last pulse is <b>latched</b> on the <code>at_index</code> output. The <code>homed</code> output
+is 1 once a pulse has come. The board takes the count at the moment of the pulse, not at the next step. With <b>simulation input</b>,
+the pulse comes where the simulated angle passes a whole turn (0, ±2π, …). STM32 index pins need different numbers (PB4 and PC4
+share an interrupt).</p>
 <p><b>I²C and SPI.</b> <b>I²C read</b> reads bytes from a device's address (after a register) every step; <b>SPI read</b> sends a command
 while its chip select pin is low and reads the answer; the write blocks send their inputs. Signals are written as in a DBC file, with the
 bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up. See <code>examples/converters.nsim</code>.</p>
@@ -1763,7 +1770,10 @@ bytes numbered from the first; <b>Setup</b> holds bytes written once at start-up
 <b>Live tuning</b> above the diagram. Choose the serial port (<code>/dev/cu.usb…</code> on macOS, <code>/dev/ttyACM0</code> on Linux,
 <code>COM3</code> and the like on Windows, where it has not been tried on a real computer yet) and connect: from then on each change of a parameter in the diagram
 goes to the board at once, and the plots show what the board computes. <b>Send the diagram's values</b> and <b>Keep the board's values</b>
-appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes.
+appear when the two differ. A restarted board has the values it was flashed with, so flash again to keep changes. A model with serial blocks gives live tuning a serial port of its own:
+choose <b>Live tuning pins</b> in the board settings (by default the board's first pair, on the Nucleo and ESP32 the one on the USB cable)
+and other <b>Serial pins</b> for the blocks; ports or pins that clash are refused with a message. On the Raspberry Pi the program
+takes live tuning's device with <code>--tuning DEVICE</code> (default <code>/dev/ttyUSB0</code>).
 On the command line: <code>numera tune model.nsim</code>. Gains, limits, constants, PID settings and the coefficients of transfer
 functions can be tuned (a transfer function keeps its order); lookup tables and charts cannot yet.</p>
 <p><b>Desktop computer.</b> With the board <b>Desktop computer</b>, <b>Generate C</b> makes a program for macOS, Linux or Windows that runs

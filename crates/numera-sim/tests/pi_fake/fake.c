@@ -152,7 +152,7 @@ int fake_ioctl(int fd, unsigned long request, ...)
         strcpy(((struct gpiochip_info *)p)->label, "pinctrl-bcm2711");
     } else if (request == GPIO_V2_GET_LINE_IOCTL) {
         struct gpio_v2_line_request *r = p;
-        if (r->num_lines == 2) {
+        if (r->num_lines == 2 || r->num_lines == 3) {  /* an encoder, with or without its index */
             int s[2];
             if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) != 0) abort();
             r->fd = s[0];

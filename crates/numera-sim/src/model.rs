@@ -473,6 +473,14 @@ pub struct Target {
     /// Let Numera change parameters and show signals over the serial port while the program runs.
     #[serde(default)]
     pub tuning: bool,
+    /// The pins of live tuning's own serial port, `"RX/TX"`, when serial blocks use the other one
+    /// (default: the board's first pair, usually the one on its USB cable). Without serial
+    /// blocks live tuning uses this port, or else `serial_pins`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning_pins: Option<String>,
+    /// Speed of live tuning's serial port in bit/s (default: `serial_baud`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning_baud: Option<u32>,
     /// Clock of the I²C bus in bit/s: 100000 or 400000.
     #[serde(default = "default_i2c_speed")]
     pub i2c_speed: u32,
@@ -482,6 +490,24 @@ pub struct Target {
     /// SPI pins as `"SCK/MISO/MOSI"` (default: the board's first set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spi_pins: Option<String>,
+}
+
+/// What an encoder's index pulse does. In simulation the pulse comes where the simulated angle
+/// passes a whole turn (0, ±2π, ...).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexMode {
+    /// The angle starts again at 0 on every index pulse.
+    #[default]
+    Reset,
+    /// The angle starts again at 0 on the first index pulse only (homing).
+    First,
+    /// The angle goes on; the angle at the last index pulse is the `at_index` output.
+    Latch,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 /// Resistor of a digital input pin.
@@ -1554,10 +1580,17 @@ pub enum BlockKind {
         safe: Option<Vec<f64>>,
     },
     /// Quadrature encoder on two pins. Outputs: the angle in rad, 0 at start-up, and the speed
-    /// in rad/s over the last step. The simulation port takes the angle.
+    /// in rad/s over the last step. The simulation port takes the angle. With an `index` pin
+    /// also `homed` (1 once an index pulse came) and, when the index latches, `at_index` (the
+    /// angle at the last index pulse); see [`IndexMode`].
     Encoder {
         pin: String,
         pin_b: String,
+        /// The pin of the index pulse (Z), once per turn; none for an encoder without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<String>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        index_mode: IndexMode,
         /// Counts per turn: four times the number of lines.
         #[serde(default = "default_counts")]
         counts: f64,
@@ -1973,7 +2006,7 @@ impl BlockKind {
             BlockKind::CanReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::SerialReceive { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
             BlockKind::I2cRead { signals, status, .. } | BlockKind::SpiRead { signals, status, .. } => signals.len() + if *status { 2 } else { 0 },
-            BlockKind::Encoder { .. } => 2,
+            BlockKind::Encoder { index, index_mode, .. } => 2 + index.is_some() as usize * (1 + (*index_mode == IndexMode::Latch) as usize),
             BlockKind::LiveIn { status, .. } => 1 + 2 * *status as usize,
             BlockKind::LiveOut { .. } => 0,
             BlockKind::Demux { outputs } => *outputs,

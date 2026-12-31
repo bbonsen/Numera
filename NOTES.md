@@ -534,6 +534,10 @@ port, local_port: 0 }`; can `{ interface }` (SocketCAN) or `{ port, bitrate: 500
 `check_settings` and `address_text` check and show the settings for desktop's stored connections. A
 connection that fails for good (`LiveIo::error`) stops the run. `LiveLinks::new(serial, can,
 read, write)` serves receiving blocks only with `read` and sending blocks only with `write`.
+SocketCAN is tested on a virtual interface (`frames_on_a_virtual_can_interface`: `NUMERA_VCAN`
+names it, default `vcan0`; skipped without one unless `NUMERA_REQUIRE_VCAN=1`). CI sets up
+`vcan0` when its runner can load the `vcan` module, which on GitHub's Azure kernel is in the
+package `linux-modules-extra-$(uname -r)`, not installed there yet: until it is, the test skips.
 
 Adapters that need their maker's driver are not there yet. PEAK (PCAN-USB) needs PCANBasic
 (`PCANBasic.dll` on Windows, `libPCBUSB` on macOS) loaded at run time: `CAN_Initialize(channel,

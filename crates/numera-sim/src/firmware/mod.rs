@@ -17,7 +17,7 @@ mod stm32;
 pub mod tuning;
 
 use crate::codegen::{c_name, c_num, GeneratedCode};
-use crate::model::{flatten, split_port, Block, BlockKind, ByteOrder, CanSignal, Extrap, Interp, LogicOp, Model, SerialSignal, Vals, PATH_SEP};
+use crate::model::{flatten, split_port, Block, BlockKind, ByteOrder, CanSignal, Extrap, IndexMode, Interp, LogicOp, Model, SerialSignal, Target, Vals, PATH_SEP};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -77,6 +77,19 @@ enum Plan<'a> {
     Desktop(desktop::Plan<'a>),
 }
 
+impl Plan<'_> {
+    /// Live tuning has a serial port of its own (`tuning_serial.c`), next to the blocks' one.
+    fn two_serial_ports(&self) -> bool {
+        match self {
+            Plan::Stm32(p) => p.tuning_serial.is_some(),
+            Plan::Rp2040(p) => p.tuning_serial.is_some(),
+            Plan::Esp32(p) => p.tuning_serial.is_some(),
+            Plan::Rpi(p) => p.serial_use.two(),
+            Plan::Desktop(_) => false,
+        }
+    }
+}
+
 fn plan<'a>(model: &'a Model, ios: &'a [Io]) -> Result<Plan<'a>, String> {
     let target = model.target.as_ref().ok_or("the model has no target board")?;
     let id = &target.board;
@@ -116,7 +129,39 @@ pub struct Io {
 }
 
 const STATUS_PORTS: [&str; 2] = ["new", "timed_out"];
-const ENCODER_PORTS: [&str; 2] = ["angle", "speed"];
+const ENCODER_PORTS: [&str; 4] = ["angle", "speed", "homed", "at_index"];
+
+/// What an encoder's index pin does, for the README's list of pins.
+fn index_text(index: bool, mode: IndexMode) -> &'static str {
+    match (index, mode) {
+        (false, _) => "",
+        (true, IndexMode::Reset) => " with index (0 at every pulse)",
+        (true, IndexMode::First) => " with index (0 at the first pulse)",
+        (true, IndexMode::Latch) => " with index (latched)",
+    }
+}
+
+/// An encoder with an index pulse in simulation, sampled every step: the count of the board
+/// from the simulated angle `theta`, and the pulse where the count passes a whole turn (`n`
+/// counts), going either way. `mode`: 0 resets on every pulse, 1 on the first, 2 latches.
+const ENCODER_INDEX_CODE: &str = "c = round(theta / q);
+if floor(c / n) ~= floor(cp / n)
+  if c > cp
+    m = n * floor(c / n);
+  else
+    m = n * (floor(c / n) + 1);
+  end
+  if mode == 0 || (mode == 1 && found == 0)
+    zero = m;
+  end
+  at = m;
+  found = 1;
+end
+homed = found;
+angle = (c - zero) * q;
+speed = (c - cp) * q / dt;
+cp = c;
+at_index = at * q;";
 
 /// Numbers in a line on the serial port, at most.
 const SERIAL_SIGNALS: usize = 16;
@@ -262,12 +307,43 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 }
                 true
             }
-            BlockKind::Encoder { counts, sim_input, .. } => {
+            BlockKind::Encoder { counts, sim_input, index, index_mode, .. } => {
                 if !(*counts >= 1.0 && counts.fract() == 0.0 && *counts <= 1e9) {
                     return Err(format!("{}: `counts` must be a whole number above 0", b.id));
                 }
-                let [angle, speed] = ENCODER_PORTS.map(|p| format!("{}{PATH_SEP}{p}", b.id));
-                if *sim_input && !firmware {
+                let n_ports = b.kind.n_outputs();
+                let [angle, speed, ..] = ENCODER_PORTS.map(|p| format!("{}{PATH_SEP}{p}", b.id));
+                if index.is_some() && *sim_input && !firmware {
+                    // the board's counting and its index pulse where the angle passes a whole turn
+                    let script = format!("{}{PATH_SEP}index", b.id);
+                    let mut params = std::collections::BTreeMap::new();
+                    params.insert("q".to_string(), Vals::One(std::f64::consts::TAU / counts));
+                    params.insert("n".to_string(), Vals::One(*counts));
+                    params.insert("dt".to_string(), Vals::One(model.dt));
+                    params.insert("mode".to_string(), Vals::One(*index_mode as u8 as f64));
+                    let state = ["cp", "zero", "found", "at"].map(|v| (v.to_string(), Vals::One(0.0))).into_iter().collect();
+                    blocks.push(Block {
+                        cond: b.cond.clone(),
+                        ..Block::new(
+                            &script,
+                            BlockKind::Script {
+                                inputs: vec!["theta".into()],
+                                outputs: ENCODER_PORTS[..n_ports].iter().map(|p| p.to_string()).collect(),
+                                code: ENCODER_INDEX_CODE.into(),
+                                params,
+                                state,
+                                output_widths: Vec::new(),
+                                ts: Some(model.dt),
+                            },
+                        )
+                    });
+                    for k in 1..=n_ports {
+                        ports.push(Some(format!("{script}:{k}")));
+                    }
+                    let sampled = format!("{}{PATH_SEP}sampled", b.id);
+                    blocks.push(Block::new(&sampled, BlockKind::Zoh { ts: None }));
+                    connections.push((sampled, script));
+                } else if *sim_input && !firmware {
                     // sampled and in whole counts, as on the board
                     add(angle.clone(), BlockKind::Quantizer { interval: std::f64::consts::TAU / counts });
                     add(speed.clone(), BlockKind::DiscreteTf { num: vec![1.0 / model.dt, -1.0 / model.dt], den: vec![1.0, 0.0], ts: None });
@@ -278,6 +354,9 @@ fn lower(model: &Model, firmware: bool) -> Result<(Model, Vec<Io>, Vec<(String, 
                 } else {
                     add(angle, inport(0.0));
                     add(speed, inport(0.0));
+                    for p in &ENCODER_PORTS[2..n_ports] {
+                        add(format!("{}{PATH_SEP}{p}", b.id), inport(0.0));
+                    }
                 }
                 true
             }
@@ -613,6 +692,9 @@ pub fn generate_project(model: &Model) -> Result<GeneratedCode, String> {
         if matches!(plan, Plan::Desktop(_)) {
             // the same protocol over UDP
             c = c.replace("#include \"serial.h\"", "#include \"link.h\"").replace("serial_read()", "link_read()").replace("serial_write(", "link_write(");
+        } else if plan.two_serial_ports() {
+            // serial blocks use the other port
+            c = c.replace("#include \"serial.h\"", "#include \"tuning_serial.h\"").replace("serial_read()", "tuning_serial_read()").replace("serial_write(", "tuning_serial_write(");
         }
         files.push(("src/tuning.h".into(), tuning::TUNING_H.into()));
         files.push(("src/tuning.c".into(), c));
@@ -746,7 +828,29 @@ fn check_can(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> (bool, usiz
 }
 
 /// Check the blocks on the serial port, or live tuning. Returns whether the port is used.
-fn check_serial(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> bool {
+/// What needs a serial port: serial blocks, live tuning, or both (each then has its own).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SerialUse {
+    pub blocks: bool,
+    pub tuning: bool,
+}
+
+impl SerialUse {
+    pub fn any(self) -> bool {
+        self.blocks || self.tuning
+    }
+    /// Live tuning has a port of its own, next to the blocks' one.
+    pub fn two(self) -> bool {
+        self.blocks && self.tuning
+    }
+}
+
+/// The speed of live tuning's serial port.
+pub fn tuning_baud(target: &Target) -> u32 {
+    target.tuning_baud.unwrap_or(target.serial_baud)
+}
+
+fn check_serial(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> SerialUse {
     let baud = model.target.as_ref().map_or(0, |t| t.serial_baud);
     let (mut receive, mut transmit): (Option<&str>, Option<&str>) = (None, None);
     for io in ios {
@@ -778,14 +882,63 @@ fn check_serial(model: &Model, ios: &[Io], errors: &mut Vec<String>) -> bool {
         }
     }
     let tuning = model.target.as_ref().is_some_and(|t| t.tuning);
-    if let (true, Some(id)) = (tuning, receive.or(transmit)) {
-        errors.push(format!("live tuning needs the serial port for itself, but {id} uses it too: switch live tuning off, or leave the block out"));
+    let blocks = receive.is_some() || transmit.is_some();
+    let possible = SERIAL_BAUDS.map(|b| b.to_string()).join(", ");
+    if blocks && !SERIAL_BAUDS.contains(&baud) {
+        errors.push(format!("a serial speed of {baud} bit/s is not possible; use {possible}"));
     }
-    let any = receive.is_some() || transmit.is_some() || tuning;
-    if any && !SERIAL_BAUDS.contains(&baud) {
-        errors.push(format!("a serial speed of {baud} bit/s is not possible; use {}", SERIAL_BAUDS.map(|b| b.to_string()).join(", ")));
+    // live tuning's speed, unless it is the blocks' one (checked above)
+    if let Some(t) = model.target.as_ref().filter(|t| tuning && !(blocks && t.tuning_baud.is_none())) {
+        let tb = tuning_baud(t);
+        if !SERIAL_BAUDS.contains(&tb) {
+            let what = if t.tuning_baud.is_some() { "live tuning speed" } else { "serial speed" };
+            errors.push(format!("a {what} of {tb} bit/s is not possible; use {possible}"));
+        }
     }
-    any
+    SerialUse { blocks, tuning }
+}
+
+/// The pins of the serial ports, `RX/TX`, from the target's settings and the board's pairs
+/// (`pairs`, the first is the default): the first port (the blocks', or live tuning's when there
+/// are no serial blocks) and live tuning's own port when both need one. Pairs that the board
+/// does not offer, or two ports on the same pins, are errors.
+pub(super) fn serial_pairs<'a>(target: &'a Target, pairs: &[&'a str], board: &str, use_: SerialUse, errors: &mut Vec<String>) -> (Option<&'a str>, Option<&'a str>) {
+    if !use_.any() || pairs.is_empty() {
+        return (None, None);
+    }
+    let check = |pair: &'a str, what: &str, errors: &mut Vec<String>| -> Option<&'a str> {
+        if pairs.contains(&pair) {
+            Some(pair)
+        } else {
+            errors.push(format!("{what} pins {pair} are not possible on the {board}; use {}", pairs.join(" or ")));
+            None
+        }
+    };
+    let serial = target.serial_pins.as_deref();
+    let tuning = target.tuning_pins.as_deref();
+    if !use_.two() {
+        let pair = if use_.blocks { serial } else { tuning.or(serial) };
+        return (check(pair.unwrap_or(pairs[0]), if use_.blocks { "serial" } else { "live tuning's serial" }, errors), None);
+    }
+    let blocks = check(serial.unwrap_or(pairs[0]), "serial", errors);
+    let tune = check(tuning.unwrap_or(pairs[0]), "live tuning's serial", errors);
+    if let (Some(b), Some(t)) = (blocks, tune) {
+        if b == t {
+            let others: Vec<&str> = pairs.iter().copied().filter(|p| *p != b).collect();
+            errors.push(format!(
+                "the serial blocks and live tuning need a serial port each, but both would use {b}: choose other serial pins for the blocks{} in the board settings, or other pins for live tuning",
+                if others.is_empty() { String::new() } else { format!(" ({})", others.join(" or ")) }
+            ));
+            return (blocks, None);
+        }
+    }
+    (blocks, tune)
+}
+
+/// The driver of a serial port as that of live tuning's own port: the same code with its names
+/// (`serial_…`, `serial.h`) changed to `tuning_serial_…`.
+pub(super) fn tuning_port(code: &str) -> String {
+    code.replace("SERIAL_H", "TUNING_SERIAL_H").replace("serial_", "tuning_serial_").replace("\"serial.h\"", "\"tuning_serial.h\"")
 }
 
 /// An SPI device: its block, chip select pin, mode and clock.
@@ -1004,6 +1157,9 @@ struct Access<'a> {
     write_duty: &'a dyn Fn(&str, &str) -> String,
     /// Encoder counts since the last call.
     read_counts: &'a dyn Fn(&str) -> String,
+    /// For an encoder with an index pin, given C variables `at` and `index`: counts since the
+    /// last call, and whether an index pulse came since then (`index`) after `at` of them.
+    read_counts_index: &'a dyn Fn(&str) -> String,
 }
 
 /// C that connects the model's input and output structs to the hardware.
@@ -1026,7 +1182,7 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
     let (mut bus_rx, mut bus_tx) = (0, 0);
     for io in ios {
         let id = &io.id;
-        let port = |k: usize| io.ports[k].as_deref();
+        let port = |k: usize| io.ports.get(k).and_then(|p| p.as_deref());
         match &io.kind {
             BlockKind::DigitalIn { pin, invert, .. } => {
                 let not = if *invert { "!" } else { "" };
@@ -1074,16 +1230,69 @@ fn io_code(model: &Model, name: &str, ios: &[Io], access: &Access) -> IoCode {
                 send_code(&mut can_tables, &mut writes, model, id, *period, &send);
                 n_tx += 1;
             }
-            BlockKind::Encoder { pin, pin_b, counts, invert, .. } => {
+            BlockKind::Encoder { pin, pin_b, counts, invert, index, index_mode, .. } => {
                 let rad = std::f64::consts::TAU / counts;
                 let sign = if *invert { "-" } else { "" };
-                let _ = writeln!(reads, "    {{  /* {id}: {pin}, {pin_b} */\n        const int32_t moved = {sign}{};", (access.read_counts)(id));
+                let Some(z) = index else {
+                    let _ = writeln!(reads, "    {{  /* {id}: {pin}, {pin_b} */\n        const int32_t moved = {sign}{};", (access.read_counts)(id));
+                    if let Some(p) = port(0) {
+                        let _ = writeln!(other, "static int64_t {id}_count;  /* since the start */");
+                        let _ = writeln!(reads, "        {id}_count += moved;\n        {name}_U.{p} = (real_t)((double){id}_count * {});", c_num(rad));
+                    }
+                    if let Some(p) = port(1) {
+                        let _ = writeln!(reads, "        {name}_U.{p} = (real_t)((double)moved * {});", c_num(rad / model.dt));
+                    }
+                    let _ = writeln!(reads, "    }}");
+                    continue;
+                };
+                // the count at the index pulse: where the angle starts again, or the latched one
+                let zero = *index_mode != IndexMode::Latch && port(0).is_some();
+                let homed = port(2).is_some() || *index_mode == IndexMode::First;
+                let at = port(3).is_some();
+                let _ = writeln!(other, "static int64_t {id}_count;  /* since the start */");
+                if zero {
+                    let _ = writeln!(other, "static int64_t {id}_zero;  /* the count at the index pulse */");
+                }
+                if homed {
+                    let _ = writeln!(other, "static int {id}_homed;  /* an index pulse came */");
+                }
+                if at {
+                    let _ = writeln!(other, "static int64_t {id}_at;  /* the count at the last index pulse */");
+                }
+                let _ = writeln!(
+                    reads,
+                    "    {{  /* {id}: {pin}, {pin_b}, index {z} */\n        int32_t at = 0, index = 0;\n        const int32_t moved = {sign}{};\n        if (index) {{\n            const int64_t edge = {id}_count + {sign}at;\n            (void)edge;",
+                    (access.read_counts_index)(id)
+                );
+                if zero {
+                    match index_mode {
+                        IndexMode::First => {
+                            let _ = writeln!(reads, "            if (!{id}_homed) {id}_zero = edge;");
+                        }
+                        _ => {
+                            let _ = writeln!(reads, "            {id}_zero = edge;");
+                        }
+                    }
+                }
+                if at {
+                    let _ = writeln!(reads, "            {id}_at = edge;");
+                }
+                if homed {
+                    let _ = writeln!(reads, "            {id}_homed = 1;");
+                }
+                let _ = writeln!(reads, "        }}\n        {id}_count += moved;");
                 if let Some(p) = port(0) {
-                    let _ = writeln!(other, "static int64_t {id}_count;  /* since the start */");
-                    let _ = writeln!(reads, "        {id}_count += moved;\n        {name}_U.{p} = (real_t)((double){id}_count * {});", c_num(rad));
+                    let from = if zero { format!("{id}_count - {id}_zero") } else { format!("{id}_count") };
+                    let _ = writeln!(reads, "        {name}_U.{p} = (real_t)((double)({from}) * {});", c_num(rad));
                 }
                 if let Some(p) = port(1) {
                     let _ = writeln!(reads, "        {name}_U.{p} = (real_t)((double)moved * {});", c_num(rad / model.dt));
+                }
+                if let Some(p) = port(2) {
+                    let _ = writeln!(reads, "        {name}_U.{p} = (real_t){id}_homed;");
+                }
+                if let Some(p) = port(3) {
+                    let _ = writeln!(reads, "        {name}_U.{p} = (real_t)((double){id}_at * {});", c_num(rad));
                 }
                 let _ = writeln!(reads, "    }}");
             }
@@ -1383,8 +1592,9 @@ A line holds the numbers in the order of the table, as text: `1.5,20`. Any seria
 can read them. What arrives before the first line end is skipped, so begin with an empty line.";
 
 /// How to use the serial port, for the README.
-fn serial_readme(target: &crate::model::Target) -> &'static str {
-    if target.tuning { tuning::README } else { SERIAL_README }
+/// What the README says about a serial port: for live tuning, or for the serial blocks.
+fn serial_readme(tuning: bool) -> &'static str {
+    if tuning { tuning::README } else { SERIAL_README }
 }
 
 /// The board's `bus.c` offers these.

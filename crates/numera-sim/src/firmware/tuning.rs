@@ -156,7 +156,7 @@ impl TuningInfo {
         if !outputs.is_empty() {
             views.push(("outputs".into(), outputs));
         }
-        let baud = if target.board == super::desktop::ID { 0 } else { target.serial_baud };
+        let baud = if target.board == super::desktop::ID { 0 } else { super::tuning_baud(target) };
         Ok(TuningInfo { version, dt: model.dt, baud, single: target.precision == Precision::Single, parameters, signals, views, capture_values })
     }
 
