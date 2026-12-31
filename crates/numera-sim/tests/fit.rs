@@ -131,6 +131,33 @@ fn two_inertias_are_not_told_apart_from_any_start() {
     assert_eq!(num(&it, "c"), 1.0);
 }
 
+/// The editor's progress: an OutputFcn sees each iteration with the parameters in their own
+/// units and the resnorm, and returning true stops the fit with the values so far.
+#[test]
+fn an_output_function_sees_each_iteration_and_can_stop_the_fit() {
+    let (mut it, path) = setup(0.0);
+    it.eval(&format!(
+        r#"function stop = progress(x, ov, state)
+             global seen
+             seen(end + 1, :) = [ov.iteration ov.fval x'];
+             stop = ov.iteration >= 2;
+           end
+           global seen
+           seen = zeros(0, 4);
+           [p, info] = simfit("{path}", data, struct("J", [1e-3 1e-5 1e-1], "b", [1e-3 0 1e-1]), struct("OutputFcn", @progress));
+           ns = size(seen, 1); it2 = seen(end, 1); x1 = seen(1, 3); flag = info.exitflag; J = p.J;
+           stopped = any(contains(string(info.notes), "stopped by OutputFcn"));"#
+    ))
+    .unwrap();
+    // init, then iterations 1 and 2, where it stops
+    assert!(num(&it, "ns") >= 3.0 && num(&it, "it2") == 2.0, "{} calls, last iteration {}", num(&it, "ns"), num(&it, "it2"));
+    // the start, in the parameter's own units
+    assert_eq!(num(&it, "x1"), 1e-3);
+    assert_eq!((num(&it, "flag"), num(&it, "stopped")), (-1.0, 1.0));
+    // the values so far are better than the start, short of the optimum
+    assert!((num(&it, "J") - 2e-3).abs() < 1e-3, "J = {}", num(&it, "J"));
+}
+
 #[test]
 fn simfit_explains_its_mistakes() {
     let (mut it, path) = setup(0.0);

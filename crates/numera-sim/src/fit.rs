@@ -27,6 +27,8 @@ use std::rc::Rc;
 
 /// The name the residual function is registered under while a fit runs.
 const RESIDUAL: &str = "simfit_residual__";
+/// The name the caller's OutputFcn is wrapped under while a fit runs.
+const OUTPUT: &str = "simfit_output__";
 
 /// One fitted quantity.
 struct Param {
@@ -478,6 +480,34 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
     let zl: Vec<f64> = lb.iter().zip(&scale).map(|(x, s)| x / s).collect();
     let zu: Vec<f64> = ub.iter().zip(&scale).map(|(x, s)| x / s).collect();
     let mut args = vec![Value::Func(Rc::new(Function::Named(RESIDUAL.into()))), col(z0), col(zl.clone()), col(zu.clone())];
+    // the caller's OutputFcn sees the parameters in their own units (in the order of
+    // info.names), not the optimizer's scaled ones; optimValues and state as lsqnonlin gives them
+    let mut lsq_opts = lsq_opts;
+    if let Some(k) = lsq_opts.iter().position(|(n, _)| n == "OutputFcn") {
+        let fns: Vec<Value> = match &lsq_opts[k].1 {
+            Value::Cell(c) => c.data.to_vec(),
+            v => vec![v.clone()],
+        };
+        if fns.iter().any(|f| !matches!(f, Value::Func(_))) {
+            return Err(Error::msg("simfit: OutputFcn must be a function handle or a cell array of them"));
+        }
+        let sc = scale.clone();
+        it.register(OUTPUT, "(used by simfit while it runs)", move |it, a, _| {
+            let z = a.first().ok_or_else(|| Error::msg("simfit: no parameters"))?.to_matrix()?.data.to_vec();
+            let x: Vec<f64> = z.iter().zip(&sc).map(|(z, s)| z * s).collect();
+            let n = x.len();
+            let mut stop = false;
+            for f in &fns {
+                let Value::Func(f) = f else { unreachable!() };
+                let mut args = vec![Value::Num(Matrix::new(n, 1, x.clone()))];
+                args.extend(a.iter().skip(1).cloned());
+                let r = it.call_function(f, args, 1)?;
+                stop |= r.first().is_some_and(Value::is_true);
+            }
+            Ok(vec![Value::boolean(stop)])
+        });
+        lsq_opts[k].1 = Value::Func(Rc::new(Function::Named(OUTPUT.into())));
+    }
     if !lsq_opts.is_empty() {
         args.push(Value::Struct(Rc::new(StructArray::scalar(lsq_opts))));
     }
@@ -596,7 +626,11 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
         }
     }
     if exitflag <= 0.0 {
-        notes.push(format!("the optimizer stopped before converging (exitflag {exitflag}): raise MaxIterations or start closer"));
+        notes.push(if exitflag == -1.0 {
+            "stopped by OutputFcn: the values are the best so far".to_string()
+        } else {
+            format!("the optimizer stopped before converging (exitflag {exitflag}): raise MaxIterations or start closer")
+        });
     }
 
     // per parameter: a number, or a row with one per experiment
@@ -693,7 +727,7 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
 pub fn register(it: &mut Interpreter) {
     it.register(
         "simfit",
-        "p = simfit(model, data, params) — fit parameters of a block model (physical or not) to measured data.\n  model is a file name or its JSON; its blocks use the parameters as workspace variables (set after its init code).\n  data is a struct or a table with t (the sample times) and one column per measured signal, named as the model's\n  scope, outport or To Workspace block (a recorded run read into a table works as it is); a cell array of them is\n  several experiments, and a struct's field vars holds workspace values for that run only (vars.Vin = [t u] for a\n  From Workspace input). params is struct(\"J\", [start lower upper], …) (the bounds optional), or\n  struct(\"w0\", struct(\"start\", 0, \"lower\", -10, \"upper\", 10, \"each\", true)) for one value per experiment\n  (initial conditions).\n  [p, info] = simfit(…, opts): opts.outputs picks the signals to match (names, or struct(\"w\", \"speed\") for a\n  model signal and the data column it is measured in), opts.weights weighs them (struct(\"w\", 2)); other fields go\n  to lsqnonlin (MaxIterations, Display, OutputFcn, …). info.fit is compare's fit percentage per signal (one per\n  experiment), 100 (1 - norm(y - yhat) / norm(y - mean(y))); info.std and info.ci95 the standard deviations and\n  95% intervals, info.correlation (over info.names), info.determined (false where the data cannot determine a\n  parameter), info.notes (why), info.sim the simulated signals at the data's times (a cell array for several\n  experiments), info.resnorm, info.exitflag and info.iterations.",
+        "p = simfit(model, data, params) — fit parameters of a block model (physical or not) to measured data.\n  model is a file name or its JSON; its blocks use the parameters as workspace variables (set after its init code).\n  data is a struct or a table with t (the sample times) and one column per measured signal, named as the model's\n  scope, outport or To Workspace block (a recorded run read into a table works as it is); a cell array of them is\n  several experiments, and a struct's field vars holds workspace values for that run only (vars.Vin = [t u] for a\n  From Workspace input). params is struct(\"J\", [start lower upper], …) (the bounds optional), or\n  struct(\"w0\", struct(\"start\", 0, \"lower\", -10, \"upper\", 10, \"each\", true)) for one value per experiment\n  (initial conditions).\n  [p, info] = simfit(…, opts): opts.outputs picks the signals to match (names, or struct(\"w\", \"speed\") for a\n  model signal and the data column it is measured in), opts.weights weighs them (struct(\"w\", 2)); other fields go\n  to lsqnonlin (MaxIterations, Display, OutputFcn, …; an OutputFcn(x, optimValues, state) gets x in the parameters' own\n  units, in the order of info.names, and optimValues.fval is the resnorm; returning true stops with the values so far). info.fit is compare's fit percentage per signal (one per\n  experiment), 100 (1 - norm(y - yhat) / norm(y - mean(y))); info.std and info.ci95 the standard deviations and\n  95% intervals, info.correlation (over info.names), info.determined (false where the data cannot determine a\n  parameter), info.notes (why), info.sim the simulated signals at the data's times (a cell array for several\n  experiments), info.resnorm, info.exitflag and info.iterations.",
         simfit,
     );
 }

@@ -2088,7 +2088,8 @@ own inputs in a field <code>vars</code> (for example <code>vars.Vin = [t v]</cod
 <code>struct("start", 0, "lower", -10, "upper", 10, "each", true)</code> has one value per experiment, which is how an initial condition
 (a model parameter such as an inertia's <code>w0</code>) is fitted. <code>opts.outputs</code> names the signals to fit, or maps a model
 signal to the data column measuring it (<code>struct("w", "speed")</code>); <code>opts.weights</code> weighs them; other fields go to
-<code>lsqnonlin</code>. A recorded live run read with <code>nrecread</code> is data like any other (a vector point's element
+<code>lsqnonlin</code>; an <code>OutputFcn</code> is called every iteration with the parameters in their own units (in the order of
+<code>info.names</code>) and <code>optimValues.fval</code> the residual, and returning true stops with the values so far. A recorded live run read with <code>nrecread</code> is data like any other (a vector point's element
 <code>block_2</code> matches the model's <code>block[2]</code>). <code>info.notes</code> is a cell array of strings.</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
