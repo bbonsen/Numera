@@ -439,20 +439,20 @@ fn residues(field: &Field, a: &R, k: usize) -> Option<Vec<Res>> {
 
 // ------------------------------------------------------------------ logarithmic part
 
-/// For `n = 2`: `c/m·log(w)`, `w = (p + q·Y)/(p − q·Y)`, whose residues are those of
-/// `a·Y·dx` (places with rational coordinates only). Returns `c/m` and `p + q·Y`.
-fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
+/// The places over the poles with their residues for `n = 2`: `(α, β, residue at (α, β))`
+/// with `β ∈ ℚ(α)` (one logarithm with a rational coefficient needs the residue
+/// rational, the same at the conjugate places), and `(λ, residue at ∞₊)`; then the
+/// residues as `c·q` with whole `q`. None when a residue is not rational.
+#[allow(clippy::type_complexity)]
+fn residue_places(field: &Field, res: &[Res]) -> Option<(Vec<(Alg, Alg, Num)>, Option<(Num, Num)>, Num, Vec<i64>, i64)> {
     if field.n != 2 {
         return None;
     }
     let (gp, _) = frac(&field.g, XV);
     let gu = to_upoly(&gp)?;
-    let delta = gu.deg();
-    // the places and residues: over a root α of P the residue at (α, β) is ρ·β, and
-    // one logarithm with a rational coefficient needs it rational (the same at the
-    // conjugate places), so β = r/ρ lies in ℚ(α) with r² = ρ²·G(α)
-    let mut fin: Vec<(Alg, Alg, Num)> = Vec::new(); // (α, β, residue at (α, β)) in ℚ(α)
-    let mut inf: Option<(Num, Num)> = None; // (λ, residue at ∞₊)
+    // over a root α of P the residue at (α, β) is ρ·β, so β = r/ρ with r² = ρ²·G(α)
+    let mut fin: Vec<(Alg, Alg, Num)> = Vec::new();
+    let mut inf: Option<(Num, Num)> = None;
     for r in res {
         match &r.p {
             Some(pf) => {
@@ -475,7 +475,6 @@ fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
             }
         }
     }
-    // the residues as c·(integers)
     let all: Vec<Num> = fin.iter().map(|f| f.2.clone()).chain(inf.iter().map(|i| i.1.clone())).collect();
     if all.is_empty() {
         return None;
@@ -484,13 +483,29 @@ fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
     let den_l = all.iter().fold(Num::ONE, |acc, r| acc.lcm(r.denom()));
     let c = num_g.div(&den_l);
     let qs: Vec<i64> = all.iter().map(|r| r.div(&c).as_integer().map(|v| v as i64)).collect::<Option<_>>()?;
-    let qf = &qs[..fin.len()];
     let qinf = if inf.is_some() { qs[fin.len()] } else { 0 };
+    let qf = qs[..fin.len()].to_vec();
+    Some((fin, inf, c, qf, qinf))
+}
+
+/// For `n = 2`: `c/m·log(w)`, `w = (p + q·Y)/(p − q·Y)`, whose residues are those of
+/// `a·Y·dx` (places with rational coordinates only). Returns `c/m` and `p + q·Y`.
+fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
+    log_part_for(field, res, &(1..=12).collect::<Vec<_>>(), 48)
+}
+
+/// [`log_part`] for the multiples `m` in `ms`, with at most `cap` zeros in all.
+fn log_part_for(field: &Field, res: &[Res], ms: &[i64], cap: i64) -> Option<(Num, Elt)> {
+    let (gp, _) = frac(&field.g, XV);
+    let gu = to_upoly(&gp)?;
+    let delta = gu.deg();
+    let (fin, inf, c, qf, qinf) = residue_places(field, res)?;
+    let qf = &qf[..];
     let lam = inf.as_ref().map(|i| i.0.clone());
-    for m in 1..=12i64 {
+    for &m in ms {
         let big_m: i64 = fin.iter().zip(qf).map(|(f, q)| f.0.f.deg() * m * q.abs()).sum();
         let mq = m * qinf;
-        if big_m > 48 {
+        if big_m > cap {
             continue;
         }
         // the pole orders of p + q·Y: for odd δ one ramified place at infinity, where
@@ -600,6 +615,272 @@ fn log_part(field: &Field, res: &[Res]) -> Option<(Num, Elt)> {
         return Some((c.div(Num::int(m as i128)), vec![from_poly(&p, XV).mul(&kr), from_poly(&q, XV).mul(&kr)]));
     }
     None
+}
+
+// ------------------------------------------------------------------ torsion modulo primes
+
+/// What reduction modulo primes says about the divisor `D` of the logarithmic part.
+enum Torsion {
+    /// Two primes give different orders: `D` is not torsion.
+    Not(i128, i64, i128, i64),
+    /// Every prime tried gives this order.
+    Order(i64),
+    Unknown,
+}
+
+fn ppow(mut b: i128, mut e: i128, p: i128) -> i128 {
+    let mut r = 1;
+    b = b.rem_euclid(p);
+    while e > 0 {
+        if e & 1 == 1 {
+            r = r * b % p;
+        }
+        b = b * b % p;
+        e >>= 1;
+    }
+    r
+}
+fn pinv(a: i128, p: i128) -> i128 {
+    ppow(a, p - 2, p)
+}
+fn pnum(q: &Num, p: i128) -> Option<i128> {
+    let d = q.denom().as_integer()?.rem_euclid(p);
+    (d != 0).then(|| q.numer().as_integer().map(|n| n.rem_euclid(p) * pinv(d, p) % p)).flatten()
+}
+fn peval(c: &[i128], x: i128, p: i128) -> i128 {
+    c.iter().rev().fold(0, |acc, k| (acc * x + k) % p)
+}
+/// `√h` as a power series mod `p`, `h(0) = 1`.
+fn psqrt(h: &[i128], m: usize, p: i128) -> Vec<i128> {
+    let i2 = pinv(2, p);
+    let mut s = vec![0; m];
+    if m > 0 {
+        s[0] = 1;
+    }
+    for k in 1..m {
+        let mut acc = h.get(k).copied().unwrap_or(0);
+        for i in 1..k {
+            acc -= s[i] * s[k - i] % p;
+        }
+        s[k] = acc.rem_euclid(p) * i2 % p;
+    }
+    s
+}
+fn binom_p(n: usize, k: usize, p: i128) -> i128 {
+    if k > n {
+        return 0;
+    }
+    let mut r = 1;
+    for i in 0..k {
+        r = r * ((n - i) as i128 % p) % p * pinv((i + 1) as i128 % p, p) % p;
+    }
+    r
+}
+/// Whether the null space of `rows` mod `p` has a vector with a nonzero entry among
+/// the columns `from..`.
+fn null_reaches(mut rows: Vec<Vec<i128>>, cols: usize, from: usize, p: i128) -> bool {
+    let mut piv = Vec::new();
+    let mut r = 0;
+    for c in 0..cols {
+        let Some(i) = (r..rows.len()).find(|&i| rows[i][c] != 0) else { continue };
+        rows.swap(r, i);
+        let iv = pinv(rows[r][c], p);
+        for v in rows[r].iter_mut() {
+            *v = *v * iv % p;
+        }
+        for i in 0..rows.len() {
+            if i != r && rows[i][c] != 0 {
+                let f = rows[i][c];
+                let (top, rest) = if i < r { let (a, b) = rows.split_at_mut(r); (&b[0], &mut a[i]) } else { let (a, b) = rows.split_at_mut(i); (&a[r], &mut b[0]) };
+                for (x, y) in rest.iter_mut().zip(top.iter()) {
+                    *x = (*x - f * y).rem_euclid(p);
+                }
+            }
+        }
+        piv.push(c);
+        r += 1;
+        if r == rows.len() {
+            break;
+        }
+    }
+    // a free column gives a basis vector: 1 there, −(entry) at each pivot of its rows
+    (0..cols).filter(|c| !piv.contains(c)).any(|fc| fc >= from || piv.iter().enumerate().any(|(ri, &pc)| pc >= from && rows[ri][fc] != 0))
+}
+
+/// The order of `D` in the Jacobian of the reduction of `Y² = G` mod `p` (genus 1:
+/// `deg G` 3 or 4), or None when `p` is not a good prime for it. `D` has zeros of order
+/// `m·|q|` at `(a, ±β(a))` for the roots `a` of each place's polynomial, as in
+/// [`log_part_for`], and `m·D` is principal when such a `p + q·Y` exists.
+#[allow(clippy::type_complexity)]
+fn order_mod(gu: &UPoly, fin: &[(Alg, Alg, Num)], qf: &[i64], inf: &Option<(Num, Num)>, qinf: i64, p: i128) -> Option<i64> {
+    let delta = gu.deg();
+    let g: Vec<i128> = gu.0.iter().map(|c| pnum(c, p)).collect::<Option<_>>()?;
+    let lc = *g.last()?;
+    if lc == 0 {
+        return None;
+    }
+    // squarefree mod p: no common root of G and G' in F_p is not enough, so test the
+    // discriminant through the resultant over F_p by brute gcd
+    let dg: Vec<i128> = g.iter().enumerate().skip(1).map(|(i, c)| c * i as i128 % p).collect();
+    if pgcd_deg(&g, &dg, p) > 0 {
+        return None;
+    }
+    // the points
+    let mut pts: Vec<(i128, i128, i64)> = Vec::new(); // (a, y, |q|) with the sign in y
+    for ((al, beta, _), q) in fin.iter().zip(qf) {
+        let pf: Vec<i128> = to_upoly(&al.f)?.0.iter().map(|c| pnum(c, p)).collect::<Option<_>>()?;
+        let bc: Vec<i128> = beta.c.0.iter().map(|c| c.as_num().and_then(|v| pnum(&v, p))).collect::<Option<_>>()?;
+        let roots: Vec<i128> = (0..p).filter(|&a| peval(&pf, a, p) == 0).collect();
+        if roots.len() != pf.len() - 1 {
+            return None;
+        }
+        for a in roots {
+            let b = peval(&bc, a, p);
+            if b == 0 || b * b % p != peval(&g, a, p) {
+                return None;
+            }
+            pts.push((a, if *q > 0 { b } else { (p - b) % p }, q.abs()));
+        }
+    }
+    let mut xs: Vec<i128> = pts.iter().map(|t| t.0).collect();
+    xs.sort();
+    xs.dedup();
+    if xs.len() != pts.len() {
+        return None;
+    }
+    let lam = match inf {
+        Some((l, _)) => Some(pnum(l, p)?),
+        None => None,
+    };
+    if lam == Some(0) {
+        return None;
+    }
+    // #E(F_p): affine points and those at infinity
+    let chi = |v: i128| if v == 0 { 0 } else if ppow(v, (p - 1) / 2, p) == 1 { 1 } else { -1 };
+    let mut count: i64 = (0..p).map(|x| 1 + chi(peval(&g, x, p))).sum::<i64>();
+    count += if delta == 3 { 1 } else { 1 + chi(lc) };
+    let mut divisors: Vec<i64> = (1..=count).filter(|d| count % d == 0).collect();
+    divisors.sort();
+    for m in divisors {
+        if m == 1 && pts.is_empty() {
+            continue;
+        }
+        let big_m: i64 = pts.iter().map(|t| m * t.2).sum();
+        let mq = m * qinf;
+        let (dmax, dq) = if delta % 2 == 1 {
+            if mq != 0 {
+                return None;
+            }
+            (big_m / 2, (big_m - delta as i64).div_euclid(2))
+        } else {
+            if (big_m + mq.abs()) % 2 != 0 {
+                continue;
+            }
+            let dmax = (big_m + mq.abs()) / 2;
+            (dmax, dmax - delta as i64 / 2)
+        };
+        if dq < 0 || big_m > 400 {
+            continue;
+        }
+        let (np, nq) = ((dmax + 1) as usize, (dq + 1) as usize);
+        let mut rows: Vec<Vec<i128>> = Vec::new();
+        for &(a, y, q) in &pts {
+            let order = (m * q) as usize;
+            // Y(a + t) = y·√(G(a + t)/G(a))
+            let ga = peval(&g, a, p);
+            let iga = pinv(ga, p);
+            let shifted: Vec<i128> = (0..g.len()).map(|k| (k..g.len()).fold(0, |acc, i| (acc + g[i] * binom_p(i, k, p) % p * ppow(a, (i - k) as i128, p)) % p) * iga % p).collect();
+            let ys: Vec<i128> = psqrt(&shifted, order, p).iter().map(|c| c * y % p).collect();
+            let pw = |i: usize, t: usize| if t > i { 0 } else { binom_p(i, t, p) * ppow(a, (i - t) as i128, p) % p };
+            for t in 0..order {
+                let mut row = vec![0i128; np + nq];
+                for (i, slot) in row.iter_mut().enumerate().take(np) {
+                    *slot = pw(i, t);
+                }
+                for i in 0..nq {
+                    row[np + i] = (0..=t).fold(0, |acc, j| (acc + pw(i, j) * ys[t - j]) % p);
+                }
+                rows.push(row);
+            }
+        }
+        if mq != 0 {
+            let l = lam?;
+            let sgn = if mq > 0 { l } else { (p - l) % p };
+            let half = (delta / 2) as i64;
+            let cut = mq.unsigned_abs() as usize;
+            let rev: Vec<i128> = g.iter().rev().map(|c| c * pinv(lc, p) % p).collect();
+            let ss = psqrt(&rev, cut + nq + 1, p);
+            for e in (dmax - cut as i64 + 1)..=dmax {
+                let mut row = vec![0i128; np + nq];
+                if e >= 0 && (e as usize) < np {
+                    row[e as usize] = 1;
+                }
+                for i in 0..nq {
+                    let j = i as i64 + half - e;
+                    if j >= 0 && (j as usize) < ss.len() {
+                        row[np + i] = sgn * ss[j as usize] % p;
+                    }
+                }
+                rows.push(row);
+            }
+        }
+        if rows.is_empty() || null_reaches(rows, np + nq, np, p) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// The degree of `gcd(a, b)` over `F_p`.
+fn pgcd_deg(a: &[i128], b: &[i128], p: i128) -> usize {
+    let trim = |v: &mut Vec<i128>| {
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+    };
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    trim(&mut a);
+    trim(&mut b);
+    while !b.is_empty() {
+        // a mod b
+        let ib = pinv(*b.last().unwrap(), p);
+        while a.len() >= b.len() && !a.is_empty() {
+            let f = a.last().unwrap() * ib % p;
+            let sh = a.len() - b.len();
+            for (i, c) in b.iter().enumerate() {
+                a[sh + i] = (a[sh + i] - f * c).rem_euclid(p);
+            }
+            trim(&mut a);
+        }
+        std::mem::swap(&mut a, &mut b);
+    }
+    a.len().saturating_sub(1)
+}
+
+/// The order of the divisor of the residues (`n = 2`, genus 1) at several good primes
+/// `p ≥ 3`. The torsion of the Jacobian over ℚ maps one to one into its reduction at
+/// such a prime, so a torsion divisor has the same order at every one of them: two
+/// different orders prove that `D` is not torsion, and then no logarithmic part has
+/// these residues.
+fn torsion_mod_primes(field: &Field, res: &[Res]) -> Torsion {
+    let (gp, _) = frac(&field.g, XV);
+    let Some(gu) = to_upoly(&gp) else { return Torsion::Unknown };
+    if !matches!(gu.deg(), 3 | 4) {
+        return Torsion::Unknown;
+    }
+    let Some((fin, inf, _, qf, qinf)) = residue_places(field, res) else { return Torsion::Unknown };
+    let mut seen: Vec<(i128, i64)> = Vec::new();
+    for p in (3..200i128).filter(|&p| (2..p).take_while(|d| d * d <= p).all(|d| p % d != 0)) {
+        let Some(n) = order_mod(&gu, &fin, &qf, &inf, qinf, p) else { continue };
+        if let Some(&(p0, n0)) = seen.iter().find(|s| s.1 != n) {
+            return Torsion::Not(p0, n0, p, n);
+        }
+        seen.push((p, n));
+        if seen.len() >= 4 {
+            return Torsion::Order(n);
+        }
+    }
+    Torsion::Unknown
 }
 
 /// A nonzero vector in the null space of `rows` (`m` columns), if there is one.
@@ -739,8 +1020,22 @@ fn log_component(field: &Field, ctx: &mut Ctx, f: &Expr, x: &Expr, a: &R, k: usi
         return Part::Unknown;
     }
     let mut cands = if literal { literal_candidates(field, ctx, f) } else { Vec::new() };
-    if let Some((_, v)) = log_part(field, &res) {
-        cands.push(v);
+    match log_part(field, &res) {
+        Some((_, v)) => cands.push(v),
+        None if residue_places(field, &res).is_some() => match torsion_mod_primes(field, &res) {
+            Torsion::Not(p1, n1, p2, n2) => {
+                trace(&format!("algebraic: the divisor of the residues has order {n1} mod {p1} and {n2} mod {p2}, so it is not torsion"));
+                return Part::Proof;
+            }
+            Torsion::Order(m) => {
+                if let Some((_, v)) = log_part_for(field, &res, &[m], 600) {
+                    trace(&format!("algebraic: a torsion divisor of order {m}, from its reductions"));
+                    cands.push(v);
+                }
+            }
+            Torsion::Unknown => {}
+        },
+        None => {}
     }
     let Some((logs, rem)) = match_logs(field, ctx, a, &res, &cands) else { return Part::Unknown };
     match ctx.rde(&r, &rem, 0) {

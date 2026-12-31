@@ -3735,7 +3735,12 @@ mod tests {
         found(x() / ((x().powi(2) - three) * sq(x().powi(4) + Expr::one())));
         // a logarithm over ℚ(√2), and an elliptic integral left over
         none((Expr::one() / x() + Expr::one()) / sq(x().powi(3) + two.clone()));
-        none((Expr::one() / x() + x()) / r(x().powi(3) + two, 3));
+        none((Expr::one() / x() + x()) / r(x().powi(3) + two.clone(), 3));
+        // residues that span one line, but a divisor that is not torsion: its orders in
+        // the reductions mod two primes differ
+        none(Expr::one() / ((x().powi(2) - two.clone()) * sq(x().powi(4) + Expr::one())));
+        none(Expr::one() / ((x() + Expr::one()) * sq(x().powi(3) + two)));
+        none(Expr::one() / (x() * sq(x().powi(4) + x() + Expr::one())));
     }
 
     #[test]
