@@ -180,6 +180,52 @@ pub fn update_install(app: tauri::AppHandle) -> Result<(), String> {
     app.restart()
 }
 
+/// The update self-test of `.github/workflows/update-test.yml`, built only with the cargo feature
+/// `update-selftest` (never in a release). With `NUMERA_UPDATE_SELFTEST=<file>` set, the app
+/// checks for an update, downloads it and installs it as Install and Restart would, but without
+/// the UI, writes each step to `<file>` as a JSON line, and restarts (an update) or exits (none:
+/// code 0, refused: code 3). The Windows installers end the app themselves.
+#[cfg(feature = "update-selftest")]
+pub fn selftest(app: &tauri::AppHandle) {
+    let Some(log) = std::env::var_os("NUMERA_UPDATE_SELFTEST") else { return };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let write = |v: Json| {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+                let _ = writeln!(f, "{v}");
+            }
+        };
+        let kind = install_kind();
+        write(json!({ "step": "start", "version": app.package_info().version.to_string(), "kind": kind }));
+        let run = async {
+            let Some(u) = app.updater().map_err(err)?.check().await.map_err(err)? else {
+                write(json!({ "step": "check", "available": false }));
+                return Ok(false);
+            };
+            let fits = artifact_fits(kind, u.download_url.path());
+            write(json!({ "step": "check", "available": true, "version": u.version, "url": u.download_url.as_str(), "fits": fits }));
+            if !fits {
+                return Err(no_artifact_note(kind.unwrap_or("other")));
+            }
+            let bytes = u.download(|_, _| {}, || {}).await.map_err(err)?;
+            write(json!({ "step": "downloaded", "bytes": bytes.len() }));
+            write(json!({ "step": "installing" }));
+            u.install(&bytes).map_err(err)?;
+            write(json!({ "step": "installed" }));
+            Ok::<bool, String>(true)
+        };
+        match run.await {
+            Ok(true) => app.restart(),
+            Ok(false) => app.exit(0),
+            Err(e) => {
+                write(json!({ "step": "refused", "error": e }));
+                app.exit(3)
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

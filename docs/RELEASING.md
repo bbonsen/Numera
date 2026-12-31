@@ -526,11 +526,29 @@ copy with `NUMERA_CONFIG_DIR` set to an empty folder. To try the refusals, serve
 with another key, a file changed after signing, a manifest with an older version and one whose
 version is not the signed one.
 
+**Without clicking.** Built with the cargo feature `update-selftest` (`npx tauri build
+--features update-selftest …`; releases never have it), the app started with
+`NUMERA_UPDATE_SELFTEST=<log file>` checks, downloads and installs an update without its dialog,
+writes each step to the log as a JSON line and restarts or exits.
+[`.github/scripts/update-e2e.mjs`](../.github/scripts/update-e2e.mjs) writes the configs and the
+manifest of each case and checks the logs, `.github/scripts/update-e2e-run.sh` starts the copy
+for each case (`run_case wrongkey` …, `run_case good`, `wait_for_update`, `run_case after`).
+
+**On Windows and Linux**: *Actions → Update test → Run workflow*
+([`update-test.yml`](../.github/workflows/update-test.yml), manual only) does all of this on
+GitHub's runners for the setup `.exe`, the MSI and the AppImage, with a key made in the job (it
+uses none of the repository's secrets): it installs 1.0.0 as a user would (`/S`, `msiexec /qn`),
+checks the refusals (another key, a changed file, a version that is not the signed one) and that
+an older or equal version is not offered, updates to 1.0.1 and starts the copy again. Each job
+takes about two release builds' time.
+
 ## Known gaps
 
 - Automatic updates were tried end to end on macOS (Apple Silicon) with two local builds and a
-  throwaway key (*Trying an update locally* above), not yet between two real releases, and not on
-  Windows or Linux. Try the first keyed release's update on each system before relying on it.
+  throwaway key, with and without the dialog (*Trying an update locally* above), but not yet
+  between two real releases. The *Update test* workflow does the same for Windows and Linux and
+  has not run yet: run it before the first keyed release. The `.deb` and `.rpm` (password) and a
+  notarized macOS update are tried only with a real release.
 - Releases up to 0.9.0 cannot update themselves: 0.6.0 and earlier have no updater, and 0.7.0
   to 0.9.0 were built with an empty `plugins.updater.pubkey` (they say so when asked). Their
   users install the first release made with the key by hand; from there on updates are
