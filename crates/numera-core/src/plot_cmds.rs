@@ -2538,7 +2538,18 @@ fn save_figure(it: &mut Interpreter, number: Option<usize>, path: &str, format: 
         .or_else(|| it.current_figure_or_formula())
         .ok_or_else(|| Error::msg("there is no figure to save yet").hint("make a plot first, e.g. plot(x, y)"))?;
     let fig = it.figures.iter().chain(&it.plot_state.shown).chain(&it.plot_state.last_formula).find(|f| f.number == n).ok_or_else(|| no_figure(n))?;
-    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).and_then(ImageFormat::parse);
+    let ext_text = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    if format.is_none() && ext_text.as_deref() == Some("gif") {
+        // an animation (movie) frame by frame; a still figure as one frame
+        let scale = dpi.map_or(1.0, |d| d / 96.0);
+        if !(0.25..=10.0).contains(&scale) {
+            return Err(Error::msg("the resolution must be between 24 and 960 dpi"));
+        }
+        let bytes = export::animated_gif(fig, scale).map_err(Error::msg)?;
+        std::fs::write(path, bytes).map_err(|e| Error::msg(format!("cannot write \"{path}\": {e}")))?;
+        return Ok(());
+    }
+    let ext = ext_text.as_deref().and_then(ImageFormat::parse);
     let format = format.or(ext).unwrap_or(ImageFormat::Png);
     // a file name without an extension gets the format's
     let path = if ext.is_none() { format!("{path}.{}", format.extension()) } else { path.to_string() };
@@ -2652,6 +2663,7 @@ pub fn register(it: &mut Interpreter) {
     crate::plot_patch::register(it);
     crate::plot_shapes::register(it);
     crate::plot_clicks::register(it);
+    crate::plot_frames::register(it);
     for (name, kind, help) in [
         ("plot", PlotKind::Line, "plot(x, y, ...) — line plot. Several series: plot(x, [y1; y2]) or plot(x1, y1, \"r--\", x2, y2, \"bo\").\n  From a table: plot(T, \"xcol\", \"ycol\"). Line specs: colour r g b c m y k, line - -- : -., marker o s d + x * ^ v .\n  Options as name/value pairs: \"title\", \"xlabel\", \"ylabel\", \"legend\" (comma-separated), \"location\", \"grid\" (\"on\"/\"off\"),\n  \"xlim\", \"ylim\", \"axis\" (\"equal\"), \"size\" ([w h] pixels), \"color\", \"linestyle\", \"marker\", \"linewidth\", \"xscale\"/\"yscale\" (\"log\").\n  f = plot(...) also gives the figure's number, for figure(f) or saveas(f, \"plot.png\")."),
         ("scatter", PlotKind::Scatter, "scatter(x, y, ...) — scatter plot; scatter(T, \"x\", \"y\"); same options as plot.\n  scatter(x, y, s, c) sizes each marker (area in points², 36 is the usual size; one or one per point) and colours it:\n  c is one colour (\"r\", [1 0 0]), one value per point (through the colormap; colorbar shows the scale) or N×3 RGB rows.\n  Then a marker (\"^\", \"s\", \"d\") and \"filled\" for solid markers (outlines otherwise)"),

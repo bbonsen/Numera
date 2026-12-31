@@ -13,6 +13,7 @@ mod colormap;
 mod cross;
 mod decimate;
 pub mod export;
+pub(crate) mod frames;
 pub mod geo;
 pub mod interact;
 mod field;
@@ -151,6 +152,12 @@ pub struct Figure {
     pub zlabel: Option<String>,
     /// Colour limits (`clim`, `caxis`): values below and above take the ends of the colormap.
     pub clim: Option<(f64, f64)>,
+    /// An animation (`movie`): the frames, drawn in turn (`plot/frames.rs`); the figure's own
+    /// content is not drawn.
+    pub frames: Vec<Figure>,
+    /// Frames per second of an animation (0: the default, 12), and how often it plays (0: for ever).
+    pub fps: f64,
+    pub repeat: usize,
     /// The colorbar's label (`colorbar("label")`, `"ColorbarLabel"`).
     pub clabel: Option<String>,
     /// `colorbar off` on a 3-D plot.
@@ -417,7 +424,7 @@ pub(crate) enum Glyph {
 impl Figure {
     /// True when there is nothing to draw (an unused `subplot` cell).
     pub fn is_blank(&self) -> bool {
-        self.series.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none() && self.refs.is_empty() && self.regions.is_empty() && self.notes.is_empty() && self.annotations.is_empty() && self.yy.is_none()
+        self.series.is_empty() && self.frames.is_empty() && self.layers.is_empty() && self.math.is_none() && self.panels.is_empty() && self.title.is_none() && self.refs.is_empty() && self.regions.is_empty() && self.notes.is_empty() && self.annotations.is_empty() && self.yy.is_none()
     }
 
     /// The style of series `i` (defaults if none was set).
@@ -489,7 +496,7 @@ impl Figure {
     }
 
     pub fn can_merge(&self, other: &Figure) -> bool {
-        self.math.is_none() && other.math.is_none() && self.grid_layout.is_none() && other.grid_layout.is_none() && self.panels.len() == other.panels.len()
+        self.frames.is_empty() && other.frames.is_empty() && self.math.is_none() && other.math.is_none() && self.grid_layout.is_none() && other.grid_layout.is_none() && self.panels.len() == other.panels.len()
     }
 
     /// Add another figure's content on top of this one (`hold on`). Stacked panels are
@@ -597,6 +604,9 @@ impl Figure {
     }
 
     fn render_svg(&self) -> String {
+        if !self.frames.is_empty() {
+            return frames::render(self);
+        }
         if let Some(m) = &self.math {
             return crate::tex::display_svg(m);
         }

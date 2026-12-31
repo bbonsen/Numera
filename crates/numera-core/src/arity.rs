@@ -143,9 +143,14 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // 2-D finite elements (pde/)
         "createpde" | "adaptmesh" | "multicuboid" | "multicylinder" | "multisphere" | "importGeometry" | "pdegplot" => return Some(None),
         "decsg" | "initmesh" | "refinemesh" => return Some(None),
+        "csgdel" => 3,
         "geometryFromEdges" | "setInitialConditions" => 3,
         "generateMesh" | "applyBoundaryCondition" | "specifyCoefficients" | "pdeplot" | "pdemesh" => return Some(None),
         "solvepde" | "solvepdeeig" => 2,
+        "pdeReduce" => return Some(None),
+        // animations (plot_frames.rs)
+        "getframe" => 1,
+        "movie" => 3,
         "findNodes" => 4,
         "interpolateSolution" | "evaluateGradient" => 5,
         "assema" => 5,

@@ -153,6 +153,9 @@ impl Figure {
     /// so a new x range applies to all of them (zooming the magnitude of a Bode diagram
     /// also zooms the phase). Returns false if the path names no cartesian panel.
     pub fn set_view(&mut self, original: &ViewState, path: &str, xlim: Option<(f64, f64)>, ylim: Option<(f64, f64)>) -> bool {
+        if !self.frames.is_empty() {
+            return false; // an animation is not zoomed
+        }
         let Some(idx) = Self::path_indices(path) else { return false };
         let (Some(target), Some(orig)) = (self.panel(path), original.panel(path)) else { return false };
         if !target.panels.is_empty() || target.math.is_some() || target.polar {

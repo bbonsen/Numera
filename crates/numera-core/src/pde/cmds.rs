@@ -36,6 +36,8 @@ pub struct ModelData {
 
 #[path = "cmds3.rs"]
 mod three;
+#[path = "reduce.rs"]
+mod reduce;
 pub use three::{boundary_surface, geometry_surface, Surface3};
 
 impl ModelData {
@@ -266,6 +268,7 @@ fn ids(v: &Value, what: &str, max: usize) -> Result<Vec<usize>> {
 
 pub fn register(it: &mut Interpreter) {
     three::register(it);
+    reduce::register(it);
     it.register(
         "createpde",
         "model = createpde() — a PDE model for one equation  m u'' + d u' − ∇·(c∇u) + a u = f  on a 2-D region (or a 3-D solid:\n  model.Geometry = multicuboid(…), multicylinder(…), multisphere(…) or importGeometry(model, \"part.stl\"), with tetrahedra);\n  createpde(N) for a system of N equations (u has N components; m, d, a N×N, c N×N blocks of 2×2, f N×1).\n  Then geometryFromEdges(model, decsg(…)), generateMesh(model, \"Hmax\", h), applyBoundaryCondition, specifyCoefficients,\n  setInitialConditions and solvepde / solvepdeeig. The model is a handle: functions change it in place.\n  model.Mesh, model.Geometry, model.SolverOptions (RelativeTolerance, AbsoluteTolerance, MaxSteps; settable).",
@@ -286,7 +289,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "decsg",
-        "dl = decsg(gd, sf, ns) — decomposed geometry from shapes: gd has one column per shape, [1 xc yc r]' circle,\n  [2 n x1..xn y1..yn]' polygon, [3 4 x1..x4 y1..y4]' rectangle, [4 xc yc a b phi]' ellipse (pad with zeros);\n  sf a set formula over the names in ns (char(\"R1\", \"C1\")'): + union, − difference, * intersection, parentheses.\n  decsg(gd): all shapes, keeping the borders between nested shapes as edges between faces.\n  Shapes may be nested or apart; boundaries that cross are not supported yet. Circles and ellipses give four arcs.",
+        "dl = decsg(gd, sf, ns) — decomposed geometry from shapes: gd has one column per shape, [1 xc yc r]' circle,\n  [2 n x1..xn y1..yn]' polygon, [3 4 x1..x4 y1..y4]' rectangle, [4 xc yc a b phi]' ellipse (pad with zeros);\n  sf a set formula over the names in ns (char(\"R1\", \"C1\")'): + union, − difference, * intersection, parentheses.\n  decsg(gd): all shapes, keeping the borders between nested shapes as edges between faces.\n  Boundaries that cross or touch are cut where they meet: every minimal region is a face, and the borders between faces\n  stay as edges (csgdel removes them). Circles and ellipses give four arcs (cut further where other shapes meet them).",
         |_, a, _| {
             let gd = a.first().ok_or_else(|| Error::msg("decsg needs a geometry description matrix"))?.to_matrix()?;
             let shapes = geom::shapes_of(gd.rows, gd.cols, &gd.data)?;
@@ -309,6 +312,21 @@ pub fn register(it: &mut Interpreter) {
                 return Err(Error::msg(format!("decsg: {} names for {} shapes", names.len(), shapes.len())));
             }
             let g = geom::decsg(&shapes, sf.as_deref(), &names)?;
+            let (r, c, data) = g.to_dl();
+            one(mat(r, c, data))
+        },
+    );
+    it.register(
+        "csgdel",
+        "dl1 = csgdel(dl) — the borders between faces of a decomposed geometry removed: faces that touch merge into one.\n  csgdel(dl, bt, bl) removes only the borders bl (edge numbers, columns of dl); bt (decsg's Boolean table) is not used.",
+        |_, a, _| {
+            let dl = a.first().ok_or_else(|| Error::msg("csgdel needs a decomposed geometry matrix"))?.to_matrix()?;
+            let g = Geometry::from_dl(dl.rows, dl.cols, &dl.data)?;
+            let bl: Option<Vec<usize>> = match a.get(2) {
+                Some(v) => Some(v.to_matrix()?.data.iter().map(|&x| if x >= 1.0 && x.fract() == 0.0 { x as usize } else { 0 }).collect()),
+                None => None,
+            };
+            let g = geom::csgdel(&g, bl.as_deref())?;
             let (r, c, data) = g.to_dl();
             one(mat(r, c, data))
         },
@@ -1202,7 +1220,7 @@ fn nodal_data(v: &Value, m: &Mesh, what: &str) -> Result<Vec<f64>> {
 fn register_plots(it: &mut Interpreter) {
     it.register(
         "pdeplot",
-        "pdeplot(model, \"XYData\", u) — the solution coloured over the mesh (u = results.NodalSolution, one value per node);\n  \"ZData\", u for a 3-D surface, \"Contour\", \"on\" for contour lines (\"Levels\", n or a vector), \"Mesh\", \"on\" for the triangles,\n  \"ColorMap\", name, \"Title\", text. Also pdeplot(results.Mesh, …) and pdeplot(p, e, t, …).",
+        "pdeplot(model, \"XYData\", u) — the solution coloured over the mesh (u = results.NodalSolution, one value per node);\n  \"ZData\", u for a 3-D surface, \"Contour\", \"on\" for contour lines (\"Levels\", n or a vector), \"Mesh\", \"on\" for the triangles,\n  \"ColorMap\", name, \"Title\", text, \"ColorLimits\", [lo hi] and \"ZLim\", [lo hi] (fixed scales, for the frames of an animation).\n  Also pdeplot(results.Mesh, …) and pdeplot(p, e, t, …).",
         |it, a, _| {
             if let Some(fig) = crate::plot_cmds::solid_plot(&a, "pdeplot") {
                 // a 3-D model, results or mesh: drawn by the plots of solids
@@ -1210,8 +1228,26 @@ fn register_plots(it: &mut Interpreter) {
                 return Ok(vec![]);
             }
             let (m, start) = plot_mesh(&a, "pdeplot")?;
-            let o = name_values(&a[start..], &["XYData", "ZData", "Contour", "Mesh", "ColorMap", "ColorBar", "Title", "Levels", "XYStyle", "FaceAlpha", "View"])?;
+            let o = name_values(&a[start..], &["XYData", "ZData", "Contour", "Mesh", "ColorMap", "ColorBar", "Title", "Levels", "XYStyle", "FaceAlpha", "View", "ColorLimits", "ZLim"])?;
             let mut fig = Figure { axis_equal: true, ..Default::default() };
+            // fixed colour (and height) limits, so that the frames of an animation compare
+            if let Some(c) = o.get("ColorLimits") {
+                let d = c.to_matrix()?.data;
+                if d.len() != 2 || d[0].partial_cmp(&d[1]) != Some(std::cmp::Ordering::Less) {
+                    return Err(Error::msg("ColorLimits is [low high] with low < high"));
+                }
+                fig.clim = Some((d[0], d[1]));
+            }
+            let zlim = match o.get("ZLim") {
+                Some(z) => {
+                    let d = z.to_matrix()?.data;
+                    if d.len() != 2 || d[0].partial_cmp(&d[1]) != Some(std::cmp::Ordering::Less) {
+                        return Err(Error::msg("ZLim is [low high] with low < high"));
+                    }
+                    Some((d[0], d[1]))
+                }
+                None => None,
+            };
             if let Some(t) = o.text("Title")? {
                 fig.title = Some(t);
             }
@@ -1247,6 +1283,7 @@ fn register_plots(it: &mut Interpreter) {
                     None => (-37.5, 30.0),
                 };
                 fig.axis_equal = false;
+                fig.zlim = zlim;
                 fig.layers.push(Layer::Surface(Surface { x: xs, y: ys, z: zs, mesh: false, az, el, ..Default::default() }));
                 it.push_figure(fig);
                 return Ok(vec![]);

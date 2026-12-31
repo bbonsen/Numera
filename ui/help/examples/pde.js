@@ -210,6 +210,52 @@ model.Geometry.NumEdges</pre>
 gd = [3 4 -1 1 1 -1 -1 -1 1 1; 1 0 0 0.4 0 0 0 0 0 0]';
 dl = decsg(gd, "R1-C1", ["R1"; "C1"]');
 size(dl)                    % one column per edge</pre>
+<pre class="ex" data-fig="fn-decsg">% a square and a circle that cross: three faces (square only, both, circle only)
+gd = [3 4 0 1 1 0 0 0 1 1; 1 1 1 0.5 0 0 0 0 0 0]';
+dl = decsg(gd, "R1+C1", ["R1"; "C1"]');
+pdegplot(dl, "FaceLabels", "on", "EdgeLabels", "on"); axis equal</pre>
+<pre class="ex" data-fig="fn-csgdel">% the same union with the borders inside removed: one face
+gd = [3 4 0 1 1 0 0 0 1 1; 1 1 1 0.5 0 0 0 0 0 0]';
+dl = csgdel(decsg(gd, "R1+C1", ["R1"; "C1"]'));
+pdegplot(dl, "FaceLabels", "on"); axis equal</pre>
+<pre class="ex" data-fn="csgdel">% two overlapping rectangles: remove only the border at x = 1
+gd = [3 4 0 2 2 0 0 0 1 1; 3 4 1 3 3 1 0 0 1 1]';
+dl = decsg(gd);
+inner = find(dl(6, :) &gt; 0 &amp; dl(7, :) &gt; 0);    % the borders x = 1 and x = 2
+at1 = inner(dl(2, inner) == 1);
+dl1 = csgdel(dl, [], at1);
+max(max(dl1(6:7, :)))      % two faces left</pre>
+<pre class="ex" data-fig="fn-movie">% a travelling wave: draw each frame, keep it, then play them in the figure
+x = linspace(0, 1, 100);
+figure(1)
+for k = 1:12
+    plot(x, sin(2*pi*(x - k/12)), "xlim", [0 1], "ylim", [-1.2 1.2], "title", sprintf("frame %d", k));
+    F(k) = getframe;
+end
+movie(F, 0, 6)              % over and over, 6 frames per second; saveas(gcf, "wave.gif") for a GIF</pre>
+<pre class="ex" data-fn="getframe">% heat spreading from the left edge: one frame per time, on a fixed colour scale
+model = createpde(); geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.1);
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+applyBoundaryCondition(model, "dirichlet", "Edge", 4, "u", 1);
+setInitialConditions(model, 0);
+t = linspace(0, 0.5, 11); r = solvepde(model, t);
+figure(1)
+for k = 1:numel(t)
+    pdeplot(model, "XYData", r.NodalSolution(:, k), "ColorLimits", [0 1], "Title", sprintf("t = %.2f", t(k)));
+    F(k) = getframe;
+end
+numel(F)                    % 11 frames; movie(F) plays them</pre>
+<pre class="ex" data-fig="fn-pdeReduce">% a plate heated through its right edge, left edge held at a temperature: 2 inputs,
+% the temperature in the middle as the output, reduced to its 12 lowest modes
+model = createpde();
+geometryFromEdges(model, decsg([3 4 0 1 1 0 0 0 1 1]'));
+generateMesh(model, "Hmax", 0.1, "GeometricOrder", "linear");
+specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", 0, "f", 0);
+sys = pdeReduce(model, "ValueInputs", 4, "FluxInputs", 2, "OutputPoints", [0.5; 0.5], "Modes", 12);
+[A, B, C, D] = ssdata(sys);  % 12 states, for the simulator's state_space block
+size(A)
+step(ss(A, B(:, 2), C, D(:, 2)), 3)   % the middle warming under a unit flux</pre>
 <pre class="ex" data-fn="geometryFromEdges">model = createpde();
 gd = [2 3 0 1 0 0 0 1]';     % a triangle (polygon with 3 corners)
 gm = geometryFromEdges(model, decsg(gd));

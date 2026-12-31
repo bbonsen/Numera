@@ -3,9 +3,10 @@
 //! with the faces on their left and right) that `geometryFromEdges` and the mesh generator
 //! use.
 //!
-//! Shapes may be nested or apart but their boundaries must not cross: every minimal region
-//! is then one shape minus the shapes directly inside it, and a set formula such as
-//! `R1 - C1 + C2` picks regions by which shapes contain them.
+//! Shapes that are nested or apart: every minimal region is one shape minus the shapes directly
+//! inside it, and a set formula such as `R1 - C1 + C2` picks regions by which shapes contain
+//! them. Shapes whose boundaries cross or touch: the boundaries are cut where they meet and
+//! the minimal regions are the faces of that planar graph (`decsg_crossing`).
 
 use crate::error::{Error, Result};
 use std::f64::consts::PI;
@@ -189,24 +190,6 @@ pub fn point_in_polygon(v: &[Pt], p: Pt) -> bool {
     inside
 }
 
-fn segments_cross(p1: Pt, p2: Pt, q1: Pt, q2: Pt) -> bool {
-    let o = |a: Pt, b: Pt, c: Pt| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-    let (d1, d2, d3, d4) = (o(q1, q2, p1), o(q1, q2, p2), o(p1, p2, q1), o(p1, p2, q2));
-    ((d1 > 0.0) != (d2 > 0.0)) && ((d3 > 0.0) != (d4 > 0.0)) && d1 != 0.0 && d2 != 0.0 && d3 != 0.0 && d4 != 0.0
-}
-
-fn outlines_cross(a: &[Pt], b: &[Pt]) -> bool {
-    let (na, nb) = (a.len(), b.len());
-    for i in 0..na {
-        for j in 0..nb {
-            if segments_cross(a[i], a[(i + 1) % na], b[j], b[(j + 1) % nb]) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 // ---------------------------------------------------------------- set formulas
 
 #[derive(Debug)]
@@ -302,15 +285,22 @@ pub fn decsg(shapes: &[Shape], sf: Option<&str>, names: &[String]) -> Result<Geo
     if n == 0 {
         return Err(Error::msg("decsg needs at least one shape"));
     }
-    let outlines: Vec<Vec<Pt>> = shapes.iter().map(|s| s.outline()).collect();
-    for i in 0..n {
-        for j in i + 1..n {
-            if outlines_cross(&outlines[i], &outlines[j]) {
-                return Err(Error::msg(format!("decsg: the boundaries of shapes {} and {} cross; only nested or separate shapes are supported", i + 1, j + 1))
-                    .hint("split the shapes so that one lies inside the other or they do not touch"));
+    let formula = match sf {
+        Some(text) if !text.trim().is_empty() => {
+            let mut p = Parser { s: text.chars().collect(), i: 0, names };
+            let f = p.expr()?;
+            p.ws();
+            if p.i != p.s.len() {
+                return Err(Error::msg(format!("decsg: cannot read the set formula \"{text}\" after position {}", p.i + 1)));
             }
+            Some(f)
         }
+        _ => None,
+    };
+    if let Some(g) = decsg_crossing(shapes, &|inside: &[bool]| formula.as_ref().is_none_or(|f| f.eval(inside)))? {
+        return Ok(g);
     }
+    let outlines: Vec<Vec<Pt>> = shapes.iter().map(|s| s.outline()).collect();
     // contains[i][j]: shape i contains shape j
     let probe = |j: usize| outlines[j][0];
     let contains = |i: usize, j: usize| i != j && shapes[i].contains(probe(j)) && !shapes[j].contains(probe(i));
@@ -329,18 +319,6 @@ pub fn decsg(shapes: &[Shape], sf: Option<&str>, names: &[String]) -> Result<Geo
             k = parent[i];
         }
         v
-    };
-    let formula = match sf {
-        Some(text) if !text.trim().is_empty() => {
-            let mut p = Parser { s: text.chars().collect(), i: 0, names };
-            let f = p.expr()?;
-            p.ws();
-            if p.i != p.s.len() {
-                return Err(Error::msg(format!("decsg: cannot read the set formula \"{text}\" after position {}", p.i + 1)));
-            }
-            Some(f)
-        }
-        _ => None,
     };
     let selected: Vec<bool> = (0..n).map(|r| formula.as_ref().is_none_or(|f| f.eval(&inside_of(r)))).collect();
     // faces: the selected regions, numbered in shape order
@@ -369,6 +347,395 @@ pub fn decsg(shapes: &[Shape], sf: Option<&str>, names: &[String]) -> Result<Geo
             edges.push(Edge { kind: k, left, right });
         }
     }
+    Ok(Geometry { edges, faces })
+}
+
+// ---------------------------------------------------------------- crossing shapes
+
+/// A boundary curve of a shape in the arrangement: an edge of the shape, its shape, and the
+/// parameters s ∈ [0, 1] at which other boundaries meet it.
+struct Curve {
+    kind: EdgeKind,
+    shape: usize,
+    cuts: Vec<f64>,
+}
+
+impl Curve {
+    fn edge(&self) -> Edge {
+        Edge { kind: self.kind.clone(), left: 0, right: 0 }
+    }
+    fn at(&self, s: f64) -> Pt {
+        self.edge().at(s)
+    }
+    /// The parameter of p on the curve, if p lies on it (within tol).
+    fn param_of(&self, p: Pt, tol: f64) -> Option<f64> {
+        let slack = 1e-9;
+        let s = match &self.kind {
+            EdgeKind::Line(a, b) => {
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)
+            }
+            EdgeKind::Arc { c, a, b, rot, t0, t1 } => {
+                let (x, y) = local(p, *c, *rot);
+                let mut t = (y / b).atan2(x / a);
+                while t < t0 - PI {
+                    t += 2.0 * PI;
+                }
+                while t > t0 + PI {
+                    t -= 2.0 * PI;
+                }
+                (t - t0) / (t1 - t0)
+            }
+        };
+        if !(-slack..=1.0 + slack).contains(&s) {
+            return None;
+        }
+        let s = s.clamp(0.0, 1.0);
+        let q = self.at(s);
+        ((q.0 - p.0).hypot(q.1 - p.1) <= tol).then_some(s)
+    }
+}
+
+/// p in the frame of an ellipse (centre c, rotated by rot).
+fn local(p: Pt, c: Pt, rot: f64) -> Pt {
+    let (dx, dy) = (p.0 - c.0, p.1 - c.1);
+    let (cr, sr) = (rot.cos(), rot.sin());
+    (cr * dx + sr * dy, -sr * dx + cr * dy)
+}
+
+/// The points where curve `u` may meet curve `v` (candidates: they are checked against both
+/// curves' parameter ranges afterwards).
+fn meeting_points(u: &EdgeKind, v: &EdgeKind) -> Vec<Pt> {
+    match (u, v) {
+        (EdgeKind::Line(p1, p2), EdgeKind::Line(q1, q2)) => {
+            let (d, e) = ((p2.0 - p1.0, p2.1 - p1.1), (q2.0 - q1.0, q2.1 - q1.1));
+            let den = d.0 * e.1 - d.1 * e.0;
+            if den.abs() <= 1e-14 * d.0.hypot(d.1) * e.0.hypot(e.1) {
+                return vec![]; // parallel; overlaps are found by the end points
+            }
+            let s = ((q1.0 - p1.0) * e.1 - (q1.1 - p1.1) * e.0) / den;
+            vec![(p1.0 + s * d.0, p1.1 + s * d.1)]
+        }
+        (EdgeKind::Line(p1, p2), EdgeKind::Arc { c, a, b, rot, .. }) | (EdgeKind::Arc { c, a, b, rot, .. }, EdgeKind::Line(p1, p2)) => {
+            // |X0 + s·D|² = 1 in the ellipse's frame scaled to the unit circle
+            let (x0, y0) = local(*p1, *c, *rot);
+            let (x1, y1) = local(*p2, *c, *rot);
+            let (x0, y0, dx, dy) = (x0 / a, y0 / b, (x1 - x0) / a, (y1 - y0) / b);
+            let qa = dx * dx + dy * dy;
+            let qb = 2.0 * (x0 * dx + y0 * dy);
+            let qc = x0 * x0 + y0 * y0 - 1.0;
+            let disc = qb * qb - 4.0 * qa * qc;
+            let at = |s: f64| (p1.0 + s * (p2.0 - p1.0), p1.1 + s * (p2.1 - p1.1));
+            if disc < -1e-12 * qb * qb.max(qa) {
+                vec![]
+            } else if disc <= 1e-12 * (qb * qb).max(qa * qa) {
+                vec![at(-qb / (2.0 * qa))] // tangent
+            } else {
+                let r = disc.sqrt();
+                vec![at((-qb - r) / (2.0 * qa)), at((-qb + r) / (2.0 * qa))]
+            }
+        }
+        (EdgeKind::Arc { t0, t1, .. }, EdgeKind::Arc { c, a, b, rot, .. }) => {
+            // sign changes (and touching minima) of v's implicit function along u
+            let e = Edge { kind: u.clone(), left: 0, right: 0 };
+            let g = |s: f64| {
+                let (x, y) = local(e.at(s), *c, *rot);
+                (x / a).powi(2) + (y / b).powi(2) - 1.0
+            };
+            let n = ((t1 - t0).abs() * 128.0 / PI).ceil().max(16.0) as usize;
+            let vals: Vec<f64> = (0..=n).map(|k| g(k as f64 / n as f64)).collect();
+            let mut out = Vec::new();
+            for k in 0..n {
+                let (mut lo, mut hi) = (k as f64 / n as f64, (k + 1) as f64 / n as f64);
+                let (glo, ghi) = (vals[k], vals[k + 1]);
+                if glo == 0.0 {
+                    out.push(e.at(lo));
+                } else if (glo < 0.0) != (ghi < 0.0) && ghi != 0.0 {
+                    let neg_lo = glo < 0.0;
+                    for _ in 0..80 {
+                        let m = 0.5 * (lo + hi);
+                        if (g(m) < 0.0) == neg_lo {
+                            lo = m;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    out.push(e.at(0.5 * (lo + hi)));
+                } else if k > 0 && k + 1 < n && vals[k].abs() < vals[k - 1].abs() && vals[k].abs() <= vals[k + 1].abs() {
+                    // a local minimum of |g|: the curves may touch; golden-section search
+                    let (mut l, mut h) = ((k - 1) as f64 / n as f64, (k + 1) as f64 / n as f64);
+                    let r = 0.5 * (5f64.sqrt() - 1.0);
+                    for _ in 0..100 {
+                        let (m1, m2) = (h - r * (h - l), l + r * (h - l));
+                        if g(m1).abs() < g(m2).abs() {
+                            h = m2;
+                        } else {
+                            l = m1;
+                        }
+                    }
+                    let s = 0.5 * (l + h);
+                    if g(s).abs() < 1e-10 {
+                        out.push(e.at(s));
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// The decomposed geometry of shapes whose boundaries cross or touch: the plane cut by all
+/// boundaries into minimal regions (faces), found by tracing the faces of the planar graph
+/// of the boundary pieces; `selected` says which faces belong to the geometry, from the shapes
+/// containing each. Faces are numbered by the first shape containing them, then from the
+/// bottom up and left to right; edges are the boundary pieces in shape order. `None` when no
+/// two boundaries meet (the nested-or-apart case, numbered as before).
+fn decsg_crossing(shapes: &[Shape], selected: &dyn Fn(&[bool]) -> bool) -> Result<Option<Geometry>> {
+    let mut curves: Vec<Curve> = shapes.iter().enumerate().flat_map(|(i, s)| s.edges().into_iter().map(move |k| Curve { kind: k, shape: i, cuts: vec![0.0, 1.0] })).collect();
+    let mut b = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for c in &curves {
+        for k in 0..=16 {
+            let p = c.at(k as f64 / 16.0);
+            b = (b.0.min(p.0), b.1.max(p.0), b.2.min(p.1), b.3.max(p.1));
+        }
+    }
+    let ext = (b.1 - b.0).max(b.3 - b.2).max(1e-300);
+    let tol = 1e-10 * ext;
+    let mut met = false;
+    let nc = curves.len();
+    for i in 0..nc {
+        for j in i + 1..nc {
+            if curves[i].shape == curves[j].shape {
+                continue;
+            }
+            let mut pts = meeting_points(&curves[i].kind, &curves[j].kind);
+            // the ends of each lying on the other (touching corners, shared sides)
+            pts.extend([curves[i].at(0.0), curves[i].at(1.0), curves[j].at(0.0), curves[j].at(1.0)]);
+            for p in pts {
+                if let (Some(si), Some(sj)) = (curves[i].param_of(p, tol * 10.0), curves[j].param_of(p, tol * 10.0)) {
+                    curves[i].cuts.push(si);
+                    curves[j].cuts.push(sj);
+                    met = true;
+                }
+            }
+        }
+    }
+    if !met {
+        return Ok(None);
+    }
+    // vertices (merged within 1e-9 of the extent) and the boundary pieces between them
+    let mut verts: Vec<Pt> = Vec::new();
+    let mut vertex = |p: Pt| -> usize {
+        if let Some(k) = verts.iter().position(|q| (q.0 - p.0).abs() <= 1e-9 * ext && (q.1 - p.1).abs() <= 1e-9 * ext) {
+            return k;
+        }
+        verts.push(p);
+        verts.len() - 1
+    };
+    struct Piece {
+        kind: EdgeKind,
+        a: usize,
+        b: usize,
+    }
+    let mut pieces: Vec<Piece> = Vec::new();
+    for c in &mut curves {
+        c.cuts.sort_by(f64::total_cmp);
+        c.cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+        for w in c.cuts.windows(2) {
+            let (s0, s1) = (w[0], w[1]);
+            let (a, b) = (vertex(c.at(s0)), vertex(c.at(s1)));
+            if a == b {
+                continue;
+            }
+            let kind = match &c.kind {
+                EdgeKind::Line(..) => EdgeKind::Line(c.at(s0), c.at(s1)),
+                EdgeKind::Arc { c: cen, a: ra, b: rb, rot, t0, t1 } => EdgeKind::Arc { c: *cen, a: *ra, b: *rb, rot: *rot, t0: t0 + s0 * (t1 - t0), t1: t0 + s1 * (t1 - t0) },
+            };
+            let mid = Edge { kind: kind.clone(), left: 0, right: 0 }.at(0.5);
+            // a piece already there (a side shared by two shapes) is kept once
+            let dup = pieces.iter().any(|q| {
+                (q.a == a && q.b == b || q.a == b && q.b == a) && {
+                    let m = Edge { kind: q.kind.clone(), left: 0, right: 0 }.at(0.5);
+                    (m.0 - mid.0).hypot(m.1 - mid.1) <= 1e-7 * ext
+                }
+            });
+            if !dup {
+                pieces.push(Piece { kind, a, b });
+            }
+        }
+    }
+    for p in &mut pieces {
+        if let EdgeKind::Line(..) = p.kind {
+            p.kind = EdgeKind::Line(verts[p.a], verts[p.b]);
+        }
+    }
+    // half-edges: 2k runs along piece k, 2k + 1 against it
+    let nh = 2 * pieces.len();
+    let edge_of = |k: usize| Edge { kind: pieces[k].kind.clone(), left: 0, right: 0 };
+    let point = |h: usize, s: f64| edge_of(h / 2).at(if h.is_multiple_of(2) { s } else { 1.0 - s });
+    let from = |h: usize| if h.is_multiple_of(2) { pieces[h / 2].a } else { pieces[h / 2].b };
+    // the direction leaving the start vertex (towards a point just along the curve, which
+    // also tells apart curves that leave tangentially)
+    let angle = |h: usize| {
+        let (p, q) = (point(h, 0.0), point(h, 1e-3));
+        (q.1 - p.1).atan2(q.0 - p.0)
+    };
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
+    for h in 0..nh {
+        out[from(h)].push(h);
+    }
+    for v in &mut out {
+        v.sort_by(|&x, &y| angle(x).total_cmp(&angle(y)));
+    }
+    // next half-edge around the face on the left: at the end vertex, the outgoing half-edge
+    // just clockwise of the way back
+    let next = |h: usize| {
+        let twin = h ^ 1;
+        let around = &out[from(twin)];
+        let k = around.iter().position(|&x| x == twin).unwrap();
+        around[(k + around.len() - 1) % around.len()]
+    };
+    let mut cycle_of = vec![usize::MAX; nh];
+    let mut cycles: Vec<Vec<usize>> = Vec::new();
+    for h0 in 0..nh {
+        if cycle_of[h0] != usize::MAX {
+            continue;
+        }
+        let mut cyc = Vec::new();
+        let mut h = h0;
+        while cycle_of[h] == usize::MAX {
+            cycle_of[h] = cycles.len();
+            cyc.push(h);
+            h = next(h);
+        }
+        cycles.push(cyc);
+    }
+    let outline = |cyc: &[usize]| -> Vec<Pt> {
+        let mut pts = Vec::new();
+        for &h in cyc {
+            let n = if matches!(pieces[h / 2].kind, EdgeKind::Arc { .. }) { 32 } else { 1 };
+            for k in 0..n {
+                pts.push(point(h, k as f64 / n as f64));
+            }
+        }
+        pts
+    };
+    let polys: Vec<Vec<Pt>> = cycles.iter().map(|c| outline(c)).collect();
+    let areas: Vec<f64> = polys.iter().map(|p| signed_area(p)).collect();
+    // a point just left of a half-edge's middle
+    let probe = |h: usize| {
+        let e = edge_of(h / 2);
+        let len = e.length();
+        let m = e.at(0.5);
+        let (nx, ny) = e.normal_right(0.5);
+        let eps = (1e-6 * ext).min(1e-3 * len);
+        let sign = if h.is_multiple_of(2) { -1.0 } else { 1.0 };
+        (m.0 + sign * eps * nx, m.1 + sign * eps * ny)
+    };
+    // faces: one per counter-clockwise cycle; a clockwise cycle (a hole, or the outside)
+    // belongs to the smallest counter-clockwise cycle around a point just left of it
+    let mut face_of_cycle = vec![usize::MAX; cycles.len()];
+    let mut faces: Vec<usize> = Vec::new(); // the cycle of each face
+    for (k, a) in areas.iter().enumerate() {
+        if *a > 0.0 {
+            face_of_cycle[k] = faces.len();
+            faces.push(k);
+        }
+    }
+    for k in 0..cycles.len() {
+        if areas[k] > 0.0 {
+            continue;
+        }
+        let p = probe(cycles[k][0]);
+        let owner = (0..cycles.len()).filter(|&j| areas[j] > 0.0 && point_in_polygon(&polys[j], p)).min_by(|&x, &y| areas[x].total_cmp(&areas[y]));
+        face_of_cycle[k] = owner.map_or(usize::MAX, |j| face_of_cycle[j]);
+    }
+    // which faces belong to the geometry, by the shapes around a point inside each
+    let n = shapes.len();
+    let mut keep: Vec<(usize, Pt, usize)> = Vec::new(); // (first shape, probe point, face)
+    for (f, &k) in faces.iter().enumerate() {
+        let h = *cycles[k].iter().max_by(|&&x, &&y| edge_of(x / 2).length().total_cmp(&edge_of(y / 2).length())).unwrap();
+        let p = probe(h);
+        let inside: Vec<bool> = shapes.iter().map(|s| s.contains(p)).collect();
+        if inside.iter().any(|&x| x) && selected(&inside) {
+            keep.push((inside.iter().position(|&x| x).unwrap_or(n), p, f));
+        }
+    }
+    if keep.is_empty() {
+        return Err(Error::msg("decsg: the set formula leaves an empty region"));
+    }
+    keep.sort_by(|x, y| x.0.cmp(&y.0).then(x.1 .1.total_cmp(&y.1 .1)).then(x.1 .0.total_cmp(&y.1 .0)));
+    let mut number = vec![0usize; faces.len()];
+    for (i, k) in keep.iter().enumerate() {
+        number[k.2] = i + 1;
+    }
+    let face_num = |h: usize| match face_of_cycle[cycle_of[h]] {
+        usize::MAX => 0,
+        f => number[f],
+    };
+    let mut edges = Vec::new();
+    for (k, p) in pieces.iter().enumerate() {
+        let (left, right) = (face_num(2 * k), face_num(2 * k + 1));
+        if left != right {
+            edges.push(Edge { kind: p.kind.clone(), left, right });
+        }
+    }
+    Ok(Some(Geometry { edges, faces: keep.len() }))
+}
+
+/// `csgdel(dl)`: the borders between faces removed, each set of faces that touch merged into one
+/// (numbered by its lowest face); `csgdel(dl, bl)` removes only the borders in `bl` (edge numbers).
+pub fn csgdel(g: &Geometry, borders: Option<&[usize]>) -> Result<Geometry> {
+    let mut parent: Vec<usize> = (0..=g.faces).collect();
+    fn root(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let remove: Vec<bool> = match borders {
+        None => g.edges.iter().map(|e| e.left > 0 && e.right > 0).collect(),
+        Some(list) => {
+            let mut r = vec![false; g.edges.len()];
+            for &k in list {
+                if k == 0 || k > g.edges.len() {
+                    return Err(Error::msg(format!("csgdel: there is no edge {k} (the geometry has {})", g.edges.len())));
+                }
+                let e = &g.edges[k - 1];
+                if e.left == 0 || e.right == 0 {
+                    return Err(Error::msg(format!("csgdel: edge {k} is on the outer boundary, not a border between faces")));
+                }
+                r[k - 1] = true;
+            }
+            r
+        }
+    };
+    for (e, &r) in g.edges.iter().zip(&remove) {
+        if r {
+            let (a, b) = (root(&mut parent, e.left), root(&mut parent, e.right));
+            parent[a.max(b)] = a.min(b);
+        }
+    }
+    let mut number = vec![0usize; g.faces + 1];
+    let mut faces = 0;
+    for f in 1..=g.faces {
+        let r = root(&mut parent, f);
+        if number[r] == 0 {
+            faces += 1;
+            number[r] = faces;
+        }
+        number[f] = number[r];
+    }
+    let edges = g
+        .edges
+        .iter()
+        .zip(&remove)
+        .filter_map(|(e, &r)| {
+            let (left, right) = (number[e.left], number[e.right]);
+            (!r && left != right).then(|| Edge { kind: e.kind.clone(), left, right })
+        })
+        .collect();
     Ok(Geometry { edges, faces })
 }
 
@@ -495,4 +862,109 @@ impl Geometry {
 /// Shapes from a geometry description matrix (one column per shape).
 pub fn shapes_of(rows: usize, cols: usize, data: &[f64]) -> Result<Vec<Shape>> {
     (0..cols).map(|c| Shape::from_column(&data[c * rows..(c + 1) * rows])).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pde::mesh;
+
+    fn circle(x: f64, y: f64, r: f64) -> Shape {
+        Shape::Ellipse { c: (x, y), a: r, b: r, rot: 0.0 }
+    }
+
+    fn rect(x0: f64, x1: f64, y0: f64, y1: f64) -> Shape {
+        Shape::Polygon(vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+    }
+
+    fn names(n: usize) -> Vec<String> {
+        (1..=n).map(|k| format!("S{k}")).collect()
+    }
+
+    /// The area of each face of a fine mesh of the geometry.
+    fn face_areas(g: &Geometry, h: f64) -> Vec<f64> {
+        let m = mesh::generate(g, h).unwrap();
+        let mut a = vec![0.0; g.faces];
+        for (e, &f) in m.tface.iter().enumerate() {
+            a[f - 1] += m.area(e);
+        }
+        a
+    }
+
+    fn lens(r1: f64, r2: f64, d: f64) -> f64 {
+        // the area common to two circles at distance d
+        let a1 = r1 * r1 * ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).acos();
+        let a2 = r2 * r2 * ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).acos();
+        a1 + a2 - 0.5 * ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).sqrt()
+    }
+
+    #[test]
+    fn overlapping_circles_give_three_faces() {
+        let (r1, r2, d) = (1.0, 0.8, 1.2);
+        let shapes = [circle(0.0, 0.0, r1), circle(d, 0.0, r2)];
+        let g = decsg(&shapes, None, &names(2)).unwrap();
+        assert_eq!(g.faces, 3);
+        // every edge borders a face, and each circle is cut in two at the crossing points (plus
+        // its own four quarter points that stay)
+        assert!(g.edges.iter().all(|e| e.left != e.right));
+        let lens = lens(r1, r2, d);
+        let mut a = face_areas(&g, 0.02);
+        a.sort_by(f64::total_cmp);
+        let mut want = [PI * r1 * r1 - lens, PI * r2 * r2 - lens, lens];
+        want.sort_by(f64::total_cmp);
+        for (x, w) in a.iter().zip(&want) {
+            assert!((x - w).abs() < 2e-3 * w, "{a:?} against {want:?}");
+        }
+        // intersection and difference by a formula
+        let i = decsg(&shapes, Some("S1*S2"), &names(2)).unwrap();
+        assert_eq!(i.faces, 1);
+        assert!((face_areas(&i, 0.02)[0] - lens).abs() < 2e-3 * lens);
+        let dif = decsg(&shapes, Some("S1-S2"), &names(2)).unwrap();
+        assert!((face_areas(&dif, 0.02)[0] - (PI - lens)).abs() < 2e-3 * PI);
+        // and csgdel merges the union into one face, the circle-circle arcs inside dropped
+        let u = csgdel(&g, None).unwrap();
+        assert_eq!(u.faces, 1);
+        assert!(u.edges.iter().all(|e| e.left == 1 && e.right == 0 || e.left == 0 && e.right == 1));
+        let total: f64 = face_areas(&u, 0.02).iter().sum();
+        assert!((total - (PI * (r1 * r1 + r2 * r2) - lens)).abs() < 3e-3 * total);
+    }
+
+    #[test]
+    fn a_polygon_across_an_ellipse_and_touching_shapes() {
+        // a rotated ellipse with a wide, flat triangle through it
+        let e = Shape::Ellipse { c: (0.0, 0.0), a: 1.0, b: 0.5, rot: 0.3 };
+        let t = Shape::Polygon(vec![(-1.5, -0.1), (1.5, -0.1), (0.0, 0.2)]);
+        let both = [e, t];
+        let g = decsg(&both, None, &names(2)).unwrap();
+        // the ellipse above and below the triangle (2), the common part (1), the triangle's
+        // two tips outside the ellipse (2)
+        assert_eq!(g.faces, 5, "{:?}", g.edges.iter().map(|e| (e.left, e.right)).collect::<Vec<_>>());
+        let total: f64 = face_areas(&g, 0.02).iter().sum();
+        let tri = signed_area(&[(-1.5, -0.1), (1.5, -0.1), (0.0, 0.2)]);
+        let common = face_areas(&decsg(&both, Some("S1*S2"), &names(2)).unwrap(), 0.02)[0];
+        assert!((total - (PI * 0.5 + tri - common)).abs() < 3e-3 * total, "{total} {common}");
+        let tips = decsg(&both, Some("S2-S1"), &names(2)).unwrap();
+        assert_eq!(tips.faces, 2);
+        // two squares sharing a side, and a third touching the second at one corner
+        let s = [rect(0.0, 1.0, 0.0, 1.0), rect(1.0, 2.0, 0.0, 1.0), rect(2.0, 3.0, 1.0, 2.0)];
+        let g = decsg(&s, None, &names(3)).unwrap();
+        assert_eq!(g.faces, 3);
+        // the shared side is one edge between faces 1 and 2; the rest are outer edges
+        let inner: Vec<&Edge> = g.edges.iter().filter(|e| e.left > 0 && e.right > 0).collect();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(g.edges.len(), 11); // 4 + 3 + 4 (the shared side once)
+        for (x, w) in face_areas(&g, 0.1).iter().zip([1.0, 1.0, 1.0]) {
+            assert!((x - w).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn nested_shapes_keep_their_numbering() {
+        // no boundary meets another: the old path (shape order)
+        let g = decsg(&[rect(0.0, 2.0, 0.0, 2.0), circle(1.0, 1.0, 0.5)], None, &names(2)).unwrap();
+        assert_eq!(g.faces, 2);
+        assert_eq!(g.edges.len(), 8);
+        assert!(g.edges[..4].iter().all(|e| e.left == 1 && e.right == 0));
+        assert!(g.edges[4..].iter().all(|e| e.left == 2 && e.right == 1));
+    }
 }
