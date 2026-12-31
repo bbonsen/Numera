@@ -1822,7 +1822,7 @@
         // a unit that does not fit is a model error: shown at the unit fields until it is fixed
         if (!hasUnits || st.model !== model) return;
         const msg = String(e?.message || e).replace(/^Error:\s*/, "");
-        if (!/unit|dimension|scale|does not fit/i.test(msg)) return;
+        if (!/unit|do not fit|does not fit|declared/i.test(msg)) return;
         if (msg !== st.unitError) { st.unitError = msg; st.units = null; renderProps(); }
       });
     }, 250);
@@ -1846,7 +1846,9 @@
       placeholder: shown ? `${shown} (carried from its inputs)` : "none",
       hint: n > 1 ? "The unit of its outputs, such as V or m/s; one per output separated by commas (V, A). Checked when the model runs: units that do not fit are an error." : "The unit of its output, such as V, m/s or °C. Checked when the model runs: units that do not fit are an error, km into m too (put a gain between them).",
     });
-    if (st.unitError && st.unitError.includes(b.id)) el("div", { class: "err" }, box, st.unitError);
+    // the block a unit error is about: the first name in backticks (a flattened id)
+    const about = st.unitError && (/`([^`]+)`/.exec(st.unitError)?.[1] || "");
+    if (about && about === [...st.stack, b.id].join("__")) el("div", { class: "err" }, box, st.unitError);
     box.appendChild(before); // the block's buttons stay last
   }
   /** The flattened name of the signal at output `port` of block `sb` in the open diagram. */
@@ -5540,7 +5542,7 @@
         st.poll = call("simulate_model_poll", names.length ? { job, signals: names } : { job });
         const p = await st.poll;
         if (gone()) return;
-        const rec = p.realtime?.recording || p.rt?.recording;
+        const rec = p.realtime?.recording;
         if (rec) recordButton(rec);
         const liveNow = JSON.stringify(p.realtime?.live || null);
         if ((p.values && Object.keys(p.values).length) || liveNow !== st.liveSeen) {
