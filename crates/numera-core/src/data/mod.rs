@@ -549,9 +549,20 @@ impl Table {
     /// Rows sorted by the given (column, descending) keys; stable.
     pub fn sort_by(&self, keys: &[(usize, bool)]) -> Table {
         let mut idx: Vec<usize> = (0..self.nrows()).collect();
+        // categorical columns sort in category order, undefined last (first when descending)
+        let ranks: Vec<Option<Vec<usize>>> = keys
+            .iter()
+            .map(|&(c, _)| match (&self.cols[c], self.categories.get(&self.names[c])) {
+                (Column::Str(v), Some(cats)) => Some(v.iter().map(|s| cats.names.iter().position(|n| n == s).unwrap_or(usize::MAX)).collect()),
+                _ => None,
+            })
+            .collect();
         idx.sort_by(|&a, &b| {
-            for &(c, desc) in keys {
-                let o = self.cols[c].key(a).cmp(&self.cols[c].key(b));
+            for (k, &(c, desc)) in keys.iter().enumerate() {
+                let o = match &ranks[k] {
+                    Some(r) => r[a].cmp(&r[b]),
+                    None => self.cols[c].key(a).cmp(&self.cols[c].key(b)),
+                };
                 let o = if desc { o.reverse() } else { o };
                 if o != Ordering::Equal {
                     return o;

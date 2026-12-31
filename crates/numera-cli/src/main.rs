@@ -18,7 +18,7 @@ Usage:
   numera -e <code>                    Evaluate code and print the result
   numera notebook run <file.nmd> [-o <out.md>]
                                       Execute a notebook; writes <file>.out.md
-  numera notebook export <file.nmd> -o <out.pdf|out.odt|out.tex|out.zip> [--no-code] [--template article|report|two-column] [--citations bibtex|biblatex|text]
+  numera notebook export <file.nmd> -o <out.pdf|out.odt|out.html|out.tex|out.zip> [--no-code] [--template article|report|two-column] [--citations bibtex|biblatex|text]
                                       Execute a notebook and export it as a document
   numera sim <model.nsim> [--csv <out.csv>] [--plot <out.svg>]
                                       Simulate a block-diagram model (also: numera <model.nsim>)
@@ -122,7 +122,7 @@ fn main() -> ExitCode {
         Some("notebook") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("run"), Some(f)) => run_notebook(Path::new(f), flag(&args, "-o")),
             (Some("export"), Some(f)) => export_notebook(Path::new(f), flag(&args, "-o"), !args.iter().any(|a| a == "--no-code"), flag(&args, "--template"), citations_flag(&args)),
-            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt|out.tex|out.zip> [--no-code] [--template article|report|two-column] [--citations bibtex|biblatex|text]".into()),
+            _ => Err("usage: numera notebook run <file.nmd> [-o <out.md>]\n       numera notebook export <file.nmd> -o <out.pdf|out.odt|out.html|out.tex|out.zip> [--no-code] [--template article|report|two-column] [--citations bibtex|biblatex|text]".into()),
         },
         Some("sim") => match args.get(1) {
             Some(f) => run_sim(f, flag(&args, "--csv"), flag(&args, "--plot")),
@@ -367,14 +367,17 @@ fn export_notebook(path: &Path, out: Option<String>, include_code: bool, templat
         None => None,
     };
     let path = &absolute(path);
-    let out = out.map(PathBuf::from).map(|p| absolute(&p)).ok_or("say where to write the export with -o, e.g. -o paper.pdf (.pdf, .odt, .tex or .zip)")?;
+    let out = out.map(PathBuf::from).map(|p| absolute(&p)).ok_or("say where to write the export with -o, e.g. -o paper.pdf (.pdf, .odt, .html, .tex or .zip)")?;
     let format = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if !matches!(format.as_str(), "pdf" | "odt" | "tex" | "zip") {
+    if !matches!(format.as_str(), "pdf" | "odt" | "html" | "tex" | "zip") {
         return Err(format!(
-            "cannot export as `.{format}`: the output file must end in .pdf, .odt, .tex (LaTeX, figures beside it) or .zip (LaTeX and figures) (use `numera notebook run` for Markdown)"
+            "cannot export as `.{format}`: the output file must end in .pdf, .odt, .html, .tex (LaTeX, figures beside it) or .zip (LaTeX and figures) (use `numera notebook run` for Markdown)"
         ));
     }
     let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if format == "html" {
+        return export_html(path, &out, &src, numera_doc::ExportOptions { include_code, template, citations });
+    }
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("notebook").to_string();
     // Run in the notebook's folder, so relative paths in it work, with figures in a scratch folder.
     let tmp = std::env::temp_dir().join(format!("numera_export_{}", std::process::id()));
@@ -415,6 +418,48 @@ fn export_notebook(path: &Path, out: Option<String>, include_code: bool, templat
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!("Exported {} cells → {}", report.cells, out.display());
+    Ok(())
+}
+
+/// A notebook as one HTML page, as the app exports it: each code cell runs in the kernel, and
+/// its figures are embedded as SVG (an animation plays).
+fn export_html(path: &Path, out: &Path, src: &str, opts: numera_doc::ExportOptions) -> Result<(), String> {
+    use numera_core::notebook::Cell;
+    let cells = numera_core::notebook::parse_cells(src);
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let mut title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("notebook").to_string();
+    let (html, n) = in_folder(dir, || -> Result<(String, usize), String> {
+        let mut k = numera_kernel::Kernel::new();
+        let mut done = Vec::new();
+        let mut failed = None;
+        for (i, c) in cells.iter().enumerate() {
+            match c {
+                Cell::Markdown(s) => {
+                    if done.is_empty() {
+                        if let Some(h) = s.lines().find_map(|l| l.strip_prefix("# ")) {
+                            title = h.trim().to_string();
+                        }
+                    }
+                    done.push(serde_json::json!({ "kind": "markdown", "source": s }));
+                }
+                Cell::Code(s) => {
+                    let r = k.handle("eval", &serde_json::json!({ "code": s }))?;
+                    let error = r["error"]["message"].as_str().map(str::to_string);
+                    if error.is_some() && failed.is_none() {
+                        failed = Some(i + 1);
+                    }
+                    done.push(serde_json::json!({ "kind": "code", "source": s, "output": r["output"], "error": error, "figures": r["figures"] }));
+                }
+            }
+        }
+        if let Some(n) = failed {
+            eprintln!("warning: cell {n} of {} failed; its error is in the export", cells.len());
+        }
+        let bytes = numera_kernel::export_document_with(&title, &done, "html", opts)?;
+        Ok((String::from_utf8(bytes).map_err(|e| e.to_string())?, done.len()))
+    })?;
+    std::fs::write(out, html).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    println!("Exported {n} cells → {}", out.display());
     Ok(())
 }
 
@@ -693,4 +738,24 @@ fn run_tune(path: &str, args: &[String]) -> Result<(), String> {
         println!("\n{seconds} s of {} signals written to {f}", names.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// `notebook export -o x.html` runs the cells and writes one page; an animation's frames
+    /// are in it, to play.
+    #[test]
+    fn notebook_exports_to_html() {
+        let dir = std::env::temp_dir().join(format!("numera-cli-html-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nb = dir.join("anim.nmd");
+        std::fs::write(&nb, "# Frames\n\nA short animation.\n\n```numera\nfor k = 1:3\n  plot(1:3, (1:3) * k); F(k) = getframe;\nend\nmovie(F, 0, 3)\ny = 2 + 3\n```\n").unwrap();
+        let out = dir.join("anim.html");
+        super::export_notebook(&nb, Some(out.display().to_string()), true, None, Ok(numera_doc::latex::Citations::Bibtex)).unwrap();
+        let html = std::fs::read_to_string(&out).unwrap();
+        assert!(html.contains("<title>Frames</title>"), "{}", &html[..400.min(html.len())]);
+        assert!(html.contains("y = 5") && html.contains("A short animation."));
+        assert!(html.contains("<animate"), "the animation plays");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

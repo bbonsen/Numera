@@ -329,8 +329,50 @@ pub(crate) fn overload(name: &str, a: &[Value]) -> Option<Result<Vec<Value>>> {
         "cellstr" => Value::Cell(std::rc::Rc::new(crate::containers::CellArray { rows, cols, data: texts().into_iter().map(Value::Char).collect(), nd: Vec::new() })),
         "char" if c.len() == 1 => Value::Char(c.text(0)),
         "isequal" if a.len() >= 2 => Value::boolean(all_equal(a)),
+        "time" if a.len() == 1 => time::value(TimeKind::Duration, c.secs.clone()),
+        "split" => return Some(split(&c, a.get(1))),
         _ => return None,
     }]))
+}
+
+/// `[y, mo, d, t] = split(c, ["years" "months" "days" "time"])`: one array per unit, in the
+/// order given. A larger unit takes its whole part first (years then the months left), as in
+/// MATLAB; `time` is a duration.
+fn split(c: &CalDur, units: Option<&Value>) -> Result<Vec<Value>> {
+    let names: Vec<String> = match units {
+        Some(Value::Str(s)) | Some(Value::Char(s)) => vec![s.clone()],
+        Some(Value::Strs(a)) => a.data.clone(),
+        Some(Value::Cell(x)) => x.data.iter().map(|v| v.text().map(String::from)).collect::<Option<_>>().ok_or_else(|| Error::msg("split: the units are text"))?,
+        _ => return Err(Error::msg("split needs the units, e.g. split(c, [\"months\" \"days\"])")),
+    };
+    let lower: Vec<String> = names.iter().map(|n| n.to_lowercase().trim_end_matches('s').to_string()).collect();
+    let has = |u: &str| lower.iter().any(|n| n == u);
+    for (n, typed) in lower.iter().zip(&names) {
+        if !matches!(n.as_str(), "year" | "quarter" | "month" | "week" | "day" | "time") {
+            return Err(Error::msg(format!("split: unknown unit \"{typed}\"")).hint("the units are years, quarters, months, weeks, days and time"));
+        }
+    }
+    // months: years, then quarters, then months take what is left
+    let months_per = |u: &str| match u {
+        "year" => 12.0,
+        "quarter" => 3.0,
+        _ => 1.0,
+    };
+    let part = |u: &str| -> Matrix {
+        match u {
+            "year" | "quarter" | "month" => {
+                let larger: Vec<f64> = ["year", "quarter"].iter().filter(|&&b| months_per(b) > months_per(u) && has(b)).map(|&b| months_per(b)).collect();
+                let per = months_per(u);
+                c.months.map(|m| {
+                    let rest = larger.iter().fold(m, |r, &b| r - (r / b).trunc() * b);
+                    (rest / per).trunc()
+                })
+            }
+            "week" => c.days.map(|d| (d / 7.0).trunc()),
+            _ => c.days.map(|d| if has("week") { d - (d / 7.0).trunc() * 7.0 } else { d }),
+        }
+    };
+    Ok(lower.iter().map(|u| if u == "time" { time::value(TimeKind::Duration, c.secs.clone()) } else { Value::Num(part(u)) }).collect())
 }
 
 /// `isequal(a, b, …)` of calendar durations: the same shape and parts (NaN is never equal).
@@ -521,7 +563,7 @@ pub fn register(it: &mut Interpreter) {
     }
     it.register(
         "calendarDuration",
-        "calendarDuration(y, mo, d) / calendarDuration(y, mo, d, h, mi, s) / calendarDuration(y, mo, d, t) — calendar durations from\n  years, months, days and a time of day (numbers or a duration t); calendarDuration(1, 2, 3) is 1y 2mo 3d.\n  calendarDuration(text) reads the text they display as (\"1y 2mo 3d 04:05:06\"), e.g. a column of a CSV file: convertvars(T, \"len\", \"calendarDuration\")",
+        "calendarDuration(y, mo, d) / calendarDuration(y, mo, d, h, mi, s) / calendarDuration(y, mo, d, t) — calendar durations from\n  years, months, days and a time of day (numbers or a duration t); calendarDuration(1, 2, 3) is 1y 2mo 3d.\n  calendarDuration(text) reads the text they display as (\"1y 2mo 3d 04:05:06\"), e.g. a column of a CSV file: convertvars(T, \"len\", \"calendarDuration\").\n  [y, mo, d, t] = split(c, [\"years\" \"months\" \"days\" \"time\"]) — the parts, one array per unit (also quarters, weeks); time(c) — the time part.",
         |_, a, _| {
             // its own text back (a CSV column): calendarDuration(["1mo" "2d 06:00:00"])
             if let [t @ (Value::Str(_) | Value::Char(_) | Value::Strs(_))] = a.as_slice() {
@@ -566,6 +608,10 @@ pub fn register(it: &mut Interpreter) {
         "caldiff(t) — the calendar durations between successive datetimes (down a column, or along a row vector): caldiff(t)\n  of month ends is 1mo each. caldiff(t, units) counts only those units, as between.",
         |_, a, _| Ok(vec![caldiff(&a)?]),
     );
+    it.register("time", "time(c) — the time part of calendar durations, as durations: time(calendarDuration(0, 1, 2, hours(6))) is 06:00:00.\n  The other parts: split(c, [\"years\" \"months\" \"days\"]) gives one array per unit, a larger unit taking its whole part first.", |_, a, _| {
+        let c = a.first().and_then(of).ok_or_else(|| Error::msg("time needs calendar durations").hint("e.g. time(caldays(1) + hours(6))"))?;
+        Ok(vec![time::value(TimeKind::Duration, c.secs.clone())])
+    });
     it.register("iscalendarduration", "iscalendarduration(x) — true for a calendar duration (calmonths(1), calendarDuration(0, 1, 0))", |_, a, _| {
         Ok(vec![Value::boolean(a.first().is_some_and(|v| of(v).is_some()))])
     });

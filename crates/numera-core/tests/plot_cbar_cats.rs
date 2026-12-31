@@ -66,6 +66,9 @@ fn colorbar_ticks_and_their_labels() {
     // only the ticks given: no round-number tick such as 10 on the bar
     let cb = &svg[svg.find(r#"class="colorbar""#).unwrap()..];
     assert!(!cb.contains(">10<"), "{cb}");
+    // a tick outside the colour range is left out with its own label: the others keep theirs
+    let part = svg_of(r#"imagesc(magic(4)); colorbar("Ticks", [0 8 20], "TickLabels", ["below" "mid" "above"])"#);
+    assert!(part.contains(">mid<") && !part.contains(">below<") && !part.contains(">above<"), "{part}");
     // ticks alone keep numbers; labels alone go to the automatic ticks in order
     assert!(svg_of(r#"imagesc(magic(4)); colorbar("Ticks", [3 12])"#).contains(">12<"));
     assert!(svg_of(r#"imagesc(magic(4)); colorbar("TickLabels", ["a" "b"])"#).contains(">b<"));

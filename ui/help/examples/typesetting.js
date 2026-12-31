@@ -1055,4 +1055,52 @@ B.size(1) &gt; B.size(2)</pre>
   1×3 cell array
     {'S'}    {'M'}    {'L'}
 ans = 1</pre>
+
+<pre class="ex" data-fn="split">c = calyears(2) + calmonths(2) + caldays(10) + hours(5.5)
+[y, m, d, t] = split(c, ["years" "months" "days" "time"])
+[q, m] = split(c, ["quarters" "months"])</pre>
+<pre class="out">c = 2y 2mo 10d 05:30:00
+y = 2
+m = 2
+d = 10
+t = 05:30:00
+q = 8
+m = 2</pre>
+
+<pre class="ex" data-fn="time">c = [caldays(3) + hours(2.25), calmonths(1)];
+time(c)</pre>
+<pre class="out">ans = 1×2 duration array
+
+    02:15:00    00:00:00</pre>
+
+<pre class="ex" data-fn="writetable">s = categorical(["M"; "S"; ""], ["S" "M" "L"], "Ordinal", true);
+T = table("size", s, "term", [calmonths(1); caldays(10); calyears(1)]);
+writetable(T, "sizes.xlsx");    % text in Excel, the types on a hidden sheet
+B = readtable("sizes.xlsx");
+categories(B.size)'
+B.size(1) &gt; B.size(2)</pre>
+<pre class="out">ans =
+  1×3 cell array
+    {'S'}    {'M'}    {'L'}
+ans = 1</pre>
+
+<pre class="ex" data-fn="lazytable">s = categorical(["M"; "S"; "L"; "M"], ["S" "M" "L"], "Ordinal", true);
+writetable(table("size", s, "price", [12; 8; 15; 11]), "shirts.parquet");
+L = lazytable("shirts.parquet");
+gather(groupsummary(L, "size", "mean", "price"))   % groups in category order
+gather(where(L, @(T) T.size &gt; "S"))</pre>
+<pre class="out">ans = 3×3 table
+
+    size    GroupCount    mean_price
+    ────    ──────────    ──────────
+    S                1             8
+    M                2          11.5
+    L                1            15
+ans = 3×2 table
+
+    size    price
+    ────    ─────
+    M          12
+    L          15
+    M          11</pre>
 `);

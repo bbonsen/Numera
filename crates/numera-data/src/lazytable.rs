@@ -1135,6 +1135,8 @@ impl Agg {
         // in the order groupsummary gives: by the group keys
         let mut t = Table::new(names, cols)?;
         t.units = numera_core::data::summary_units(&self.units, &self.by, &self.methods, &self.data);
+        // categorical keys stay categorical (and sort in category order)
+        t.categories = keys.categories.clone();
         let order: Vec<(usize, bool)> = (0..self.by.len()).map(|c| (c, false)).collect();
         Ok(t.sort_by(&order).label_edge_bins(&self.by, &self.bins))
     }

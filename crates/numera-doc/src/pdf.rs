@@ -24,8 +24,9 @@ const PREAMBLE: &str = r##"#set page(paper: "a4", margin: (x: 2.3cm, y: 2.5cm), 
 #show raw: set text(font: "DejaVu Sans Mono", size: 8.5pt)
 #show math.equation: set text(font: "New Computer Modern Math")
 #show link: set text(fill: rgb("#1d4ed8"))
-#let numera-code(body) = block(fill: rgb("#f3f4f6"), inset: (x: 8pt, y: 6pt), radius: 3pt, width: 100%, body)
-#let numera-output(body) = block(stroke: (left: 1.5pt + rgb("#2563eb")), inset: (left: 8pt, y: 3pt), width: 100%, body)
+#let numera-code(body) = block(fill: rgb("#f3f4f6"), inset: (x: 8pt, y: 6pt), radius: 3pt, width: 100%, sticky: true, body)
+// code and its output stay on the page of what follows them (the output, a figure)
+#let numera-output(body) = block(stroke: (left: 1.5pt + rgb("#2563eb")), inset: (left: 8pt, y: 3pt), width: 100%, sticky: true, body)
 #let numera-error(body) = block(stroke: (left: 1.5pt + rgb("#dc2626")), inset: (left: 8pt, y: 3pt), width: 100%, text(fill: rgb("#b91c1c"), body))
 "##;
 
@@ -505,6 +506,8 @@ pub(crate) mod tests {
         assert!(doc.meta.problems.is_empty(), "{:?}", doc.meta.problems);
         let (src, _) = to_typst(&doc);
         assert!(src.contains("#link(label(\"eq:newton\"))[Equation (1)];"), "{src}");
+        // code and output stay on the page of what follows them
+        assert!(src.contains("width: 100%, sticky: true, body)") && src.contains("inset: (left: 8pt, y: 3pt), width: 100%, sticky: true, body)"), "{src}");
         assert!(src.contains("energy #link(label(\"eq:energy\"))[(2)];"), "{src}");
         assert!(src.contains("#link(label(\"fig:step\"))[Figure 1];"), "{src}");
         assert!(src.contains("\\@fig:nope??") || src.contains("\\@eq:nope??"), "{src}");

@@ -175,3 +175,23 @@ fn convertvars_types() {
     assert_eq!(run(&format!("{src} U = convertvars(T, 1, @(x) categorical(x, [\"S\" \"M\" \"L\"], \"Ordinal\", true)); disp(isordinal(U.size))")), "1\n");
     assert_eq!(run(&format!("{src} U = convertvars(T, [false true], \"string\"); disp(class(U.n))")), "string\n");
 }
+
+#[test]
+fn split_and_time_of_calendar_durations() {
+    let c = "c = calyears(2) + calmonths(2) + caldays(10) + hours(5.5);";
+    assert_eq!(run(&format!("{c} [y, m, d, t] = split(c, [\"years\" \"months\" \"days\" \"time\"]); disp([y m d]); disp(t)")), "    2    2   10\n05:30:00\n");
+    // the larger units take their whole parts first; months alone counts every month
+    assert_eq!(run(&format!("{c} [q, m] = split(c, [\"quarters\" \"months\"]); disp([q m]); disp(split(c, \"months\"))")), "   8   2\n26\n");
+    assert_eq!(run("[w, d] = split(caldays(17), [\"weeks\" \"days\"]); disp([w d])"), "   2   3\n");
+    assert_eq!(run(&format!("{c} disp(time(c)); disp(time([caldays(1) + hours(2), calmonths(1)]))")), "05:30:00\n02:00:00    00:00:00\n");
+    assert!(err("split(calmonths(1), \"fortnights\")").contains("fortnights"));
+}
+
+#[test]
+fn sorting_categoricals_goes_by_category_order() {
+    let c = r#"s = categorical(["M" "S" "" "L" "S"], ["S" "M" "L"], "Ordinal", true);"#;
+    // undefined last, or first when descending; the indices come back too
+    assert_eq!(run(&format!("{c} [b, i] = sort(s); disp(i); disp(isundefined(b))")), "   2   5   1   4   3\n   0   0   0   0   1\n");
+    assert_eq!(run(&format!("{c} [b, i] = sort(s, \"descend\"); disp(i)")), "   3   4   1   2   5\n");
+    assert_eq!(run(&format!("{c} T = table(\"s\", s', \"v\", (1:5)'); disp(sortrows(T, \"s\").v')")), "   2   5   1   4   3\n");
+}
