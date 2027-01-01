@@ -1467,6 +1467,13 @@ live output and draws it when `eval_progress` asks, on the front end's thread, s
 not held up by drawing; the reply's `figure` is `{ number, svg }` or null. app.js shows it under
 the printed text of the running cell or console entry until the reply's figures replace it.
 Without a sink (CLI, scripts, MCP) `drawnow` does nothing.
+When plots open in windows, the live figure and a click request (its `number` says which figure)
+go to that figure's own window instead: the main window keeps polling `eval_progress`, which hands
+each drawing out once, and relays both (`ui/figure-relay.js`: Tauri events in the app, a
+BroadcastChannel in a browser). It opens a window for a figure that has none yet (`figure.html`
+with `id` 0 and `number`); the run's result then lands in that window. The window sends
+`figure_click` and, for Esc, `interrupt` itself. Its heartbeat in localStorage says it is open; a
+newly opened window says hello and gets the current figure and click request again.
 
 **Animated GIFs by appending.** `exportgraphics(f, "a.gif", "Append", true)` draws the figure as a
 one-frame GIF through the existing encoder hook and splices its frame blocks in before the end of

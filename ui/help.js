@@ -639,7 +639,8 @@ when the figure's plot is replaced.</p>
 <pre class="ex">plot(1:10, (1:10).^2)
 [x, y] = ginput(3)        % click three points
 gtext("here", "Color", "r")   % click where the text goes</pre>
-<p>While code waits in <code>ginput(n)</code>, the app shows its current figure over the window: each click inside the
+<p>While code waits in <code>ginput(n)</code>, the app shows its current figure, in the figure's own window when plots open
+in windows (else over the main window): each click inside the
 axes is a point, in the axes' own units (log axes, subplots and time axes too; on a time axis the values are datetimes or
 durations). <code>[x, y, button] = ginput(n)</code> also gives the mouse button (1 left, 2 middle, 3 right), and a key
 pressed with the mouse over the axes counts as a point with the key's character code. <kbd>Enter</kbd> (or Done) ends

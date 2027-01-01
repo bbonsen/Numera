@@ -226,6 +226,7 @@ async fn show_figure(
     app: tauri::AppHandle,
     key: String,
     id: u64,
+    number: Option<u64>,
     title: String,
     width: f64,
     height: f64,
@@ -237,7 +238,8 @@ async fn show_figure(
     let show = || -> tauri::Result<()> {
         if let Some(w) = app.get_webview_window(&label) {
             w.set_title(&title)?;
-            app.emit_to(&label, "show-figure", id)?;
+            // the figure's number too: the window follows that figure while code runs
+            app.emit_to(&label, "show-figure", serde_json::json!({ "id": id, "number": number.unwrap_or(0) }))?;
             if w.is_minimized()? {
                 w.unminimize()?;
             }
@@ -250,7 +252,7 @@ async fn show_figure(
         }
         // Staggered over the main window, and without taking the keyboard from it.
         let n = app.webview_windows().keys().filter(|l| l.starts_with(FIGURE_PREFIX)).count();
-        let mut w = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("figure.html?id={id}").into()))
+        let mut w = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("figure.html?id={id}&number={}", number.unwrap_or(0)).into()))
             .title(&title)
             .inner_size(width, height)
             .min_inner_size(240.0, 180.0)
