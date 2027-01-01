@@ -35,6 +35,7 @@ const SPECS: &[Spec] = &[
     spec("MException", None, "ME = MException(id, msg, values…) — an error to throw later with throw(ME); msg is formatted like sprintf.\n  ME has the fields identifier, message and stack, as an error caught with try/catch", mexception),
     spec("throw", Some(1), "throw(ME) — raise the error ME (from MException or try/catch)", throw),
     spec("throwAsCaller", Some(1), "throwAsCaller(ME) — raise the error ME, as throw does", throw),
+    spec("addCause", Some(2), "ME = addCause(ME, cause) — the error ME with the error cause added to ME.cause (getReport lists the causes)", add_cause),
     spec("getReport", Some(3), "getReport(ME) — the text of the error ME: its message, then where it happened", get_report),
     spec("lastwarn", Some(2), "[msg, id] = lastwarn — the last warning's message and identifier; lastwarn(msg, id) sets them (lastwarn('') clears)", lastwarn),
     spec("getenv", Some(1), "getenv(name) — the value of the environment variable name ('' when it is not set)", getenv),
@@ -47,6 +48,7 @@ const SPECS: &[Spec] = &[
     spec("now", Some(0), "now — the current date and time as a serial date number (days since year 0, local time)", now),
     spec("date", Some(0), "date — today's date as text, dd-mmm-yyyy, e.g. 31-Dec-2026", date),
     spec("clock", Some(0), "clock — the current local date and time as [year month day hour minute seconds]", clock),
+    spec("typecast", Some(2), "typecast(X, type) — the bytes of the numbers in X read as another numeric type, without changing them:\n  typecast(single(1), \"uint32\") gives 1065353216, typecast(uint8([1 0]), \"uint16\") gives 1 (the byte order of this computer).\n  type: \"int8\" … \"uint64\", \"single\" or \"double\". X is a vector; a row gives a row", typecast),
     spec("etime", Some(2), "etime(t1, t0) — the seconds from clock vector t0 to t1", etime),
 ];
 
@@ -58,7 +60,18 @@ pub(crate) fn register(it: &mut Interpreter) {
     for s in SPECS {
         it.register(s.name, s.help, s.f);
     }
+    // datenum(y, m, d, …) and datenum of date vectors, in front of datenum(datetime)
+    if let Some(old) = it.builtin_fn("datenum") {
+        it.register("datenum", DATENUM_HELP, move |it, a, nargout| {
+            if a.len() >= 2 && a.iter().all(|v| matches!(v, Value::Num(_) | Value::Bool(_))) || a.len() == 1 && is_date_vectors(&a[0]) {
+                return datenum_parts(&a);
+            }
+            old(it, a, nargout)
+        });
+    }
 }
+
+const DATENUM_HELP: &str = "datenum(t) — MATLAB serial day number of a datetime (days since year 0)\n  datenum(y, m, d) and datenum(y, m, d, h, mi, s) from numbers (arrays of the same size, or scalars); datenum(V) from date vectors,\n  one per row [y m d] or [y m d h mi s]. Months and days out of range carry over: datenum(2024, 1, 32) is 1 February 2024";
 
 fn arg(a: &[Value], i: usize) -> Result<&Value> {
     a.get(i).ok_or_else(|| Error::msg(format!("missing argument {}", i + 1)))
@@ -360,7 +373,43 @@ fn get_report(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>
             text.push_str(&format!("\n  in {frame}"));
         }
     }
+    if let Some(Value::Cell(c)) = s.get(0, "cause") {
+        if !c.data.is_empty() {
+            text.push_str("\n\nCaused by:");
+            for cause in &c.data {
+                let msg = match cause {
+                    Value::Struct(cs) => cs.get(0, "message").and_then(Value::text).unwrap_or_default().to_string(),
+                    _ => String::new(),
+                };
+                text.push_str(&format!("\n    {msg}"));
+            }
+        }
+    }
     Ok(vec![Value::Char(text)])
+}
+
+fn add_cause(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    let Value::Struct(s) = arg(&a, 0)? else { return Err(Error::msg("addCause needs an MException")) };
+    let cause = arg(&a, 1)?;
+    if !matches!(cause, Value::Struct(c) if c.get(0, "message").is_some()) {
+        return Err(Error::msg("addCause: the cause must be an MException"));
+    }
+    let mut t: StructArray = (**s).clone();
+    let old: Vec<Value> = match t.get(0, "cause") {
+        Some(Value::Cell(c)) => c.data.clone(),
+        _ => vec![],
+    };
+    let mut causes = old;
+    causes.push(cause.clone());
+    let cell = crate::containers::cell_val(CellArray::column(causes));
+    match t.field_index("cause") {
+        Some(k) => t.elems[0][k] = cell,
+        None => {
+            t.fields.push("cause".into());
+            t.elems[0].push(cell);
+        }
+    }
+    Ok(vec![crate::containers::struct_val(t)])
 }
 
 fn lastwarn(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
@@ -491,6 +540,94 @@ fn etime(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     Ok(vec![Value::scalar(clock_secs(arg(&a, 0)?)? - clock_secs(arg(&a, 1)?)?)])
 }
 
+// ---------------------------------------------------------------- typecast, datenum of numbers
+
+fn typecast(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
+    use crate::fileio::Precision;
+    let x = arg(&a, 0)?;
+    let to = crate::numtype::class_by_name(&text_arg(&a, 1, "typecast: the type")?)?;
+    let (from, m, exact) = match x {
+        Value::Typed(t) => (Precision::Num(Some(t.class)), t.m.clone(), t.exact.clone()),
+        Value::Num(m) => (Precision::Num(None), m.clone(), None),
+        other => return Err(Error::msg(format!("typecast needs numbers (double, single or an integer type), got a {}", other.type_name()))),
+    };
+    let dims = m.dims();
+    if dims.len() > 2 || (dims[0] != 1 && dims[1] != 1 && !m.data.is_empty()) {
+        return Err(Error::msg("typecast needs a vector (or a scalar)"));
+    }
+    let row = dims[0] == 1;
+    let big = cfg!(target_endian = "big");
+    let mut bytes = Vec::with_capacity(m.data.len() * from.bytes());
+    for (k, &v) in m.data.iter().enumerate() {
+        crate::fileio::encode(from, exact.as_ref().map(|e| e[k]), v, big, &mut bytes);
+    }
+    let to_p = Precision::Num(to);
+    let w = to_p.bytes();
+    if bytes.len() % w != 0 {
+        return Err(Error::msg(format!("typecast: {} bytes do not make a whole number of {} values ({} bytes each)", bytes.len(), to.map_or("double", |c| c.name()), w)));
+    }
+    let (vals, ex): (Vec<f64>, Vec<Option<i128>>) = bytes.chunks(w).map(|b| crate::fileio::decode(to_p, b, big)).unzip();
+    let n = vals.len();
+    let (r, c) = if row { (1, n) } else { (n, 1) };
+    Ok(vec![match to {
+        None => Value::Num(Matrix::new(r, c, vals)),
+        Some(cl) if cl.is_wide() && ex.iter().flatten().any(|v| v.abs() > (1 << 53)) => {
+            let e: Vec<i128> = ex.into_iter().zip(&vals).map(|(e, &v)| e.unwrap_or(v as i128)).collect();
+            Value::Typed(std::rc::Rc::new(crate::numtype::TypedArray::from_exact(cl, &[r, c], e)))
+        }
+        // NaN patterns of single stay NaN; everything else is already a value of the class
+        Some(cl) => Value::Typed(std::rc::Rc::new(crate::numtype::TypedArray { class: cl, m: Matrix::new(r, c, vals), exact: None })),
+    }])
+}
+
+/// A numeric matrix of date vectors: 3 or 6 columns, with whole years in the first.
+fn is_date_vectors(v: &Value) -> bool {
+    match v {
+        Value::Num(m) => (m.cols == 3 || m.cols == 6) && m.rows >= 1 && (0..m.rows).all(|r| m.get(r, 0).fract() == 0.0 && m.get(r, 0).abs() < 1e5),
+        _ => false,
+    }
+}
+
+/// Days since year 0 (datenum) of a proleptic Gregorian date; months and days carry over.
+fn serial_day(y: f64, mo: f64, d: f64) -> f64 {
+    // fold the month into 1…12, carrying whole years
+    let m0 = mo.floor() - 1.0;
+    let y = y + (m0 / 12.0).floor();
+    let mo = m0.rem_euclid(12.0) + 1.0;
+    let y2 = if mo <= 2.0 { y - 1.0 } else { y };
+    let era = (y2 / 400.0).floor();
+    let yoe = y2 - era * 400.0;
+    let mp = if mo > 2.0 { mo - 3.0 } else { mo + 9.0 };
+    let doy = ((153.0 * mp + 2.0) / 5.0).floor() + d - 1.0;
+    let doe = yoe * 365.0 + (yoe / 4.0).floor() - (yoe / 100.0).floor() + doy;
+    // days since 1970-01-01, then shifted: datenum(1970, 1, 1) is 719529
+    era * 146_097.0 + doe - 719_468.0 + 719_529.0
+}
+
+fn datenum_parts(a: &[Value]) -> Result<Vec<Value>> {
+    // columns y, m, d, h, mi, s (missing ones are 0)
+    let (cols, rows, cols_n): (Vec<Matrix>, usize, usize) = if a.len() == 1 {
+        let m = a[0].to_matrix()?;
+        let cols = (0..m.cols).map(|c| Matrix::col_vec((0..m.rows).map(|r| m.get(r, c)).collect())).collect();
+        (cols, m.rows, 1)
+    } else {
+        if a.len() > 6 {
+            return Err(Error::msg("datenum takes at most six parts: year, month, day, hour, minute, seconds"));
+        }
+        let ms: Vec<Matrix> = a.iter().map(|v| v.to_matrix()).collect::<Result<_>>()?;
+        // scalars expand to the size of the arrays
+        let big = ms.iter().find(|m| m.data.len() != 1).map_or((1, 1), |m| (m.rows, m.cols));
+        if ms.iter().any(|m| m.data.len() != 1 && (m.rows, m.cols) != big) {
+            return Err(Error::msg("datenum: the parts must be the same size (or scalars)"));
+        }
+        (ms, big.0, big.1)
+    };
+    let n = rows * cols_n;
+    let part = |k: usize, i: usize| cols.get(k).map_or(0.0, |m| if m.data.len() == 1 { m.data[0] } else { m.data[i] });
+    let out = (0..n).map(|i| serial_day(part(0, i), part(1, i), part(2, i)) + (part(3, i) * 3600.0 + part(4, i) * 60.0 + part(5, i)) / 86_400.0).collect();
+    Ok(vec![Value::Num(Matrix::new(rows, cols_n, out))])
+}
+
 #[cfg(test)]
 mod tests {
     use super::civil;
@@ -500,5 +637,14 @@ mod tests {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20_819), (2027, 1, 1));
         assert_eq!(civil(-1), (1969, 12, 31));
+    }
+
+    #[test]
+    fn serial_days() {
+        assert_eq!(super::serial_day(1970.0, 1.0, 1.0), 719_529.0);
+        assert_eq!(super::serial_day(2000.0, 1.0, 1.0), 730_486.0);
+        // month 13 is January of the next year; day 32 carries into February
+        assert_eq!(super::serial_day(2023.0, 13.0, 1.0), super::serial_day(2024.0, 1.0, 1.0));
+        assert_eq!(super::serial_day(2024.0, 1.0, 32.0), super::serial_day(2024.0, 2.0, 1.0));
     }
 }

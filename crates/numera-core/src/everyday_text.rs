@@ -95,7 +95,7 @@ pub(crate) fn max_args(name: &str) -> Option<Option<usize>> {
 pub(crate) const RAW_TEXT: &[&str] = &[
     "extractBefore", "extractAfter", "extractBetween", "insertBefore", "insertAfter", "splitlines", "isStringScalar",
     "convertStringsToChars", "convertCharsToStrings", "count", "reverse", "validatestring", "eraseBetween", "replaceBetween",
-    "erase", "deblank", "strjust", "isstrprop", "regexptranslate", "isvarname", "matlab.lang.makeValidName", "matlab.lang.makeUniqueStrings", "base2dec", "readlines", "writelines",
+    "erase", "deblank", "strjust", "isstrprop", "regexptranslate", "isvarname", "matlab.lang.makeValidName", "matlab.lang.makeUniqueStrings", "base2dec", "readlines", "writelines", "extract",
 ];
 
 pub(crate) fn register(it: &mut Interpreter) {

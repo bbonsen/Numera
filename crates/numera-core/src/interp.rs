@@ -152,6 +152,9 @@ pub struct Interpreter {
     pending_arg_names: Option<(String, Vec<Option<String>>)>,
     /// The last warning's message and identifier, for `lastwarn`.
     pub(crate) last_warning: (String, String),
+    /// The first parts of builtins with dotted names (`matlab` for `matlab.lang.makeValidName`),
+    /// so a call like `s.f(k)` is told apart from one by comparing short names, with no lookup.
+    dotted_roots: Vec<String>,
 }
 
 /// Builtins that see the variable names of their arguments (`table(id, g)` names its
@@ -202,6 +205,7 @@ impl Interpreter {
             script_path: None,
             pending_arg_names: None,
             last_warning: Default::default(),
+            dotted_roots: Vec::new(),
         };
         // a new session shows numbers in the default format again
         crate::value::set_num_format(crate::value::NumFormat::Short);
@@ -234,6 +238,9 @@ impl Interpreter {
         crate::classes::register(&mut it);
         // text in front of the numeric sort, issorted and sortrows (after every other wrapper)
         crate::string_order::register(&mut it);
+        crate::cleanup::register(&mut it);
+        crate::dict::register(&mut it);
+        crate::pattern::register(&mut it);
         it
     }
 
@@ -244,6 +251,11 @@ impl Interpreter {
         help: &'static str,
         f: impl Fn(&mut Interpreter, Vec<Value>, usize) -> Result<Vec<Value>> + 'static,
     ) {
+        if let Some((root, _)) = name.split_once('.') {
+            if !self.dotted_roots.iter().any(|r| r == root) {
+                self.dotted_roots.push(root.to_string());
+            }
+        }
         self.builtins.insert(name.to_string(), Builtin { f: Rc::new(f), help, max_args: crate::arity::limit(name) });
     }
 
@@ -672,6 +684,7 @@ impl Interpreter {
                     ([Access::Paren(args)], Some((x, b))) => self.assign_in_place(n, args, x, b)?,
                     _ => false,
                 };
+                let in_place = in_place || self.assign_dict_in_place(n, path, &v)?;
                 if !in_place {
                     if let Err(v) = self.assign_element_in_place(n, path, v)? {
                         let cur = self.get_var(n).cloned();
@@ -686,6 +699,23 @@ impl Interpreter {
             }
         }
         Ok(())
+    }
+
+    /// `d(key) = v` on a dictionary variable that alone holds its dictionary, changed where
+    /// it is instead of copied (building a dictionary in a loop). False when the general
+    /// path must handle it.
+    fn assign_dict_in_place(&mut self, name: &str, path: &[Access], v: &Value) -> Result<bool> {
+        let [Access::Paren(args)] = path else { return Ok(false) };
+        match self.get_var(name) {
+            Some(val @ Value::Handle(h)) if Rc::strong_count(h) == 1 && crate::dict::of(val).is_some() => {}
+            _ => return Ok(false),
+        }
+        let keys = self.eval_args(args)?;
+        let Some(val) = self.get_var(name) else { return Ok(false) };
+        match crate::dict::assign_in_place(val, &keys, v) {
+            Some(r) => r.map(|_| true),
+            None => Ok(false),
+        }
     }
 
     /// `s.f = v` on a 1×1 struct variable that already has the field `f`, changed where
@@ -996,7 +1026,12 @@ impl Interpreter {
         // every loop iteration enters its body, even an empty one
         self.check_interrupt()?;
         for s in stmts {
-            match self.exec(s).map_err(|e| e.at_line(s.line))? {
+            let r = self.exec(s);
+            // an onCleanup object that went in this statement runs its function now
+            if crate::cleanup::pending() {
+                crate::cleanup::run(self);
+            }
+            match r.map_err(|e| e.at_line(s.line))? {
                 Flow::Normal => {}
                 f => return Ok(f),
             }
@@ -1567,7 +1602,7 @@ impl Interpreter {
                 if let Expr::Field(base, name) = callee.strip() {
                     // a builtin with a package name, matlab.lang.makeValidName(x), when the
                     // first part is not a variable
-                    if dotted_root(callee).is_some_and(|root| self.get_var(root).is_none()) {
+                    if dotted_root(callee).is_some_and(|root| self.dotted_roots.iter().any(|r| r == root) && self.get_var(root).is_none()) {
                         if let Some(full) = dotted_name(callee).filter(|full| self.has_builtin(full)) {
                             let a = self.eval_args(args)?;
                             return self.call_named(&full, a, nargout);
@@ -2177,6 +2212,10 @@ impl Interpreter {
             }
         };
         self.recycle(std::mem::take(&mut frame.vars));
+        // onCleanup objects of the finished call run before the caller goes on
+        if crate::cleanup::pending() {
+            crate::cleanup::run(self);
+        }
         out
     }
 
@@ -2729,6 +2768,11 @@ impl Interpreter {
             let keys = self.eval_args(args)?;
             return crate::calendar::assign(&c, &keys, &rhs);
         }
+        if let Some(d) = cur.as_ref().and_then(crate::dict::of) {
+            // d(key) = v: a new dictionary (it is a value, not a handle)
+            let keys = self.eval_args(args)?;
+            return crate::dict::assign(&d, &keys, &rhs);
+        }
         if let Some(Value::Handle(h)) = &cur {
             // m(key) = v changes the map itself (a handle), so every copy sees it
             let keys = self.eval_args(args)?;
@@ -2924,12 +2968,17 @@ fn case_matches(v: &Value, c: &Value) -> bool {
 }
 
 /// The `err` value bound by `catch err`: a struct with `message`, `identifier` and `stack`.
+/// A caught error as the value `catch err` gives: an MException object (a struct of class
+/// MException, so code that reads `err.message` and `err.identifier` as fields works).
 pub(crate) fn error_struct(e: &Error) -> Value {
-    struct_val(StructArray::scalar(vec![
-        ("message".into(), Value::Char(e.message.clone())),
+    let mut st = StructArray::scalar(vec![
         ("identifier".into(), Value::Char(e.info.identifier.clone().unwrap_or_default())),
+        ("message".into(), Value::Char(e.message.clone())),
+        ("cause".into(), cell_val(CellArray::new(0, 1, vec![]))),
         ("stack".into(), cell_val(CellArray::column(e.info.stack.iter().map(|f| Value::Char(f.clone())).collect()))),
-    ]))
+    ]);
+    st.class = Some(Rc::from("MException"));
+    struct_val(st)
 }
 
 /// `v.name`: one field value for a struct, one per element for a struct array.
@@ -3052,6 +3101,9 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
         }
     }
     if let Some(r) = crate::calendar::binary(op, a, b) {
+        return r;
+    }
+    if let Some(r) = crate::pattern::binary(op, a, b) {
         return r;
     }
     if let Some(r) = crate::data::categorical::binary(op, a, b) {
