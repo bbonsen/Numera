@@ -13,6 +13,7 @@ pub mod codegen;
 pub mod cond;
 pub mod dae;
 pub mod engine;
+pub mod jacplan;
 pub mod firmware;
 pub mod fmu;
 mod lang_ode;

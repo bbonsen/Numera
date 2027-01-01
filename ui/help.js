@@ -1642,7 +1642,10 @@ diagram as it is. Nothing changes without that click. It can then simulate the d
 <a href="#" data-goto="guide:assistant">AI assistant</a>.</p>
 <p>Solvers: fixed-step Euler and RK4, adaptive Dormand–Prince, and stiff Rosenbrock and Rodas4, with
 zero-crossing detection for switches, saturation and resets. The adaptive ones record every <b>dt</b>, or only at the model's
-<b>Output times</b> (for example <code>logspace(-5, 8, 40)</code>, for a run over many decades); events are recorded too.</p>
+<b>Output times</b> (for example <code>logspace(-5, 8, 40)</code>, for a run over many decades); events are recorded too.
+The stiff solvers (Rosenbrock, Rodas4, ROS2) build their Jacobian from the model's structure: states whose blocks feed
+different blocks are perturbed together, and only the blocks a state reaches are evaluated again, so a model of many
+separate loops costs a few evaluations per Jacobian instead of one per state (with the same numbers).</p>
 <pre>[t, Y, names] = simulate("motor_speed.nsim");
 plot(t, Y(:, 1))</pre>
 <p><b>Linearizing.</b> Select a wire and set its <b>Linearization point</b>: an input, an output, or a loop transfer
