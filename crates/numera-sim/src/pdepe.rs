@@ -31,8 +31,9 @@
 //! integrated by Rodas4 ([`crate::ode::rodas4_mass_step`]) with error control. The
 //! Jacobian of G is banded (each node couples to its neighbours) and is formed by
 //! grouped central differences (3·npde evaluations of G per side) and factored with
-//! faer's sparse LU on a fixed band pattern. M is re-evaluated at the start of each step
-//! (frozen within the step), which is exact when c does not depend on u.
+//! faer's sparse LU on a fixed band pattern. The differential rows are divided by their
+//! mass (y' = G/M there; the rows with c = 0 or a Dirichlet end stay algebraic), so c may
+//! depend on x, t, u and ∂u/∂x within a step with the integrator's full order.
 
 use crate::ode::{self, Dense, Rhs};
 use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
@@ -125,6 +126,9 @@ struct Mol<'a> {
     origin: bool,
     err: Option<Error>,
     evals: usize,
+    /// the algebraic rows, once known: G is then divided by the mass on the other rows, so
+    /// the system is y' = G/M there (c may depend on u and t within a step) and the mass 1/0
+    alg: Option<Vec<bool>>,
 }
 
 fn col(v: &[f64]) -> Value {
@@ -261,6 +265,19 @@ impl Mol<'_> {
                 md[r] = 0.0;
             } else {
                 g[r] -= xb.powi(m) * pr[k] / qr[k];
+            }
+        }
+        if let Some(alg) = &self.alg {
+            for (r, &a) in alg.iter().enumerate() {
+                if a {
+                    md[r] = 0.0;
+                } else if md[r] == 0.0 || !md[r].is_finite() {
+                    return Err(Error::msg(format!("pdepe: c of equation {} became {} at x = {} (t = {t})", r % n + 1, md[r], self.x[r / n]))
+                        .hint("an equation is parabolic (c ≠ 0) or elliptic (c = 0) throughout; c may not reach 0 where it started non-zero"));
+                } else {
+                    g[r] /= md[r];
+                    md[r] = 1.0;
+                }
             }
         }
         if let Some(out) = mass {
@@ -403,7 +420,7 @@ fn pdepe(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
     let origin = m > 0 && x[0] == 0.0;
     let xi: Vec<f64> = x.windows(2).map(|w| xi_point(w[0], w[1], m)).collect();
     let split: Vec<f64> = x.windows(2).map(|w| split_point(w[0], w[1], m)).collect();
-    let mut sys = Mol { it, m, pdefun, bcfun, extra, x: x.clone(), xi, split, npde: n, alg_left: vec![false; n], alg_right: vec![false; n], origin, err: None, evals: 0 };
+    let mut sys = Mol { it, m, pdefun, bcfun, extra, x: x.clone(), xi, split, npde: n, alg_left: vec![false; n], alg_right: vec![false; n], origin, err: None, evals: 0, alg: None };
     let t0 = tspan[0];
     let [_, ql, _, qr] = sys.bc(t0, &y0)?;
     sys.alg_left = ql.iter().map(|&q| q == 0.0).collect();
@@ -422,8 +439,11 @@ fn pdepe(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Valu
     // consistent initial values for the algebraic equations (Newton on those unknowns)
     let mut mass = Vec::new();
     let mut y = y0;
-    let g0 = sys.eval(t0, &y, Some(&mut mass))?;
+    sys.eval(t0, &y, Some(&mut mass))?;
     let alg: Vec<bool> = mass.iter().map(|&v| v == 0.0).collect();
+    // from here on y' = G/M on the differential rows: exact when c depends on u or t
+    sys.alg = Some(alg.clone());
+    let g0 = sys.eval(t0, &y, Some(&mut mass))?;
     if alg.iter().any(|&b| b) {
         let mut g = g0;
         for _ in 0..10 {
