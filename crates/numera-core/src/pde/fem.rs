@@ -824,11 +824,29 @@ pub fn solve_static_from<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, init: O
     Ok(u.unwrap_or_else(|| vec![0.0; np]))
 }
 
+/// A matrix symmetric up to rounding (elasticity's blocks are assembled in different orders)
+/// made exactly symmetric, so the sparse solver takes Cholesky rather than LU (5× faster on a
+/// 3-D elastic body).
+fn symmetric_if_close(k: SparseMatrix) -> SparseMatrix {
+    if k.rows != k.cols || k.is_symmetric() {
+        return k;
+    }
+    let kt = k.transpose();
+    let big = k.vals.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let diff = k.add(&kt, 1.0, -1.0);
+    if diff.vals.iter().all(|v| v.abs() <= 1e-12 * big) {
+        k.add(&kt, 0.5, 0.5)
+    } else {
+        k
+    }
+}
+
 fn solve_reduced(sys: &System, dir: &[Option<f64>]) -> Result<Vec<f64>> {
     let np = dir.len();
     let ud: Vec<f64> = dir.iter().map(|d| d.unwrap_or(0.0)).collect();
     let s = split(dir);
     let (kii, lift) = reduce(&sys.k, &s, &ud);
+    let kii = symmetric_if_close(kii);
     let rhs: Vec<f64> = s.free.iter().enumerate().map(|(i, &n)| sys.f[n] - lift[i]).collect();
     let x = if s.free.is_empty() { Matrix::zeros(0, 1) } else { crate::sparse::solve(&kii, &Matrix::col_vec(rhs)).map_err(|_| singular_problem())? };
     let mut u = ud;

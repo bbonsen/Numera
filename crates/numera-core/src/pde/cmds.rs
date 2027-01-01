@@ -767,6 +767,46 @@ pub fn register(it: &mut Interpreter) {
         },
     );
     it.register(
+        "elasticityC",
+        "c = elasticityC(E, nu) — the c coefficient of linear elasticity in 3-D for createpde(3): 81 values, σ = λ·tr(ε)·I + 2μ·ε\n  with μ = E/(2(1 + ν)), λ = Eν/((1 + ν)(1 − 2ν)); equation i is −∇·σᵢ = f (the displacement u, v, w as the three unknowns),\n  so \"neumann\" g is the traction σ·n on a face.\n  c = elasticityC(E, nu, \"plane-stress\") / \"plane-strain\" — the same for createpde(2) in 2-D: 16 values (plane stress: a thin\n  plate, σ_zz = 0; plane strain: a long body, ε_zz = 0).\n  specifyCoefficients(model, \"m\", 0, \"d\", 0, \"c\", elasticityC(E, nu), \"a\", 0, \"f\", [0; 0; -rho*g]).",
+        |_, a, _| {
+            let num = |k: usize, what: &str| -> Result<f64> {
+                let v = a.get(k).ok_or_else(|| Error::msg(format!("elasticityC needs {what}")).hint("c = elasticityC(E, nu) or elasticityC(E, nu, \"plane-stress\")"))?.to_matrix()?;
+                if v.numel() != 1 || !v.data[0].is_finite() {
+                    return Err(Error::msg(format!("elasticityC: {what} must be one finite number")));
+                }
+                Ok(v.data[0])
+            };
+            let (e, nu) = (num(0, "Young's modulus E")?, num(1, "Poisson's ratio nu")?);
+            if e <= 0.0 || nu <= -1.0 || nu >= 0.5 {
+                return Err(Error::msg(format!("elasticityC: E = {e}, nu = {nu} is not a material")).hint("E > 0 and −1 < ν < 0.5"));
+            }
+            let mu = e / (2.0 * (1.0 + nu));
+            let (d, lambda) = match a.get(2) {
+                None => (3, e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))),
+                Some(v) => match v.text().map(str::to_ascii_lowercase).as_deref() {
+                    Some("plane-stress" | "planestress") => (2, e * nu / (1.0 - nu * nu)),
+                    Some("plane-strain" | "planestrain") => (2, e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))),
+                    Some("3-d" | "3d") => (3, e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))),
+                    _ => return Err(Error::msg("elasticityC: the third argument is \"plane-stress\" or \"plane-strain\" (2-D)")),
+                },
+            };
+            // block (i, j) at d²·(j·d + i), by columns: the coefficient of ∂ₗuⱼ in the k-th flux of equation i
+            let dl = |p: usize, q: usize| if p == q { 1.0 } else { 0.0 };
+            let mut c = vec![0.0; d * d * d * d];
+            for j in 0..d {
+                for i in 0..d {
+                    for l in 0..d {
+                        for k in 0..d {
+                            c[d * d * (j * d + i) + k + d * l] = lambda * dl(i, k) * dl(j, l) + mu * (dl(i, j) * dl(k, l) + dl(i, l) * dl(j, k));
+                        }
+                    }
+                }
+            }
+            one(Value::Num(Matrix::col_vec(c)))
+        },
+    );
+    it.register(
         "findNodes",
         "n = findNodes(mesh, \"region\", \"Edge\", ids) / findNodes(model, \"region\", \"Face\", ids) — node numbers on edges or in faces\n  (give the model, or model.Mesh for \"nearest\"/\"box\"); findNodes(mesh, \"nearest\", [x; y]); findNodes(mesh, \"box\", [x0 x1], [y0 y1]).",
         |_, a, _| {

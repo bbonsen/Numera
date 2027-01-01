@@ -1395,6 +1395,12 @@ triangles, curved edges followed exactly.</p>
 m ≠ 0) <code>solvepde(model, tlist)</code> integrates in time (L-stable third-order SDIRK with an embedded error estimate; <code>model.SolverOptions</code>).
 <code>result.NodalSolution</code>, <code>XGradients</code>, <code>YGradients</code>; <code>interpolateSolution</code>,
 <code>evaluateGradient</code>.</li>
+<li>Structures and fields use the same general form. Elasticity: <code>createpde(2)</code> or <code>createpde(3)</code> for the
+displacements with <code>"c", elasticityC(E, nu, "plane-stress")</code> (or <code>"plane-strain"</code>; 3-D: <code>elasticityC(E, nu)</code>),
+a body force as f, a traction σ·n as <code>"neumann"</code> g, symmetry planes by <code>"dirichlet"</code> with
+<code>"EquationIndex"</code>; stresses from <code>evaluateGradient</code>. Electrostatics: −∇·(ε∇V) = ρ with c = ε, conductors as
+Dirichlet edges, surface charge as g; the field is −∇V. The function pages of <code>elasticityC</code> and <code>solvepde</code> work
+a plate with a hole (Kirsch), a twisted shaft and a coaxial cable against their formulas.</li>
 <li><code>solvepdeeig(model, [lo hi])</code> finds the eigenvalues of −∇·(c∇u) + a·u = λ·d·u in a range, or with m ≠ 0
 (and d = 0) the λ ≥ 0 of −∇·(c∇u) + a·u = λ²·m·u: natural frequencies.</li>
 <li><code>result = adaptmesh(model)</code> solves a static problem while refining the mesh where a residual error indicator

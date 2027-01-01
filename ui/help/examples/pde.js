@@ -270,6 +270,51 @@ specifyCoefficients(model, "m", 0, "d", 1, "c", 1, "a", [1; -1; -1; 1], "f", [0;
 applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", [0 0]);
 sys = pdeReduce(model, "SourceInputs", 1, "OutputPoints", [0.5 0.5; 0.5 0.5], "OutputEquations", [1 2]);
 dcgain(sys)                  % u1 and u2 in the middle under a unit source in equation 1</pre>
+<pre class="ex" data-fig="fn-elasticityC">% plane stress: a quarter of a plate with a round hole (radius 1), pulled in x by sigma;
+% Kirsch: sigma_xx at the side of the hole is 3·sigma (3.03 for this width)
+L = 10; E = 200e9; nu = 0.3; sigma = 1e6;
+dl = decsg([3 4 0 L L 0 0 0 L L; 1 0 0 1 0 0 0 0 0 0]', "R1-C1", ["R1"; "C1"]');
+model = createpde(2); geometryFromEdges(model, dl);          % unknowns: displacements u, v
+generateMesh(model, "Hmax", 0.5);
+specifyCoefficients(model, "m", 0, "d", 0, "c", elasticityC(E, nu, "plane-stress"), "a", 0, "f", [0; 0]);
+applyBoundaryCondition(model, "dirichlet", "Edge", 4, "u", 0, "EquationIndex", 1);   % x = 0: symmetry, u = 0
+applyBoundaryCondition(model, "dirichlet", "Edge", 1, "u", 0, "EquationIndex", 2);   % y = 0: symmetry, v = 0
+applyBoundaryCondition(model, "neumann", "Edge", 2, "g", [sigma; 0]);                % x = L: traction
+r = solvepde(model);
+p = model.Mesh.Nodes;
+[ux, uy] = evaluateGradient(r, p(1, :), p(2, :), 1); [vx, vy] = evaluateGradient(r, p(1, :), p(2, :), 2);
+sxx = E/(1 - nu^2) * (ux + nu*vy);
+pdeplot(model, "XYData", sxx/sigma, "Title", "\\sigma_{xx} / \\sigma"); axis equal
+[ux, uy] = evaluateGradient(r, 0, 1, 1); [vx, vy] = evaluateGradient(r, 0, 1, 2);
+Kt = E/(1 - nu^2) * (ux + nu*vy) / sigma    % 3.11 on this mesh, 3.07 at Hmax 0.25</pre>
+<pre class="ex" data-fn="elasticityC">% 3-D elasticity: a steel shaft fixed at the bottom, twisted by a torque T at the top;
+% it turns by theta = T·H/(G·J), J = pi·R^4/2
+R = 0.02; H = 0.1; E = 200e9; nu = 0.3; T = 100;
+model = createpde(3); model.Geometry = multicylinder(R, H);  % unknowns: u, v, w
+generateMesh(model, "Hmax", R);                              % quadratic tetrahedra
+specifyCoefficients(model, "m", 0, "d", 0, "c", elasticityC(E, nu), "a", 0, "f", [0; 0; 0]);
+applyBoundaryCondition(model, "dirichlet", "Face", 1, "u", [0; 0; 0]);
+J = pi*R^4/2;          % the top carries the shear stress T·r/J around the axis
+applyBoundaryCondition(model, "neumann", "Face", 2, "g", @(loc, st) [-loc.y; loc.x; 0*loc.x] * (T/J));
+r = solvepde(model);
+theta = interpolateSolution(r, 0.999*R, 0, 0.999*H, 2) / (0.999*R)
+G = E/(2*(1 + nu)); exact = T*H/(G*J)       % the two agree to 1.2%</pre>
+<pre class="ex" data-fn="elasticityC">c = elasticityC(210e9, 0.3, "plane-strain");   % 16 values: 2×2 blocks for createpde(2)
+reshape(c, 4, 4) / 1e9</pre>
+<pre class="ex" data-fn="solvepde">% electrostatics: a coaxial cable, inner conductor (radius a) at V0, screen (radius b) at 0;
+% -div(eps grad V) = 0, so V = V0·ln(b/r)/ln(b/a) and C = 2·pi·eps/ln(b/a) per metre
+a = 1e-3; b = 4e-3; V0 = 100; ep = 2.3 * 8.854e-12;
+dl = decsg([1 0 0 b; 1 0 0 a]', "C1-C2", ["C1"; "C2"]');
+model = createpde(); geometryFromEdges(model, dl);
+generateMesh(model, "Hmax", 3e-4);
+specifyCoefficients(model, "m", 0, "d", 0, "c", ep, "a", 0, "f", 0);
+applyBoundaryCondition(model, "dirichlet", "Edge", find(abs(dl(10, :) - a) &lt; 1e-12), "u", V0);
+applyBoundaryCondition(model, "dirichlet", "Edge", find(abs(dl(10, :) - b) &lt; 1e-12), "u", 0);
+r = solvepde(model);
+th = linspace(0, 2*pi, 121); th(end) = []; rc = 2.5e-3;      % the charge: Gauss on a circle
+[gx, gy] = evaluateGradient(r, rc*cos(th), rc*sin(th));
+C = -ep * mean(gx'.*cos(th) + gy'.*sin(th)) * 2*pi*rc / V0
+C_exact = 2*pi*ep/log(b/a)                  % 92.3 pF/m both</pre>
 <pre class="ex" data-fn="geometryFromEdges">model = createpde();
 gd = [2 3 0 1 0 0 0 1]';     % a triangle (polygon with 3 corners)
 gm = geometryFromEdges(model, decsg(gd));

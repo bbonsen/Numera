@@ -152,6 +152,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "generateMesh" | "applyBoundaryCondition" | "specifyCoefficients" | "pdeplot" | "pdemesh" => return Some(None),
         "solvepde" | "solvepdeeig" => 2,
         "pdeReduce" => return Some(None),
+        "elasticityC" => 3,
         // animations (plot_frames.rs)
         "getframe" => 1,
         "movie" => 3,
