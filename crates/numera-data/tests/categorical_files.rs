@@ -1,6 +1,7 @@
 //! Categorical and calendar-duration columns through files: Parquet and Arrow (dictionary
 //! columns, ordered when ordinal), MAT (writetable, save in v5 and v7.3), Excel (text, with the
-//! types on a hidden sheet) and CSV (text, made categorical again with convertvars).
+//! types on a hidden sheet) and CSV (text, made categorical again with convertvars; calendar
+//! durations are read back as such).
 
 use numera_core::Interpreter;
 
@@ -101,8 +102,9 @@ fn csv_gives_text_and_convertvars_makes_it_categorical() {
     let mut it = interp();
     let p = path(&d, "t.csv");
     run(&mut it, &format!("{T}\nwritetable(T, \"{p}\"); B = readtable(\"{p}\");"));
-    assert_eq!(run(&mut it, "disp(class(B.size)); disp(class(B.len))"), "string\nstring\n");
-    run(&mut it, "B = convertvars(B, \"size\", @(x) categorical(x, [\"S\" \"M\" \"L\"], \"Ordinal\", true)); B = convertvars(B, \"c\", \"categorical\"); B = convertvars(B, \"len\", \"calendarDuration\");");
+    // calendar durations read back as such (1mo, 2d); categories need convertvars
+    assert_eq!(run(&mut it, "disp(class(B.size)); disp(class(B.len))"), "string\ncalendarDuration\n");
+    run(&mut it, "B = convertvars(B, \"size\", @(x) categorical(x, [\"S\" \"M\" \"L\"], \"Ordinal\", true)); B = convertvars(B, \"c\", \"categorical\");");
     assert_eq!(run(&mut it, CHECK), EXPECTED);
     std::fs::remove_dir_all(&d).ok();
 }

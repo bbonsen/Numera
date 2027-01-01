@@ -655,7 +655,7 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register(
         "sortrows",
-        "sortrows(T, \"col\") — sort table rows by one or more columns (\"a, b\"); add \"descend\" to reverse.\n  sortrows(A, c) sorts matrix rows by column c (negative c: descending).",
+        "sortrows(T, \"col\") — sort table rows by one or more columns (\"a, b\"); add \"descend\" to reverse.\n  sortrows(A, c) sorts matrix rows by column c (negative c: descending).\n  sortrows(S) sorts the rows of a string array or a cell array of text by character code (\"Z\" before \"a\"); missing strings go last (\"MissingPlacement\", \"first\").",
         |_, a, _| match a.first() {
             Some(first) if !sort_args_ok(first, &a[1..]) => {
                 Err(Error::msg("sortrows takes the columns, then \"ascend\" or \"descend\"").hint("e.g. sortrows(T, \"age\", \"descend\") or sortrows(A, [2 -1])"))

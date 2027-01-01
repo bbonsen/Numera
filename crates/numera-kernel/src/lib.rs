@@ -825,12 +825,15 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
     let mut numbering = numera_doc::bib::Numbering::default();
     let mut bib = None;
     let refs = scan_cells(cells);
+    // the language of the page: the front matter's `lang:`, else English
+    let mut lang = "en".to_string();
     for (k, c) in cells.iter().enumerate() {
         let mut src = c.get("source").and_then(Json::as_str).unwrap_or("");
         match c.get("kind").and_then(Json::as_str) {
             Some("markdown") => {
                 if k == 0 {
                     if let (Some(meta), rest) = numera_doc::front::split(src) {
+                        lang = meta.lang.clone().unwrap_or(lang);
                         bib = numera_doc::load_bibliography(&meta, &[])?;
                         if let Some(b) = &bib {
                             numbering = numera_doc::bib::Numbering::new(b, &cited_keys(&meta, cells, b));
@@ -860,12 +863,13 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
                             let text = text.trim().trim_start_matches("<p>").trim_end_matches("</p>");
                             let sep = if text.is_empty() { "" } else { ": " };
                             body.push_str(&format!(
-                                "<div class=\"table-figure\"{id}><p class=\"table-caption\"><span class=\"caption-label\">Table {}</span>{sep}{text}</p><pre class=\"out\">{}</pre></div>\n",
+                                "<div class=\"table-figure\"{id}><p class=\"table-caption\"><span class=\"caption-label\">Table {}</span>{sep}{text}</p>{}</div>\n",
                                 c.number,
-                                esc(o.trim_end())
+                                numera_doc::html::output_html(o.trim_end(), "out").trim_end()
                             ));
                         }
-                        None => body.push_str(&format!("<pre class=\"out\">{}</pre>\n", esc(o.trim_end()))),
+                        // printed tables become tables
+                        None => body.push_str(&numera_doc::html::output_html(o.trim_end(), "out")),
                     }
                 }
                 if let Some(e) = c.get("error").and_then(Json::as_str).filter(|e| !e.is_empty()) {
@@ -874,6 +878,9 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
                 for f in c.get("figures").and_then(Json::as_array).into_iter().flatten() {
                     // figures come from Numera's own SVG renderer (text is escaped there)
                     if let Some(svg) = f.as_str().filter(|s| s.starts_with("<svg")) {
+                        // a name for screen readers: the plot's title, else its caption
+                        let plain = caption.as_ref().map(|c| c.caption.replace(['$', '*', '_', '`'], "")).unwrap_or_default();
+                        let svg = &numera_doc::html::named_svg(svg, &plain);
                         match caption.take() {
                             Some(c) => {
                                 let target = numera_doc::xref::Target { kind: c.kind, number: c.number };
@@ -900,7 +907,7 @@ pub fn export_html_with(title: &str, cells: &[Json]) -> Result<String, String> {
     }
     Ok(format!(
         r#"<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>{title}</title>
+<html lang="{lang}"><head><meta charset="utf-8"><title>{title}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {katex}<style>
 body {{ font: 17px/1.6 Georgia, "Times New Roman", serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; color: #1f2328; }}
@@ -913,6 +920,7 @@ figure {{ margin: 1rem 0; text-align: center; }} figure svg {{ max-width: 100%; 
 figcaption, .figure .caption {{ display: block; font-size: .92rem; margin-top: .3rem; }} .table-figure {{ margin: 1rem 0; }} .table-caption {{ text-align: center; font-size: .92rem; margin: 0 0 .3rem; }} .table-figure table {{ margin: 0 auto; }} .figure {{ display: block; text-align: center; margin: 1rem 0; }} .figure img {{ max-width: 100%; }}
 .equation {{ display: flex; align-items: center; }} .equation > :first-child {{ flex: 1; }} .eq-number {{ margin-left: 1rem; }} a.xref {{ color: inherit; }}
 table {{ border-collapse: collapse; }} td, th {{ border: 1px solid #d1d5db; padding: .3rem .6rem; }}
+.out-table {{ overflow-x: auto; margin: -.5rem 0 1rem; padding-left: 1rem; border-left: 3px solid #93c5fd; font-size: .9rem; }} .out-table .num {{ text-align: right; }}
 .title-block {{ text-align: center; margin-bottom: 2rem; }} .title-block .subtitle {{ font-size: 1.2rem; margin: -.5rem 0 .5rem; }}
 .title-block .abstract {{ text-align: left; font-size: .92rem; margin: 1rem 2rem 0; }} .references .reference {{ padding-left: 2em; text-indent: -2em; }}
 </style></head><body>
@@ -927,6 +935,7 @@ document.addEventListener("DOMContentLoaded", () => {{
 </body></html>
 "#,
         title = esc(title),
+        lang = esc(&lang),
         // the app's own KaTeX inside the page (review SE-5): no outside server, works offline
         katex = if body.contains("class=\"math") { katex_inline() } else { String::new() },
     ))

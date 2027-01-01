@@ -660,17 +660,25 @@ impl Table {
                 }
             };
             for &c in data {
-                let Column::Num(v) = &self.cols[c] else { return Err(text_column(&self.names[c])) };
+                // datetimes and durations too: the max of dates is a date, their range a duration
+                let (v, kind) = match &self.cols[c] {
+                    Column::Num(v) => (v, None),
+                    Column::Time(k, v) => (v, Some(*k)),
+                    _ => return Err(text_column(&self.names[c])),
+                };
+                let out = summary_kind(kind, &m, &self.names[c])?;
                 names.push(format!("{m}_{}", self.names[c]));
-                cols.push(Column::Num(
-                    groups
-                        .iter()
-                        .map(|g| {
-                            let vals: Vec<f64> = g.1.iter().map(|&r| v[r]).filter(|x| !x.is_nan()).collect();
-                            f(&vals)
-                        })
-                        .collect(),
-                ));
+                let vals: Vec<f64> = groups
+                    .iter()
+                    .map(|g| {
+                        let vals: Vec<f64> = g.1.iter().map(|&r| v[r]).filter(|x| !x.is_nan()).collect();
+                        f(&vals)
+                    })
+                    .collect();
+                cols.push(match out {
+                    Some(k) => Column::Time(k, vals),
+                    None => Column::Num(vals),
+                });
             }
         }
         let mut t = Table::new(names, cols)?;
@@ -699,6 +707,10 @@ impl Table {
             for d in &data_names {
                 if let Some(desc) = self.descriptions.get(d) {
                     t.descriptions.insert(format!("{m}_{d}"), format!("{m} of {desc}"));
+                }
+                // a datetime result keeps the column's time zone
+                if let (Some(z), Some(Column::Time(crate::time::TimeKind::Datetime, _))) = (self.zones.get(d), t.col_index(&format!("{m}_{d}")).ok().map(|i| &t.cols[i])) {
+                    t.zones.insert(format!("{m}_{d}"), z.clone());
                 }
             }
         }
@@ -940,6 +952,21 @@ pub fn fmt_short(x: f64) -> String {
     let decimals = (5.0 - mag).clamp(0.0, 9.0) as usize;
     let s = format!("{x:.decimals$}");
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+/// What a `groupsummary` method gives for a column of datetimes or durations: the kind of
+/// its result (`range` of datetimes is a duration), or an error for a method that means
+/// nothing for them (the sum of dates). `None` for a column of numbers.
+pub fn summary_kind(kind: Option<crate::time::TimeKind>, method: &str, name: &str) -> Result<Option<crate::time::TimeKind>> {
+    use crate::time::TimeKind::{Datetime, Duration};
+    match (kind, method) {
+        (None, _) => Ok(None),
+        (Some(Datetime), "mean" | "min" | "max" | "median") => Ok(Some(Datetime)),
+        (Some(Datetime), "range" | "std") => Ok(Some(Duration)),
+        (Some(Duration), "var") | (Some(Datetime), _) => Err(Error::msg(format!("groupsummary: \"{method}\" of column `{name}` is not defined: it holds {}s", kind.map_or("", |k| k.name())))
+            .hint(if kind == Some(Datetime) { "datetimes take mean, min, max, median, range and std" } else { "durations take every method but var" })),
+        (Some(Duration), _) => Ok(Some(Duration)),
+    }
 }
 
 pub(crate) fn text_column(name: &str) -> Error {

@@ -351,6 +351,9 @@ T.v(end)                         % a quantity again</pre>
   <code>writetable</code>, or <code>T_units</code> beside a table <code>T</code> saved with <code>save</code>.</li>
   <li><code>groupsummary</code> keeps units: <code>mean_v</code> is in the unit of <code>v</code>; <code>std</code> and
   <code>range</code> of a temperature are differences (Δ°C), and <code>var</code> is in the square of the unit.</li>
+  <li><code>groupsummary</code> takes datetime and duration columns too, in tables and lazy tables: the <code>max</code>,
+  <code>min</code>, <code>mean</code> or <code>median</code> of dates is a date, their <code>range</code> and <code>std</code> are
+  durations; durations take every method but <code>var</code>. Calendar durations read back from CSV as calendar durations.</li>
   <li>Reshaping keeps units with their columns: <code>renamevars(T, "v", "speed")</code>, <code>addvars(T, d * unit("m"),
   "NewVariableNames", "d", "After", "t")</code>, <code>movevars</code>, <code>removevars</code>.
   <code>stack(T, ["a" "b"])</code> makes one column of several (converted to the first one's unit, with a column naming
@@ -2245,6 +2248,10 @@ text, results and plots always do. Numera remembers the choice for the next expo
 <code>numera notebook export</code> picks the format from the file extension; add <code>--no-code</code> to leave the code out
 and <code>--template report</code> to choose the layout. Code and its output stay on the page of the figure that follows them.
 An animation (<code>movie</code>) shows its last frame in PDF and ODF and plays in HTML.</p>
+<p>Tables, from the text or printed by the code, become real tables in every format. A long one breaks over pages with its
+heading row repeated; a wide one is set smaller, and one too wide for that goes on a landscape page of its own (in
+two-column layouts it spans both columns instead). Figures carry their plot's title (else its axis labels) as
+alternative text for screen readers, and headings are real headings in the PDF's structure, the ODF outline and HTML.</p>
 <h3>Title, layout and bibliography</h3>
 <p>Front matter at the very top of the first text cell gives the export a title block, chooses the layout and names a
 bibliography. In the notebook it shows as the title block:</p>
@@ -2258,6 +2265,7 @@ abstract: |
 template: two-column
 bibliography: refs.bib
 citation-style: ieee
+lang: en-GB
 ---</pre>
 <ul>
   <li><b>Layout</b> (<code>template</code>, or the Export dialog, which wins): <b>article</b> puts the title block above the text;
@@ -2272,6 +2280,8 @@ citation-style: ieee
   order of citation; author-year styles (<code>apa</code>, <code>chicago-author-date</code>, <code>harvard-cite-them-right</code>, …)
   give "(Kalman, 1960)" or "Kalman (1960)" and an alphabetical list.
   <code>reference-section-title</code> renames the <i>References</i> heading.</li>
+  <li><b>Language</b> (<code>lang</code>, such as <code>en</code>, <code>nl</code> or <code>de-CH</code>; English when left out):
+  the document's language for screen readers, hyphenation and spelling, written into the PDF, ODF, HTML and LaTeX.</li>
   <li><b>Figure, table and equation numbers</b> work in every format: see <i>Figures, tables, equations and references</i> under Notebooks.</li>
 </ul>`,
     },

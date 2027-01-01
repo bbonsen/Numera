@@ -193,6 +193,8 @@ pub fn parse(text: &str, delim: Option<char>) -> Result<Table> {
             .hint(format!("check for a stray delimiter or missing quotes; the delimiter used was {:?}", delim)));
         }
     }
+    // calendar durations (1mo, 10d) are text columns a table marks as such
+    let mut caldurs = Vec::new();
     let cols = (0..names.len())
         .map(|c| {
             let nums: Option<Vec<f64>> = rows.iter().map(|r| parse_number(&r[c])).collect();
@@ -223,11 +225,21 @@ pub fn parse(text: &str, delim: Option<char>) -> Result<Table> {
             } else if let Some(z) = complex_cells(rows, c) {
                 z
             } else {
-                Column::Str(rows.iter().map(|r| r[c].trim().to_string()).collect())
+                let cells: Vec<String> = rows.iter().map(|r| r[c].trim().to_string()).collect();
+                match crate::calendar::column_from_text(&cells) {
+                    Some(texts) => {
+                        caldurs.push(c);
+                        Column::Str(texts)
+                    }
+                    None => Column::Str(cells),
+                }
             }
         })
         .collect();
     let mut t = Table::new(names, cols)?;
+    for c in caldurs {
+        t.caldurs.insert(t.names[c].clone());
+    }
     for (k, u) in units.into_iter().enumerate() {
         if let (Some(u), Column::Num(_)) = (u, &t.cols[k]) {
             t.units.insert(t.names[k].clone(), u);
