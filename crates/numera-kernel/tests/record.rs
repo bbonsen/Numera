@@ -56,6 +56,15 @@ fn a_recorded_real_time_run_replays_with_the_same_signals() {
     assert_eq!(again["replay"]["events"], 1, "{}", again["replay"]);
     assert!(again["realtime"].is_null());
 
+    // a changed model (the integrator starts at 2), compared with the recorded run
+    let mut changed = model();
+    changed["blocks"][1]["x0"] = json!(2);
+    let job = k.handle("simulate_model_start", &json!({ "model": changed, "replay": p, "compare": true })).unwrap()["job"].clone();
+    let cmp = until_done(&mut k, &job, |_, _| {});
+    assert!(cmp["replay"]["note"].as_str().unwrap().contains("not the one recorded"), "{}", cmp["replay"]);
+    assert_eq!(cmp["compare"]["signals"]["y"], live["signals"]["y"], "{}", cmp["compare"]);
+    assert!((cmp["compare"]["difference"]["y"].as_f64().unwrap() - 2.0).abs() < 1e-12, "{}", cmp["compare"]["difference"]);
+
     assert!(k.handle("simulate_model_start", &json!({ "model": model(), "record": p })).unwrap_err().contains("real-time"));
     assert!(k.handle("simulate_model_start", &json!({ "model": model(), "replay": p, "realtime": 1 })).unwrap_err().contains("as fast as possible"));
     std::fs::remove_file(&path).ok();

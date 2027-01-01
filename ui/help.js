@@ -1643,7 +1643,10 @@ diagram as it is. Nothing changes without that click. It can then simulate the d
 <a href="#" data-goto="guide:assistant">AI assistant</a>.</p>
 <p>Solvers: fixed-step Euler and RK4, adaptive Dormand–Prince, and stiff Rosenbrock and Rodas4, with
 zero-crossing detection for switches, saturation and resets. The adaptive ones record every <b>dt</b>, or only at the model's
-<b>Output times</b> (for example <code>logspace(-5, 8, 40)</code>, for a run over many decades); events are recorded too.</p>
+<b>Output times</b> (for example <code>logspace(-5, 8, 40)</code>, for a run over many decades); events are recorded too.
+The stiff solvers (Rosenbrock, Rodas4, ROS2) build their Jacobian from the model's structure: states whose blocks feed
+different blocks are perturbed together, and only the blocks a state reaches are evaluated again, so a model of many
+separate loops costs a few evaluations per Jacobian instead of one per state (with the same numbers).</p>
 <pre>[t, Y, names] = simulate("motor_speed.nsim");
 plot(t, Y(:, 1))</pre>
 <p><b>Linearizing.</b> Select a wire and set its <b>Linearization point</b>: an input, an output, or a loop transfer
@@ -1763,7 +1766,11 @@ are [x, y] pairs (or a 2×n matrix), <b>output edges</b> and <b>output faces</b>
 vector input, in the order value, flux, source, and one vector output, in the order points, edges, faces. <b>modes</b> (20,
 at most 200 states) sets the size; with <b>static correction</b> (on) the steady state is exact, through a direct feedthrough.
 When the model runs, the block becomes the state-space block of the reduced model, so it simulates, linearizes and generates
-C like one (and a fixed step too large for its fastest mode is refused the same way). See <code>examples/heated_plate.nsim</code>.</p>
+C like one (and a fixed step too large for its fastest mode is refused the same way). See <code>examples/heated_plate.nsim</code>.
+The model may be 3-D: output points are then [x, y, z], <b>output faces</b> average over boundary faces and <b>output cells</b>
+over cells (edges and faces of a 2-D model become faces and cells). For a system of equations (<code>createpde(2)</code>),
+<b>input equations</b> and <b>output equations</b> give each input's and output's equation (one number for all; 1 by default).
+The block's icon shows the mesh with its inputs and outputs numbered where they act.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
 inputs and parameters, such as <code>temp &gt; hot</code>), decisions in columns with T, F or – (either) per condition (click a cell
 to change it), and per decision the numbered actions it runs (<code>speed = 2;</code>). Each run the first decision whose column
@@ -1852,8 +1859,17 @@ serial receive blocks, each value with the step that took it) and the parameter 
 recording in <code>info.recording</code>). <code>simulate("m.nsim", "Replay", "run.nrec")</code> (or <code>info.recording</code>) runs the
 same model on the recording as fast as possible, without opening a connection or sending anything, and gives the signals of the
 live run. A recording holds values, never a connection's address or passwords. It is written as the run goes (a <code>.nrec</code>
-file is JSON Lines), so a long run does not fill the memory; one in <code>info.recording</code> stops at 64 MB. A replay of a model whose
-live blocks changed is refused; one whose parameters changed runs, with a note. <code>rec = nrecread("run.nrec")</code> reads a
+file is JSON Lines), so a long run does not fill the memory; one in <code>info.recording</code> stops at 64 MB.</p>
+<p><b>Replaying a changed model.</b> A recording also replays a changed model, as long as its inputs still fit: every live
+input of the model (by block name) must be in the recording, of the same kind and width; outputs and the order of the blocks
+may change, a control that was not recorded keeps its setting, and a recorded input the model no longer has is left out (the
+note says so). The parameter changes made during the recorded run apply to the blocks the model has as they were recorded;
+a change to a block you changed yourself is left out. <code>[t, y, names, info] = simulate("new.nsim", "Replay", "run.nrec",
+"Compare", true)</code> also replays the model the recording was made with (the recording keeps it, without the names of its
+connections): <code>info.recorded</code> has its <code>t</code>, <code>y</code> and <code>names</code>, and <code>info.difference</code> the largest
+difference of each of the new run's signals from the recorded run (NaN for a signal it did not have), to see what the change
+did to the response to the same inputs.</p>
+<p><code>rec = nrecread("run.nrec")</code> reads a
 recording as data: <code>rec.t</code> and one column per recorded input, held between its messages, for <code>simfit</code> or
 <code>iddata</code>.</p>
 <p><b>Replaying a recording through the firmware's C.</b> <code>numera replay model.nsim run.nrec</code> runs a recorded run through the
