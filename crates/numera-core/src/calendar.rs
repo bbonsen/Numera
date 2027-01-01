@@ -123,6 +123,18 @@ fn time_text(s: f64) -> String {
     format!("{sign}{}{frac}", time::format_duration(whole, false))
 }
 
+/// Whether a column of text reads as calendar durations, as Numera writes them to a file
+/// (`1mo`, `10d`, `1y 2mo 3d 06:00:00`): every cell reads as one or is empty or NaN, and at
+/// least one has a calendar unit. Their canonical text if so.
+pub fn column_from_text(cells: &[String]) -> Option<Vec<String>> {
+    let unit = |s: &str| s.split_whitespace().any(|p| p.ends_with(['y', 'q', 'w', 'd']) || p.ends_with("mo"));
+    if !cells.iter().any(|c| unit(c.trim()) && parse(c).is_some()) || !cells.iter().all(|c| parse(c).is_some()) {
+        return None;
+    }
+    let v = from_texts(cells).ok()?;
+    texts(&v)
+}
+
 /// One calendar duration from its text (`1y 2mo 3d 04:05:06.5`, `0d`, `NaN`).
 fn parse(text: &str) -> Option<(f64, f64, f64)> {
     let text = text.trim();

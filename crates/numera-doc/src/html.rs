@@ -14,6 +14,48 @@ fn text_html(s: &str) -> String {
     numera_core::tex::split_math(s).into_iter().map(|(m, t)| if m { format!("<span class=\"math math-inline\">{}</span>", esc(&t)) } else { esc(&t) }).collect()
 }
 
+/// A cell's text output as HTML: text in `<pre class="out">`, the tables printed in it as
+/// tables (headed columns, numbers aligned right), which screen readers can move through.
+pub fn output_html(text: &str, class: &str) -> String {
+    let mut o = String::new();
+    for p in crate::tables::output_parts(text) {
+        match p {
+            crate::tables::OutPart::Text(t) => {
+                let _ = writeln!(o, "<pre class=\"{class}\">{}</pre>", esc(&t));
+            }
+            crate::tables::OutPart::Table(t) => {
+                let cell = |k: usize| if t.right.get(k) == Some(&true) { " class=\"num\"" } else { "" };
+                o.push_str("<div class=\"out-table\"><table>\n<thead><tr>");
+                for (k, h) in t.head.iter().enumerate() {
+                    let _ = write!(o, "<th scope=\"col\"{}>{}</th>", cell(k), esc(h));
+                }
+                o.push_str("</tr></thead>\n<tbody>\n");
+                for r in &t.rows {
+                    o.push_str("<tr>");
+                    for (k, c) in r.iter().enumerate() {
+                        let _ = write!(o, "<td{}>{}</td>", cell(k), esc(c));
+                    }
+                    o.push_str("</tr>\n");
+                }
+                o.push_str("</tbody></table></div>\n");
+            }
+        }
+    }
+    o
+}
+
+/// An SVG figure with a name for screen readers (`role="img"` and `aria-label`): its own
+/// title, else `fallback` (a caption).
+pub fn named_svg(svg: &str, fallback: &str) -> String {
+    let Some(open) = svg.find("<svg") else { return svg.to_string() };
+    let head_end = open + svg[open..].find('>').unwrap_or(0);
+    if svg[open..head_end].contains("role=") {
+        return svg.to_string();
+    }
+    let name = crate::svg_title(svg).unwrap_or_else(|| if fallback.trim().is_empty() { "Figure".into() } else { fallback.trim().to_string() });
+    format!("{} role=\"img\" aria-label=\"{}\"{}", &svg[..open + 4], esc(&name), &svg[open + 4..])
+}
+
 /// The title block: title, subtitle, authors, date and abstract. Citations in the abstract
 /// are numbered first, as in the other exports.
 pub fn title_block(meta: &Meta, bib: Option<&Bibliography>, n: &mut Numbering) -> String {

@@ -633,12 +633,45 @@ impl Figure {
     /// The figure as SVG for a file (PNG, PDF, SVG, documents): light unless the figure
     /// asked for a theme itself.
     pub fn to_svg_export(&self) -> String {
-        self.to_svg_in(self.theme.unwrap_or_default())
+        // a <title>: the alternative text that documents and other programs read
+        let mut svg = theme_svg(self, self.theme.unwrap_or_default());
+        if let Some(name) = self.accessible_name() {
+            let open = svg.find('>').map(|i| i + 1);
+            if let Some(i) = open.filter(|&i| !svg[..i].contains("aria-label")) {
+                svg.insert_str(i, &format!("<title>{}</title>", esc(&name)));
+            }
+        }
+        svg
     }
 
-    /// The figure as SVG in a given theme.
+    /// The figure as SVG in a given theme, for the screen: named for screen readers with
+    /// `aria-label` (a `<title>` would show as a tooltip over the whole plot).
     pub fn to_svg_in(&self, theme: Theme) -> String {
-        theme.apply(self.render_svg())
+        let mut svg = theme_svg(self, theme);
+        if let Some(name) = self.accessible_name() {
+            if svg.starts_with("<svg ") && !svg[..svg.find('>').unwrap_or(0)].contains("aria-label") {
+                svg.insert_str(5, &format!("role=\"img\" aria-label=\"{}\" ", esc(&name)));
+            }
+        }
+        svg
+    }
+
+    /// What the figure shows, in words: its title, a panel's title, or its axes.
+    pub fn accessible_name(&self) -> Option<String> {
+        if let Some(last) = self.frames.last() {
+            let n = self.frames.len();
+            return Some(match last.accessible_name() {
+                Some(name) => format!("Animation of {n} frames, ending with: {name}"),
+                None => format!("Animation of {n} frames"),
+            });
+        }
+        // without TeX markup, or the marks of text typed with 'Interpreter', 'none'
+        let plain = |s: &str| s.replace(['$', '\\', '{', '}', '\u{E000}', '\u{E001}'], "").split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = self.title.as_deref().or_else(|| self.panels.iter().find_map(|p| p.title.as_deref())).map(plain).filter(|t| !t.is_empty());
+        title.or_else(|| match (self.xlabel.as_deref().map(plain), self.ylabel.as_deref().map(plain)) {
+            (Some(x), Some(y)) if !x.is_empty() && !y.is_empty() => Some(format!("{y} against {x}")),
+            _ => None,
+        })
     }
 
     fn render_svg(&self) -> String {
@@ -1402,6 +1435,11 @@ fn legend_width(entries: &[LegendEntry]) -> f64 {
 }
 
 /// Escape text for SVG.
+/// The figure drawn in a theme, not yet named.
+fn theme_svg(f: &Figure, theme: Theme) -> String {
+    theme.apply(f.render_svg())
+}
+
 pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }

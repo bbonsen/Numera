@@ -63,6 +63,8 @@ pub struct Meta {
     pub citation_style: Option<String>,
     /// Heading of the reference list (default "References").
     pub references_title: Option<String>,
+    /// The language of the text, a BCP 47 tag such as `en`, `en-GB` or `nl` (`lang:`).
+    pub lang: Option<String>,
     /// Keys that were not understood, such as a misspelled template.
     pub problems: Vec<String>,
 }
@@ -225,10 +227,42 @@ fn parse(yaml: &str) -> Meta {
             "bibliography" => meta.bibliography = some(text),
             "citation-style" | "csl" => meta.citation_style = some(text),
             "reference-section-title" | "references-title" => meta.references_title = some(text),
+            "lang" | "language" => match language_tag(&text) {
+                Some(l) => meta.lang = Some(l),
+                None => meta.problems.push(format!("`{text}` is not a language tag: use one such as en, en-GB or de")),
+            },
             _ => {}
         }
     }
     meta
+}
+
+/// A language tag as written in documents: a language of two or three letters, then
+/// optional parts of letters and digits (`en`, `en-GB`, `pt-BR`, `zh-Hant`); `_` is read as `-`.
+fn language_tag(s: &str) -> Option<String> {
+    let s = s.trim().replace('_', "-");
+    let mut parts = s.split('-');
+    let lang = parts.next()?;
+    if !(2..=3).contains(&lang.len()) || !lang.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut out = lang.to_ascii_lowercase();
+    for (k, p) in parts.enumerate() {
+        if p.is_empty() || p.len() > 8 || !p.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        out.push('-');
+        // a region in capitals (en-GB), a script in title case (zh-Hant)
+        match p.len() {
+            2 if k == 0 || p.chars().all(|c| c.is_ascii_alphabetic()) => out.push_str(&p.to_ascii_uppercase()),
+            4 => {
+                out.push_str(&p[..1].to_ascii_uppercase());
+                out.push_str(&p[1..].to_ascii_lowercase());
+            }
+            _ => out.push_str(p),
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -250,6 +284,13 @@ mod tests {
         assert_eq!(m.bibliography.as_deref(), Some("refs.bib"));
         assert_eq!(m.citation_style.as_deref(), Some("apa"));
         assert!(m.problems.is_empty());
+        for (tag, want) in [("en", Some("en")), ("en_gb", Some("en-GB")), ("zh-hant-tw", Some("zh-Hant-TW")), ("NL", Some("nl")), ("english", None), ("e1", None), ("en-", None)] {
+            assert_eq!(language_tag(tag).as_deref(), want, "{tag}");
+        }
+        let (m, _) = split("---\nlang: de-AT\n---\n");
+        assert_eq!(m.unwrap().lang.as_deref(), Some("de-AT"));
+        let (m, _) = split("---\nlang: Deutsch\n---\n");
+        assert_eq!(m.unwrap().problems.len(), 1);
     }
 
     #[test]

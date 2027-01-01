@@ -5,7 +5,7 @@
 //! formula as an embedded formula object (`Object N/content.xml`, MathML) with an SVG
 //! picture of it as replacement for programs that cannot edit formulas.
 
-use crate::{mixed_inlines, xml_esc, Block, Document, Figure, Inline, Template};
+use crate::{mixed_inlines, tables, xml_esc, Block, Document, Figure, Inline, Template};
 use numera_core::tex;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -30,7 +30,7 @@ pub fn to_odt(doc: &Document) -> Result<Vec<u8>, String> {
     w.title_block(doc, template, &mut body);
     let mut text = String::new();
     for b in doc.blocks.iter().chain(&doc.reference_blocks()) {
-        w.block(b, &mut text, None);
+        w.top_block(b, &mut text);
     }
     if template == Template::TwoColumn {
         // the text in a two-column section, below the title block
@@ -40,13 +40,15 @@ pub fn to_odt(doc: &Document) -> Result<Vec<u8>, String> {
     }
     let content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content {NS}><office:automatic-styles>{AUTO_STYLES}</office:automatic-styles><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+<office:document-content {NS}><office:automatic-styles>{AUTO_STYLES}{}</office:automatic-styles><office:body><office:text>{body}</office:text></office:body></office:document-content>"#,
+        w.auto
     );
     let meta = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-meta {NS}><office:meta><meta:generator>Numera {}</meta:generator><dc:title>{}</dc:title>{}</office:meta></office:document-meta>"#,
+<office:document-meta {NS}><office:meta><meta:generator>Numera {}</meta:generator><dc:title>{}</dc:title><dc:language>{}</dc:language>{}</office:meta></office:document-meta>"#,
         env!("CARGO_PKG_VERSION"),
         xml_esc(doc.display_title()),
+        xml_esc(&doc.language().0),
         if doc.meta.authors.is_empty() { String::new() } else { format!("<dc:creator>{}</dc:creator>", xml_esc(&doc.meta.authors.join(", "))) }
     );
 
@@ -75,7 +77,7 @@ pub fn to_odt(doc: &Document) -> Result<Vec<u8>, String> {
     zip.write_all(b"application/vnd.oasis.opendocument.text").map_err(io)?;
     for (name, data) in [
         ("content.xml", content.into_bytes()),
-        ("styles.xml", styles().into_bytes()),
+        ("styles.xml", styles(doc).into_bytes()),
         ("meta.xml", meta.into_bytes()),
         ("settings.xml", SETTINGS.as_bytes().to_vec()),
         ("META-INF/manifest.xml", manifest.into_bytes()),
@@ -107,9 +109,24 @@ struct OdtWriter {
     tables: usize,
     /// Two columns: numbered equations use the narrower tab stops.
     narrow: bool,
+    /// Automatic styles made while writing (table and column widths, smaller type).
+    auto: String,
+    auto_names: std::collections::HashSet<String>,
+    /// Set by a table too wide for an upright page: its block goes on a landscape page.
+    turn: bool,
+    /// Where the last block of the text starts, if it is code: code goes on the landscape
+    /// page of its output.
+    code_at: Option<usize>,
 }
 
-const AUTO_STYLES: &str = r#"<style:style style:name="Sect_columns" style:family="section"><style:section-properties text:dont-balance-text-columns="false"><style:columns fo:column-count="2" fo:column-gap="0.7cm"/></style:section-properties></style:style><style:style style:name="P_title_page_end" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:break-after="page"/></style:style><style:style style:name="T_strike" style:family="text"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single"/></style:style><style:style style:name="fr_formula" style:family="graphic" style:parent-style-name="Formula"><style:graphic-properties style:vertical-pos="from-top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><style:style style:name="fr_figure" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:vertical-pos="top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><text:list-style style:name="L_bullet"><text:list-level-style-bullet text:level="1" text:bullet-char="•"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-bullet><text:list-level-style-bullet text:level="2" text:bullet-char="◦"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-bullet></text:list-style><text:list-style style:name="L_number"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-number><text:list-level-style-number text:level="2" style:num-suffix="." style:num-format="a"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>"#;
+/// The text width in points: A4 with 2 cm margins, upright and landscape; a column of two.
+const TEXT_PT: f64 = 17.0 / 2.54 * 72.0;
+const TURNED_PT: f64 = 25.7 / 2.54 * 72.0;
+const COLUMN_PT: f64 = 8.15 / 2.54 * 72.0;
+/// Cell padding on each side, in em.
+const CELL_PAD_EM: f64 = 0.25;
+
+const AUTO_STYLES: &str = r#"<style:style style:name="Sect_columns" style:family="section"><style:section-properties text:dont-balance-text-columns="false"><style:columns fo:column-count="2" fo:column-gap="0.7cm"/></style:section-properties></style:style><style:style style:name="P_landscape" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Landscape"><style:paragraph-properties fo:margin-top="0cm" fo:margin-bottom="0cm"/><style:text-properties fo:font-size="2pt"/></style:style><style:style style:name="P_portrait" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Standard"><style:paragraph-properties fo:margin-top="0cm" fo:margin-bottom="0cm"/><style:text-properties fo:font-size="2pt"/></style:style><style:style style:name="P_title_page_end" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:break-after="page"/></style:style><style:style style:name="T_strike" style:family="text"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single"/></style:style><style:style style:name="fr_formula" style:family="graphic" style:parent-style-name="Formula"><style:graphic-properties style:vertical-pos="from-top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><style:style style:name="fr_figure" style:family="graphic" style:parent-style-name="Graphics"><style:graphic-properties style:vertical-pos="top" style:vertical-rel="baseline" fo:padding="0cm" fo:border="none"/></style:style><text:list-style style:name="L_bullet"><text:list-level-style-bullet text:level="1" text:bullet-char="•"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-bullet><text:list-level-style-bullet text:level="2" text:bullet-char="◦"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-bullet></text:list-style><text:list-style style:name="L_number"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.635cm" fo:text-indent="-0.635cm" fo:margin-left="0.635cm"/></style:list-level-properties></text:list-level-style-number><text:list-level-style-number text:level="2" style:num-suffix="." style:num-format="a"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="1.27cm" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>"#;
 
 /// Text of a code-like block as paragraphs, keeping spaces and tabs.
 fn preformatted(text: &str, style: &str, out: &mut String) {
@@ -152,6 +169,131 @@ fn cm(px: f64) -> f64 {
 }
 
 impl OdtWriter {
+    /// Add an automatic style once.
+    fn style(&mut self, name: &str, xml: impl FnOnce() -> String) {
+        if self.auto_names.insert(name.to_string()) {
+            self.auto.push_str(&xml());
+        }
+    }
+
+    /// A paragraph style like `parent` in a smaller font, aligned `l`, `c` or `r`.
+    fn sized(&mut self, parent: &str, size: f64, align: char) -> String {
+        let name = format!("{parent}_{}{}", (size * 10.0).round(), if align == 'l' { String::new() } else { format!("_{align}") });
+        let align = match align {
+            'r' => r#"<style:paragraph-properties fo:text-align="end"/>"#,
+            'c' => r#"<style:paragraph-properties fo:text-align="center"/>"#,
+            _ => "",
+        };
+        self.style(&name, || {
+            format!(r#"<style:style style:name="{name}" style:family="paragraph" style:parent-style-name="{parent}">{align}<style:text-properties fo:font-size="{size}pt"/></style:style>"#)
+        });
+        name
+    }
+
+    /// A block of the text; one with a table too wide for an upright page goes on a page
+    /// of its own in landscape, with the code before it.
+    fn top_block(&mut self, b: &Block, out: &mut String) {
+        let start = out.len();
+        self.turn = false;
+        self.block(b, out, None);
+        let code_at = self.code_at.take();
+        let code = matches!(b, Block::Code(_) | Block::Listing(_));
+        if code {
+            self.code_at = Some(start);
+        }
+        if self.turn {
+            let s = out.split_off(if code { start } else { code_at.unwrap_or(start) });
+            let _ = write!(out, r#"<text:p text:style-name="P_landscape"/>{s}<text:p text:style-name="P_portrait"/>"#);
+        }
+    }
+
+    /// A table of cells already in ODF markup, columns `cols_em` wide, fitted to the page
+    /// at `base` points; left-aligned and indented (output) or centred.
+    fn table(&mut self, head: &[String], rows: &[Vec<String>], cols_em: &[f64], align: &[char], (base, indent): (f64, bool), out: &mut String) {
+        self.tables += 1;
+        let n = self.tables;
+        let cols = cols_em.len().max(1);
+        // LibreOffice's fonts run a little wider than the estimate; room for the borders
+        let cols_em: Vec<f64> = cols_em.iter().map(|w| w * 1.08 + 0.2).collect();
+        let cols_em = cols_em.as_slice();
+        let (width, turned) = if self.narrow { (COLUMN_PT, None) } else { (TEXT_PT, Some(TURNED_PT)) };
+        let f = tables::fit(cols_em, CELL_PAD_EM, base, width, turned);
+        self.turn |= f.turn;
+        let avail = if f.turn { TURNED_PT } else { width } - if indent { 10.0 } else { 0.0 };
+        let col_pt: Vec<f64> = (0..cols).map(|k| (cols_em.get(k).copied().unwrap_or(1.0) + 2.0 * CELL_PAD_EM) * f.size * 1.04).collect();
+        let total: f64 = col_pt.iter().sum();
+        let scale = (avail / total).min(1.0);
+        let cm = |pt: f64| pt * scale / 72.0 * 2.54;
+        let placement = if indent { r#"table:align="left" fo:margin-left="0.35cm""# } else { r#"table:align="center""# };
+        let mut styles = format!(
+            r#"<style:style style:name="Tbl{n}" style:family="table"><style:table-properties style:width="{:.3}cm" {placement} fo:margin-top="0.1cm" fo:margin-bottom="0.25cm"/></style:style>"#,
+            cm(total)
+        );
+        for (k, w) in col_pt.iter().enumerate() {
+            let _ = write!(styles, r#"<style:style style:name="Tbl{n}.C{k}" style:family="table-column"><style:table-column-properties style:column-width="{:.3}cm"/></style:style>"#, cm(*w));
+        }
+        self.auto.push_str(&styles);
+        // padding that scales with the font
+        let cell = format!("Tbl_cell_{}", (f.size * 10.0).round());
+        let pad = CELL_PAD_EM * f.size / 72.0 * 2.54;
+        self.style(&cell, || {
+            format!(
+                r#"<style:style style:name="{cell}" style:family="table-cell"><style:table-cell-properties fo:border="0.5pt solid #aaaaaa" fo:padding-top="{:.3}cm" fo:padding-bottom="{:.3}cm" fo:padding-left="{pad:.3}cm" fo:padding-right="{pad:.3}cm"/></style:style>"#,
+                pad * 0.5,
+                pad * 0.5
+            )
+        });
+        let _ = write!(out, r#"<table:table table:name="Table{n}" table:style-name="Tbl{n}">"#);
+        for k in 0..cols {
+            let _ = write!(out, r#"<table:table-column table:style-name="Tbl{n}.C{k}"/>"#);
+        }
+        let head_style = self.sized("Table_20_Heading", f.size, 'l');
+        let styles: Vec<String> = (0..cols).map(|k| self.sized("Table_20_Contents", f.size, align.get(k).copied().unwrap_or('l'))).collect();
+        let row = |cells: &[String], style: &dyn Fn(usize) -> String, out: &mut String| {
+            out.push_str("<table:table-row>");
+            for k in 0..cols {
+                let _ = write!(
+                    out,
+                    r#"<table:table-cell table:style-name="{cell}" office:value-type="string"><text:p text:style-name="{}">{}</text:p></table:table-cell>"#,
+                    style(k),
+                    cells.get(k).map_or("", String::as_str)
+                );
+            }
+            out.push_str("</table:table-row>");
+        };
+        if !head.is_empty() {
+            // repeated at the top of each page
+            out.push_str("<table:table-header-rows>");
+            row(head, &|_| head_style.clone(), out);
+            out.push_str("</table:table-header-rows>");
+        }
+        for r in rows {
+            row(r, &|k| styles[k].clone(), out);
+        }
+        out.push_str("</table:table>");
+    }
+
+    /// A cell's text output; the tables printed in it become tables, and lines too long for
+    /// the page are set smaller.
+    fn output(&mut self, text: &str, out: &mut String) {
+        let width = if self.narrow { COLUMN_PT } else { TEXT_PT } - 10.0;
+        for p in tables::output_parts(text) {
+            match p {
+                tables::OutPart::Text(t) => {
+                    let size = tables::mono_size(&t, 9.0, width);
+                    let style = if size < 9.0 { self.sized("Numera_20_Output", size, 'l') } else { "Numera_20_Output".to_string() };
+                    preformatted(&t, &style, out);
+                }
+                tables::OutPart::Table(t) => {
+                    let cols_em = tables::column_em(&t.head, &t.rows);
+                    let head: Vec<String> = t.head.iter().map(|c| xml_esc(c)).collect();
+                    let rows: Vec<Vec<String>> = t.rows.iter().map(|r| r.iter().map(|c| xml_esc(c)).collect()).collect();
+                    self.table(&head, &rows, &cols_em, &t.align(), (10.0, true), out);
+                }
+            }
+        }
+    }
+
     fn formula(&mut self, src: &str, display: bool) -> String {
         if src.trim().is_empty() {
             return String::new();
@@ -197,7 +339,7 @@ impl OdtWriter {
         format!(
             r#"<text:p text:style-name="{style}"><draw:frame draw:style-name="fr_figure" draw:name="Figure {n}" text:anchor-type="as-char" svg:width="{wcm:.3}cm" svg:height="{hcm:.3}cm" draw:z-index="0"><draw:image xlink:href="{path}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad" draw:mime-type="{}"/><svg:title>{}</svg:title></draw:frame></text:p>{caption}"#,
             f.format.mime(),
-            xml_esc(&f.alt)
+            xml_esc(&f.alt_text())
         )
     }
 
@@ -308,7 +450,7 @@ impl OdtWriter {
                 let _ = write!(out, r#"<text:p text:style-name="{style}">{mark}<text:tab/>{f}<text:tab/>({number})</text:p>"#);
             }
             Block::Code(c) | Block::Listing(c) => preformatted(c, "Numera_20_Code", out),
-            Block::Output(c) => preformatted(c, "Numera_20_Output", out),
+            Block::Output(c) => self.output(c, out),
             Block::Error(c) => preformatted(c, "Numera_20_Error", out),
             Block::Figure(f) => {
                 let s = self.figure(f);
@@ -347,36 +489,25 @@ impl OdtWriter {
                 let _ = write!(out, r#"<text:p text:style-name="Table">{mark}{}{sep}{text}</text:p>"#, xml_esc(&c.prefix()));
                 self.block(body, out, para_style);
             }
-            Block::Table { head, rows } => {
-                self.tables += 1;
-                let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
-                let _ = write!(out, r#"<table:table table:name="Table{}"><table:table-column table:number-columns-repeated="{cols}"/>"#, self.tables);
-                let row = |w: &mut Self, cells: &[Vec<Inline>], style: &str, out: &mut String| {
-                    out.push_str("<table:table-row>");
-                    for k in 0..cols {
-                        let c = cells.get(k).map(|c| w.inlines(c)).unwrap_or_default();
-                        let _ = write!(
-                            out,
-                            r#"<table:table-cell office:value-type="string"><text:p text:style-name="{style}">{c}</text:p></table:table-cell>"#
-                        );
-                    }
-                    out.push_str("</table:table-row>");
-                };
-                if !head.is_empty() {
-                    out.push_str("<table:table-header-rows>");
-                    row(self, head, "Table_20_Heading", out);
-                    out.push_str("</table:table-header-rows>");
-                }
-                for r in rows {
-                    row(self, r, "Table_20_Contents", out);
-                }
-                out.push_str("</table:table>");
+            Block::Table { head, rows, align } => {
+                let plain = |r: &[Vec<Inline>]| r.iter().map(|c| crate::plain_text(c)).collect::<Vec<_>>();
+                let cols_em = tables::column_em(&plain(head), &rows.iter().map(|r| plain(r)).collect::<Vec<_>>());
+                let h: Vec<String> = head.iter().map(|c| self.inlines(c)).collect();
+                let r: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| self.inlines(c)).collect()).collect();
+                self.table(&h, &r, &cols_em, align, (BODY_PT, false), out);
             }
         }
     }
 }
 
-fn styles() -> String {
+fn styles(doc: &Document) -> String {
+    // the text's language, for spelling, hyphenation and screen readers
+    let (_, lang, region) = doc.language();
+    let country = match (region, doc.meta.lang.is_none()) {
+        (Some(r), _) => format!(r#" fo:country="{r}""#),
+        (None, true) => r#" fo:country="US""#.to_string(),
+        (None, false) => String::new(),
+    };
     format!(
         r##"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-styles {NS}>
@@ -386,7 +517,7 @@ fn styles() -> String {
 <style:font-face style:name="Liberation Mono" svg:font-family="'Liberation Mono'" style:font-family-generic="modern" style:font-pitch="fixed"/>
 </office:font-face-decls>
 <office:styles>
-<style:default-style style:family="paragraph"><style:paragraph-properties fo:hyphenation-ladder-count="no-limit" style:writing-mode="page"/><style:text-properties style:font-name="Liberation Serif" fo:font-size="{BODY_PT}pt" fo:language="en" fo:country="US" fo:hyphenate="false"/></style:default-style>
+<style:default-style style:family="paragraph"><style:paragraph-properties fo:hyphenation-ladder-count="no-limit" style:writing-mode="page"/><style:text-properties style:font-name="Liberation Serif" fo:font-size="{BODY_PT}pt" fo:language="{lang}"{country} fo:hyphenate="false"/></style:default-style>
 <style:default-style style:family="graphic"><style:graphic-properties style:wrap="none" style:flow-with-text="false"/></style:default-style>
 <style:style style:name="Standard" style:family="paragraph" style:class="text"/>
 <style:style style:name="Text_20_body" style:display-name="Text body" style:family="paragraph" style:parent-style-name="Standard" style:class="text"><style:paragraph-properties fo:margin-top="0cm" fo:margin-bottom="0.22cm" fo:line-height="120%" fo:text-align="justify"/></style:style>
@@ -432,8 +563,9 @@ fn styles() -> String {
 </office:styles>
 <office:automatic-styles>
 <style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="21.001cm" fo:page-height="29.7cm" style:print-orientation="portrait" fo:margin-top="2cm" fo:margin-bottom="2cm" fo:margin-left="2cm" fo:margin-right="2cm"/></style:page-layout>
+<style:page-layout style:name="pm2"><style:page-layout-properties fo:page-width="29.7cm" fo:page-height="21.001cm" style:print-orientation="landscape" fo:margin-top="2cm" fo:margin-bottom="2cm" fo:margin-left="2cm" fo:margin-right="2cm"/></style:page-layout>
 </office:automatic-styles>
-<office:master-styles><style:master-page style:name="Standard" style:page-layout-name="pm1"/></office:master-styles>
+<office:master-styles><style:master-page style:name="Standard" style:page-layout-name="pm1"/><style:master-page style:name="Landscape" style:page-layout-name="pm2"/></office:master-styles>
 </office:document-styles>"##
     )
 }

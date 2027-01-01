@@ -1103,4 +1103,28 @@ ans = 3×2 table
     M          12
     L          15
     M          11</pre>
+
+<pre class="ex" data-fn="sortrows">S = ["pear" "3"; "Apple" "1"; "apple" "2"; missing "0"];
+sortrows(S)              % by character code: "Apple" before "apple"; missing last
+[B, i] = sortrows(S, -1) % descending by the first column</pre>
+<pre class="out">ans = 4×2 string array
+
+    "Apple"      "1"
+    "apple"      "2"
+    "pear"       "3"
+    &lt;missing&gt;    "0"
+
+B = 4×2 string array
+
+    &lt;missing&gt;    "0"
+    "pear"       "3"
+    "apple"      "2"
+    "Apple"      "1"
+
+i =
+
+   4
+   1
+   3
+   2</pre>
 `);

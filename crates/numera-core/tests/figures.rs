@@ -203,3 +203,21 @@ fn console_lines_draw_into_the_figure() {
     assert_eq!(line("figure"), Vec::<usize>::new());
     assert_eq!(line("plot(1:4)"), [3]);
 }
+
+/// What a screen reader says for a figure: its title, else its axes, else what an animation
+/// ends with; the SVG carries it as its <title>.
+#[test]
+fn figures_have_a_name_for_screen_readers() {
+    let f = one("plot(1:3, [1 4 9]); title(\"Growth of $x^2$\")").remove(0);
+    assert_eq!(f.accessible_name().as_deref(), Some("Growth of x^2"));
+    // exported: a <title>, which documents read; on screen: aria-label, which shows no tooltip
+    let svg = f.to_svg_export();
+    assert!(svg[svg.find('>').unwrap() + 1..].starts_with("<title>Growth of x^2</title>"), "{}", &svg[..300.min(svg.len())]);
+    let svg = f.to_svg();
+    assert!(svg.starts_with("<svg role=\"img\" aria-label=\"Growth of x^2\" ") && !svg.contains("<title>"), "{}", &svg[..300.min(svg.len())]);
+    let f = one("plot(1:3, [1 4 9]); xlabel(\"time (s)\"); ylabel(\"height\")").remove(0);
+    assert_eq!(f.accessible_name().as_deref(), Some("height against time (s)"));
+    assert_eq!(one("plot(1:3, [1 4 9])").remove(0).accessible_name(), None);
+    let f = one("for k = 1:3\n plot(1:3, k*(1:3)); title(sprintf(\"step %d\", k)); F(k) = getframe;\nend\nmovie(F)").remove(0);
+    assert_eq!(f.accessible_name().as_deref(), Some("Animation of 3 frames, ending with: step 3"));
+}

@@ -128,6 +128,8 @@ impl Step {
 struct Schema {
     names: Vec<String>,
     numeric: Vec<bool>,
+    /// Columns of datetimes or durations (summarized by name, not by default).
+    times: BTreeSet<String>,
 }
 
 impl Schema {
@@ -192,15 +194,16 @@ impl LazyTable {
         let file = match chunks.next_chunk()? {
             Some(t) => {
                 file_units = t.units.clone();
-                Schema { numeric: t.cols.iter().map(|c| matches!(c, Column::Num(_))).collect(), names: t.names }
+                let times = t.names.iter().zip(&t.cols).filter(|(_, c)| matches!(c, Column::Time(..))).map(|(n, _)| n.clone()).collect();
+                Schema { numeric: t.cols.iter().map(|c| matches!(c, Column::Num(_))).collect(), names: t.names, times }
             }
             None if parquet => {
                 let b = ParquetRecordBatchReaderBuilder::try_new(File::open(path).map_err(|e| Error::msg(format!("cannot open \"{}\": {e}", path.display())))?)
                     .map_err(|e| crate::io_err("not a readable Parquet file", e))?;
                 let names: Vec<String> = b.schema().fields().iter().map(|f| f.name().clone()).collect();
-                Schema { numeric: vec![true; names.len()], names }
+                Schema { numeric: vec![true; names.len()], names, times: BTreeSet::new() }
             }
-            None => Schema { names: vec![], numeric: vec![] },
+            None => Schema { names: vec![], numeric: vec![], times: BTreeSet::new() },
         };
         Ok(LazyTable { path: path.to_path_buf(), parquet, size, file, file_units, steps: vec![] })
     }
@@ -224,6 +227,9 @@ impl LazyTable {
                             continue;
                         }
                         let n = if s.names.contains(name) { format!("{name}_right") } else { name.clone() };
+                        if matches!(right.cols[c], Column::Time(..)) {
+                            s.times.insert(n.clone());
+                        }
                         s.names.push(n);
                         s.numeric.push(matches!(right.cols[c], Column::Num(_)));
                     }
@@ -231,7 +237,7 @@ impl LazyTable {
                 }
                 Step::Select(cols) => {
                     let idx: Vec<usize> = cols.iter().filter_map(|c| s.index(c).ok()).collect();
-                    Schema { names: idx.iter().map(|&i| s.names[i].clone()).collect(), numeric: idx.iter().map(|&i| s.numeric[i]).collect() }
+                    Schema { names: idx.iter().map(|&i| s.names[i].clone()).collect(), numeric: idx.iter().map(|&i| s.numeric[i]).collect(), times: s.times.clone() }
                 }
                 Step::Group { by, bins, methods, data } => {
                     let mut names = binned_names(by, bins);
@@ -246,7 +252,7 @@ impl LazyTable {
                             numeric.push(true);
                         }
                     }
-                    Schema { names, numeric }
+                    Schema { names, numeric, times: s.times.clone() }
                 }
             };
         }
@@ -1052,6 +1058,9 @@ struct Agg {
     median: bool,
     /// The units of the columns read, for the result's units.
     units: std::collections::BTreeMap<String, numera_core::units::Unit>,
+    /// Data columns of datetimes or durations, and the time zones of datetimes.
+    kinds: Vec<Option<numera_core::time::TimeKind>>,
+    zones: HashMap<String, std::rc::Rc<numera_core::tz::Zone>>,
 }
 
 impl Agg {
@@ -1067,6 +1076,8 @@ impl Agg {
             acc: vec![],
             units: Default::default(),
             median: methods.iter().any(|m| m == "median"),
+            kinds: Vec::new(),
+            zones: HashMap::new(),
         }
     }
 
@@ -1076,14 +1087,36 @@ impl Agg {
         let t = &binned;
         let by: Vec<usize> = names.iter().map(|c| t.col_index(c)).collect::<Result<_>>()?;
         let mut data: Vec<&[f64]> = Vec::new();
+        let mut kinds = Vec::new();
         for name in &self.data {
             match &t.cols[t.col_index(name)?] {
-                Column::Num(v) => data.push(v),
+                Column::Num(v) => {
+                    data.push(v);
+                    kinds.push(None);
+                }
+                // datetimes and durations are numbers underneath (seconds)
+                Column::Time(k, v) => {
+                    data.push(v);
+                    kinds.push(Some(*k));
+                }
                 _ => {
                     return Err(Error::msg(format!("column `{name}` holds text, not numbers"))
                         .hint("leave it out of the data columns, or group by it"))
                 }
             }
+        }
+        if self.kinds.is_empty() {
+            for m in self.methods.iter().filter(|m| *m != "count") {
+                for (name, k) in self.data.iter().zip(&kinds) {
+                    numera_core::data::summary_kind(*k, m, name)?;
+                }
+            }
+            for name in &self.data {
+                if let Some(z) = t.zones.get(name) {
+                    self.zones.insert(name.clone(), z.clone());
+                }
+            }
+            self.kinds = kinds;
         }
         for (k, u) in &t.units {
             self.units.entry(k.clone()).or_insert_with(|| u.clone());
@@ -1129,14 +1162,27 @@ impl Agg {
         for m in self.methods.iter().filter(|m| *m != "count") {
             for (j, d) in self.data.iter().enumerate() {
                 names.push(format!("{m}_{d}"));
-                cols.push(Column::Num(self.acc.iter().map(|a| a[j].result(m)).collect()));
+                let vals: Vec<f64> = self.acc.iter().map(|a| a[j].result(m)).collect();
+                cols.push(match numera_core::data::summary_kind(self.kinds.get(j).copied().flatten(), m, d)? {
+                    Some(k) => Column::Time(k, vals),
+                    None => Column::Num(vals),
+                });
             }
         }
         // in the order groupsummary gives: by the group keys
         let mut t = Table::new(names, cols)?;
+        for m in self.methods.iter().filter(|m| *m != "count") {
+            for (j, d) in self.data.iter().enumerate() {
+                if let (Some(z), Some(numera_core::time::TimeKind::Datetime)) = (self.zones.get(d), numera_core::data::summary_kind(self.kinds.get(j).copied().flatten(), m, d)?) {
+                    t.zones.insert(format!("{m}_{d}"), z.clone());
+                }
+            }
+        }
         t.units = numera_core::data::summary_units(&self.units, &self.by, &self.methods, &self.data);
         // categorical keys stay categorical (and sort in category order)
         t.categories = keys.categories.clone();
+        // and calendar-duration keys stay calendar durations
+        t.caldurs = keys.caldurs.clone();
         let order: Vec<(usize, bool)> = (0..self.by.len()).map(|c| (c, false)).collect();
         Ok(t.sort_by(&order).label_edge_bins(&self.by, &self.bins))
     }
@@ -1387,7 +1433,7 @@ pub fn register(it: &mut Interpreter) {
                     let d = names_of(v)?;
                     for c in &d {
                         let i = s.index(c)?;
-                        if !s.numeric[i] {
+                        if !s.numeric[i] && !s.times.contains(c) {
                             return Err(Error::msg(format!("column `{c}` holds text, not numbers")));
                         }
                     }

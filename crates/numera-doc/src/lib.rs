@@ -16,6 +16,7 @@ pub mod image;
 pub mod latex;
 pub mod odt;
 pub mod pdf;
+mod tables;
 pub mod xref;
 
 /// The link target if it is safe to follow: `http`, `https`, `mailto` or a relative link
@@ -126,6 +127,19 @@ impl Caption {
 }
 
 impl Figure {
+    /// The alternative text: the image's own (a plot's title), else its caption, else
+    /// "Figure".
+    pub fn alt_text(&self) -> String {
+        if !self.alt.trim().is_empty() {
+            return self.alt.clone();
+        }
+        match &self.caption {
+            Some(c) if !plain_text(&c.text).trim().is_empty() => plain_text(&c.text),
+            Some(c) => c.prefix(),
+            None => "Figure".into(),
+        }
+    }
+
     /// Size in CSS pixels, if the image says so (SVG width/height or the PNG header).
     pub fn pixel_size(&self) -> Option<(f64, f64)> {
         match self.format {
@@ -170,7 +184,8 @@ pub enum Block {
     List { ordered: bool, start: u64, items: Vec<Vec<Block>> },
     Quote(Vec<Block>),
     Rule,
-    Table { head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>> },
+    /// A table from the text; `align` is each column's alignment: `l`, `c` or `r`.
+    Table { head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>>, align: Vec<char> },
     /// A numbered table: a [`Block::Table`] from the text, or the text output of a code cell
     /// labelled `tbl:`, with its caption above it.
     Captioned { caption: Caption, body: Box<Block> },
@@ -271,8 +286,10 @@ impl Document {
             if let Some(e) = c.error.as_ref().filter(|e| !e.trim().is_empty()) {
                 blocks.push(Block::Error(e.trim_end().to_string()));
             }
-            for (i, svg) in c.figures.iter().enumerate() {
-                let b = figure_block(svg.as_bytes().to_vec(), ImageFormat::Svg, format!("Figure {}", i + 1));
+            for svg in &c.figures {
+                // alternative text: the plot's own name for itself (its title); see Figure::alt_text
+                let alt = svg_title(svg).unwrap_or_default();
+                let b = figure_block(svg.as_bytes().to_vec(), ImageFormat::Svg, alt);
                 blocks.push(with_code_caption(b, &mut caption));
             }
         }
@@ -392,6 +409,15 @@ impl Document {
         out
     }
 
+    /// The language of the text (`lang:` in the front matter), English if it does not say:
+    /// the tag, its language and its region (`en-GB` → `en`, `GB`).
+    pub fn language(&self) -> (String, String, Option<String>) {
+        let tag = self.meta.lang.clone().unwrap_or_else(|| "en".to_string());
+        let lang = tag.split('-').next().unwrap_or("en").to_string();
+        let region = tag.split('-').skip(1).find(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic())).map(str::to_string);
+        (tag, lang, region)
+    }
+
     /// The title from the first level-1 heading, if any.
     pub fn first_heading(&self) -> Option<String> {
         self.blocks.iter().find_map(|b| match b {
@@ -441,7 +467,7 @@ fn cite_block(b: &mut Block, bib: &Bibliography, n: &mut bib::Numbering) {
         Block::Heading(_, inl) | Block::Para(inl) => *inl = cite_inlines(std::mem::take(inl), bib, n),
         Block::List { items, .. } => items.iter_mut().flatten().for_each(|b| cite_block(b, bib, n)),
         Block::Quote(inner) => inner.iter_mut().for_each(|b| cite_block(b, bib, n)),
-        Block::Table { head, rows } => {
+        Block::Table { head, rows, .. } => {
             for c in head.iter_mut().chain(rows.iter_mut().flatten()) {
                 *c = cite_inlines(std::mem::take(c), bib, n);
             }
@@ -461,7 +487,7 @@ fn ref_block(b: &mut Block, refs: &xref::Refs, placed: &Placed) {
         Block::Figure(Figure { caption: Some(c), .. }) => c.text = ref_inlines(std::mem::take(&mut c.text), refs, placed),
         Block::List { items, .. } => items.iter_mut().flatten().for_each(|b| ref_block(b, refs, placed)),
         Block::Quote(inner) => inner.iter_mut().for_each(|b| ref_block(b, refs, placed)),
-        Block::Table { head, rows } => {
+        Block::Table { head, rows, .. } => {
             for c in head.iter_mut().chain(rows.iter_mut().flatten()) {
                 *c = ref_inlines(std::mem::take(c), refs, placed);
             }
@@ -635,6 +661,17 @@ fn figure_block(data: Vec<u8>, format: ImageFormat, alt: String) -> Block {
     Block::Figure(Figure { data, format, alt, caption: None })
 }
 
+/// The `<title>` right inside an SVG's root element (a plot's title, see
+/// `Figure::accessible_name`).
+pub fn svg_title(svg: &str) -> Option<String> {
+    let open = svg.find("<svg")?;
+    let after = open + svg[open..].find('>')? + 1;
+    let rest = svg[after..].trim_start().strip_prefix("<title>")?;
+    let t = &rest[..rest.find("</title>")?];
+    let t = t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    (!t.trim().is_empty()).then(|| t.trim().to_string())
+}
+
 /// The LaTeX source of a `show()` SVG (its `aria-label`).
 fn math_source(svg: &str) -> Option<String> {
     let head = &svg[svg.find("<svg")?..];
@@ -786,7 +823,17 @@ impl<'p> Builder<'p> {
                     }
                     out.push(Block::List { ordered: start.is_some(), start: start.unwrap_or(1), items });
                 }
-                Event::Start(Tag::Table(_)) => out.push(self.table(it)),
+                Event::Start(Tag::Table(aligns)) => {
+                    let align = aligns
+                        .iter()
+                        .map(|a| match a {
+                            pulldown_cmark::Alignment::Right => 'r',
+                            pulldown_cmark::Alignment::Center => 'c',
+                            _ => 'l',
+                        })
+                        .collect();
+                    out.push(self.table(it, align))
+                }
                 Event::Rule => out.push(Block::Rule),
                 Event::Html(h) => self.marker(&h),
                 _ => {}
@@ -804,7 +851,7 @@ impl<'p> Builder<'p> {
         }
     }
 
-    fn table(&mut self, it: &mut Events) -> Block {
+    fn table(&mut self, it: &mut Events, align: Vec<char>) -> Block {
         let mut head = Vec::new();
         let mut rows = Vec::new();
         let mut cur: Vec<Vec<Inline>> = Vec::new();
@@ -820,7 +867,7 @@ impl<'p> Builder<'p> {
                 _ => {}
             }
         }
-        Block::Table { head, rows }
+        Block::Table { head, rows, align }
     }
 
     fn pieces(&mut self, it: &mut Events, end: TagEnd) -> Vec<Piece> {
@@ -956,7 +1003,11 @@ impl<'p> Builder<'p> {
         let candidates: Vec<std::path::PathBuf> =
             if self.dirs.is_empty() { vec![Path::new(url).to_path_buf()] } else { self.dirs.iter().map(|d| d.join(url)).collect() };
         match candidates.iter().find_map(|p| std::fs::read(p).ok()) {
-            Some(data) => figure_block(data, format, alt),
+            Some(data) => {
+                // an image without alternative text: a plot's title, if it is one
+                let alt = if alt.trim().is_empty() && format == ImageFormat::Svg { std::str::from_utf8(&data).ok().and_then(svg_title).unwrap_or(alt) } else { alt };
+                figure_block(data, format, alt)
+            }
             None => missing("file not found"),
         }
     }

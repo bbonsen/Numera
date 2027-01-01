@@ -19,7 +19,7 @@
 //!
 //! Overleaf and latexmk run BibTeX or Biber by themselves.
 
-use crate::{bib, mixed_inlines, Block, Document, Figure, ImageFormat, Inline, Template};
+use crate::{bib, mixed_inlines, tables, Block, Document, Figure, ImageFormat, Inline, Template};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::io::Write as _;
@@ -35,6 +35,8 @@ const PREAMBLE: &str = r"\usepackage{iftex}
 \fi
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}
+% alternative text of figures (the key is new in LaTeX 2021; older versions ignore it)
+\makeatletter\@ifundefined{KV@Gin@alt}{\define@key{Gin}{alt}{}}{}\makeatother
 \usepackage{float}
 \usepackage{xcolor}
 \usepackage{fancyvrb}
@@ -160,12 +162,21 @@ pub fn to_latex_with(doc: &Document, stem: &str, opts: LatexOptions) -> Result<V
     let bib = doc.bib.as_ref().filter(|b| opts.citations != Citations::Text && !b.cited.is_empty());
     let author_year = bib.is_some_and(|b| bib::Numbering::new(b, &b.cited).is_author_year());
     let citations = if bib.is_some() { opts.citations } else { Citations::Text };
-    let mut w = LatexWriter { stem: stem.to_string(), files: Vec::new(), out: String::new(), template: doc.template(), citations };
+    let mut w = LatexWriter {
+        stem: stem.to_string(),
+        files: Vec::new(),
+        out: String::new(),
+        template: doc.template(),
+        citations,
+        packages: BTreeSet::new(),
+        turn: false,
+        code_at: None,
+    };
     let mut body = String::new();
     std::mem::swap(&mut w.out, &mut body);
     w.title_block(doc);
     for b in &doc.blocks {
-        w.block(b)?;
+        w.top_block(b)?;
     }
     w.references(doc);
     std::mem::swap(&mut w.out, &mut body);
@@ -185,6 +196,14 @@ pub fn to_latex_with(doc: &Document, stem: &str, opts: LatexOptions) -> Result<V
         Citations::Text => "compile with pdflatex or lualatex",
     };
     let mut tex = format!("% Exported from Numera {}; {how}.\n{class}\n{PREAMBLE}{margins}\n", env!("CARGO_PKG_VERSION"));
+    // long tables break over pages with their heading; wide ones go on a landscape page
+    for p in &w.packages {
+        let _ = writeln!(tex, "\\usepackage{{{p}}}");
+    }
+    if w.template != Template::Report {
+        // headings without numbers that still make PDF bookmarks
+        tex.push_str("\\setcounter{secnumdepth}{0}\n");
+    }
     if let Some(b) = bib {
         // before hyperref: natbib with numbers in square brackets or (Author, year); biblatex
         // numbered in order of citation, or author-year
@@ -205,9 +224,10 @@ pub fn to_latex_with(doc: &Document, stem: &str, opts: LatexOptions) -> Result<V
     let authors = doc.meta.authors.join(", ");
     let _ = writeln!(
         tex,
-        "\\usepackage[colorlinks=true,linkcolor=numeralink,urlcolor=numeralink,citecolor=numeralink,pdftitle={{{}}},pdfauthor={{{}}}]{{hyperref}}\n\\setlength{{\\parskip}}{{0.5em}}\n\\setlength{{\\parindent}}{{0pt}}\n\n\\begin{{document}}\n",
+        "\\usepackage[colorlinks=true,linkcolor=numeralink,urlcolor=numeralink,citecolor=numeralink,pdftitle={{{}}},pdfauthor={{{}}},pdflang={{{}}}]{{hyperref}}\n\\setlength{{\\parskip}}{{0.5em}}\n\\setlength{{\\parindent}}{{0pt}}\n\n\\begin{{document}}\n",
         pdf_string(&crate::plain_text(&mixed_inlines(doc.display_title()))),
-        pdf_string(&authors)
+        pdf_string(&authors),
+        doc.language().0
     );
     tex.push_str(&body);
     tex.push_str("\\end{document}\n");
@@ -249,6 +269,22 @@ struct LatexWriter {
     template: Template,
     /// How citations and the reference list are written.
     citations: Citations,
+    /// Packages the text needs beyond the preamble's (longtable, pdflscape).
+    packages: BTreeSet<&'static str>,
+    /// Set by a table too wide for an upright page: its block goes on a landscape page.
+    turn: bool,
+    /// Where the last block of the text starts, if it is code: code goes on the landscape
+    /// page of its output.
+    code_at: Option<usize>,
+}
+
+/// The font size commands and the sizes they give with a base size of 11 pt and 10 pt.
+const SIZES_11: &[(f64, &str)] = &[(11.0, ""), (10.0, "\\small"), (9.0, "\\footnotesize"), (8.0, "\\scriptsize"), (6.0, "\\tiny")];
+const SIZES_10: &[(f64, &str)] = &[(10.0, ""), (9.0, "\\small"), (8.0, "\\footnotesize"), (7.0, "\\scriptsize"), (5.0, "\\tiny")];
+
+/// The largest size command no larger than `pt` (the smallest there is if none is).
+fn size_command(sizes: &[(f64, &'static str)], pt: f64) -> &'static str {
+    sizes.iter().find(|(s, _)| *s <= pt + 0.01).or(sizes.last()).map_or("", |(_, c)| c)
 }
 
 /// natbib commands for one citation: `\citep{a,b}`, `\citep[p.~4]{a}`, `\citet{a}` in the
@@ -432,11 +468,12 @@ impl LatexWriter {
             (Template::Report, 3) => "subsection",
             (Template::Report, 4) => "subsubsection",
             (Template::Report, _) => "paragraph",
-            (_, 1) => "section*",
-            (_, 2) => "subsection*",
-            (_, 3) => "subsubsection*",
-            (_, 4) => "paragraph*",
-            _ => "subparagraph*",
+            // not numbered (secnumdepth 0), but in the PDF bookmarks
+            (_, 1) => "section",
+            (_, 2) => "subsection",
+            (_, 3) => "subsubsection",
+            (_, 4) => "paragraph",
+            _ => "subparagraph",
         }
     }
 
@@ -456,7 +493,7 @@ impl LatexWriter {
             Some((w, _)) if w < 500.0 => (w / 640.0 * 0.85).max(0.3),
             _ => 0.85,
         };
-        let _ = writeln!(self.out, "\\begin{{figure}}[H]\n\\centering\n\\includegraphics[width={width:.2}\\linewidth]{{{name}}}");
+        let _ = writeln!(self.out, "\\begin{{figure}}[H]\n\\centering\n\\includegraphics[width={width:.2}\\linewidth,alt={{{}}}]{{{name}}}", pdf_string(&f.alt_text()));
         if let Some(c) = &f.caption {
             // our own number, so that it matches the app and the other exports
             let _ = writeln!(self.out, "\\setcounter{{figure}}{{{}}}\n\\caption{{{}}}", c.number - 1, self.inlines(&c.text));
@@ -466,6 +503,129 @@ impl LatexWriter {
         }
         self.out.push_str("\\end{figure}\n\n");
         Ok(())
+    }
+
+    /// A block of the text; one with a table too wide for an upright page goes on a
+    /// landscape page (with the code before it).
+    fn top_block(&mut self, b: &Block) -> Result<(), String> {
+        let start = self.out.len();
+        self.turn = false;
+        self.block(b)?;
+        let code_at = self.code_at.take();
+        let code = matches!(b, Block::Code(_) | Block::Listing(_));
+        if code {
+            self.code_at = Some(start);
+        }
+        if self.turn && self.template != Template::TwoColumn {
+            self.packages.insert("pdflscape");
+            let s = self.out.split_off(if code { start } else { code_at.unwrap_or(start) });
+            let _ = writeln!(self.out, "\\begin{{landscape}}\n{}\n\\end{{landscape}}\n", s.trim_end());
+        }
+        Ok(())
+    }
+
+    /// The base font size and size commands, and the text width upright and on a page
+    /// turned sideways (both columns for two columns), in points.
+    fn page(&self) -> (f64, &'static [(f64, &'static str)], f64, f64) {
+        match self.template {
+            Template::TwoColumn => (10.0, SIZES_10, (595.28 - 2.0 * 48.19 - 19.84) / 2.0, 595.28 - 2.0 * 48.19),
+            _ => (11.0, SIZES_11, 595.28 - 2.0 * 65.2, 841.89 - 2.0 * 65.2),
+        }
+    }
+
+    /// A verbatim environment; long lines in a smaller font.
+    fn verbatim(&mut self, env: &str, text: &str) {
+        let (base, sizes, width, _) = self.page();
+        // the environments are \small, one step below the text
+        let small = sizes[1].0;
+        let size = tables::mono_size(text, small, width - 10.0);
+        let opt = if size < small { format!("[fontsize={}]", size_command(sizes, size)) } else { String::new() };
+        let _ = base;
+        let _ = writeln!(self.out, "\\begin{{{env}}}{opt}\n{}\n\\end{{{env}}}\n", verbatim(text));
+    }
+
+    /// A cell's text output: text in verbatim, the tables printed in it as tables; `caption`
+    /// goes on the first table.
+    fn output(&mut self, text: &str, mut caption: Option<(usize, String)>) {
+        for p in tables::output_parts(text) {
+            match p {
+                tables::OutPart::Text(t) => self.verbatim("numeraoutput", &t),
+                tables::OutPart::Table(t) => {
+                    let head: Vec<String> = t.head.iter().map(|c| escape(c)).collect();
+                    let rows: Vec<Vec<String>> = t.rows.iter().map(|r| r.iter().map(|c| escape(c)).collect()).collect();
+                    let em = tables::column_em(&t.head, &t.rows);
+                    self.table(&head, &rows, &em, &t.align(), caption.take(), true);
+                }
+            }
+        }
+    }
+
+    /// The cells of a table from the text as LaTeX, and its columns' widths in em.
+    fn md_cells(&self, head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]) -> (Vec<String>, Vec<Vec<String>>, Vec<f64>) {
+        let plain = |r: &[Vec<Inline>]| r.iter().map(|c| crate::plain_text(c)).collect::<Vec<_>>();
+        let em = tables::column_em(&plain(head), &rows.iter().map(|r| plain(r)).collect::<Vec<_>>());
+        let h = head.iter().map(|c| self.inlines(c)).collect();
+        let r = rows.iter().map(|r| r.iter().map(|c| self.inlines(c)).collect()).collect();
+        (h, r, em)
+    }
+
+    fn md_table(&mut self, head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>], align: &[char], caption: Option<(usize, String)>) {
+        let (h, r, em) = self.md_cells(head, rows);
+        self.table(&h, &r, &em, align, caption, false);
+    }
+
+    /// The column specification and heading row of a table.
+    fn spec_and_head(head: &[String], cols: usize, align: &[char]) -> (String, String) {
+        let spec: String = (0..cols).map(|k| align.get(k).copied().filter(|a| "lcr".contains(*a)).unwrap_or('l')).collect();
+        let h: Vec<String> = (0..cols).map(|k| head.get(k).map_or(String::new(), |c| format!("\\textbf{{{c}}}"))).collect();
+        (spec, if head.is_empty() { String::new() } else { format!("{} \\\\\n\\hline\n", h.join(" & ")) })
+    }
+
+    fn body_rows(rows: &[Vec<String>], cols: usize) -> String {
+        let mut o = String::new();
+        for r in rows {
+            let cells: Vec<&str> = (0..cols).map(|k| r.get(k).map_or("", String::as_str)).collect();
+            let _ = writeln!(o, "{} \\\\", cells.join(" & "));
+        }
+        o
+    }
+
+    /// A `tabular` (it does not break over pages) and the size command it is set in.
+    fn tabular(&mut self, head: &[String], rows: &[Vec<String>], em: &[f64], align: &[char]) -> (String, &'static str) {
+        let (base, sizes, width, _) = self.page();
+        let f = tables::fit(em, 0.55, base, width, None);
+        let cols = em.len().max(1);
+        let (spec, h) = Self::spec_and_head(head, cols, align);
+        (format!("\\begin{{tabular}}{{{spec}}}\n\\hline\n{h}{}\\hline\n\\end{{tabular}}", Self::body_rows(rows, cols)), size_command(sizes, f.size))
+    }
+
+    /// A table: a `longtable` that breaks over pages with its heading repeated, set smaller
+    /// when wide or on a landscape page when very wide; left-aligned for output. With two
+    /// columns (where longtable cannot go) a `tabular`, across both columns when wide.
+    /// `caption` is the table's number and its `\caption` (with label).
+    fn table(&mut self, head: &[String], rows: &[Vec<String>], em: &[f64], align: &[char], caption: Option<(usize, String)>, left: bool) {
+        let (base, sizes, width, turned) = self.page();
+        let cols = em.len().max(1);
+        let f = tables::fit(em, 0.55, base, width, Some(turned));
+        let size = size_command(sizes, f.size);
+        let (spec, h) = Self::spec_and_head(head, cols, align);
+        let body = Self::body_rows(rows, cols);
+        if self.template == Template::TwoColumn {
+            let env = if f.turn { "table*" } else { "table" };
+            let place = if f.turn { "t" } else { "H" };
+            let cap = caption.map(|(n, c)| format!("\\setcounter{{table}}{{{}}}\n{c}\n", n - 1)).unwrap_or_default();
+            let _ = writeln!(self.out, "\\begin{{{env}}}[{place}]\n\\centering\n{cap}{size}\n\\begin{{tabular}}{{{spec}}}\n\\hline\n{h}{body}\\hline\n\\end{{tabular}}\n\\end{{{env}}}\n");
+            return;
+        }
+        self.packages.insert("longtable");
+        self.turn |= f.turn;
+        let pos = if left { "[l]" } else { "" };
+        // our own number: the counter is set before the table, \caption must come first in its row
+        let (counter, first) = match caption {
+            Some((n, c)) => (format!("\\setcounter{{table}}{{{}}}\n", n - 1), format!("{c}\\\\\n\\hline\n{h}\\endfirsthead\n\\hline\n{h}\\endhead\n")),
+            None => (String::new(), format!("\\hline\n{h}\\endhead\n")),
+        };
+        let _ = writeln!(self.out, "{counter}\\begingroup{size}\n\\begin{{longtable}}{pos}{{{spec}}}\n{first}\\hline\n\\endfoot\n{body}\\end{{longtable}}\n\\endgroup\n");
     }
 
     fn blocks(&mut self, blocks: &[Block]) -> Result<(), String> {
@@ -494,15 +654,9 @@ impl LatexWriter {
                 let l = id.as_ref().map(|id| format!("\\label{{{}}}", label(id))).unwrap_or_default();
                 let _ = writeln!(self.out, "\\begin{{equation}}\n{}\n\\tag{{{number}}}{l}\n\\end{{equation}}\n", tex.trim());
             }
-            Block::Code(c) | Block::Listing(c) => {
-                let _ = writeln!(self.out, "\\begin{{numeracode}}\n{}\n\\end{{numeracode}}\n", verbatim(c));
-            }
-            Block::Output(c) => {
-                let _ = writeln!(self.out, "\\begin{{numeraoutput}}\n{}\n\\end{{numeraoutput}}\n", verbatim(c));
-            }
-            Block::Error(c) => {
-                let _ = writeln!(self.out, "\\begin{{numeraerror}}\n{}\n\\end{{numeraerror}}\n", verbatim(c));
-            }
+            Block::Code(c) | Block::Listing(c) => self.verbatim("numeracode", c),
+            Block::Output(c) => self.output(c, None),
+            Block::Error(c) => self.verbatim("numeraerror", c),
             Block::Figure(f) => self.figure(f)?,
             Block::List { ordered, start, items } => {
                 let env = if *ordered { "enumerate" } else { "itemize" };
@@ -522,30 +676,32 @@ impl LatexWriter {
             Block::Rule => self.out.push_str("\\par\\noindent\\rule{\\linewidth}{0.4pt}\\par\n\n"),
             Block::Captioned { caption: c, body } => {
                 // our own number, as for figures; the caption above the table
-                let _ = writeln!(self.out, "\\begin{{table}}[H]\n\\centering\n\\setcounter{{table}}{{{}}}\n\\caption{{{}}}", c.number - 1, self.inlines(&c.text));
+                let mut cap = format!("\\caption{{{}}}", self.inlines(&c.text));
                 if let Some(id) = &c.id {
-                    let _ = writeln!(self.out, "\\label{{{}}}", label(id));
+                    let _ = write!(cap, "\\label{{{}}}", label(id));
                 }
-                if matches!(**body, Block::Output(_)) {
-                    // a printed table: left-aligned text in the float
-                    self.out.push_str("\\raggedright\n");
+                let cap = (c.number, cap);
+                let long = self.template != Template::TwoColumn;
+                match &**body {
+                    // a long table: the caption in its first heading, so that it can break over pages
+                    Block::Table { head, rows, align } if long => self.md_table(head, rows, align, Some(cap)),
+                    Block::Output(o) if long && tables::output_parts(o).iter().any(|p| matches!(p, tables::OutPart::Table(_))) => self.output(o, Some(cap)),
+                    _ => {
+                        let _ = writeln!(self.out, "\\begin{{table}}[H]\n\\centering\n\\setcounter{{table}}{{{}}}\n{}", cap.0 - 1, cap.1);
+                        if let Block::Table { head, rows, align } = &**body {
+                            let (h, r, em) = self.md_cells(head, rows);
+                            let (t, size) = self.tabular(&h, &r, &em, align);
+                            let _ = writeln!(self.out, "{size}\n{t}");
+                        } else {
+                            // a printed table: left-aligned text in the float
+                            self.out.push_str("\\raggedright\n");
+                            self.block(body)?;
+                        }
+                        self.out.push_str("\\end{table}\n\n");
+                    }
                 }
-                self.block(body)?;
-                self.out.push_str("\\end{table}\n\n");
             }
-            Block::Table { head, rows } => {
-                let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
-                let _ = writeln!(self.out, "\\begin{{center}}\n\\begin{{tabular}}{{{}}}\n\\hline", "l".repeat(cols));
-                if !head.is_empty() {
-                    let h: Vec<String> = (0..cols).map(|k| head.get(k).map_or(String::new(), |c| format!("\\textbf{{{}}}", self.inlines(c)))).collect();
-                    let _ = writeln!(self.out, "{} \\\\\n\\hline", h.join(" & "));
-                }
-                for r in rows {
-                    let cells: Vec<String> = (0..cols).map(|k| r.get(k).map_or(String::new(), |c| self.inlines(c))).collect();
-                    let _ = writeln!(self.out, "{} \\\\", cells.join(" & "));
-                }
-                self.out.push_str("\\hline\n\\end{tabular}\n\\end{center}\n\n");
-            }
+            Block::Table { head, rows, align } => self.md_table(head, rows, align, None),
         }
         Ok(())
     }
@@ -567,7 +723,7 @@ impl LatexWriter {
         }
         let mut numbering = bib::Numbering::new(bibl, &bibl.cited);
         numbering.order = bibl.cited.clone();
-        let heading = if self.template == Template::Report { "chapter*" } else { "section*" };
+        let heading = if self.template == Template::Report { "chapter*" } else { "section" };
         let _ = writeln!(self.out, "\\{heading}{{{}}}\n", escape(&bibl.title));
         for key in numbering.reference_order(bibl) {
             let Some((before, runs)) = numbering.reference(&key, bibl) else { continue };
@@ -621,7 +777,7 @@ mod tests {
             ..Default::default()
         };
         let (tex, _) = tex_of(&doc);
-        assert!(tex.contains("\\section*{Intro \\#1}"), "{tex}");
+        assert!(tex.contains("\\section{Intro \\#1}") && tex.contains("\\setcounter{secnumdepth}{0}"), "{tex}");
         assert!(tex.contains("cost 5 Ω, $x^2$\\texttt{a\\{1\\}}"), "{tex}");
         assert!(tex.contains("\\[\n\\frac{a}{b}\n\\]"), "{tex}");
         assert!(tex.contains("\\begin{numeraoutput}\nT = 2×1 table\n    v (km/h)\n    ────────\n   50\n\\end {numeraoutput}\n\\end{numeraoutput}"), "{tex}");
@@ -643,14 +799,16 @@ mod tests {
         assert!(tex.contains("\\setcounter{figure}{1}\n\\caption{A Bode plot}\n\\end{figure}"), "{tex}");
         assert!(tex.contains("\\textcolor[HTML]{B00020}{@"), "an unknown label is red: {tex}");
         assert!(tex.contains("Gains in \\hyperref[tbl:gains]{Table 2} and \\hyperref[tbl:out]{1}"), "{tex}");
-        assert!(tex.contains("\\setcounter{table}{1}\n\\caption{Controller \\emph{gains}}\n\\label{tbl:gains}\n\\begin{center}\n\\begin{tabular}{ll}"), "{tex}");
-        assert!(tex.contains("\\setcounter{table}{0}\n\\caption{The table as printed}\n\\label{tbl:out}\n\\raggedright\n\\begin{numeraoutput}\nt ="), "{tex}");
-        assert!(tex.contains("\\caption{Measured}\n\\label{tbl:last}"), "{tex}");
+        // a table from the text breaks over pages, the caption in its first heading
+        assert!(tex.contains("\\setcounter{table}{1}\n\\begingroup\n\\begin{longtable}{ll}\n\\caption{Controller \\emph{gains}}\\label{tbl:gains}\\\\\n\\hline\n\\textbf{K} & \\textbf{Ti} \\\\\n\\hline\n\\endfirsthead"), "{tex}");
+        assert!(tex.contains("\\usepackage{longtable}") && !tex.contains("pdflscape"), "{tex}");
+        assert!(tex.contains("\\setcounter{table}{0}\n\\caption{The table as printed}\\label{tbl:out}\n\\raggedright\n\\begin{numeraoutput}\nt ="), "{tex}");
+        assert!(tex.contains("\\caption{Measured}\\label{tbl:last}"), "{tex}");
         assert!(tex.contains("\\begin{numeracode}\nstep(G)\n\\end{numeracode}"), "code without the %| lines: {tex}");
         // the plots become PDF files next to the .tex
         assert_eq!(files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["paper-fig1.pdf", "paper-fig2.pdf", "paper-fig3.pdf"]);
         assert!(files.iter().all(|(_, d)| d.starts_with(b"%PDF")));
-        assert!(tex.contains("\\includegraphics[width=0.42\\linewidth]{paper-fig1.pdf}"), "{tex}");
+        assert!(tex.contains("\\includegraphics[width=0.42\\linewidth,alt={Step response of G}]{paper-fig1.pdf}"), "{tex}");
         compile_if_possible(&tex, &files, "xref");
     }
 
@@ -663,15 +821,15 @@ mod tests {
             assert!(tex.contains("{\\LARGE\\bfseries Damping of a $2$-mass system\\par}"), "{t:?}: {tex}");
             assert!(tex.contains("Ada Lovelace\\quad Charles Babbage"), "{tex}");
             assert!(tex.contains("\\textbf{Abstract.} We study the step response $y(t)$"), "{tex}");
-            assert!(tex.contains("pdftitle={Damping of a 2-mass system},pdfauthor={Ada Lovelace, Charles Babbage}"), "{tex}");
+            assert!(tex.contains("pdftitle={Damping of a 2-mass system},pdfauthor={Ada Lovelace, Charles Babbage},pdflang={en}"), "{tex}");
             // citations as the style writes them, linked to the reference list
             assert!(tex.contains("\\hyperlink{ref-kalman1960}{R. E. Kalman [1]}"), "{tex}");
             assert!(tex.contains("\\hyperlink{ref-astrom2008}{[2, ch. 5], [3]}"), "{tex}");
             assert!(tex.contains("\\hypertarget{ref-doe-2020}{}[3] J. Doe and J. Roe"), "{tex}");
             match t {
                 Template::Report => assert!(tex.contains("\\documentclass[11pt,a4paper]{report}") && tex.contains("\\chapter{Introduction}") && tex.contains("\\section{Model}") && tex.contains("\\chapter*{References}")),
-                Template::TwoColumn => assert!(tex.contains("twocolumn]{article}") && tex.contains("\\twocolumn[{\\begin{center}") && tex.contains("\\section*{Introduction}")),
-                Template::Article => assert!(tex.contains("\\section*{Introduction}") && tex.contains("\\subsection*{Model}") && tex.contains("\\section*{References}")),
+                Template::TwoColumn => assert!(tex.contains("twocolumn]{article}") && tex.contains("\\twocolumn[{\\begin{center}") && tex.contains("\\section{Introduction}")),
+                Template::Article => assert!(tex.contains("\\section{Introduction}") && tex.contains("\\subsection{Model}") && tex.contains("\\section{References}")),
             }
             compile_if_possible(&tex, &files, t.name());
         }

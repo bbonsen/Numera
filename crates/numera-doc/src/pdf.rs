@@ -1,7 +1,7 @@
 //! PDF export: the document becomes Typst markup, compiled in-process with fonts bundled in
 //! the binary. Nothing is downloaded and no TeX or Typst install is needed.
 
-use crate::{mixed_inlines, Block, Document, Figure, Inline, Template};
+use crate::{mixed_inlines, tables, Block, Document, Figure, Inline, Template};
 use numera_core::tex;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -27,6 +27,8 @@ const PREAMBLE: &str = r##"#set page(paper: "a4", margin: (x: 2.3cm, y: 2.5cm), 
 #let numera-code(body) = block(fill: rgb("#f3f4f6"), inset: (x: 8pt, y: 6pt), radius: 3pt, width: 100%, sticky: true, body)
 // code and its output stay on the page of what follows them (the output, a figure)
 #let numera-output(body) = block(stroke: (left: 1.5pt + rgb("#2563eb")), inset: (left: 8pt, y: 3pt), width: 100%, sticky: true, body)
+// a long table breaks over pages, its heading row repeated
+#show figure.where(kind: table): set block(breakable: true)
 #let numera-error(body) = block(stroke: (left: 1.5pt + rgb("#dc2626")), inset: (left: 8pt, y: 3pt), width: 100%, text(fill: rgb("#b91c1c"), body))
 "##;
 
@@ -43,7 +45,13 @@ fn template_setup(t: Template) -> &'static str {
 
 /// Typst source for the document, plus the image files it refers to.
 pub fn to_typst(doc: &Document) -> (String, Vec<(String, Vec<u8>)>) {
-    let mut w = TypstWriter { files: Vec::new(), out: String::new() };
+    let template = doc.template();
+    // the text width of A4 with the template's margins, upright and turned sideways (pt)
+    let (width, turned) = match template {
+        Template::TwoColumn => ((595.28 - 2.0 * 48.19 - 19.84) / 2.0, 841.89 - 2.0 * 48.19),
+        _ => (595.28 - 2.0 * 65.2, 841.89 - 2.0 * 65.2),
+    };
+    let mut w = TypstWriter { files: Vec::new(), out: String::new(), width, turned, turn: false, code_at: None };
     let meta = &doc.meta;
     let authors: Vec<String> = meta.authors.iter().map(|a| typst_string(a)).collect();
     let _ = writeln!(
@@ -53,12 +61,15 @@ pub fn to_typst(doc: &Document) -> (String, Vec<(String, Vec<u8>)>) {
         if authors.is_empty() { String::new() } else { format!(", author: ({},)", authors.join(", ")) }
     );
     w.out.push_str(PREAMBLE);
-    let template = doc.template();
+    // the text's language: hyphenation, quotes, and the language of the tagged PDF
+    let (_, lang, region) = doc.language();
+    let region = region.map(|r| format!(", region: {}", typst_string(&r))).unwrap_or_default();
+    let _ = writeln!(w.out, "#set text(lang: {}{region})", typst_string(&lang));
     w.out.push_str(template_setup(template));
     w.out.push('\n');
     w.title_block(doc, template);
     for b in &doc.blocks {
-        w.block(b);
+        w.top_block(b);
     }
     if let Some(bib) = doc.bib.as_ref().filter(|b| !b.cited.is_empty()) {
         w.files.push((bib.file_name.clone(), bib.source.clone().into_bytes()));
@@ -96,6 +107,14 @@ fn diagnostics(errs: &[SourceDiagnostic]) -> String {
 struct TypstWriter {
     files: Vec<(String, Vec<u8>)>,
     out: String,
+    /// The text width, upright and on a page turned sideways, in points.
+    width: f64,
+    turned: f64,
+    /// Set by a table too wide for an upright page: its block goes on a turned page.
+    turn: bool,
+    /// Where the last block of the text starts, if it is code: code goes on the turned page
+    /// of its output.
+    code_at: Option<usize>,
 }
 
 /// A Typst string literal.
@@ -243,12 +262,92 @@ impl TypstWriter {
     }
 
     fn content(&mut self, blocks: &[Block]) -> String {
-        let mut inner = TypstWriter { files: std::mem::take(&mut self.files), out: String::new() };
+        let mut inner = TypstWriter { files: std::mem::take(&mut self.files), out: String::new(), width: self.width, turned: self.turned, turn: false, code_at: None };
         for b in blocks {
             inner.block(b);
         }
         self.files = inner.files;
+        self.turn |= inner.turn;
         inner.out.trim_end().to_string()
+    }
+
+    /// A block of the text; one with a table too wide for the page goes on a page of its
+    /// own, turned sideways.
+    fn top_block(&mut self, b: &Block) {
+        let start = self.out.len();
+        self.turn = false;
+        self.block(b);
+        let code_at = self.code_at.take();
+        if matches!(b, Block::Code(_)) {
+            self.code_at = Some(start);
+        }
+        if self.turn {
+            let s = self.out.split_off(if matches!(b, Block::Code(_)) { start } else { code_at.unwrap_or(start) });
+            let _ = writeln!(self.out, "#page(flipped: true, columns: 1)[\n{}\n]\n", s.trim_end());
+        }
+    }
+
+    /// A table of Typst cells, columns `cols_em` wide, fitted to the page at `base` points.
+    fn table(&mut self, head: &[String], rows: &[Vec<String>], cols_em: &[f64], align: &[char], base: f64) -> String {
+        let cols = cols_em.len().max(1);
+        let f = tables::fit(cols_em, 0.6, base, self.width, Some(self.turned));
+        self.turn |= f.turn;
+        let mut cells = Vec::new();
+        if !head.is_empty() {
+            let h: Vec<String> = (0..cols).map(|k| format!("[#strong[{}]]", head.get(k).map_or("", String::as_str))).collect();
+            cells.push(format!("table.header({})", h.join(", ")));
+        }
+        for r in rows {
+            for k in 0..cols {
+                cells.push(format!("[{}]", r.get(k).map_or("", String::as_str)));
+            }
+        }
+        let align = if align.iter().any(|a| *a != 'l') {
+            let a: Vec<&str> = (0..cols)
+                .map(|k| match align.get(k) {
+                    Some('r') => "right",
+                    Some('c') => "center",
+                    _ => "left",
+                })
+                .collect();
+            format!(", align: ({},)", a.join(", "))
+        } else {
+            String::new()
+        };
+        let size = if f.size == base { String::new() } else { format!("size: {}pt, ", f.size) };
+        format!(
+            "#[#set text({size}hyphenate: false)\n#table(columns: {cols}, stroke: 0.5pt + luma(170), inset: (x: 0.6em, y: 0.35em){align}, {})]",
+            cells.join(", ")
+        )
+    }
+
+    /// A cell's text output; the tables printed in it become tables, and lines too long for
+    /// the page are set smaller.
+    fn output(&mut self, text: &str) -> String {
+        let parts = tables::output_parts(text);
+        let avail = self.width - 10.0;
+        if let [tables::OutPart::Text(t)] = parts.as_slice() {
+            if tables::mono_size(t, 8.5, avail) == 8.5 {
+                return format!("#numera-output(raw(block: true, {}))", typst_string(t));
+            }
+        }
+        let mut items = Vec::new();
+        for p in &parts {
+            match p {
+                tables::OutPart::Text(t) => match tables::mono_size(t, 8.5, avail) {
+                    s if s < 8.5 => items.push(format!("#[#show raw: set text(size: {s}pt)\n#raw(block: true, {})]", typst_string(t))),
+                    _ => items.push(format!("#raw(block: true, {})", typst_string(t))),
+                },
+                tables::OutPart::Table(t) => {
+                    let cols_em = tables::column_em(&t.head, &t.rows);
+                    let head: Vec<String> = t.head.iter().map(|c| markup(c)).collect();
+                    let rows: Vec<Vec<String>> = t.rows.iter().map(|r| r.iter().map(|c| markup(c)).collect()).collect();
+                    items.push(self.table(&head, &rows, &cols_em, &t.align(), 9.5));
+                }
+            }
+        }
+        // left-aligned, also in the figure of a numbered table
+        format!("#numera-output[#set align(left)\n{}]", items.join("\n"))
     }
 
     fn figure(&mut self, f: &Figure) -> String {
@@ -259,7 +358,7 @@ impl TypstWriter {
             Some((w, _)) if w < 500.0 => format!("{:.0}%", (w / 640.0 * 85.0).max(30.0)),
             _ => "85%".to_string(),
         };
-        let img = format!("image({}, width: {width}, alt: {})", typst_string(&name), typst_string(&f.alt));
+        let img = format!("image({}, width: {width}, alt: {})", typst_string(&name), typst_string(&f.alt_text()));
         match &f.caption {
             // our own number, so that it matches the app and the other exports
             Some(c) => {
@@ -298,7 +397,8 @@ impl TypstWriter {
                 let _ = writeln!(self.out, "#numera-code(raw(block: true, {}))\n", typst_string(c));
             }
             Block::Output(c) => {
-                let _ = writeln!(self.out, "#numera-output(raw(block: true, {}))\n", typst_string(c));
+                let s = self.output(c);
+                let _ = writeln!(self.out, "{s}\n");
             }
             Block::Error(c) => {
                 let _ = writeln!(self.out, "#numera-error(raw(block: true, {}))\n", typst_string(c));
@@ -331,24 +431,13 @@ impl TypstWriter {
                     c.number
                 );
             }
-            Block::Table { head, rows } => {
-                let cols = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
-                let cell = |w: &Self, c: &[Inline]| format!("[{}]", w.inlines(c));
-                let mut cells = Vec::new();
-                if !head.is_empty() {
-                    let h: Vec<String> = head.iter().map(|c| format!("[#strong[{}]]", self.inlines(c))).collect();
-                    cells.push(format!("table.header({})", h.join(", ")));
-                }
-                for r in rows {
-                    for k in 0..cols {
-                        cells.push(r.get(k).map_or("[]".to_string(), |c| cell(self, c)));
-                    }
-                }
-                let _ = writeln!(
-                    self.out,
-                    "#align(center, table(columns: {cols}, stroke: 0.5pt + luma(170), inset: (x: 7pt, y: 4pt), {}))\n",
-                    cells.join(", ")
-                );
+            Block::Table { head, rows, align } => {
+                let plain = |r: &[Vec<Inline>]| r.iter().map(|c| crate::plain_text(c)).collect::<Vec<_>>();
+                let cols_em = tables::column_em(&plain(head), &rows.iter().map(|r| plain(r)).collect::<Vec<_>>());
+                let h: Vec<String> = head.iter().map(|c| self.inlines(c)).collect();
+                let r: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(|c| self.inlines(c)).collect()).collect();
+                let t = self.table(&h, &r, &cols_em, align, 10.5);
+                let _ = writeln!(self.out, "#align(center)[{t}]\n");
             }
         }
     }
