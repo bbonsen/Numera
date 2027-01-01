@@ -214,7 +214,8 @@ fn figures_have_a_name_for_screen_readers() {
     let svg = f.to_svg_export();
     assert!(svg[svg.find('>').unwrap() + 1..].starts_with("<title>Growth of x^2</title>"), "{}", &svg[..300.min(svg.len())]);
     let svg = f.to_svg();
-    assert!(svg.starts_with("<svg role=\"img\" aria-label=\"Growth of x^2\" ") && !svg.contains("<title>"), "{}", &svg[..300.min(svg.len())]);
+    let root = &svg[..svg.find('>').unwrap()];
+    assert!(root.starts_with("<svg xmlns=") && root.ends_with(" role=\"img\" aria-label=\"Growth of x^2\"") && !svg.contains("<title>"), "{}", &svg[..300.min(svg.len())]);
     let f = one("plot(1:3, [1 4 9]); xlabel(\"time (s)\"); ylabel(\"height\")").remove(0);
     assert_eq!(f.accessible_name().as_deref(), Some("height against time (s)"));
     assert_eq!(one("plot(1:3, [1 4 9])").remove(0).accessible_name(), None);
