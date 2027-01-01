@@ -626,17 +626,23 @@ fn constant_coefficients(a: &[Expr], r: &Expr, t: &Expr, fresh: &mut dyn FnMut()
     // slowest mode first: C1*exp(-t) + C2*exp(-2*t)
     let key = |r: &Expr| crate::eval::eval_const(r).map(|z| -z.re).unwrap_or(0.0);
     roots.sort_by(|a, b| key(&a.0).partial_cmp(&key(&b.0)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut pairs: Vec<(Expr, Expr)> = Vec::new();
     for (root, m) in roots {
         let parts = if root.contains(&Expr::i()) { crate::transform::re_im(&root) } else { None };
+        // one of each conjugate pair: the one with positive imaginary part, or for a
+        // symbolic one (`±i·a`) the first that comes
+        if let Some((re, im)) = &parts {
+            let conj = pairs.iter().any(|(r0, i0)| crate::algebra::is_zero(&(r0.clone() - re.clone())) && crate::algebra::is_zero(&(i0.clone() + im.clone())));
+            match crate::eval::eval_const(im).map(|z| z.re) {
+                Ok(v) if v < 0.0 => continue,
+                Err(_) if conj => continue,
+                _ => pairs.push((re.clone(), im.clone())),
+            }
+        }
         for j in 0..m {
             let tj = t.powi(j as i128);
             match &parts {
                 Some((re, im)) => {
-                    // one of each conjugate pair, the one with positive imaginary part
-                    let v = crate::eval::eval_const(im).map(|z| z.re).unwrap_or(1.0);
-                    if v < 0.0 {
-                        continue;
-                    }
                     let e = (re * t).exp();
                     let w = im * t;
                     basis.push(&tj * &e * Expr::fun(crate::expr::Func::Cos, w.clone()));

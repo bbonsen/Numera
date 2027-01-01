@@ -157,6 +157,9 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
     if let Some(r) = term.factors().into_iter().find(|x| matches!(x.node(), Node::Fun(Func::Heaviside | Func::Dirac, u) if !u.free_of(t))) {
         return shifted_transform(term, &r, t, s);
     }
+    if let Some(r) = laplace_special(term, t, s) {
+        return Ok(r);
+    }
     let mut c = Vec::new();
     let mut k = Num::ZERO; // power of t
     let mut shift = Expr::zero(); // e^(shift·t)
@@ -309,6 +312,60 @@ fn laplace_term(term: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
     Ok(c * r)
 }
 
+/// Euler's constant γ (`eulergamma`).
+pub fn euler_gamma() -> Expr {
+    Expr::pfun("eulergamma", vec![], vec![])
+}
+
+/// `L{c·e^(kt)·g(t)}` for `g` one of `log(b·t)`, `erf(b·t)` and `t^a` with a symbolic `a`:
+/// `L{log t} = −(γ + log s)/s`, `L{erf(bt)} = e^(s²/(4b²))·(1 − erf(s/(2b)))/s`,
+/// `L{t^a} = Γ(a + 1)/s^(a + 1)` (for `a > −1`), then `s → s − k`.
+fn laplace_special(term: &Expr, t: &Expr, s: &Expr) -> Option<Expr> {
+    let mut c = Vec::new();
+    let mut shift = Expr::zero();
+    let mut g = None;
+    for f in term.factors() {
+        if f.free_of(t) {
+            c.push(f);
+            continue;
+        }
+        match f.node() {
+            Node::Pow(b, e) if matches!(b.node(), Node::Const(Const::E)) => {
+                let (k, b0) = linear(e, t)?;
+                shift = shift + k;
+                c.push(b0.exp());
+            }
+            _ if g.is_none() => g = Some(f),
+            _ => return None,
+        }
+    }
+    let g = g?;
+    let base = match g.node() {
+        Node::Fun(Func::Log, u) => {
+            let (b, b0) = linear(u, t)?;
+            if !b0.is_zero() {
+                return None;
+            }
+            let lb = if b.is_one() { Expr::zero() } else { b.log() };
+            (lb - euler_gamma() - s.log()) / s.clone()
+        }
+        Node::Fun(Func::Erf, u) => {
+            let (b, b0) = linear(u, t)?;
+            if !b0.is_zero() {
+                return None;
+            }
+            (s.powi(2) / (Expr::int(4) * b.powi(2))).exp() * (Expr::one() - Expr::fun(Func::Erf, s.clone() / (Expr::int(2) * b))) / s.clone()
+        }
+        Node::Pow(b, a) if b == t && a.free_of(t) && a.as_num().is_none() => {
+            let a1 = simplify(&(a.clone() + Expr::one()));
+            Expr::pfun("gamma", vec![a1.clone()], vec![0]) / Expr::pow(s.clone(), a1)
+        }
+        _ => return None,
+    };
+    let r = if shift.is_zero() { base } else { subs(&base, s, &(s - &simplify(&shift))) };
+    Some(Expr::mul(c) * r)
+}
+
 /// `L{g(t)·θ(a t - b)}` and `L{g(t)·δ(a t - b)}` by the shift theorem.
 fn shifted_transform(term: &Expr, r: &Expr, t: &Expr, s: &Expr) -> Result<Expr, String> {
     let g = term / r;
@@ -373,11 +430,80 @@ pub(crate) fn poles(den: &Expr, x: &Expr) -> Result<Vec<(Expr, usize)>, String> 
             continue;
         }
         let m = e.as_num().and_then(|n| n.as_integer()).filter(|&m| m > 0).ok_or("bad factor")? as usize;
+        // a quadratic whose discriminant is minus a square, −c·w² (c > 0): the roots are
+        // p ± i·√c·w, not p ± √(−c·w²)/2, so the answers come out in sin/cos form
+        if let Some(q) = coeffs(&b, x).filter(|q| q.len() == 3) {
+            let disc = expand_poly(&(q[1].powi(2) - Expr::int(4) * &q[0] * &q[2]));
+            if let Some(w) = square_root_of(&disc.neg()) {
+                let two_a = Expr::int(2) * &q[2];
+                for sg in [1, -1] {
+                    out.push((simplify(&((q[1].neg() + Expr::int(sg) * Expr::i() * &w) / &two_a)), m));
+                }
+                continue;
+            }
+        }
         for r in crate::solve::solve(&b, x)? {
             out.push((simplify(&r), m));
         }
     }
     Ok(out)
+}
+
+/// `w` with `w² = e` when `e` is a positive rational times a product of powers of
+/// polynomials in symbols (`4·a² → 2·a`, `4·a → 2·√a`); None when the rational is
+/// negative (the roots are real: `s² − a²`), or when `e` has no symbol (numeric roots are
+/// found the usual way).
+fn square_root_of(e: &Expr) -> Option<Expr> {
+    if e.is_constant() || e.is_zero() {
+        return None;
+    }
+    let f = crate::poly::factor(e);
+    let mut out = Vec::new();
+    for fac in f.factors() {
+        if let Some(c) = fac.as_num() {
+            if !c.is_exact() || c.is_negative() {
+                return None;
+            }
+            out.push(simplify(&fac.sqrt()));
+            continue;
+        }
+        let (b, k) = fac.base_exp();
+        fn poly_like(e: &Expr) -> bool {
+            match e.node() {
+                Node::Sym(_) => true,
+                Node::Num(n) => n.is_exact(),
+                Node::Add(v) | Node::Mul(v) => v.iter().all(poly_like),
+                Node::Pow(b, k) => poly_like(b) && k.as_num().is_some_and(|n| n.is_integer() && !n.is_negative()),
+                _ => false,
+            }
+        }
+        if !poly_like(&b) {
+            return None;
+        }
+        // an odd power keeps a square root: the pair p ± i·w is still right, w² = e;
+        // a whole content comes out of the root (√(4c − 4) = 2·√(c − 1))
+        let k = k.as_num().and_then(|n| n.as_integer()).filter(|k| *k > 0)?;
+        let (c, b) = match b.node() {
+            Node::Add(v) if k % 2 == 1 => {
+                let g = v.iter().filter_map(|x| x.factors().into_iter().find_map(|f| f.as_num()).or(Some(Num::ONE))).filter_map(|n| n.as_integer().map(|z| z.abs())).fold(0i128, |g, z| {
+                    let (mut a, mut b) = (g, z);
+                    while b != 0 {
+                        (a, b) = (b, a % b);
+                    }
+                    a
+                });
+                if g > 1 {
+                    (Expr::int(g), expand_poly(&(b.clone() / Expr::int(g))))
+                } else {
+                    (Expr::one(), b.clone())
+                }
+            }
+            _ => (Expr::one(), b.clone()),
+        };
+        out.push(simplify(&Expr::pow(c, Expr::rat(k, 2))));
+        out.push(Expr::pow(b, Expr::rat(k, 2)));
+    }
+    Some(Expr::mul(out))
 }
 
 /// Replace `1/(a + b·i)` by `(a - b·i)/(a² + b²)` so complex values come out as `p + q·i`.
@@ -622,7 +748,7 @@ fn ilaplace_part(f: &Expr, s: &Expr, t: &Expr) -> Result<Expr, String> {
     if !num.is_zero() {
         let kernel = (s * t).exp();
         let r = sum_residues(&num, &den, s, &kernel, false)?;
-        out.push(tidy(&realify(&r)));
+        out.push(hyperbolic_pairs(&tidy(&realify(&r)), t));
     }
     Ok(Expr::add(out))
 }
@@ -808,6 +934,66 @@ fn tidy(e: &Expr) -> Expr {
     }
 }
 
+/// `A·e^((p + w)t) + B·e^((p − w)t) → e^(pt)·((A + B)·cosh(wt) + (A − B)·sinh(wt))` for a
+/// number `p` and a `w` that is not a number (`1/(s² − a²) → sinh(a·t)/a`). Exponents
+/// that are not such a pair stay (`(e^(at) − e^(bt))/(a − b)`).
+fn hyperbolic_pairs(e: &Expr, t: &Expr) -> Expr {
+    let ex = expand_poly(&split_pow_sums(e));
+    // each term as (exponent coefficient κ in e^(κt), the rest)
+    let mut terms: Vec<(Expr, Expr)> = Vec::new();
+    for term in ex.terms() {
+        let mut kappa = Vec::new();
+        let mut rest = Vec::new();
+        for f in term.factors() {
+            match f.node() {
+                Node::Pow(b, x) if matches!(b.node(), Node::Const(Const::E)) && !x.free_of(t) => match linear(x, t) {
+                    Some((k, b0)) if b0.is_zero() => kappa.push(k),
+                    _ => return e.clone(),
+                },
+                _ => rest.push(f),
+            }
+        }
+        let k = simplify(&Expr::add(kappa));
+        match terms.iter_mut().find(|(k0, _)| crate::algebra::is_zero(&(k0.clone() - k.clone()))) {
+            Some(g) => g.1 = g.1.clone() + Expr::mul(rest),
+            None => terms.push((k, Expr::mul(rest))),
+        }
+    }
+    let mut used = vec![false; terms.len()];
+    let mut out = Vec::new();
+    let mut paired = false;
+    for i in 0..terms.len() {
+        if used[i] {
+            continue;
+        }
+        let partner = (i + 1..terms.len()).find(|&j| {
+            !used[j] && {
+                let p = simplify(&((terms[i].0.clone() + terms[j].0.clone()) / Expr::int(2)));
+                let w = simplify(&((terms[i].0.clone() - terms[j].0.clone()) / Expr::int(2)));
+                p.as_num().is_some_and(|n| n.is_exact()) && !w.is_constant()
+            }
+        });
+        let (k, a) = terms[i].clone();
+        match partner {
+            Some(j) => {
+                used[j] = true;
+                paired = true;
+                let b = terms[j].1.clone();
+                let p = simplify(&((k.clone() + terms[j].0.clone()) / Expr::int(2)));
+                let w = simplify(&((k - terms[j].0.clone()) / Expr::int(2))) * t.clone();
+                let hyp = simplify(&(a.clone() + b.clone())) * Expr::fun(Func::Cosh, w.clone()) + simplify(&(a - b)) * Expr::fun(Func::Sinh, w);
+                out.push((p * t.clone()).exp() * hyp);
+            }
+            None => out.push((k * t.clone()).exp() * a),
+        }
+    }
+    if paired {
+        simplify(&Expr::add(out))
+    } else {
+        e.clone()
+    }
+}
+
 /// Polynomial division with expression coefficients (lowest first): (quotient, remainder).
 fn poly_divrem(n: &[Expr], d: &[Expr]) -> (Vec<Expr>, Vec<Expr>) {
     let mut r: Vec<Expr> = n.to_vec();
@@ -836,10 +1022,44 @@ pub fn ztrans(f: &Expr, n: &Expr, z: &Expr) -> Result<Expr, String> {
         return Ok(Expr::equation(ztrans(a, n, z)?, ztrans(b, n, z)?));
     }
     let mut out = Vec::new();
-    for term in linear_terms(&rewrite_hyperbolic(f), n) {
+    for term in linear_terms(&binomials_as_polynomials(&rewrite_hyperbolic(f), n), n) {
         out.push(ztrans_term(&term, n, z)?);
     }
-    Ok(Expr::add(out))
+    let r = Expr::add(out);
+    if out_len(&r) > 1 && r.symbols().len() == 1 {
+        // several rational terms in z alone as one fraction: z/(z − 1)³ for nchoosek(n, 2)
+        let (nu, de) = numden(&cancel(&r));
+        if coeffs(&nu, z).is_some() && coeffs(&de, z).is_some() {
+            let f = crate::poly::factor(&cancel(&r));
+            if f.size() < r.size() {
+                return Ok(f);
+            }
+        }
+    }
+    Ok(r)
+}
+
+fn out_len(e: &Expr) -> usize {
+    e.terms().len()
+}
+
+/// `nchoosek(p(n), j)` for a whole `0 ≤ j ≤ 12` as the polynomial `p·(p − 1)·…/j!`.
+fn binomials_as_polynomials(e: &Expr, n: &Expr) -> Expr {
+    e.map(&mut |x: &Expr| match x.node() {
+        Node::Pfun(name, a, o) if &**name == "nchoosek" && a.len() == 2 && o.iter().all(|&k| k == 0) && !a[0].free_of(n) => {
+            match a[1].as_integer_small().filter(|j| (0..=12).contains(j)) {
+                Some(j) => {
+                    let mut p = Expr::one();
+                    for i in 0..j {
+                        p = p * (a[0].clone() - Expr::int(i as i128));
+                    }
+                    expand_poly(&(p / Expr::int((1..=j as i128).product::<i128>())))
+                }
+                None => x.clone(),
+            }
+        }
+        _ => x.clone(),
+    })
 }
 
 fn rewrite_hyperbolic(e: &Expr) -> Expr {
@@ -860,6 +1080,8 @@ fn ztrans_term(term: &Expr, n: &Expr, z: &Expr) -> Result<Expr, String> {
     let mut scale = Expr::one(); // a in a^n
     let mut kernel: Option<(Func, Expr)> = None;
     let mut special: Option<Expr> = None;
+    // 1/n! (Σ zⁿ/n! = e^z) or 1/(n + 1) (Σ z⁻ⁿ/(n + 1) = z·log(z/(z − 1)))
+    let mut series: Option<Expr> = None;
     for f in term.factors() {
         if f.free_of(n) {
             c.push(f);
@@ -870,6 +1092,29 @@ fn ztrans_term(term: &Expr, n: &Expr, z: &Expr) -> Result<Expr, String> {
             continue;
         }
         match f.node() {
+            Node::Pow(b, e) if e.as_integer_small() == Some(-1) && series.is_none() && kernel.is_none() => {
+                // 1/(n + j)!: z^j·(e^(1/z) − Σ_{m<j} z^(−m)/m!)
+                let shift = match b.node() {
+                    Node::Pfun(name, a, o) if &**name == "factorial" && a.len() == 1 && o[0] == 0 => simplify(&(a[0].clone() - n.clone())).as_integer_small().filter(|j| (0..=8).contains(j)),
+                    _ => None,
+                };
+                if let Some(j) = shift {
+                    let mut head = Expr::zero();
+                    let mut fact = 1i128;
+                    for m in 0..j {
+                        if m > 0 {
+                            fact *= m as i128;
+                        }
+                        head = head + z.powi(-(m as i128)) / Expr::int(fact);
+                    }
+                    series = Some(z.powi(j as i128) * (z.recip().exp() - head));
+                    continue;
+                }
+                if *b == n + &Expr::one() {
+                    series = Some(z * &(z / &(z - &Expr::one())).log());
+                    continue;
+                }
+            }
             Node::Pow(b, e) if b == n => {
                 k += e.as_integer_small().filter(|&k| k >= 0).ok_or_else(fail)? as i128;
                 continue;
@@ -880,7 +1125,7 @@ fn ztrans_term(term: &Expr, n: &Expr, z: &Expr) -> Result<Expr, String> {
                 scale = scale * Expr::pow(b.clone(), a);
                 continue;
             }
-            Node::Fun(f @ (Func::Sin | Func::Cos), u) if kernel.is_none() => {
+            Node::Fun(f @ (Func::Sin | Func::Cos), u) if kernel.is_none() && series.is_none() => {
                 let (w, b0) = linear(u, n).ok_or_else(fail)?;
                 if b0.is_zero() {
                     kernel = Some((*f, w));
@@ -918,6 +1163,7 @@ fn ztrans_term(term: &Expr, n: &Expr, z: &Expr) -> Result<Expr, String> {
         return Ok(c * crate::poly::factor(&cancel(&(z.powi(-(mi as i128)) * (shifted - half)))));
     }
     let base = match &kernel {
+        None if series.is_some() => series.clone().unwrap(),
         None => z / &(z - &Expr::one()),
         Some((f, w)) => {
             let (sw, cw) = (Expr::fun(Func::Sin, w.clone()), Expr::fun(Func::Cos, w.clone()));
@@ -946,6 +1192,18 @@ pub fn iztrans(f: &Expr, z: &Expr, n: &Expr) -> Result<Expr, String> {
     }
     let (num, den) = numden(&cancel(f));
     let (Some(cn), Some(cd)) = (coeffs(&num, z), coeffs(&den, z)) else {
+        // c·e^(k/z) = Σ c·kⁿ/n!·z⁻ⁿ
+        let (c, rest): (Vec<Expr>, Vec<Expr>) = f.factors().into_iter().partition(|x| x.free_of(z));
+        if let [e] = rest.as_slice() {
+            if let Node::Pow(b, x) = e.node() {
+                if matches!(b.node(), Node::Const(Const::E)) {
+                    let k = simplify(&(x.clone() * z.clone()));
+                    if k.free_of(z) {
+                        return Ok(Expr::mul(c) * Expr::pow(k, n.clone()) / Expr::pfun("factorial", vec![n.clone()], vec![0]));
+                    }
+                }
+            }
+        }
         return Err(format!("no inverse Z transform found for {f}"));
     };
     // positive powers c·zʲ of the polynomial part are sequences shifted to n = −j:

@@ -38,9 +38,35 @@ pub fn symsum(f: &Expr, n: &Expr, lo: &Expr, hi: &Expr) -> Result<Expr, String> 
         return Ok(f * &(hi - lo + Expr::one()));
     }
     if let Some(c) = closed_form(f, n, lo, hi) {
-        return Ok(c);
+        return Ok(real_form(&c, f, lo, hi));
     }
     Ok(unevaluated(f, n, lo, hi))
+}
+
+/// A closed form of a real sum written with complex numbers (powers of conjugate roots
+/// of a recurrence) in real form: `(1/2 + √3·i/2)^n → cos(π·n/3) + …`. Kept as it is
+/// unless the real form has no `i` left and agrees with it at the first values.
+fn real_form(c: &Expr, f: &Expr, lo: &Expr, hi: &Expr) -> Expr {
+    let i = Expr::i();
+    if !c.contains(&i) || f.contains(&i) || lo.contains(&i) || hi.contains(&i) {
+        return c.clone();
+    }
+    let r = crate::algebra::simplify(&crate::transform::realify(c));
+    if r.contains(&i) {
+        return c.clone();
+    }
+    let syms = hi.symbols();
+    let [m] = syms.as_slice() else { return c.clone() };
+    let at = |e: &Expr, v: i128| crate::eval::eval_const(&subs(e, m, &Expr::int(v))).ok();
+    let agree = (0..8).all(|v| match (at(c, v), at(&r, v)) {
+        (Some(a), Some(b)) => (a.re - b.re).abs() + (a.im - b.im).abs() <= 1e-9 * (1.0 + a.re.abs()),
+        _ => false,
+    });
+    if agree {
+        r
+    } else {
+        c.clone()
+    }
 }
 
 fn is_finite_number(e: &Expr) -> bool {

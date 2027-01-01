@@ -280,6 +280,9 @@ fn text_p(e: &Expr) -> (String, u8) {
 /// `f(x, y)`, and partial derivatives as MATLAB prints them: `diff(f(x, y), x, y)` (the
 /// variables listed once per order; arguments that are not symbols use their position).
 fn pfun_text(f: &str, a: &[Expr], k: &[u32], show: &dyn Fn(&Expr) -> String) -> String {
+    if a.is_empty() {
+        return f.to_string();
+    }
     let call = format!("{f}({})", a.iter().map(show).collect::<Vec<_>>().join(", "));
     if k.iter().all(|&o| o == 0) {
         return call;
@@ -464,6 +467,8 @@ fn tex_p(e: &Expr) -> (String, u8) {
             (format!("{} {op} {}", tex(a, P_ADD), tex(b, P_ADD)), P_EQ)
         }
         Node::Pfun(f, a, _) if &**f == "&" => (a.iter().map(|x| tex(x, P_EQ)).collect::<Vec<_>>().join(" \\land "), P_EQ),
+        Node::Pfun(f, a, _) if &**f == "eulergamma" && a.is_empty() => ("\\gamma".to_string(), P_ATOM),
+        Node::Pfun(f, a, k) if &**f == "gamma" && a.len() == 1 && k[0] == 0 => (format!("\\Gamma\\left({}\\right)", tex(&a[0], P_EQ)), P_ATOM),
         Node::Pfun(f, a, k) if crate::special::is_bessel(f) && k.iter().all(|&o| o == 0) => {
             (format!("{}_{{{}}}{}", crate::special::bessel_letter(f), tex(&a[0], P_EQ), paren(&tex(&a[1], P_EQ))), P_ATOM)
         }
