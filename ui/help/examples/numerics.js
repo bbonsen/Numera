@@ -497,6 +497,24 @@ pd = fitdist(x, "gev")</pre>
         k = 0.1299   [0.0468, 0.2130]
     sigma = 1.8863   [1.7117, 2.0787]
        mu = 9.9596   [9.7195, 10.1996]</pre>
+<pre class="ex" data-fn="fitdist">rng(2);
+g = makedist("GeneralizedPareto", "k", 0.2, "sigma", 1, "theta", 0);
+x = random(g, 2000, 1);
+c = x &gt; 3;                          % values above 3 were only seen as "more than 3"
+pd = fitdist(min(x, 3), "GeneralizedPareto", "Censoring", c)</pre>
+<pre class="out">pd =
+  GeneralizedParetoDistribution
+
+  GeneralizedPareto distribution
+        k = 0.1824   [0.1029, 0.2620]
+    sigma = 1.0059   [0.9317, 1.0860]
+    theta = 0   [0, 0]</pre>
+<pre class="ex" data-fig="fn-ksdensity-reflect">rng(4);
+X = exprnd(1, 2000, 2);
+[x1, x2] = meshgrid(linspace(0, 3, 30));
+f = ksdensity(X, [x1(:) x2(:)], "Support", "positive", "BoundaryCorrection", "reflection");
+surf(x1, x2, reshape(f, 30, 30))   % the true density is exp(-x1 - x2)
+title("Reflection keeps the density up at the edges")</pre>
 <pre class="ex" data-fn="isoutlier">x = [10 11 9 10 52 11 10];
 isoutlier(x)</pre>
 <pre class="out">ans =

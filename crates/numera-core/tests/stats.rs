@@ -383,3 +383,53 @@ fn round15_bivariate_ksdensity() {
     assert_eq!(it.take_figures().len(), 1);
     assert!(err("ksdensity([1 2; 3 4; 5 6], 'Function', 'icdf')").contains("bivariate"));
 }
+
+#[test]
+fn round16_censored_generalized_pareto() {
+    let mut it = Interpreter::new();
+    it.eval(
+        "rng(4); g = makedist(\"GeneralizedPareto\", \"k\", 0.2, \"sigma\", 1, \"theta\", 0); x = random(g, 4000, 1); c = x > 2.5; xc = min(x, 2.5); \
+         pd = fitdist(xc, \"GeneralizedPareto\", \"Censoring\", c); p = [pd.k pd.sigma pd.theta]; \
+         nll = @(q) -sum(log(pdf(makedist(\"GeneralizedPareto\", \"k\", q(1), \"sigma\", q(2), \"theta\", 0), xc(~c)))) - sum(c)*log(1 - cdf(makedist(\"GeneralizedPareto\", \"k\", q(1), \"sigma\", q(2), \"theta\", 0), 2.5)); \
+         l0 = nll(p(1:2)); l1 = min([nll(p(1:2) + [1e-3 0]), nll(p(1:2) - [1e-3 0]), nll(p(1:2) + [0 1e-3]), nll(p(1:2) - [0 1e-3])]); \
+         ci = paramci(pd); p2 = fitdist(xc + 1, \"GeneralizedPareto\", \"Censoring\", c, \"Theta\", 1); d2 = [p2.k p2.sigma p2.theta] - [p(1:2) 1]; \
+         ks = zeros(1, 8); for s = 1:8, rng(10 + s); x = random(g, 4000, 1); q = fitdist(min(x, 2.5), \"GeneralizedPareto\", \"Censoring\", x > 2.5); ks(s) = q.k; end",
+    )
+    .unwrap();
+    let get = |n: &str| match it.get_var(n) {
+        Some(Value::Num(m)) => m.data.to_vec(),
+        other => panic!("{n}: {other:?}"),
+    };
+    assert!(get("l1")[0] >= get("l0")[0], "the estimate is a minimum of the censored likelihood");
+    assert_eq!(get("p")[2], 0.0);
+    let ci = get("ci");
+    assert!(ci[0] < get("p")[0] && get("p")[0] < ci[1] && ci[4] == 0.0 && ci[5] == 0.0, "{ci:?}");
+    assert!(get("d2").iter().all(|v| v.abs() < 1e-6), "a shifted threshold shifts the fit: {:?}", get("d2"));
+    let ks = get("ks");
+    assert!(ks.iter().all(|k| (k - 0.2).abs() < 0.12), "{ks:?}");
+}
+
+#[test]
+fn round16_bivariate_ksdensity_reflection() {
+    let mut it = Interpreter::new();
+    it.eval(
+        "rng(4); X = exprnd(1, 3000, 2); [f, xi] = ksdensity(X, \"Support\", \"positive\", \"BoundaryCorrection\", \"reflection\"); lo = min(xi(:)); \
+         g1 = reshape(xi(:, 1), 30, 30); g2 = reshape(xi(:, 2), 30, 30); tot = trapz(g2(:, 1), trapz(g1(1, :), reshape(f, 30, 30), 2)); \
+         pr = ksdensity(X, [0.01 0.01], \"Support\", \"positive\", \"BoundaryCorrection\", \"reflection\"); pl = ksdensity(X, [0.01 0.01], \"Support\", \"positive\"); \
+         [~, ~, bw] = ksdensity(X, [1 1], \"Support\", \"positive\", \"BoundaryCorrection\", \"reflection\"); p = [0.3 0.7]; \
+         fr = ksdensity(X, p, \"Support\", \"positive\", \"BoundaryCorrection\", \"reflection\"); \
+         k1 = normpdf(p(1), X(:, 1), bw(1)) + normpdf(p(1), -X(:, 1), bw(1)); k2 = normpdf(p(2), X(:, 2), bw(2)) + normpdf(p(2), -X(:, 2), bw(2)); df = fr - mean(k1 .* k2); \
+         cr = ksdensity(X, [100 100; -1 1], \"Support\", \"positive\", \"BoundaryCorrection\", \"reflection\", \"Function\", \"cdf\");",
+    )
+    .unwrap();
+    let get = |n: &str| match it.get_var(n) {
+        Some(Value::Num(m)) => m.data.to_vec(),
+        other => panic!("{n}: {other:?}"),
+    };
+    assert!(get("lo")[0] >= 0.0, "the grid stays inside the support");
+    assert!((get("tot")[0] - 1.0).abs() < 5e-3, "{:?}", get("tot"));
+    assert!(get("pr")[0] > 0.5 && get("pl")[0] < 0.3, "reflection keeps the density up at the corner: {:?} {:?}", get("pr"), get("pl"));
+    assert!(get("df")[0].abs() < 1e-12, "{:?}", get("df"));
+    let cr = get("cr");
+    assert!((cr[0] - 1.0).abs() < 1e-12 && cr[1] == 0.0, "{cr:?}");
+}

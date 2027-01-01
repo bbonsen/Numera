@@ -448,3 +448,36 @@ pub(super) fn density2(k1: &Kernel, k2: &Kernel, pts: &[(f64, f64)], cdf: bool) 
         })
         .collect()
 }
+
+/// As [`density2`] with the reflection boundary correction: k1 and k2 work on the raw scale
+/// (unbounded), and each datum is mirrored about the finite ends of its column's support
+/// `sup`, so the estimate does not leak past them. Zero outside the support.
+pub(super) fn density2_reflect(k1: &Kernel, k2: &Kernel, sup: [(f64, f64); 2], pts: &[(f64, f64)], cdf: bool) -> Vec<f64> {
+    // one column's reflected kernel sum for datum yi at v: the density, or its integral from L
+    let one = |k: &Kernel, (l, u): (f64, f64), v: f64, yi: f64| -> f64 {
+        let h = k.h;
+        let centres = [Some(yi), l.is_finite().then_some(2.0 * l - yi), u.is_finite().then_some(2.0 * u - yi)];
+        if cdf {
+            if v <= l {
+                return 0.0;
+            }
+            let v = v.min(u);
+            let g = |t: f64| centres.iter().flatten().map(|c| if t.is_infinite() { if t > 0.0 { 1.0 } else { 0.0 } } else { k.shape.cdf((t - c) / h) }).sum::<f64>();
+            g(v) - g(l)
+        } else {
+            if v < l || v > u {
+                return 0.0;
+            }
+            centres.iter().flatten().map(|c| k.shape.pdf((v - c) / h)).sum::<f64>() / h
+        }
+    };
+    pts.iter()
+        .map(|&(a, b)| {
+            if a.is_nan() || b.is_nan() {
+                return f64::NAN;
+            }
+            let s: f64 = (0..k1.y.len()).map(|i| k1.w[i] * one(k1, sup[0], a, k1.y[i]) * one(k2, sup[1], b, k2.y[i])).sum();
+            if cdf { s.clamp(0.0, 1.0) } else { s }
+        })
+        .collect()
+}

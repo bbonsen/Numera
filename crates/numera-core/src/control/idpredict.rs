@@ -313,13 +313,39 @@ fn panel(title: String, ylabel: &str) -> Figure {
 type Compared = (Vec<Vec<f64>>, Vec<f64>, Vec<f64>);
 
 /// [y, fit, x0] = compare(data, sys1, sys2, …, k, "InitialCondition", ic)
+/// A model compare and predict take: linear, or nonlinear ARX.
+enum Mdl {
+    Lin(Rc<Lti>),
+    Nl(super::nlarx::Nlarx),
+}
+
+fn model_of(v: &Value) -> Option<Mdl> {
+    match v {
+        Value::Sys(g) => Some(Mdl::Lin(g.clone())),
+        _ => super::nlarx::of(v).map(Mdl::Nl),
+    }
+}
+
+fn respond(m: &Mdl, y: &[Vec<f64>], u: &[Vec<f64>], ts: f64, k: Option<usize>, init: &Init) -> Result<(Vec<Vec<f64>>, Vec<f64>)> {
+    match m {
+        Mdl::Lin(g) => response(g, y, u, ts, k, init),
+        Mdl::Nl(nl) => {
+            if (nl.ts() - ts).abs() > 1e-9 * ts.abs().max(1.0) {
+                return Err(Error::msg(format!("the model has Ts = {} and the data Ts = {ts}", nl.ts())));
+            }
+            // the first samples (the largest lag) start the model from the measured outputs
+            Ok((nl.response(y, u, k)?, Vec::new()))
+        }
+    }
+}
+
 pub(crate) fn compare_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
     let d = data_arg(a.first(), "compare")?;
-    let mut gs: Vec<Rc<Lti>> = Vec::new();
+    let mut gs: Vec<Mdl> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut i = 1;
-    while let Some(Value::Sys(g)) = a.get(i) {
-        gs.push(g.clone());
+    while let Some(g) = a.get(i).and_then(model_of) {
+        gs.push(g);
         // the legend names a model by its variable, as MATLAB does
         names.push(it.input_name(i).map_or_else(|| format!("model {i}"), str::to_string));
         i += 1;
@@ -339,7 +365,7 @@ pub(crate) fn compare_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usiz
     let (y, u) = (IdData::channels(&d.0.y), IdData::channels(&d.0.u));
     let mut results = Vec::new();
     for g in &gs {
-        let (yh, x0) = response(g, &y, &u, d.0.ts, k, &init)?;
+        let (yh, x0) = respond(g, &y, &u, d.0.ts, k, &init)?;
         let fit: Vec<f64> = y.iter().zip(&yh).map(|(a, b)| fit_percent(a, b)).collect();
         results.push((yh, fit, x0));
     }
@@ -388,9 +414,9 @@ pub(crate) fn compare_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usiz
 
 /// [yp, x0] = predict(sys, data, k, "InitialCondition", ic)
 pub(crate) fn predict_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
-    let (g, d) = match (a.first(), a.get(1)) {
-        (Some(Value::Sys(g)), v) => (g.clone(), data_arg(v, "predict")?),
-        (v, Some(Value::Sys(g))) => (g.clone(), data_arg(v, "predict")?),
+    let (g, d) = match (a.first().and_then(model_of), a.get(1).and_then(model_of)) {
+        (Some(g), _) => (g, data_arg(a.get(1), "predict")?),
+        (None, Some(g)) => (g, data_arg(a.first(), "predict")?),
         _ => return Err(Error::msg("predict(sys, data, k) needs a model and an iddata object")),
     };
     let mut i = 2;
@@ -404,7 +430,7 @@ pub(crate) fn predict_builtin(it: &mut Interpreter, a: Vec<Value>, nargout: usiz
     let mut init = Init::Estimate;
     options(&a, i, "predict", &mut init, None)?;
     let (y, u) = (IdData::channels(&d.0.y), IdData::channels(&d.0.u));
-    let (yh, x0) = response(&g, &y, &u, d.0.ts, k, &init)?;
+    let (yh, x0) = respond(&g, &y, &u, d.0.ts, k, &init)?;
     if nargout == 0 {
         let t = times(&d);
         let what = match k {

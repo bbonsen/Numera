@@ -25,6 +25,9 @@ pub mod reduce;
 pub mod riccati;
 pub mod robust;
 pub mod uncertain;
+pub mod ufrd;
+pub mod recursive;
+pub mod nlarx;
 
 pub use lti::{Kind, Lti, Model};
 
@@ -437,6 +440,50 @@ fn axes(title: &str, xlabel: &str, ylabel: &str) -> Figure {
     Figure { title: Some(title.into()), xlabel: Some(xlabel.into()), ylabel: Some(ylabel.into()), grid: true, ..Default::default() }
 }
 
+/// The systems' common size (outputs, inputs), for plots of several systems in one grid.
+fn common_io(gs: &[Lti]) -> Result<(usize, usize)> {
+    let io = gs[0].io();
+    if gs.iter().any(|g| g.io() != io) {
+        return Err(Error::msg("the systems have different numbers of inputs or outputs").hint("plot them one at a time, or pick the same channels with G(i, j)"));
+    }
+    Ok(io)
+}
+
+/// A grid of panels for a system with p outputs and m inputs, as MATLAB draws it: row i is
+/// output i, column j input j, each panel titled "From u_j to y_i". Axis labels sit on the
+/// bottom row and the first column.
+fn io_grid(title: &str, p: usize, m: usize, cells: Vec<Figure>) -> Figure {
+    let mut panels = cells;
+    for (k, f) in panels.iter_mut().enumerate() {
+        let (i, j) = (k / m, k % m);
+        let head = format!("From u{} to y{}", j + 1, i + 1);
+        // a stacked cell (bode: magnitude over phase) takes the title on its top panel
+        let top = if f.panels.is_empty() { &mut *f } else { &mut f.panels[0] };
+        top.title = Some(head);
+        let (xl, yl) = (i + 1 == p, j == 0);
+        let sub: Vec<&mut Figure> = if f.panels.is_empty() { vec![f] } else { f.panels.iter_mut().collect() };
+        let n = sub.len();
+        for (q, g) in sub.into_iter().enumerate() {
+            if !(xl && q + 1 == n) {
+                g.xlabel = None;
+            }
+            if !yl {
+                g.ylabel = None;
+            }
+            if k > 0 {
+                g.legend_loc = crate::plot::LegendLoc::Hidden;
+            }
+        }
+    }
+    Figure { title: Some(title.into()), grid_layout: Some((p, m)), panels, ..Default::default() }
+}
+
+/// p×m×n samples (outputs × inputs × points) as an N-D array, or p×n... as MATLAB: time
+/// responses are n×p×m.
+fn nd_value(dims: &[usize], data: Vec<f64>) -> Value {
+    Value::Num(Matrix::nd(dims, data))
+}
+
 #[derive(Clone, Copy)]
 enum Resp {
     Step,
@@ -444,17 +491,32 @@ enum Resp {
 }
 
 fn time_response(it: &mut Interpreter, a: Vec<Value>, nargout: usize, which: Resp) -> Result<Vec<Value>> {
+    // step(obj, y, u) runs an online estimator (MATLAB's System object form)
+    if let (Resp::Step, Some(est)) = (which, a.first().and_then(recursive::of)) {
+        return est.step(&a[1..]);
+    }
     let (gs, rest) = split_systems(&a, 1, nargout)?;
     let mut spec = rest.first().map(|v| v.to_matrix()).transpose()?;
     let run = |g: &Lti, t: &[f64]| match which {
         Resp::Step => analysis::step(g, t),
         Resp::Impulse => analysis::impulse(g, t),
     };
+    // several inputs: one response per input, y is time × outputs × inputs
+    let per_input = |g: &Lti, t: &[f64]| -> Result<Vec<Matrix>> {
+        let (p, m) = g.io();
+        let all: Vec<usize> = (0..p).collect();
+        (0..m).map(|j| if m == 1 { run(g, t) } else { run(&lti::index(g, &all, &[j])?, t) }).collect()
+    };
     if nargout > 0 {
         let g = &gs[0];
         let t = analysis::time_vector(g, spec.as_ref())?;
-        let y = run(g, &t)?;
-        return Ok(vec![num(y), col(t)]);
+        let ys = per_input(g, &t)?;
+        if ys.len() == 1 {
+            return Ok(vec![num(ys.into_iter().next().unwrap_or_else(|| Matrix::zeros(0, 0))), col(t)]);
+        }
+        let (n, p, m) = (t.len(), g.io().0, ys.len());
+        let data: Vec<f64> = ys.iter().flat_map(|y| y.data.iter().copied()).collect();
+        return Ok(vec![nd_value(&[n, p, m], data), col(t)]);
     }
     if spec.is_none() && gs.len() > 1 {
         let tf = gs.iter().map(analysis::default_tfinal).collect::<Result<Vec<_>>>()?.into_iter().fold(0.0, f64::max);
@@ -470,6 +532,21 @@ fn time_response(it: &mut Interpreter, a: Vec<Value>, nargout: usize, which: Res
         spec = Some(Matrix::scalar(tf * 1.5));
     }
     let (gs, labels) = expand_for_plot(it, gs)?;
+    let (p, m) = common_io(&gs)?;
+    if (p, m) != (1, 1) {
+        let mut cells: Vec<Figure> = (0..p * m).map(|_| axes("", "time [s]", "amplitude")).collect();
+        for (k, g) in gs.iter().enumerate() {
+            let t = analysis::time_vector(g, spec.as_ref())?;
+            let kind = if g.is_discrete() { PlotKind::Stairs } else { PlotKind::Line };
+            for (j, y) in per_input(g, &t)?.iter().enumerate() {
+                for i in 0..p {
+                    cells[i * m + j].series.push(Series { x: t.clone(), y: (0..y.rows).map(|r| y.get(r, i)).collect(), label: labels[k].clone(), kind });
+                }
+            }
+        }
+        it.push_figure(io_grid(title, p, m, cells));
+        return Ok(vec![]);
+    }
     let mut fig = axes(title, "time [s]", "amplitude");
     for (i, g) in gs.iter().enumerate() {
         let t = analysis::time_vector(g, spec.as_ref())?;
@@ -609,11 +686,47 @@ fn bode(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Value
     let refs: Vec<&Lti> = gs.iter().collect();
     let w = freq_vector(&refs, rest.first())?;
     if nargout > 0 {
-        let (mag, ph) = FreqResp::new(&gs[0])?.bode(&w);
-        return Ok(vec![col(mag), col(ph), col(w)]);
+        let g = &gs[0];
+        let (p, m) = g.io();
+        if (p, m) == (1, 1) {
+            let (mag, ph) = FreqResp::new(g)?.bode(&w);
+            return Ok(vec![col(mag), col(ph), col(w)]);
+        }
+        // outputs × inputs × frequencies, as MATLAB
+        let n = w.len();
+        let (mut mag, mut ph) = (vec![0.0; p * m * n], vec![0.0; p * m * n]);
+        for i in 0..p {
+            for j in 0..m {
+                let (mg, pg) = FreqResp::new(&lti::index(g, &[i], &[j])?)?.bode(&w);
+                for k in 0..n {
+                    mag[k * p * m + j * p + i] = mg[k];
+                    ph[k * p * m + j * p + i] = pg[k];
+                }
+            }
+        }
+        return Ok(vec![nd_value(&[p, m, n], mag), nd_value(&[p, m, n], ph), col(w)]);
+    }
+    let (gs, labels) = expand_for_plot(it, gs)?;
+    let (p, m) = common_io(&gs)?;
+    if (p, m) != (1, 1) {
+        let mut cells = Vec::new();
+        for i in 0..p {
+            for j in 0..m {
+                let (mut mp, mut pp) = bode_figure();
+                for (k, g) in gs.iter().enumerate() {
+                    let w = clip_nyquist(g, &w);
+                    let (mag, ph) = FreqResp::new(&lti::index(g, &[i], &[j])?)?.bode(&w);
+                    mp.series.push(Series { x: w.clone(), y: mag.iter().map(|m| 20.0 * m.log10()).collect(), label: labels[k].clone(), kind: PlotKind::Line });
+                    pp.series.push(Series { x: w, y: ph, label: labels[k].clone(), kind: PlotKind::Line });
+                }
+                pp.legend_loc = crate::plot::LegendLoc::Hidden;
+                cells.push(Figure { panels: vec![mp, pp], ..Default::default() });
+            }
+        }
+        it.push_figure(io_grid("Bode diagram", p, m, cells));
+        return Ok(vec![]);
     }
     let (mut mp, mut pp) = bode_figure();
-    let (gs, labels) = expand_for_plot(it, gs)?;
     for (i, g) in gs.iter().enumerate() {
         let w = clip_nyquist(g, &w);
         let (mag, ph) = FreqResp::new(g)?.bode(&w);
@@ -679,27 +792,63 @@ fn nyquist(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec<Va
     let refs: Vec<&Lti> = gs.iter().collect();
     let w = freq_vector(&refs, rest.first())?;
     if nargout > 0 {
-        let fr = FreqResp::new(&gs[0])?;
-        let w = clip_nyquist(&gs[0], &w);
-        let g: Vec<poly::C> = w.iter().map(|&x| fr.complex(x)).collect();
-        return Ok(vec![col(g.iter().map(|c| c.re).collect()), col(g.iter().map(|c| c.im).collect()), col(w)]);
+        let g0 = &gs[0];
+        let w = clip_nyquist(g0, &w);
+        let (p, m) = g0.io();
+        if (p, m) == (1, 1) {
+            let fr = FreqResp::new(g0)?;
+            let g: Vec<poly::C> = w.iter().map(|&x| fr.complex(x)).collect();
+            return Ok(vec![col(g.iter().map(|c| c.re).collect()), col(g.iter().map(|c| c.im).collect()), col(w)]);
+        }
+        let n = w.len();
+        let (mut re, mut im) = (vec![0.0; p * m * n], vec![0.0; p * m * n]);
+        for i in 0..p {
+            for j in 0..m {
+                let fr = FreqResp::new(&lti::index(g0, &[i], &[j])?)?;
+                for (k, &x) in w.iter().enumerate() {
+                    let c = fr.complex(x);
+                    re[k * p * m + j * p + i] = c.re;
+                    im[k * p * m + j * p + i] = c.im;
+                }
+            }
+        }
+        return Ok(vec![nd_value(&[p, m, n], re), nd_value(&[p, m, n], im), col(w)]);
     }
-    let mut fig = axes("Nyquist diagram", "real axis", "imaginary axis");
-    for (i, g) in gs.iter().enumerate() {
+    let (p, m) = common_io(&gs)?;
+    // one curve: negative frequencies (mirror image) first, then positive
+    let curve = |g: &Lti, lbl: Option<String>| -> Result<Series> {
         let fr = FreqResp::new(g)?;
         let w = clip_nyquist(g, &w);
         let pts: Vec<poly::C> = w.iter().map(|&x| fr.complex(x)).filter(|c| c.re.is_finite() && c.im.is_finite()).collect();
-        let lbl = label(&gs, i);
-        // negative frequencies (mirror image) first, then positive
         let mut x: Vec<f64> = pts.iter().rev().map(|c| c.re).collect();
         let mut y: Vec<f64> = pts.iter().rev().map(|c| -c.im).collect();
         x.push(f64::NAN);
         y.push(f64::NAN);
         x.extend(pts.iter().map(|c| c.re));
         y.extend(pts.iter().map(|c| c.im));
-        fig.series.push(Series { x, y, label: lbl, kind: PlotKind::Line });
+        Ok(Series { x, y, label: lbl, kind: PlotKind::Line })
+    };
+    let minus_one = || Series { x: vec![-1.0], y: vec![0.0], label: Some("-1".into()), kind: PlotKind::Cross };
+    if (p, m) != (1, 1) {
+        let mut cells = Vec::new();
+        for i in 0..p {
+            for j in 0..m {
+                let mut f = axes("", "real axis", "imaginary axis");
+                for (k, g) in gs.iter().enumerate() {
+                    f.series.push(curve(&lti::index(g, &[i], &[j])?, label(&gs, k))?);
+                }
+                f.series.push(minus_one());
+                cells.push(f);
+            }
+        }
+        it.push_figure(io_grid("Nyquist diagram", p, m, cells));
+        return Ok(vec![]);
     }
-    fig.series.push(Series { x: vec![-1.0], y: vec![0.0], label: Some("-1".into()), kind: PlotKind::Cross });
+    let mut fig = axes("Nyquist diagram", "real axis", "imaginary axis");
+    for (i, g) in gs.iter().enumerate() {
+        fig.series.push(curve(g, label(&gs, i))?);
+    }
+    fig.series.push(minus_one());
     it.push_figure(fig);
     Ok(vec![])
 }
@@ -1095,12 +1244,12 @@ pub fn register(it: &mut Interpreter) {
 
     it.register(
         "step",
-        "step(sys) — plot the step response; step(sys, Tfinal) or step(sys, t); step(G1, G2) overlays.\n  [y, t] = step(sys) returns the response instead (one column per output).",
+        "step(sys) — plot the step response; step(sys, Tfinal) or step(sys, t); step(G1, G2) overlays.\n  [y, t] = step(sys) returns the response instead (one column per output). A system with several inputs plots a grid,\n  one panel per output (row) and input (column), and [y, t] = step(sys) gives y as time × outputs × inputs.\n  step(obj, y, u) runs an online estimator (recursiveARX, recursiveLS).",
         |it, a, n| time_response(it, a, n, Resp::Step),
     );
     it.register(
         "impulse",
-        "impulse(sys) — plot the impulse response; same forms as step. [y, t] = impulse(sys) returns it.\n  For a discrete system this is the response to a unit pulse at k = 0.",
+        "impulse(sys) — plot the impulse response; same forms as step (a grid, and y time × outputs × inputs, for several\n  inputs). [y, t] = impulse(sys) returns it. For a discrete system this is the response to a unit pulse at k = 0.",
         |it, a, n| time_response(it, a, n, Resp::Impulse),
     );
     it.register(
@@ -1115,12 +1264,12 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "bode",
-        "bode(sys) — Bode diagram (magnitude in dB and phase); bode(sys, [wmin wmax]) or bode(sys, w); bode(G1, G2) overlays.\n  [mag, phase, w] = bode(sys) returns |G| (absolute), phase in degrees and w in rad/s.",
+        "bode(sys) — Bode diagram (magnitude in dB and phase); bode(sys, [wmin wmax]) or bode(sys, w); bode(G1, G2) overlays.\n  [mag, phase, w] = bode(sys) returns |G| (absolute), phase in degrees and w in rad/s. A MIMO system plots a grid\n  (magnitude over phase for each output and input) and returns mag and phase as outputs × inputs × frequencies.",
         bode,
     );
     it.register(
         "nyquist",
-        "nyquist(sys) — Nyquist diagram; [re, im, w] = nyquist(sys) returns G(jw) for w > 0",
+        "nyquist(sys) — Nyquist diagram; [re, im, w] = nyquist(sys) returns G(jw) for w > 0. A MIMO system plots a grid\n  (one panel per output and input) and returns re and im as outputs × inputs × frequencies.",
         nyquist,
     );
     it.register(
@@ -1600,6 +1749,56 @@ fn register_more(it: &mut Interpreter) {
         iddata::arx_builtin,
     );
     it.register(
+        "recursiveARX",
+        "obj = recursiveARX([na nb nk]) — online ARX estimator: [A, B, yhat] = obj(y, u) (or step(obj, y, u)) takes the\n  newest output and input samples, updates the parameters and returns A = [1 a1 … a_na], B = [0 … 0 b1 … b_nb] (nk zeros;\n  one row per input) and yhat, the output predicted before the update. Several rows of y and u are processed in turn\n  (yhat then has one value per row). Options: \"EstimationMethod\" \"ForgettingFactor\" (default, with \"ForgettingFactor\",\n  λ = 1), \"KalmanFilter\" (\"ProcessNoiseCovariance\", 0.1, \"NoiseCovariance\", 1), \"NormalizedGradient\" or \"Gradient\"\n  (\"AdaptationGain\", 1; \"NormalizationBias\", eps); \"InitialA\", \"InitialB\", \"InitialParameterCovariance\" (10000).\n  Properties: A, B, ParameterCovariance, EstimationEnabled (settable, false freezes the parameters), ForgettingFactor.\n  reset(obj) goes back to the initial values. The object is a handle: copies share it.",
+        |_, a, _| Ok(vec![recursive::recursive_arx(&a)?]),
+    );
+    it.register(
+        "recursiveLS",
+        "obj = recursiveLS(np) — online least squares for y = H θ: [theta, yhat] = obj(y, H) (or step(obj, y, H)) takes a\n  sample y and its 1×np regressor row H, updates θ and returns it with the prediction yhat = H θ made before the update.\n  recursiveLS(np, theta0) starts from theta0. Options as recursiveARX (\"EstimationMethod\", \"ForgettingFactor\", …,\n  \"InitialParameters\", \"InitialParameterCovariance\"). Properties: Parameters, ParameterCovariance, EstimationEnabled.",
+        |_, a, _| Ok(vec![recursive::recursive_ls(&a)?]),
+    );
+    it.register(
+        "nlarx",
+        "sys = nlarx(data, [na nb nk]) — nonlinear ARX model y(t) = f(y(t-1) … y(t-na), u(t-nk) … u(t-nk-nb+1)) fitted to iddata\n  (one output; nb and nk one per input), f a sigmoid network with 10 units. nlarx(data, orders, idSigmoidNetwork(n)) sets\n  the units; nlarx(data, orders, idLinear) (or \"linear\") makes f linear, the same model as arx. nlarx(y, u, Ts, orders)\n  also works. The fit minimises the one-step prediction error (the default \"prediction\" focus) from a least-squares\n  start with units spread over the data, and is repeatable (no random seed involved).\n  Use with compare(data, sys) (simulation), compare(data, sys, k) and predict(sys, data, k); the first samples (the\n  largest lag) start the model from the measured outputs. Properties: Regressors, OutputFcn, NumberOfUnits, FitPercent,\n  na, nb, nk, Ts. MATLAB's default output function is a wavelet network, which is not available here.",
+        |_, a, _| Ok(vec![nlarx::nlarx_builtin(&a)?]),
+    );
+    it.register(
+        "idSigmoidNetwork",
+        "f = idSigmoidNetwork(n) — a sigmoid-network output function with n units (default 10), for nlarx(data, orders, f)",
+        |_, a, _| {
+            let n = match a.first() {
+                Some(v) => v.as_scalar()?,
+                None => 10.0,
+            };
+            if !((1.0..=100.0).contains(&n) && n.fract() == 0.0) {
+                return Err(Error::msg("the number of units must be a whole number from 1 to 100"));
+            }
+            Ok(vec![nlarx::fcn_value("idSigmoidNetwork", Some(n as usize))])
+        },
+    );
+    it.register(
+        "idLinear",
+        "f = idLinear — a linear output function, for nlarx(data, orders, f)",
+        |_, _, _| Ok(vec![nlarx::fcn_value("idLinear", None)]),
+    );
+    it.register(
+        "reset",
+        "reset(obj) — put an online estimator (recursiveARX, recursiveLS) back to its initial parameters and covariance",
+        |_, a, _| match a.first().and_then(recursive::of) {
+            Some(est) => {
+                est.reset();
+                Ok(vec![])
+            }
+            None => Err(Error::msg("reset needs a recursiveARX or recursiveLS object")),
+        },
+    );
+    it.register(
+        "rarx",
+        "[thm, yhat, P, phi] = rarx(z, [na nb nk], adm, adg) — ARX parameters estimated recursively over data z = [y u] (or an\n  iddata): row t of thm is θ = [a1 … a_na b1 … b_nb] after sample t, yhat the predictions made before each update, P the\n  final covariance and phi the last regressor. adm: \"ff\" forgetting factor (adg = λ, default 1), \"kf\" Kalman filter\n  (adg = R1), \"ng\" normalized gradient or \"ug\" gradient (adg = gain). rarx(z, orders, adm, adg, th0, P0) sets the start.",
+        |_, a, _| recursive::rarx(&a),
+    );
+    it.register(
         "iddata",
         "data = iddata(y, u, Ts) — sampled data for identification: y N×ny outputs, u N×nu inputs (columns are channels; a\n  vector is one channel), sample time Ts (default 1). iddata(y, [], Ts) is a time series. Options \"OutputName\" and\n  \"InputName\" (cell arrays of text). data.OutputData (data.y), InputData (u), Ts, OutputName, InputName, SamplingInstants;\n  data(k) selects samples, data(k, outputs, inputs) also channels. Properties are read-only: build a new object to change\n  them. Use with arx, oe, armax, tfest, compare, predict and resid.\n  Example: data = iddata((1:5)', ones(5, 1), 0.1); data.Ts gives 0.1.",
         iddata::iddata_builtin,
@@ -2050,7 +2249,7 @@ fn register_uncertain(it: &mut Interpreter) {
     );
     it.register(
         "robstab",
-        "[marg, wcu] = robstab(usys) — robust stability margin of an uncertain system: marg.LowerBound is the factor by which\n  the modeled uncertainty can grow with the system guaranteed stable (from μ upper bounds), marg.UpperBound the size of\n  a destabilizing perturbation found (wcu holds its values; usubs(usys, wcu) gives that system), and\n  marg.CriticalFrequency where it goes unstable. A margin above 1 means robustly stable. Without outputs it prints a report.",
+        "[marg, wcu] = robstab(usys) — robust stability margin of an uncertain system: marg.LowerBound is the factor by which\n  the modeled uncertainty can grow with the system guaranteed stable (from μ upper bounds), marg.UpperBound the size of\n  a destabilizing perturbation found (wcu holds its values; usubs(usys, wcu) gives that system), and\n  marg.CriticalFrequency where it goes unstable. A margin above 1 means robustly stable. Without outputs it prints a report.\n  On an uncertain frd model the bounds hold at its frequencies; with real parameters only, μ's lower bound finds no\n  perturbation there (they make the loop singular between frequencies), so UpperBound is Inf.",
         |it, a, n| {
             let g = unc_arg(&a, 0)?;
             let m = mu::robstab(&g, &mut rand_of(it))?;
@@ -2477,7 +2676,7 @@ fn register_frd(it: &mut Interpreter) {
     );
     it.register(
         "frd",
-        "H = frd(resp, w) — frequency-response data: the complex response resp at frequencies w (rad/s); for a MIMO\n  model resp is a cell array with one p×m matrix per frequency. frd(resp, w, Ts) is discrete; frd(..., \"Hz\")\n  takes w in Hz. H = frd(sys, w) evaluates a system. frd models plot with bode/nyquist/sigma/nichols, give\n  margin/allmargin/diskmargin, combine with systems (* + feedback [ ]), and tfest(H, np) fits a model.",
+        "H = frd(resp, w) — frequency-response data: the complex response resp at frequencies w (rad/s); for a MIMO\n  model resp is a cell array with one p×m matrix per frequency. frd(resp, w, Ts) is discrete; frd(..., \"Hz\")\n  takes w in Hz. H = frd(sys, w) evaluates a system. frd models plot with bode/nyquist/sigma/nichols, give\n  margin/allmargin/diskmargin, combine with systems (* + feedback [ ]), and tfest(H, np) fits a model.\n  frd(usys, w) of an uncertain system keeps its uncertain blocks: NominalValue, usample, usubs (all elements at once),\n  bode and robstab, wcgain, robgain work on it, with μ computed at the data's frequencies only (nothing in between\n  is checked, and the nominal system is taken to be stable). Combine the uncertain system before taking frd.",
         |_, a, _| {
             let mut a = a;
             let mut hz = false;
