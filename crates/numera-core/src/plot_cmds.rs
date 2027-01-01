@@ -544,6 +544,9 @@ fn parse_colormap(v: &Value) -> Result<crate::plot::Colormap> {
 fn style_all(fig: &mut Figure, f: impl Fn(&mut Style)) {
     fig.styles.resize(fig.series.len(), Style::default());
     fig.styles.iter_mut().for_each(&f);
+    // the other marks (arrows, error bars, …) keep theirs per layer
+    fig.layer_styles.resize(fig.layers.len(), Style::default());
+    fig.layer_styles.iter_mut().for_each(&f);
     // and the lines and points of 3-D plots
     for l in &mut fig.layers {
         if let Layer::Surface(sf) = l {
@@ -770,6 +773,43 @@ pub(crate) fn apply_image_options(fig: &mut Figure, opts: &[Value]) -> Result<()
 
 fn no_extra(_: &mut Figure, _: &str, _: &Value) -> Result<bool> {
     Ok(false)
+}
+
+/// An error for an option among `opts` that `what` has no use for (`keys`, lower case), rather
+/// than drawing as if it were not there.
+fn refuse_options(opts: &[Value], what: &str, keys: &[&str], hint: &str) -> Result<()> {
+    for w in opts.windows(2) {
+        if let Some(t) = w[0].text().filter(|t| keys.iter().any(|k| t.eq_ignore_ascii_case(k))) {
+            return Err(Error::msg(format!("{what} has no \"{t}\" option")).hint(hint.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// The nine options every plot function is checked against (see the option table in
+/// ARCHITECTURE.md), for `refuse_options`.
+const MARKER_KEYS: [&str; 2] = ["marker", "markersize"];
+const FACE_KEYS: [&str; 3] = ["facecolor", "facealpha", "edgecolor"];
+
+/// `"FaceColor"`, `"FaceAlpha"` and `"EdgeColor"` of bars, bins and boxes (an `extra` of
+/// `apply_options`).
+fn face_option(fig: &mut Figure, key: &str, val: &Value) -> Result<bool> {
+    match key {
+        "facecolor" => {
+            let c = color_arg(val, "FaceColor")?;
+            style_all(fig, |st| st.color = Some(c.clone()));
+        }
+        "facealpha" => {
+            let a = face_alpha(val)?;
+            style_all(fig, |st| st.opacity = Some(a));
+        }
+        "edgecolor" => {
+            let e = color_arg(val, "EdgeColor")?;
+            style_all(fig, |st| st.edge = Some(e.clone()));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------- tables as plot input
@@ -1156,7 +1196,17 @@ pub(crate) fn xy_figure(a: Vec<Value>, kind: PlotKind) -> Result<Figure> {
     if fig.series.is_empty() {
         return Err(Error::msg("no data to plot").hint("e.g. plot(x, y) or plot(T, \"x\", \"y\")"));
     }
-    apply_options(&mut fig, &a[i..], no_extra)?;
+    match kind {
+        PlotKind::Bar => {
+            refuse_options(&a[i..], "bar", &MARKER_KEYS, "bars have no markers; outline them with \"EdgeColor\" and \"LineWidth\"")?;
+            apply_options(&mut fig, &a[i..], face_option)?;
+        }
+        PlotKind::Scatter => {
+            refuse_options(&a[i..], "scatter", &["linewidth", "linestyle"], "scatter draws filled points, without lines or outlines; size them with \"MarkerSize\"")?;
+            apply_options(&mut fig, &a[i..], no_extra)?;
+        }
+        _ => apply_options(&mut fig, &a[i..], no_extra)?,
+    }
     Ok(fig)
 }
 
@@ -1383,11 +1433,14 @@ fn histogram(a: Vec<Value>) -> Result<Figure> {
     label_from_names(&mut fig, &ex.names, true);
     let mut norm = "count".to_string();
     let mut opt_bins = None;
-    apply_options(&mut fig, &a[k..], |_, key, val| {
+    refuse_options(&a[k..], "histogram", &["linestyle", "marker", "markersize"], "bins are drawn with \"FaceColor\", \"FaceAlpha\", \"EdgeColor\" and \"LineWidth\"")?;
+    // the bins first (counted below), so that Color, DisplayName, … apply to them
+    fig.layers.push(Layer::Hist(Hist { edges: vec![], counts: vec![], label: None }));
+    apply_options(&mut fig, &a[k..], |fig, key, val| {
         match key {
             "bins" => opt_bins = Some(val.clone()),
             "normalization" => norm = str_of(val, "normalization")?.to_lowercase(),
-            _ => return Ok(false),
+            _ => return face_option(fig, key, val),
         }
         Ok(true)
     })?;
@@ -1408,7 +1461,9 @@ fn histogram(a: Vec<Value>) -> Result<Figure> {
         }
         other => return Err(Error::msg(format!("unknown normalization \"{other}\"")).hint("use count, probability or pdf")),
     }
-    fig.layers.push(Layer::Hist(Hist { edges, counts, label: None }));
+    if let Some(Layer::Hist(h)) = fig.layers.first_mut() {
+        (h.edges, h.counts) = (edges, counts);
+    }
     Ok(fig)
 }
 
@@ -1463,6 +1518,10 @@ fn pie(a: Vec<Value>) -> Result<Figure> {
     }
     let mut fig = Figure::default();
     let mut k = 1;
+    let mut every = vec!["color", "linewidth", "linestyle", "displayname"];
+    every.extend(MARKER_KEYS);
+    every.extend(FACE_KEYS);
+    refuse_options(&a[1..], "pie", &every, "the slices take the colours of the colormap: pie(x), colormap(\"parula\"); name them with pie(x, labels)")?;
     if let Some(Value::Str(s)) = a.get(1) {
         if !is_option_key(s) {
             lbls = labels(s);
@@ -1533,6 +1592,11 @@ fn boxplot(a: Vec<Value>, violin: bool) -> Result<Figure> {
         _ => {}
     }
     let mut bandwidth = None;
+    let mut no = vec!["linestyle", "displayname"];
+    no.extend(MARKER_KEYS);
+    no.extend(FACE_KEYS);
+    refuse_options(&a[split..], if violin { "violin" } else { "boxplot" }, &no, "give the boxes one colour with \"Color\" and thicker lines with \"LineWidth\"")?;
+    fig.layers.push(Layer::Boxes(Boxes { groups: vec![], violin, bandwidth: None }));
     apply_options(&mut fig, &a[split..], |_, key, val| {
         if key == "labels" {
             names = crate::strings::label_list(val)?;
@@ -1552,7 +1616,7 @@ fn boxplot(a: Vec<Value>, violin: bool) -> Result<Figure> {
         names = (1..=groups.len()).map(|k| k.to_string()).collect();
     }
     fig.xticklabels = names.into_iter().enumerate().map(|(i, n)| (i as f64 + 1.0, as_typed(&n))).collect();
-    fig.layers.push(Layer::Boxes(Boxes { groups, violin, bandwidth }));
+    fig.layers[0] = Layer::Boxes(Boxes { groups, violin, bandwidth });
     Ok(fig)
 }
 
@@ -1610,21 +1674,35 @@ fn field_figure(a: Vec<Value>, kind: FieldKind) -> Result<Figure> {
         f.levels = (1..=n).map(|k| lo + (hi - lo) * k as f64 / (n + 1) as f64).collect();
     }
     let mut fig = Figure { yreverse: kind == FieldKind::Image, ..Default::default() };
+    let mut no = vec!["displayname"];
+    no.extend(MARKER_KEYS);
+    no.extend(FACE_KEYS);
+    if kind == FieldKind::Image {
+        no.extend(["color", "linewidth", "linestyle"]);
+        refuse_options(&a[split..], "imagesc", &no, "an image is coloured by its colormap: colormap(\"gray\"), clim([lo hi])")?;
+    } else {
+        refuse_options(&a[split..], if kind == FieldKind::Contour { "contour" } else { "contourf" }, &no, "its level lines take \"Color\", \"LineWidth\" and \"LineStyle\"; the colours of the levels come from the colormap")?;
+    }
+    let mut levels = None;
+    // the field first, so that Color, LineWidth and LineStyle style its level lines
+    fig.layers.push(Layer::Field(Field { x: vec![], y: vec![], z: vec![], kind, levels: vec![], annotate: false, colorbar: true }));
     apply_options(&mut fig, &a[split..], |_, key, val| {
         if key == "levels" {
-            let m = val.to_matrix()?;
-            f.levels = if m.is_scalar() {
-                let (lo, hi) = f.zrange();
-                let n = m.data[0].max(1.0) as usize;
-                (1..=n).map(|k| lo + (hi - lo) * k as f64 / (n + 1) as f64).collect()
-            } else {
-                m.data.to_vec()
-            };
+            levels = Some(val.to_matrix()?);
             return Ok(true);
         }
         Ok(false)
     })?;
-    fig.layers.insert(0, Layer::Field(f));
+    if let Some(m) = levels {
+        f.levels = if m.is_scalar() {
+            let (lo, hi) = f.zrange();
+            let n = m.data[0].max(1.0) as usize;
+            (1..=n).map(|k| lo + (hi - lo) * k as f64 / (n + 1) as f64).collect()
+        } else {
+            m.data.to_vec()
+        };
+    }
+    fig.layers[0] = Layer::Field(f);
     Ok(fig)
 }
 
@@ -1683,6 +1761,10 @@ fn heatmap(a: Vec<Value>) -> Result<Figure> {
     }));
     fig.xticklabels = xl.into_iter().enumerate().map(|(i, s)| (i as f64 + 1.0, as_typed(&s))).collect();
     fig.yticklabels = yl.into_iter().enumerate().map(|(i, s)| (i as f64 + 1.0, as_typed(&s))).collect();
+    let mut no = vec!["color", "linewidth", "linestyle", "displayname"];
+    no.extend(MARKER_KEYS);
+    no.extend(FACE_KEYS);
+    refuse_options(&a[rest.min(a.len())..], "heatmap", &no, "the cells are coloured by the colormap: colormap(\"hot\"), clim([lo hi])")?;
     apply_options(&mut fig, &a[rest.min(a.len())..], no_extra)?;
     Ok(fig)
 }
@@ -1786,6 +1868,7 @@ fn curves_from_series(mut fig: Figure, zs: Vec<Vec<f64>>, opts: &[Value], line: 
 /// `scatter3(x, y, z, s, c, marker, "filled", options)`: points in space. `s` is the marker
 /// area in points² (one or one per point), `c` one colour or one value per point (colormap).
 fn scatter3_figure(a: Vec<Value>) -> Result<Figure> {
+    refuse_options(&a, "scatter3", &["linewidth", "linestyle"], "scatter3 draws points, without lines; size them with \"MarkerSize\"")?;
     let mut nums: Vec<&Value> = Vec::new();
     let mut i = 0;
     let mut spec = Style::default();
@@ -1905,7 +1988,9 @@ fn surface(a: Vec<Value>, mesh: bool) -> Result<Figure> {
     let mut fig = Figure::default();
     // surf(Z) has its heights as the only data argument
     let z_only = split == 1;
-    let data: Vec<Matrix> = a[..split].iter().enumerate().map(|(k, v)| axis3_data(&mut fig, if z_only { 2 } else { k }, v)).collect::<Result<_>>()?;
+    let mut data: Vec<Matrix> = a[..split].iter().enumerate().map(|(k, v)| axis3_data(&mut fig, if z_only { 2 } else { k }, v)).collect::<Result<_>>()?;
+    // surf(Z, C) / surf(X, Y, Z, C): the faces coloured by C instead of by height
+    let c = if data.len() == 2 || data.len() == 4 { data.pop() } else { None };
     let mut sf = match parametric(&data) {
         Some(sf) => sf,
         None => {
@@ -1913,20 +1998,46 @@ fn surface(a: Vec<Value>, mesh: bool) -> Result<Figure> {
             Surface { x, y, z, ..Default::default() }
         }
     };
+    if let (Some(c), Some(z)) = (c, data.last()) {
+        if (c.rows, c.cols) != (z.rows, z.cols) {
+            return Err(Error::msg(format!("C is {}×{} but Z is {}×{}", c.rows, c.cols, z.rows, z.cols)).hint("give one colour value per point of Z"));
+        }
+        sf.cdata = (0..c.rows).flat_map(|r| (0..c.cols).map(move |k| (r, k))).map(|(r, k)| c.get(r, k)).collect();
+    }
     (sf.mesh, sf.az, sf.el) = (mesh, -37.5, 30.0);
-    apply_options(&mut fig, &a[split..], |_, key, val| {
-        if key == "view" {
-            (sf.az, sf.el) = pair(val, "view")?;
-            return Ok(true);
-        }
-        if key == "facealpha" {
-            sf.alpha = Some(face_alpha(val)?);
-            return Ok(true);
-        }
-        Ok(false)
-    })?;
+    refuse_surface_options(&a[split..], if mesh { "mesh" } else { "surf" })?;
+    apply_options(&mut fig, &a[split..], |_, key, val| surface_option(&mut sf, key, val))?;
     fig.layers.push(Layer::Surface(sf));
     Ok(fig)
+}
+
+/// Options a surface has no use for (`surf`, `mesh`, `trisurf`, `trimesh`).
+fn refuse_surface_options(opts: &[Value], what: &str) -> Result<()> {
+    refuse_options(opts, what, &["color", "linestyle", "marker", "markersize", "displayname"], "a surface takes \"FaceColor\", \"FaceAlpha\", \"EdgeColor\" and \"LineWidth\"")
+}
+
+/// `"View"`, `"FaceColor"`, `"FaceAlpha"`, `"EdgeColor"` and `"LineWidth"` of a surface.
+fn surface_option(sf: &mut Surface, key: &str, val: &Value) -> Result<bool> {
+    let word = val.text().map(str::to_lowercase);
+    match key {
+        "view" => (sf.az, sf.el) = pair(val, "view")?,
+        "facealpha" => sf.alpha = Some(face_alpha(val)?),
+        // "flat" and "interp": coloured by the colour scale, as without the option
+        "facecolor" => match word.as_deref() {
+            Some("flat" | "interp") => sf.fill = None,
+            Some("none") => sf.mesh = true,
+            _ => sf.fill = Some(color_arg(val, "FaceColor")?),
+        },
+        "edgecolor" => {
+            sf.edge = match word.as_deref() {
+                Some("flat" | "interp") => None,
+                _ => Some(color_arg(val, "EdgeColor")?),
+            }
+        }
+        "linewidth" => sf.edge_width = Some(val.as_scalar()?.clamp(0.1, 20.0)),
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// `fill(x, y, c, options)` (and `patch` in 2-D): filled polygons.
@@ -1947,6 +2058,7 @@ pub(crate) fn fill_figure(a: &[Value]) -> Result<Figure> {
             rest = &rest[1..];
         }
     }
+    refuse_options(rest, "a filled shape", &MARKER_KEYS, "a filled shape has no markers; its outline takes \"EdgeColor\", \"LineWidth\" and \"LineStyle\"")?;
     let o = polygon_options(rest)?;
     let shapes = if x.rows == 1 || x.cols == 1 {
         vec![(x.data.into_vec(), y.data.into_vec())]
@@ -2125,17 +2237,8 @@ fn trisurf(a: Vec<Value>, mesh: bool) -> Result<Figure> {
     let tri = triangles_of(&Value::Num(t.clone()), n)?;
     let mut sf = Surface { x: x.data.to_vec(), y: y.data.to_vec(), z, mesh, az: -37.5, el: 30.0, tri, ..Default::default() };
     let mut fig = Figure::default();
-    apply_options(&mut fig, &a[split..], |_, key, val| {
-        if key == "view" {
-            (sf.az, sf.el) = pair(val, "view")?;
-            return Ok(true);
-        }
-        if key == "facealpha" {
-            sf.alpha = Some(face_alpha(val)?);
-            return Ok(true);
-        }
-        Ok(false)
-    })?;
+    refuse_surface_options(&a[split..], name)?;
+    apply_options(&mut fig, &a[split..], |_, key, val| surface_option(&mut sf, key, val))?;
     fig.layers.push(Layer::Surface(sf));
     Ok(fig)
 }
@@ -2493,27 +2596,31 @@ fn contour3(a: Vec<Value>) -> Result<Figure> {
     let Layer::Field(f) = fig.layers.remove(pos) else { unreachable!() };
     let (az, el) = view.unwrap_or((-37.5, 30.0));
     let mut sf = Surface { az, el, ..Default::default() };
+    // Color, LineWidth and LineStyle, given to the field, style the lines in space
+    let st = fig.layer_styles.get(pos).cloned().unwrap_or_default();
     for (level, segs) in crate::plot::level_lines(&f) {
         if segs.is_empty() {
             continue;
         }
-        let mut c = Curve3 { line: true, values: vec![level], ..Default::default() };
+        // one colour for all lines replaces the colour of each level
+        let mut c = Curve3 { line: true, values: if st.color.is_some() { vec![] } else { vec![level] }, ..Default::default() };
         for (p, q) in segs {
             c.x.extend([p.0, q.0, f64::NAN]);
             c.y.extend([p.1, q.1, f64::NAN]);
             c.z.extend([p.2, q.2, f64::NAN]);
         }
-        c.style.width = Some(1.4);
+        c.style = Style { width: Some(st.width.unwrap_or(1.4)), color: st.color.clone(), dash: st.dash, ..Default::default() };
         sf.curves.push(c);
     }
     fig.grid = true;
     fig.layers.insert(pos, Layer::Surface(sf));
     fig.layer_styles.resize(fig.layers.len(), Style::default());
+    fig.layer_styles[pos] = Style::default();
     Ok(fig)
 }
 
 fn quiver(a: Vec<Value>) -> Result<Figure> {
-    let split = a.iter().position(|v| matches!(v, Value::Str(_))).unwrap_or(a.len());
+    let split = a.iter().position(is_text).unwrap_or(a.len());
     let data: Vec<Matrix> = a[..split].iter().map(Value::to_matrix).collect::<Result<_>>()?;
     let (x, y, u, v, scale) = match data.as_slice() {
         [x, y, u, v] => (x, y, u, v, 0.0),
@@ -2525,15 +2632,36 @@ fn quiver(a: Vec<Value>) -> Result<Figure> {
         return Err(Error::msg(format!("x, y, u and v must have the same number of elements (got {}, {}, {}, {})", x.numel(), y.numel(), n, v.numel())));
     }
     let mut fig = Figure { grid: true, axis_equal: true, ..Default::default() };
+    // the arrows first, so that Color, LineWidth, … apply to them
+    fig.layers.push(Layer::Quiver(Quiver { x: x.data.to_vec(), y: y.data.to_vec(), u: u.data.to_vec(), v: v.data.to_vec(), scale: scale.max(0.0), label: None }));
+    fig.layer_styles.push(Style::default());
+    // a line spec after the data: quiver(x, y, u, v, "r--")
+    let (spec, at) = spec_then_options(&a, split);
+    if let Some(st) = spec {
+        if st.marker.is_some() {
+            return Err(Error::msg("quiver draws arrows, without markers").hint("give a colour and line style, e.g. quiver(x, y, u, v, \"r--\")"));
+        }
+        fig.layer_styles[0] = st;
+    }
+    refuse_options(&a[at..], "quiver", &MARKER_KEYS, "quiver draws arrows, without markers; style them with \"Color\", \"LineWidth\" and \"LineStyle\"")?;
     let mut scale = scale;
-    apply_options(&mut fig, &a[split..], |_, key, val| {
+    apply_options(&mut fig, &a[at..], |_, key, val| {
         if key == "scale" {
             scale = val.as_scalar()?;
             return Ok(true);
         }
+        // MATLAB's autoscale switch: off draws the arrows at their own length
+        if key == "autoscale" {
+            if !on_off(std::slice::from_ref(val), true)? {
+                scale = 1.0;
+            }
+            return Ok(true);
+        }
         Ok(false)
     })?;
-    fig.layers.push(Layer::Quiver(Quiver { x: x.data.to_vec(), y: y.data.to_vec(), u: u.data.to_vec(), v: v.data.to_vec(), scale: scale.max(0.0), label: None }));
+    if let Layer::Quiver(q) = &mut fig.layers[0] {
+        q.scale = scale.max(0.0);
+    }
     Ok(fig)
 }
 
@@ -2937,11 +3065,11 @@ pub fn register(it: &mut Interpreter) {
             none()
         });
     }
-    it.register("quiver", "quiver(x, y, u, v) / quiver(x, y, u, v, scale) — arrows (u, v) at (x, y), scaled automatically", |it, a, _| {
-        let fig = quiver(a)?;
-        it.push_figure(fig);
-        none()
-    });
+    it.register(
+        "quiver",
+        "quiver(x, y, u, v) / quiver(x, y, u, v, scale) — arrows (u, v) at (x, y), scaled automatically. A line spec (\"r--\") and\n  \"Color\", \"LineWidth\", \"LineStyle\", \"DisplayName\", \"AutoScale\" (\"off\": as long as given) follow; h = quiver(…) gives a\n  handle: h.Color = \"r\", h.LineWidth = 2",
+        |it, a, nargout| push_lines(it, quiver(a)?, nargout),
+    );
     it.register("meshgrid", "[X, Y] = meshgrid(x, y) — grid matrices: X repeats x along rows, Y repeats y down columns (y defaults to x)\n  [X, Y, Z] = meshgrid(x, y, z) — 3-D grid arrays of size numel(y)×numel(x)×numel(z) (z defaults to x)", |_, a, nargout| {
         let x = a.first().ok_or_else(|| Error::msg("missing x"))?.to_matrix()?;
         let y = match a.get(1) {

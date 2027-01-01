@@ -1063,10 +1063,10 @@ impl Figure {
         // filled fields, images and polygons sit under everything else
         for (i, l) in self.layers.iter().enumerate() {
             match l {
-                Layer::Field(f) => field::draw(f, &ax, s, &self.colormap, self.clim),
+                Layer::Field(f) => field::draw(f, &ax, s, &self.colormap, self.clim, &self.layer_styles.get(i).cloned().unwrap_or_default()),
                 Layer::Polygons(_) => {
                     let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-                    marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, self.layer_styles.get(i).and_then(|st| st.marker_size), self.clim);
+                    marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, &self.layer_styles.get(i).cloned().unwrap_or_default(), self.clim);
                     if g {
                         s.push_str("</g>");
                     }
@@ -1095,7 +1095,7 @@ impl Figure {
         }
         for (i, l) in self.layers.iter().enumerate().filter(|(_, l)| !matches!(l, Layer::Polygons(_))) {
             let g = self.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-            marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, self.layer_styles.get(i).and_then(|st| st.marker_size), self.clim);
+            marks::draw(l, &ax, s, &self.layer_color(i), &self.colormap, &self.layer_styles.get(i).cloned().unwrap_or_default(), self.clim);
             if g {
                 s.push_str("</g>");
             }
@@ -1109,7 +1109,7 @@ impl Figure {
         if let (Some(r), Some(ra)) = (right, &rax) {
             for (i, l) in r.layers.iter().enumerate() {
                 let g = r.layer_styles.get(i).is_some_and(|st| st.open_group(s));
-                marks::draw(l, ra, s, &r.layer_color(i), &r.colormap, r.layer_styles.get(i).and_then(|st| st.marker_size), r.clim);
+                marks::draw(l, ra, s, &r.layer_color(i), &r.colormap, &r.layer_styles.get(i).cloned().unwrap_or_default(), r.clim);
                 if g {
                     s.push_str("</g>");
                 }
@@ -1338,8 +1338,12 @@ impl Figure {
                 let _ = write!(s, r##"<line x1="{:.1}" y1="{base:.2}" x2="{:.1}" y2="{base:.2}" stroke="nm:faint"/>"##, ax.left, ax.left + ax.pw);
                 let m = st.marker.unwrap_or(Marker::Circle);
                 let r = st.marker_r(3.5);
+                let stem_dash = match st.dash {
+                    Some(Dash::None) => r#" stroke-opacity="0""#,
+                    d => d.map_or("", style::dash_attr),
+                };
                 for (x, y) in pts {
-                    let _ = write!(s, r#"<line x1="{x:.2}" y1="{base:.2}" x2="{x:.2}" y2="{y:.2}" stroke="{col}" stroke-width="{:.1}"/>"#, width * 0.8);
+                    let _ = write!(s, r#"<line x1="{x:.2}" y1="{base:.2}" x2="{x:.2}" y2="{y:.2}" stroke="{col}" stroke-width="{:.1}"{}/>"#, width * 0.8, stem_dash);
                     if m == Marker::Circle {
                         let _ = write!(s, r##"<circle cx="{x:.2}" cy="{y:.2}" r="{r:.2}" fill="nm:bg" stroke="{col}" stroke-width="1.6"/>"##);
                     } else {
@@ -1351,9 +1355,16 @@ impl Figure {
                 // as wide as the spacing of the bars allows (one unit for bar(y); hours on a date axis)
                 let bw = (ax.pw / (ax.x1 - ax.x0)) * 0.7 * bar_gap(std::slice::from_ref(ser));
                 let base = ax.base();
+                // "EdgeColor", "LineWidth" and "LineStyle" outline the bars
+                let edge = match (st.edge.as_deref(), st.width) {
+                    (Some("none"), _) => String::new(),
+                    (None, None) if st.dash.is_none_or(|d| d == Dash::None) => String::new(),
+                    (e, w) => format!(r#" stroke="{}" stroke-width="{}"{}"#, e.unwrap_or("nm:ink"), w.unwrap_or(1.0), st.dash.map_or("", style::dash_attr)),
+                };
+                let fill = if st.color.as_deref() == Some("none") { "none".to_string() } else { col.clone() };
                 for (x, y) in pts {
                     let (top, hgt) = if y < base { (y, base - y) } else { (base, y - base) };
-                    let _ = write!(s, r#"<rect x="{:.2}" y="{top:.2}" width="{bw:.2}" height="{hgt:.2}" fill="{col}"/>"#, x - bw / 2.0);
+                    let _ = write!(s, r#"<rect x="{:.2}" y="{top:.2}" width="{bw:.2}" height="{hgt:.2}" fill="{fill}"{edge}/>"#, x - bw / 2.0);
                 }
             }
         }

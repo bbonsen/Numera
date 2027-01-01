@@ -54,7 +54,7 @@ pub(crate) fn draw(fig: &Figure, s: &mut String, top: f64, w: f64, h: f64) {
         }
         if let Some(m) = st.marker.or(markers_only.then_some(Marker::Circle)) {
             for &(x, y) in &pts {
-                style::marker_svg(s, m, x, y, 3.0, &col);
+                style::marker_svg(s, m, x, y, st.marker_r(3.0), &col);
             }
         }
     }

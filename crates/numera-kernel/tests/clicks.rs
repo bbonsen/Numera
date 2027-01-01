@@ -46,6 +46,8 @@ fn ginput_waits_for_the_apps_clicks() {
     assert_eq!(ask["n"], 2);
     assert!(ask["svg"].as_str().unwrap().contains("nm-axes"), "the figure to click in");
     assert!(ask["prompt"].as_str().unwrap().contains("2 points"));
+    // which figure asks: the plot window of that number shows the request
+    assert_eq!(ask["number"], 1);
     // an answer to another request is refused
     let seq = ask["seq"].as_u64().unwrap();
     assert!(figure_click(&live, &json!({ "seq": seq + 1, "points": [] })).is_err());

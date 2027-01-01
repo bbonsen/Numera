@@ -55,6 +55,8 @@ pub struct Style {
     pub marker_size: Option<f64>,
     /// 0 (invisible) to 1 (opaque), from a fourth colour component: `[r g b a]`.
     pub opacity: Option<f64>,
+    /// `"EdgeColor"` of bars and histogram bins: "#rrggbb" or `"none"`.
+    pub edge: Option<String>,
 }
 
 /// MATLAB's default `MarkerSize`.

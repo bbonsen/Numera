@@ -45,14 +45,19 @@ pub struct Surface {
     /// Triangles (`trisurf`, `trimesh`): corners as indices into `x`, `y`, `z`, which then
     /// hold one point each instead of a grid.
     pub tri: Vec<[usize; 3]>,
-    /// With `tri`: one value per point, colouring the faces instead of their height (a solution
-    /// on a tetrahedral mesh, `tetramesh(T, X, c)`).
+    /// One value per point, colouring the faces instead of their height: with `tri` a solution
+    /// on a tetrahedral mesh (`tetramesh(T, X, c)`); on a grid `surf(X, Y, Z, C)`, laid out as `z`.
     pub cdata: Vec<f64>,
     /// Faces without outlines (slices through a mesh, whose cut triangles mean nothing).
     pub smooth: bool,
-    /// With `tri`: one colour for every face ("#rrggbb"), shaded by how it faces the viewer,
-    /// instead of the colour scale (the geometry or mesh of a solid, `pdegplot`/`pdemesh`).
+    /// One colour for every face ("#rrggbb") instead of the colour scale: with `tri` shaded by
+    /// how it faces the viewer (the geometry or mesh of a solid, `pdegplot`/`pdemesh`); on a grid
+    /// `"FaceColor"`.
     pub fill: Option<String>,
+    /// `"EdgeColor"`: `"none"` (no outlines) or "#rrggbb"; None: the standard outlines.
+    pub edge: Option<String>,
+    /// `"LineWidth"` of the outlines (of a mesh's wires).
+    pub edge_width: Option<f64>,
     /// With `tri`: a region number per triangle (a solid's geometry faces); edges between
     /// regions, and edges of the surface, are drawn dark.
     pub regions: Vec<usize>,

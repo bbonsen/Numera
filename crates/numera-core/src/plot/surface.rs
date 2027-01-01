@@ -26,7 +26,8 @@ enum Prim {
     /// A face (clipped to the box): screen corners and its place on the colour scale, 0–1.
     /// `cut[k]`: the edge from corner k on is where a crossing face cut it (not outlined).
     /// `alpha`: opacity of the fill (1 opaque).
-    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool, fill: Option<String>, dark: Vec<[(f64, f64); 2]>, cut: Vec<bool>, alpha: f64 },
+    /// `group`: index of its layer among the grids (for its edge colour and width).
+    Face { pts: Vec<(f64, f64)>, tc: f64, mesh: bool, smooth: bool, fill: Option<String>, dark: Vec<[(f64, f64); 2]>, cut: Vec<bool>, alpha: f64, group: usize },
     /// A piece of a `plot3` line: curve index, two screen points.
     Seg { curve: usize, k: usize, a: (f64, f64), b: (f64, f64) },
     /// A marker: curve index, point index, screen point.
@@ -312,8 +313,14 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                 if c.len() < 3 || area(&c, &bounds) < 1e-9 {
                     continue;
                 }
-                let tc = (c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64 - fscale.0) / (fscale.1 - fscale.0);
-                faces.push(Face3 { pts: c, group, tc, mesh: sf.mesh, smooth: sf.smooth, fill: None, dark: vec![], cut: vec![], alpha: sf.alpha.unwrap_or(1.0) });
+                // coloured by its own colour data (surf(X, Y, Z, C)), else by height
+                let tc = if sf.cdata.len() == sf.z.len() {
+                    let v: Vec<f64> = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].iter().map(|&(a, b)| sf.cdata[b * nx + a]).filter(|v| v.is_finite()).collect();
+                    if v.is_empty() { f64::NAN } else { (v.iter().sum::<f64>() / v.len() as f64 - vlo) / (vhi - vlo) }
+                } else {
+                    (c.iter().map(|q| q[2]).sum::<f64>() / c.len() as f64 - fscale.0) / (fscale.1 - fscale.0)
+                };
+                faces.push(Face3 { pts: c, group, tc, mesh: sf.mesh, smooth: sf.smooth, fill: sf.fill.clone(), dark: vec![], cut: vec![], alpha: sf.alpha.unwrap_or(1.0) });
             }
         }
     }
@@ -323,7 +330,7 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
         let placed: Vec<((f64, f64), f64)> = f.pts.iter().map(|&q| place(q)).collect();
         let close = placed.iter().map(|p| p.1).sum::<f64>() / placed.len() as f64;
         let dark = f.dark.iter().map(|[a, b]| [place(*a).0, place(*b).0]).collect();
-        prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc: f.tc, mesh: f.mesh, smooth: f.smooth, fill: f.fill, dark, cut: f.cut, alpha: f.alpha }));
+        prims.push((close, Prim::Face { pts: placed.into_iter().map(|p| p.0).collect(), tc: f.tc, mesh: f.mesh, smooth: f.smooth, fill: f.fill, dark, cut: f.cut, alpha: f.alpha, group: f.group }));
     }
     // lines and markers of the curves, cut to the box
     let finite = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
@@ -394,12 +401,29 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
     }
     for (_, p) in &prims {
         match p {
-            Prim::Face { pts, tc, mesh, smooth, fill, dark, cut, alpha } => {
+            Prim::Face { pts, tc, mesh, smooth, fill, dark, cut, alpha, group } => {
                 let col = match fill {
                     Some(f) => f.clone(),
                     None if tc.is_finite() => fig.colormap.hex(tc.clamp(0.0, 1.0)),
                     None => "#9ca3af".to_string(),
                 };
+                let g = grids.get(*group);
+                let ew = g.and_then(|g| g.edge_width);
+                // "EdgeColor" and "LineWidth" of the layer: no outlines, or outlines of one colour
+                match g.and_then(|g| g.edge.as_deref()) {
+                    Some("none") if !*mesh => {
+                        let _ = write!(s, r#"<path class="face" d="{}" fill="{col}"{op} stroke="{}" stroke-width="0.4"/>"#, poly(pts), if *alpha < 1.0 { "none" } else { col.as_str() }, op = if *alpha < 1.0 { format!(r#" fill-opacity="{:.3}""#, alpha.max(0.0)) } else { String::new() });
+                        continue;
+                    }
+                    Some(e) if e != "none" && cut.iter().all(|c| !c) => {
+                        let (bg, w) = if *mesh { ("nm:bg", 0.9) } else { (col.as_str(), 0.5) };
+                        let op = if *alpha < 1.0 { format!(r#" fill-opacity="{:.3}""#, alpha.max(0.0)) } else { String::new() };
+                        let _ = write!(s, r#"<path class="face" d="{}" fill="{bg}"{op} stroke="{e}" stroke-width="{}"/>"#, poly(pts), ew.unwrap_or(w));
+                        continue;
+                    }
+                    _ => {}
+                }
+                let mesh_w = ew.unwrap_or(0.9);
                 // see-through faces: the fill only, without a seam stroke that would darken where they meet
                 let see = *alpha < 1.0;
                 let op = if see { format!(r#" fill-opacity="{:.3}""#, alpha.max(0.0)) } else { String::new() };
@@ -415,15 +439,15 @@ pub(crate) fn draw(fig: &Figure, layers: &[&Surface], s: &mut String, top: f64, 
                                 format!("M{:.1},{:.1}L{:.1},{:.1}", a.0, a.1, b.0, b.1)
                             })
                             .collect();
-                        let stroke = if *mesh { format!(r#"stroke="{col}" stroke-width="0.9""#) } else { r##"stroke="#000000" stroke-opacity="0.25" stroke-width="0.5""##.to_string() };
+                        let stroke = if *mesh { format!(r#"stroke="{col}" stroke-width="{mesh_w}""#) } else { format!(r##"stroke="#000000" stroke-opacity="0.25" stroke-width="{}""##, ew.unwrap_or(0.5)) };
                         let _ = write!(s, r#"<path class="face-edge" d="{d}" fill="none" {stroke}/>"#);
                     }
                 } else if *mesh {
-                    let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg"{op} stroke="{col}" stroke-width="0.9"/>"##, poly(pts));
+                    let _ = write!(s, r##"<path class="face" d="{}" fill="nm:bg"{op} stroke="{col}" stroke-width="{mesh_w}"/>"##, poly(pts));
                 } else if dense || *smooth {
                     let _ = write!(s, r#"<path class="face" d="{}" fill="{col}"{op} stroke="{}" stroke-width="0.4"/>"#, poly(pts), if see { "none" } else { col.as_str() });
                 } else {
-                    let _ = write!(s, r##"<path class="face" d="{}" fill="{col}"{op} stroke="#000000" stroke-opacity="0.25" stroke-width="0.5"/>"##, poly(pts));
+                    let _ = write!(s, r##"<path class="face" d="{}" fill="{col}"{op} stroke="#000000" stroke-opacity="0.25" stroke-width="{}"/>"##, poly(pts), ew.unwrap_or(0.5));
                 }
                 if !dark.is_empty() {
                     let d: String = dark.iter().map(|[a, b]| format!("M{:.1},{:.1}L{:.1},{:.1}", a.0, a.1, b.0, b.1)).collect();

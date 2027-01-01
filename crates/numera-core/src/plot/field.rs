@@ -83,7 +83,8 @@ fn level_segment(t: &[P; 3], level: f64) -> Option<(P, P)> {
     (pts.len() == 2).then(|| (pts[0], pts[1]))
 }
 
-pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: &Colormap, clim: Option<(f64, f64)>) {
+/// `st`: the layer's style: `"Color"` (one colour for the level lines), `"LineWidth"`, `"LineStyle"`.
+pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: &Colormap, clim: Option<(f64, f64)>, st: &super::Style) {
     let (lo, hi) = clim.unwrap_or_else(|| f.zrange());
     let norm = |v: f64| (v - lo) / (hi - lo);
     match f.kind {
@@ -150,16 +151,22 @@ pub(crate) fn draw(f: &Field, ax: &Axes, s: &mut String, cmap: &Colormap, clim: 
                 }
             }
             // thin dark lines on the band edges
-            draw_lines(f, ax, s, &levels, |_| "#1f2937".into(), 0.5);
+            let dark = st.color.clone().unwrap_or_else(|| "#1f2937".into());
+            draw_lines(f, ax, s, &levels, |_| dark.clone(), st, 0.5);
         }
         FieldKind::Contour => {
             let levels = f.levels();
-            draw_lines(f, ax, s, &levels, |l| cmap.hex(norm(l)), 1.4);
+            draw_lines(f, ax, s, &levels, |l| st.color.clone().unwrap_or_else(|| cmap.hex(norm(l))), st, 1.4);
         }
     }
 }
 
-fn draw_lines(f: &Field, ax: &Axes, s: &mut String, levels: &[f64], color: impl Fn(f64) -> String, width: f64) {
+fn draw_lines(f: &Field, ax: &Axes, s: &mut String, levels: &[f64], color: impl Fn(f64) -> String, st: &super::Style, width: f64) {
+    if st.dash == Some(super::Dash::None) {
+        return;
+    }
+    let width = st.width.unwrap_or(width);
+    let dash = st.dash.map_or("", super::style::dash_attr).replace(r#" stroke-linecap="round""#, "");
     let tris = triangles(f);
     for &l in levels {
         let mut d = String::new();
@@ -169,7 +176,7 @@ fn draw_lines(f: &Field, ax: &Axes, s: &mut String, levels: &[f64], color: impl 
             }
         }
         if !d.is_empty() {
-            let _ = write!(s, r#"<path class="contour" d="{d}" fill="none" stroke="{}" stroke-width="{width}" stroke-linecap="round"/>"#, color(l));
+            let _ = write!(s, r#"<path class="contour" d="{d}" fill="none" stroke="{}" stroke-width="{width}" stroke-linecap="round"{dash}/>"#, color(l));
         }
     }
 }

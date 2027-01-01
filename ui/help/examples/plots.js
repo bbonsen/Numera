@@ -61,6 +61,25 @@ Z = zeros(size(X));
 quiver3(X, Y, Z, -Y, X, 0.5 + Z)      % a swirl that also rises
 title("Velocity of a rising vortex")</pre>
 
+<pre class="ex" data-fig="fn-quiver-2">[X, Y] = meshgrid(-2:0.5:2);
+h = quiver(X, Y, -Y, X, "Color", "#c2410c", "LineWidth", 1.8);
+hold on
+quiver(X, Y, X, Y, "b:", "DisplayName", "outward")
+h.DisplayName = "swirl";
+legend show
+title("Two fields: colour, width and line style")</pre>
+
+<pre class="ex" data-fig="fn-surf-3">% surf(X, Y, Z, C): the heights from Z, the colours from C
+[X, Y] = meshgrid(linspace(-2, 2, 30));
+Z = exp(-(X.^2 + Y.^2));
+C = X .* Y;                           % colour by x·y, not by height
+surf(X, Y, Z, C, "EdgeColor", "none")
+colorbar
+title("A bump coloured by its own data")</pre>
+
+<pre class="ex" data-fig="fn-bar-3">bar([4 7 3 5], "FaceColor", "#fde68a", "EdgeColor", "#92400e", "LineWidth", 1.5)
+title("Bars with their own face and edge")</pre>
+
 <pre class="ex" data-fig="fn-triplot">rng(3);
 x = rand(30, 1); y = rand(30, 1);
 T = delaunay(x, y);

@@ -122,7 +122,8 @@ fn wait_for_clicks(live: &LiveHandle, stop: &AtomicBool, ask: &numera_core::plot
         let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
         l.click_seq += 1;
         l.clicks = None;
-        l.click = Some(json!({ "seq": l.click_seq, "svg": figures::screen_svg(&ask.figure), "n": ask.count, "prompt": ask.prompt }));
+        // the figure's number tells a front end with plot windows which window asks
+        l.click = Some(json!({ "seq": l.click_seq, "number": ask.figure.number, "svg": figures::screen_svg(&ask.figure), "n": ask.count, "prompt": ask.prompt }));
         l.click_seq
     };
     loop {
