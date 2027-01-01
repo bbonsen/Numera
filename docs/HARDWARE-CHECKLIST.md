@@ -9,7 +9,8 @@ happen. Do the boards in any order and skip the ones you don't have.
 The parts are in order of risk: **part A** connects the app to serial ports and CAN buses and needs
 no board at all; **part B** flashes boards and only blinks LEDs and reads knobs; **part C** checks
 the newest firmware features (encoder index pulses, a second serial port) and, last, lets the app
-send to a board over CAN. Do them in that order.
+send to a board over CAN; **part D** times the single-precision C of the newer models on a
+Nucleo and replays a run recorded from a board. Do them in that order.
 
 Nothing here flashes a board for you: you run every command yourself.
 
@@ -23,6 +24,8 @@ What has **never run on real hardware** (only on fakes, pseudo-terminals and UDP
 | Live CAN through SocketCAN (Linux) | a virtual interface (`vcan0`), when there is one | a real `can0` |
 | Encoder index pulses (STM32, Pico, ESP32, Pi) | fake registers, drivers and GPIO events | a real encoder on any board |
 | Second serial port for live tuning (STM32, Pico, ESP32, Pi) | fake registers and drivers | any board |
+| Single-precision C of the newer models (pneumatic example, reduced PDE) | the float C built on this computer with `-Werror=double-promotion`, against the simulator; an operation and cycle count from the code | the time per step and the memory on a Cortex-M4F |
+| `numera replay` of a recorded run | recordings made by the tests' fake connections | a recording of real serial or CAN traffic from a board |
 
 ## Before you start
 
@@ -363,6 +366,63 @@ of A5), choose it for the CAN picker, and run in **Real time** with **Allow writ
 - [ ] The ESP32's alarm goes off, and its fan starts only above about 0.40 V on the knob.
 - [ ] **Stop**: the last frame sets 35, and 1 s later the alarm comes back (no more messages).
 - [ ] Pull the adapter out while it runs: the app stops with an error; the ESP32 raises its alarm after 1 s.
+
+# Part D: single precision on a Cortex-M4F, and replaying a run from a board
+
+## 10. The pneumatic example in float on the Nucleo-F446RE
+
+The pneumatic cylinder (`examples/pneumatic_cylinder.nsim`) with the fixed-step implicit solver,
+as generated C in `float`, on the Cortex-M4F. On the computer it stays within 1.5e-4 of the
+simulator. The estimate in NOTES.md says a step takes about 0.3–0.7 ms at 168 MHz, so it does not
+keep up at dt = 0.1 ms. That is only an estimate. Only the board can show the real time per step,
+so this step measures it: first at 0.1 ms, where overruns are expected, then at slower steps.
+
+Copy the example to `hw/pneumatic.nsim` and edit it:
+- set `"solver": "ros2"` and `"dt": 0.0001`;
+- add `"target": {"board": "nucleo_f446re", "precision": "single"}`;
+- change the four `scope` blocks to `outport`.
+
+```bash
+numera codegen hw/pneumatic.nsim -o hw/pneumatic
+cmake -S hw/pneumatic -B hw/pneumatic/build
+cmake --build hw/pneumatic/build --target flash
+arm-none-eabi-size hw/pneumatic/build/pneumatic_cylinder.elf
+```
+
+Let it run for 10 s, then read the counters with OpenOCD running (`openocd -f interface/stlink.cfg -f target/stm32f4x.cfg`):
+
+```bash
+arm-none-eabi-gdb hw/pneumatic/build/pneumatic_cylinder.elf -batch -ex "target extended-remote :3333" -ex "print steps" -ex "print overruns" -ex "print pneumatic_cylinder_fault"
+```
+
+- [ ] `pneumatic_cylinder_fault` is 0 (no singular matrix, nothing that is not a number). Write down
+      `steps` and `overruns`: the estimate expects `overruns` to grow at 0.1 ms.
+- [ ] Set `"dt"` to 0.0005, then 0.001, generate and flash again each time. Write down the smallest
+      dt at which `overruns` stays 0 for 10 s: the time per step lies between it and the one before.
+      The estimate says 0.0005 is borderline and 0.001 keeps up.
+- [ ] Write down the `text` and `bss` sizes that `arm-none-eabi-size` prints, for comparison with
+      the computer's numbers in NOTES.md.
+- [ ] The same with `"precision": "double"` at dt 0.001: write down whether `overruns` grows. The
+      M4F computes double in software, so it is expected to be several times slower.
+
+## 11. A run recorded from a board, replayed through its C
+
+This needs step 5 (ESP32 with CAN) or step 8 (Nucleo with serial lines) working.
+
+In the app, make a model that receives the board's messages: the ESP32's 0x201 (temperature ×10,
+16 bits) or the Nucleo's `report` lines. Pass the value through a gain to an outport. Run it in
+**Real time** with **Record** on for about 10 s, then:
+
+```bash
+numera replay hw/app_model.nsim hw/run.nrec -o hw/replay
+```
+
+- [ ] The report ends with "the C agrees with the simulator", and the inputs line names the
+      receive block's signals (and `new`, `timed_out` where the block has `status`).
+- [ ] Change the gain in the app while it records, then replay again: the report lists a
+      "parameter change before step …", and the C still agrees.
+- [ ] Unplug the board for 2 s while it records: the replay still agrees. The timeout shows in
+      `timed_out` as it did in the live run.
 
 ## What to report back
 
