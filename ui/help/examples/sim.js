@@ -394,6 +394,67 @@ fit = 67.0358
 m2 = time-series model y = H e
   H(z) = (z^2 + 0.045545 z) / (z^2 - 1.4872 z + 0.68032)
   Sample time: 1 s</pre>
+<pre class="ex" data-fig="fn-step-mimo">s = tf("s");
+G = [exp(-s)/(s + 1), 2/(s + 2); 0.5/(s + 3), exp(-0.5*s)*4/(s + 4)];
+step(G)   % one panel per input and output, as in MATLAB</pre>
+<pre class="ex" data-fn="robstab">rng(1);
+k = ureal("k", 2, "Percentage", 40);
+d = ultidyn("d", [1 1], "Bound", 0.3);
+S = feedback(1, tf(k, [1 1 0]) * (1 + d));
+Sf = frd(S, logspace(-1, 1, 100))
+robstab(Sf)</pre>
+<pre class="out">Sf = uncertain frequency-response data: 100 frequencies, 1 input, 1 output (continuous)
+  Uncertain blocks:
+    d: 1×1 LTI dynamics, gain ≤ 0.3, 1 occurrence
+    k: real, nominal = 2, range [1.2, 2.8], 1 occurrence
+  (Sf.NominalValue is the nominal model; usample(Sf) draws instances)
+The system is robustly stable for the modeled uncertainty.
+ -- It can tolerate up to 174% of the modeled uncertainty.
+ -- There is a destabilizing perturbation amounting to 249.8% of the modeled uncertainty.
+ -- This perturbation causes an instability at the frequency 1.485 rad/s.</pre>
+<pre class="ex" data-fn="recursiveARX">rng(0);
+u = randn(300, 1);
+y = filter([0 0.5 0.3], [1 -0.6 0.2], u) + 0.01*randn(300, 1);
+obj = recursiveARX([2 2 1]);
+for t = 1:300
+  [A, B, yhat] = obj(y(t), u(t));
+end
+A, B</pre>
+<pre class="out">A =
+
+         1   -0.6023    0.2007
+
+B =
+
+        0   0.5009   0.2977</pre>
+<pre class="ex" data-fn="recursiveLS">rng(1);
+H = [ones(40, 1), (1:40)'];        % a line: y = b0 + b1 t
+y = H * [3; 0.5] + 0.1*randn(40, 1);
+est = recursiveLS(2);
+theta = est(y, H)</pre>
+<pre class="out">theta =
+
+   2.9922
+   0.5018</pre>
+<pre class="ex" data-fn="rarx">rng(0);
+u = randn(200, 1);
+y = filter([0 0.8], [1 -0.5], u);
+thm = rarx([y u], [1 1 1], "ff", 0.98);
+thm(end, :)</pre>
+<pre class="out">ans =
+
+   -0.5000    0.8000</pre>
+<pre class="ex" data-fig="fn-nlarx">rng(0);
+u = 2*randn(800, 1);
+y = zeros(800, 1);
+for t = 3:800
+  y(t) = 0.5*y(t-1) + tanh(u(t-1)) + 0.1*u(t-2)*y(t-2);
+end
+ze = iddata(y(1:500), u(1:500), 0.1);
+zv = iddata(y(501:end), u(501:end), 0.1);
+nl = nlarx(ze, [2 2 1]);
+lin = arx(ze, [2 2 1]);
+compare(zv, nl, lin)   % the saturation is beyond a linear model</pre>
 <pre class="ex" data-fig="fn-compare">rng(6);
 t = (0:0.1:39.9)';
 u = kron(sign(randn(40, 1)), ones(10, 1));

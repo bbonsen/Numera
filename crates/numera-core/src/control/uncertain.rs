@@ -84,6 +84,10 @@ pub struct Unc {
     /// atom index of each occurrence, in channel order
     pub occ: Vec<usize>,
     pub atoms: Vec<Atom>,
+    /// An uncertain frd model (`frd(usys, w)`): the response of P (inputs [w; u], outputs
+    /// [z; y]) at the data's frequencies, in place of the state-space core (then a, b and c
+    /// are empty and d only gives the sizes). See `ufrd.rs`.
+    pub data: Option<Box<super::frd::Frd>>,
 }
 
 impl Unc {
@@ -102,6 +106,9 @@ impl Unc {
     pub fn nominal(&self, ts: f64) -> Result<Lti> {
         let (nw, nz) = self.nwz();
         let (n, (p, m)) = (self.a.rows, self.io());
+        if self.data.is_some() {
+            return super::frd::index(&self.plant(ts)?, &(nz..nz + p).collect::<Vec<_>>(), &(nw..nw + m).collect::<Vec<_>>());
+        }
         Lti::ss(self.a.clone(), la::part(&self.b, 0, n, nw, nw + m), la::part(&self.c, nz, nz + p, 0, n), la::part(&self.d, nz, nz + p, nw, nw + m), ts)
     }
     pub fn occurrences(&self, atom: usize) -> usize {
@@ -110,11 +117,17 @@ impl Unc {
     /// M(s): the map w → z the uncertainty sees, with the system's own inputs and outputs left open.
     pub fn m11(&self, ts: f64) -> Result<Lti> {
         let (nw, nz) = self.nwz();
+        if self.data.is_some() {
+            return super::frd::index(&self.plant(ts)?, &(0..nz).collect::<Vec<_>>(), &(0..nw).collect::<Vec<_>>());
+        }
         let n = self.a.rows;
         Lti::ss(self.a.clone(), la::part(&self.b, 0, n, 0, nw), la::part(&self.c, 0, nz, 0, n), la::part(&self.d, 0, nz, 0, nw), ts)
     }
     /// P as a plain state-space system, inputs [w; u], outputs [z; y].
     pub fn plant(&self, ts: f64) -> Result<Lti> {
+        if let Some(f) = &self.data {
+            return super::frd::new(f.w.clone(), f.re.clone(), f.im.clone(), ts);
+        }
         Lti::ss(self.a.clone(), self.b.clone(), self.c.clone(), self.d.clone(), ts)
     }
     pub fn display(&self, name: &str, ts: f64) -> String {
@@ -122,7 +135,9 @@ impl Unc {
         let plural = |k: usize, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
         let time = if ts > 0.0 { format!("discrete, Ts = {}", lti::fmt_c(ts)) } else { "continuous".into() };
         let lead = if name.is_empty() { String::new() } else { format!("{name} = ") };
-        let what = if self.a.rows == 0 { "uncertain matrix:".to_string() } else { format!("uncertain state-space model: {},", plural(self.a.rows, "state")) };
+        let what = if let Some(f) = &self.data {
+            format!("uncertain frequency-response data: {} {},", f.w.len(), if f.w.len() == 1 { "frequency" } else { "frequencies" })
+        } else if self.a.rows == 0 { "uncertain matrix:".to_string() } else { format!("uncertain state-space model: {},", plural(self.a.rows, "state")) };
         let mut s = format!("{lead}{what} {}, {} ({time})\n  Uncertain blocks:\n", plural(m, "input"), plural(p, "output"));
         for (k, at) in self.atoms.iter().enumerate() {
             s.push_str(&format!("    {}\n", at.describe(self.occurrences(k))));
@@ -335,7 +350,7 @@ pub fn ureal(name: &str, nominal: f64, lo: f64, hi: f64) -> Result<Lti> {
     let s = at.scale();
     // z = u, y = s w + nominal u
     let d = Matrix::from_rows(&[vec![0.0, 1.0], vec![s, nominal]]);
-    Ok(unc_lti(Unc { a: Matrix::zeros(0, 0), b: Matrix::zeros(0, 2), c: Matrix::zeros(2, 0), d, occ: vec![0], atoms: vec![at] }, 0.0))
+    Ok(unc_lti(Unc { a: Matrix::zeros(0, 0), b: Matrix::zeros(0, 2), c: Matrix::zeros(2, 0), d, occ: vec![0], atoms: vec![at], data: None }, 0.0))
 }
 
 pub fn ultidyn(name: &str, rows: usize, cols: usize, bound: f64, ts: f64) -> Result<Lti> {
@@ -354,7 +369,7 @@ pub fn ultidyn(name: &str, rows: usize, cols: usize, bound: f64, ts: f64) -> Res
     for i in 0..rows {
         d.set(cols + i, i, bound);
     }
-    Ok(unc_lti(Unc { a: Matrix::zeros(0, 0), b: Matrix::zeros(0, rows + cols), c: Matrix::zeros(rows + cols, 0), d, occ: vec![0], atoms: vec![at] }, ts))
+    Ok(unc_lti(Unc { a: Matrix::zeros(0, 0), b: Matrix::zeros(0, rows + cols), c: Matrix::zeros(rows + cols, 0), d, occ: vec![0], atoms: vec![at], data: None }, ts))
 }
 
 // ------------------------------------------------------------ interconnection
@@ -385,11 +400,21 @@ fn part(g: &Lti) -> Result<Part> {
         return Err(Error::msg("uncertain systems with time delays are not supported").hint("approximate the delay with pade(sys, N) first"));
     }
     if let Model::Unc(u) = &g.model {
+        no_data(u)?;
         let (nw, nz) = u.nwz();
         return Ok(Part { a: u.a.clone(), b: u.b.clone(), c: u.c.clone(), d: u.d.clone(), nw, nz, occ: u.occ.clone(), atoms: u.atoms.clone() });
     }
     let (a, b, c, d) = g.ss_data()?;
     Ok(Part { a, b, c, d, nw: 0, nz: 0, occ: Vec::new(), atoms: Vec::new() })
+}
+
+/// Operations on the state-space core do not apply to an uncertain frd model.
+pub(crate) fn no_data(u: &Unc) -> Result<()> {
+    if u.data.is_some() {
+        return Err(Error::msg("this does not work on an uncertain frd model")
+            .hint("build the uncertain system first, then take frd(usys, w); usample, the nominal value and robstab, wcgain and robgain work on it"));
+    }
+    Ok(())
 }
 
 fn common_ts(gs: &[&Lti]) -> Result<f64> {
@@ -516,7 +541,7 @@ fn assemble(parts: Vec<Part>, mu: &Matrix, nu: &Matrix, sy: &Matrix, ts: f64) ->
     if occ.is_empty() {
         return Lti::ss(a, b, c, d, ts);
     }
-    Ok(unc_lti(Unc { a, b, c, d, occ, atoms }, ts))
+    Ok(unc_lti(Unc { a, b, c, d, occ, atoms, data: None }, ts))
 }
 
 fn eye(k: usize) -> Matrix {
@@ -651,6 +676,7 @@ pub fn inverse(g: &Lti) -> Result<Lti> {
         return rat_result(den.clone(), num.clone(), g.ts);
     }
     let Model::Unc(u) = &g.model else { return lti::inverse(g) };
+    no_data(u)?;
     let (nw, nz) = u.nwz();
     let (p, m) = u.io();
     if p != m {
@@ -673,16 +699,17 @@ pub fn inverse(g: &Lti) -> Result<Lti> {
         &[&la::sub(&dzw, &mm(&dzu, &mm(&di, &dyw)?)?), &mm(&dzu, &di)?],
         &[&la::scale(&mm(&di, &dyw)?, -1.0), &di],
     ]);
-    Ok(unc_lti(Unc { a, b, c, d, occ: u.occ.clone(), atoms: u.atoms.clone() }, g.ts))
+    Ok(unc_lti(Unc { a, b, c, d, occ: u.occ.clone(), atoms: u.atoms.clone(), data: None }, g.ts))
 }
 
 /// Apply a map to P that keeps its channels (c2d, d2c, minreal).
 pub fn map_plant(g: &Lti, f: impl Fn(&Lti) -> Result<Lti>) -> Result<Lti> {
     let g = &as_lft(g)?;
     let Model::Unc(u) = &g.model else { return f(g) };
+    no_data(u)?;
     let p = f(&u.plant(g.ts)?)?;
     let (a, b, c, d) = p.ss_data()?;
-    Ok(unc_lti(Unc { a, b, c, d, occ: u.occ.clone(), atoms: u.atoms.clone() }, p.ts))
+    Ok(unc_lti(Unc { a, b, c, d, occ: u.occ.clone(), atoms: u.atoms.clone(), data: None }, p.ts))
 }
 
 /// Static entries of an uncertain matrix: entry (i, j) as a 1×1 system.
@@ -823,6 +850,9 @@ pub fn random_vals_sized(u: &Unc, ts: f64, rnd: &mut Rand, unit: bool) -> Result
 
 /// Close the uncertainty channels with the given values, each scaled by `t`.
 pub fn instance(u: &Unc, ts: f64, vals: &[Val], t: f64) -> Result<Lti> {
+    if u.data.is_some() {
+        return super::ufrd::instance(u, ts, vals, t);
+    }
     let mut blocks = Vec::new();
     for &k in &u.occ {
         blocks.push(match &vals[k] {
@@ -876,6 +906,19 @@ pub fn substitute(g: &Lti, subs: &[(String, SubVal)]) -> Result<Lti> {
             return Err(Error::msg(format!("the system has no uncertain element \"{name}\"")));
         }
     }
+    if u.data.is_some() {
+        // an uncertain frd model: every element replaced gives one frd instance
+        let mut vals = Vec::new();
+        for at in &u.atoms {
+            vals.push(match subs.iter().find(|(n, _)| *n == at.name) {
+                Some((_, SubVal::Real(v))) if at.is_real() => Val::Real((v - at.value(0.0)) / at.scale()),
+                Some((_, SubVal::Sys(s))) if !at.is_real() && s.io() == at.size() => Val::Dyn(lti::series(s, &Lti::gain_matrix(&la::scale(&eye(s.io().0), 1.0 / at.scale()), g.ts))?),
+                Some(_) => return Err(Error::msg(format!("\"{}\" needs a {}", at.name, if at.is_real() { "number" } else { "system of its size" }))),
+                None => return Err(Error::msg(format!("give a value for \"{}\" too", at.name)).hint("usubs on an uncertain frd model replaces all its uncertain elements at once")),
+            });
+        }
+        return super::ufrd::instance(u, g.ts, &vals, 1.0);
+    }
     // keep the atoms that are not replaced: close only the replaced channels
     let mut blocks = Vec::new();
     let mut keep_occ = Vec::new();
@@ -922,6 +965,7 @@ pub fn substitute(g: &Lti, subs: &[(String, SubVal)]) -> Result<Lti> {
                         },
                         occ: vec![0],
                         atoms: vec![at.clone()],
+                        data: None,
                     },
                     g.ts,
                 ));

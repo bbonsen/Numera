@@ -384,7 +384,13 @@ fn corner_freqs(g: &Lti) -> Result<Vec<f64>> {
 /// Log-spaced frequency grid covering every system's dynamics.
 pub fn freq_grid(gs: &[&Lti], per_decade: usize) -> Result<Vec<f64>> {
     // frequency-response data fixes the grid: its own (positive) frequencies
-    if let Some(f) = gs.iter().find_map(|g| super::frd::data(g)) {
+    fn frd_of<'a>(g: &&'a Lti) -> Option<&'a super::frd::Frd> {
+        match &g.model {
+            lti::Model::Unc(u) => u.data.as_deref(),
+            _ => super::frd::data(g),
+        }
+    }
+    if let Some(f) = gs.iter().find_map(frd_of) {
         let w: Vec<f64> = f.w.iter().copied().filter(|x| *x > 0.0).collect();
         if w.is_empty() {
             return Err(Error::msg("the frd model has no positive frequencies to plot"));

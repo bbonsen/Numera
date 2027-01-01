@@ -139,7 +139,7 @@ pub fn from_sys(g: &Lti, w: &[f64]) -> Result<Lti> {
         return resample(g, f, w);
     }
     if g.is_unc() {
-        return Err(Error::msg("frd of an uncertain system is not supported").hint("use frd(G.NominalValue, w) or frd(usample(G), w)"));
+        return super::ufrd::from_unc(g, w);
     }
     let (mut re, mut im) = (Vec::new(), Vec::new());
     for &x in w {
@@ -184,12 +184,12 @@ fn pair(g1: &Lti, g2: &Lti) -> Result<(Frd, Frd, f64)> {
 }
 
 // complex matrices as (re, im)
-fn cmul(a: &(Matrix, Matrix), b: &(Matrix, Matrix)) -> Result<(Matrix, Matrix)> {
+pub(crate) fn cmul(a: &(Matrix, Matrix), b: &(Matrix, Matrix)) -> Result<(Matrix, Matrix)> {
     let re = la::sub(&la::mm(&a.0, &b.0)?, &la::mm(&a.1, &b.1)?);
     let im = la::add(&la::mm(&a.0, &b.1)?, &la::mm(&a.1, &b.0)?);
     Ok((re, im))
 }
-fn csolve(a: &(Matrix, Matrix), b: &(Matrix, Matrix)) -> Result<(Matrix, Matrix)> {
+pub(crate) fn csolve(a: &(Matrix, Matrix), b: &(Matrix, Matrix)) -> Result<(Matrix, Matrix)> {
     // [[Ar, -Ai], [Ai, Ar]] [Xr; Xi] = [Br; Bi]
     let n = a.0.rows;
     let big = la::blocks(&[&[&a.0, &la::scale(&a.1, -1.0)], &[&a.1, &a.0]]);

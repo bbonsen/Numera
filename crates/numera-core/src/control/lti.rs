@@ -247,7 +247,7 @@ impl Lti {
             Model::Ss { a, .. } => a.rows == 0,
             Model::Pid { ki, kd, .. } => *ki == 0.0 && *kd == 0.0,
             Model::Lft { .. } | Model::Frd(_) => false,
-            Model::Unc(u) => u.a.rows == 0,
+            Model::Unc(u) => u.a.rows == 0 && u.data.is_none(),
             Model::URat { num, den } => num.len() <= 1 && den.len() == 1,
         }
     }

@@ -26,10 +26,10 @@ pub struct CMat {
 }
 
 impl CMat {
-    fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         self.re.rows
     }
-    fn cols(&self) -> usize {
+    pub(crate) fn cols(&self) -> usize {
         self.re.cols
     }
     fn zeros(r: usize, c: usize) -> CMat {
@@ -38,14 +38,14 @@ impl CMat {
     fn embed(&self) -> Matrix {
         la::blocks(&[&[&self.re, &la::scale(&self.im, -1.0)], &[&self.im, &self.re]])
     }
-    fn mul(&self, o: &CMat) -> Result<CMat> {
+    pub(crate) fn mul(&self, o: &CMat) -> Result<CMat> {
         Ok(CMat {
             re: la::sub(&la::mm(&self.re, &o.re)?, &la::mm(&self.im, &o.im)?),
             im: la::add(&la::mm(&self.re, &o.im)?, &la::mm(&self.im, &o.re)?),
         })
     }
     /// Scale row i by r[i] and column j by 1/c[j].
-    fn scaled(&self, r: &[f64], c: &[f64]) -> CMat {
+    pub(crate) fn scaled(&self, r: &[f64], c: &[f64]) -> CMat {
         let mut out = self.clone();
         for j in 0..self.cols() {
             for i in 0..self.rows() {
@@ -57,7 +57,7 @@ impl CMat {
         out
     }
     /// Largest singular value with its left and right singular vectors (as (re, im) pairs).
-    fn top_sv(&self) -> Result<(f64, Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+    pub(crate) fn top_sv(&self) -> Result<(f64, Vec<(f64, f64)>, Vec<(f64, f64)>)> {
         let (r, c) = (self.rows(), self.cols());
         if r == 0 || c == 0 {
             return Ok((0.0, vec![(0.0, 0.0); r], vec![(0.0, 0.0); c]));
@@ -780,7 +780,7 @@ fn mu_peak(m11: &Lti, blocks: &[Block], extra: &dyn Fn(&CMat) -> Result<f64>) ->
 
 /// Peak over frequency of the mixed μ upper bound: the complex bound is cheap, so the
 /// mixed bound is only computed where the complex one is above the best mixed value.
-fn mixed_peak(m11: &Lti, blocks: &[Block]) -> Result<(f64, f64)> {
+pub(crate) fn mixed_peak(m11: &Lti, blocks: &[Block]) -> Result<(f64, f64)> {
     let has_real = blocks.iter().any(|b| b.kind == BlockKind::Real);
     let (cpk, cw) = mu_peak(m11, blocks, &|m| Ok(mu_upper(m, blocks, None)?.0))?;
     if !has_real {
@@ -864,7 +864,7 @@ fn allpass(theta: f64, w: f64, ts: f64) -> Result<Lti> {
 
 /// Realize a candidate Δ₀ found at frequency w as atom values: real atoms take the real
 /// diagonal entries, dynamics become stable all-pass rank-one systems matching Δ₀ at w.
-fn vals_from_delta(u: &Unc, d: &CMat, w: f64, ts: f64) -> Result<Vec<Val>> {
+pub(crate) fn vals_from_delta(u: &Unc, d: &CMat, w: f64, ts: f64) -> Result<Vec<Val>> {
     let mut vals: Vec<Option<Val>> = vec![None; u.atoms.len()];
     let (mut wi, mut zi) = (0, 0);
     for &k in &u.occ {
@@ -959,7 +959,7 @@ fn stable(u: &Unc, ts: f64, vals: &[Val], t: f64) -> Result<bool> {
 }
 
 /// Smallest t ≤ tmax where the condition first fails along the direction (None if it never does).
-fn first_failure(ok: &mut dyn FnMut(f64) -> Result<bool>, tmax: f64) -> Result<Option<f64>> {
+pub(crate) fn first_failure(ok: &mut dyn FnMut(f64) -> Result<bool>, tmax: f64) -> Result<Option<f64>> {
     let n = 24;
     let mut prev = 0.0;
     for i in 1..=n {
@@ -979,7 +979,7 @@ fn first_failure(ok: &mut dyn FnMut(f64) -> Result<bool>, tmax: f64) -> Result<O
 
 /// Candidate perturbation directions: aligned with μ at the critical frequency, vertices of
 /// the real parameters, and random draws.
-fn candidates(u: &Unc, ts: f64, crit: Option<(CMat, f64)>, rnd: &mut Rand, nrand: usize) -> Result<Vec<Vec<Val>>> {
+pub(crate) fn candidates(u: &Unc, ts: f64, crit: Option<(CMat, f64)>, rnd: &mut Rand, nrand: usize) -> Result<Vec<Vec<Val>>> {
     let mut out = Vec::new();
     if let Some((d, w)) = crit {
         out.push(vals_from_delta(u, &d, w, ts)?);
@@ -1021,6 +1021,9 @@ pub struct Margin {
 /// a perturbation of size `upper` destabilizes the system.
 pub fn robstab(g: &Lti, rnd: &mut Rand) -> Result<Margin> {
     let u = unc_of(g)?;
+    if u.data.is_some() {
+        return super::ufrd::robstab(g, rnd);
+    }
     let ts = g.ts;
     let nominal = u.nominal(ts)?;
     if !analysis::is_stable(&nominal)? {
@@ -1059,6 +1062,9 @@ pub fn robstab(g: &Lti, rnd: &mut Rand) -> Result<Margin> {
 /// frequency grid (bisection on α where the current value fails) and refined around the
 /// binding frequency. Returns (α, frequency).
 pub fn skewed_lower(g: &Lti, scaled: &dyn Fn(&str) -> bool, top: f64) -> Result<(f64, f64)> {
+    if let lti::Model::Unc(u) = &g.model {
+        uncertain::no_data(u)?;
+    }
     let u = unc_of(g)?;
     let ts = g.ts;
     if !analysis::is_stable(&u.nominal(ts)?)? {
@@ -1146,7 +1152,7 @@ fn full_at(u: &Unc, ts: f64, w: f64) -> Result<CMat> {
 }
 
 /// Structure with a full performance block appended (maps the outputs y to the inputs u).
-fn with_perf(blocks: &[Block], u: &Unc) -> Vec<Block> {
+pub(crate) fn with_perf(blocks: &[Block], u: &Unc) -> Vec<Block> {
     let (nw, nz) = u.nwz();
     let (py, pu) = u.io();
     let mut b = blocks.to_vec();
@@ -1155,7 +1161,7 @@ fn with_perf(blocks: &[Block], u: &Unc) -> Vec<Block> {
 }
 
 /// Scale the uncertainty columns by α and the output rows by 1/γ.
-fn perf_scaled(m: &CMat, u: &Unc, alpha: f64, gamma: f64) -> CMat {
+pub(crate) fn perf_scaled(m: &CMat, u: &Unc, alpha: f64, gamma: f64) -> CMat {
     let (nw, nz) = u.nwz();
     let r: Vec<f64> = (0..m.rows()).map(|i| if i < nz { 1.0 } else { 1.0 / gamma }).collect();
     let c: Vec<f64> = (0..m.cols()).map(|j| if j < nw { 1.0 / alpha } else { 1.0 }).collect();
@@ -1170,6 +1176,9 @@ fn peak_gain(g: &Lti) -> Result<f64> {
 /// perturbations, upper bound from μ with a performance block, on a frequency grid.
 pub fn wcgain(g: &Lti, rnd: &mut Rand) -> Result<Margin> {
     let u = unc_of(g)?;
+    if u.data.is_some() {
+        return super::ufrd::wcgain(g, rnd);
+    }
     let ts = g.ts;
     let stab = robstab(g, rnd)?;
     let blocks = blocks_of(u);
@@ -1243,6 +1252,9 @@ pub fn wcgain(g: &Lti, rnd: &mut Rand) -> Result<Margin> {
 /// gain staying below γ; a perturbation of size `upper` reaches γ (or destabilizes).
 pub fn robgain(g: &Lti, gamma: f64, rnd: &mut Rand) -> Result<Margin> {
     let u = unc_of(g)?;
+    if u.data.is_some() {
+        return super::ufrd::robgain(g, gamma, rnd);
+    }
     let ts = g.ts;
     if gamma.is_nan() || gamma <= 0.0 {
         return Err(Error::msg("the gain bound must be positive"));
@@ -1316,6 +1328,9 @@ pub fn robgain(g: &Lti, gamma: f64, rnd: &mut Rand) -> Result<Margin> {
 /// nominal peak, real vertices and random draws), and that gain.
 pub fn worst_instance(g: &Lti, rnd: &mut Rand) -> Result<(Vec<Val>, f64)> {
     let u = unc_of(g)?;
+    if u.data.is_some() {
+        return super::ufrd::worst_instance(g, rnd);
+    }
     let ts = g.ts;
     let pblocks = with_perf(&blocks_of(u), u);
     let (nom_peak, wn) = super::robust::hinfnorm(&u.nominal(ts)?)?;

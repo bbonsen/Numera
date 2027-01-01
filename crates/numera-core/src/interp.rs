@@ -1571,6 +1571,12 @@ impl Interpreter {
                             return self.call_function(f, a, nargout);
                         }
                         if let Some(o) = crate::handles::object_of(&v) {
+                            if o.0.callable() {
+                                let a = self.eval_args(args)?;
+                                if let Some(out) = o.0.call(self, a, nargout) {
+                                    return out;
+                                }
+                            }
                             return Ok(vec![self.index_object(name, &o, args)?]);
                         }
                         return Ok(vec![self.index_value(&v, args)?]);

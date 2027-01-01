@@ -64,6 +64,14 @@ pub trait Object: std::fmt::Debug {
     fn replaced(&self, _name: &str, _v: &Value) -> Option<Result<Rc<dyn Object>>> {
         None
     }
+    /// `[a, b] = x(args)` for an object that acts as a function with several outputs
+    /// (MATLAB's System objects): `callable` says so, `call` runs it.
+    fn callable(&self) -> bool {
+        false
+    }
+    fn call(&self, _it: &mut crate::interp::Interpreter, _args: Vec<Value>, _nargout: usize) -> Option<Result<Vec<Value>>> {
+        None
+    }
     /// `size(x)`: (1, 1) unless the object is an array.
     fn size(&self) -> (usize, usize) {
         (1, 1)

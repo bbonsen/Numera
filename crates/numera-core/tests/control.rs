@@ -1069,3 +1069,126 @@ fn io_delay_matrices() {
     assert!(est.iter().zip([0.3, 0.5, 0.8, 0.1]).all(|(e, w)| (e - w).abs() < 0.01), "{est:?}");
     assert!(it.eval("balred(G, 2)").is_err());
 }
+
+#[test]
+fn mimo_response_grids() {
+    let mut it = run(
+        "s = tf(\"s\"); G = [exp(-1*s)/(s+1), exp(-2*s)/(s+2); exp(-0.5*s)/(s+3), 1/(s+4)]; \
+         [y, t] = step(G, 0:0.5:4); sz = size(y); \
+         e1 = max(abs(y(:, 2, 1) - (t >= 0.5).*(1 - exp(-3*(t - 0.5)))/3)); e2 = max(abs(y(:, 1, 2) - (t >= 2).*(1 - exp(-2*(t - 2)))/2)); \
+         [yi, ti] = impulse([1/(s+1), 2/(s+2)], 0:1:3); szi = size(yi); ei = max(abs(squeeze(yi(:, 1, 2)) - 2*exp(-2*ti))); \
+         [mag, ph, w] = bode(G, [0.5 1 2]); szb = size(mag); \
+         em = abs(mag(1, 2, 2) - abs(1/(1i + 2))); ep = abs(ph(1, 2, 2) - (rad2deg(angle(1/(1i + 2))) - rad2deg(2))); \
+         [re, im] = nyquist(G, [0.5 1 2]); en = abs(re(2, 1, 3) + 1i*im(2, 1, 3) - exp(-1i)/(2i + 3));",
+    );
+    assert_eq!(num(&it, "sz"), vec![9.0, 2.0, 2.0]);
+    assert_eq!(num(&it, "szi"), vec![4.0, 1.0, 2.0]);
+    assert_eq!(num(&it, "szb"), vec![2.0, 2.0, 3.0]);
+    for v in ["e1", "e2", "ei", "em", "ep", "en"] {
+        assert!(scalar(&it, v) < 1e-12, "{v} = {}", scalar(&it, v));
+    }
+    // without outputs: one panel per output and input, row by row; bode stacks magnitude over phase
+    it.eval("step(G); bode(G); nyquist(G); P = [1/(s+1), 2/(s+2); 3/(s+3), 4/(s+4)]; impulse(P, 2*P)").unwrap();
+    let figs = it.take_figures();
+    assert_eq!(figs.len(), 4);
+    for f in &figs {
+        assert_eq!(f.grid_layout, Some((2, 2)));
+        assert_eq!(f.panels.len(), 4);
+        assert!(f.to_svg().starts_with("<svg"));
+    }
+    assert_eq!(figs[0].panels[1].title.as_deref(), Some("From u2 to y1"));
+    assert_eq!(figs[1].panels[2].panels.len(), 2);
+    assert_eq!(figs[3].panels[0].series.len(), 2, "two systems overlay in each panel");
+    assert!(it.eval("step(G, tf(1, [1 1]))").is_err(), "systems of different sizes do not share a grid");
+}
+
+#[test]
+fn uncertain_frd_models() {
+    // reference bounds from the state-space analysis of the same systems: robstab(S) 1.7403;
+    // wcgain(D) 6.4184 (the gain of a perturbation found; its grid misses the peak near 1.64 rad/s,
+    // where the frd grid gives 6.7186); robgain(D, 4) 0.7209
+    let mut it = run(
+        "rng(1); k = ureal(\"k\", 2, \"Percentage\", 40); d = ultidyn(\"d\", [1 1], \"Bound\", 0.3); \
+         w = logspace(-1, 1, 100); G = tf(k, [1 1 k]) * (1 + d); Gf = frd(G, w); \
+         Gn = Gf.NominalValue; e0 = max(abs(squeeze(Gn.ResponseData) - squeeze(freqresp(G.NominalValue, w)))); \
+         v = struct(\"k\", 2.5, \"d\", tf(0.2, [1 1])); H = usubs(Gf, v); e1 = max(abs(squeeze(freqresp(usubs(G, v), w)) - squeeze(H.ResponseData))); \
+         S = feedback(1, tf(k, [1 1 0]) * (1 + d)); Sf = frd(S, w); \
+         [mf, wv] = robstab(Sf); Hs = usubs(Sf, wv); r = abs(squeeze(Hs.ResponseData)); singular = any(isinf(r)); \
+         a = ureal(\"a\", -1, \"Range\", [-1.6 -0.4]); b = ureal(\"b\", 1, \"Percentage\", 50); T = feedback(1, tf(1, [1 -a]) * tf(3, [1 b])); \
+         Tf = frd(T, logspace(-0.1, 0.5, 30)); sr = robstab(Tf); \
+         e = ultidyn(\"e\", [1 1], \"Bound\", 0.4); D = feedback(1, tf(3, [1 1 0]) * (1 + e)); \
+         Df = frd(D, logspace(0, 0.6, 40)); gf = wcgain(Df); rf = robgain(Df, 4); \
+         n = numel(usample(Gf, 3));",
+    );
+    assert!(scalar(&it, "e0") < 1e-12 && scalar(&it, "e1") < 1e-12);
+    let field = |it: &mut Interpreter, s: &str| -> f64 {
+        it.eval(&format!("x__ = {s};")).unwrap();
+        scalar(it, "x__")
+    };
+    // μ on the data's frequencies: the state-space bounds, up to the grid
+    let lo = field(&mut it, "mf.LowerBound");
+    assert!((lo - 1.7403).abs() < 2e-3 * 1.7403, "{lo}");
+    assert!(scalar(&it, "singular") == 1.0, "the perturbation found makes the loop singular at a data frequency");
+    let (fl, fu) = (field(&mut it, "gf.LowerBound"), field(&mut it, "gf.UpperBound"));
+    assert!(fl >= 6.4184 && (fu - 6.7186).abs() < 1e-3 * 6.72 && fu - fl < 1e-3 * fu, "{fl} {fu}");
+    let (rl, ru) = (field(&mut it, "rf.LowerBound"), field(&mut it, "rf.UpperBound"));
+    assert!((rl - 0.7209).abs() < 0.005 * 0.72 && rl <= ru, "{rl} {ru}");
+    // with real parameters only, μ's lower bound gives no perturbation at single frequencies
+    assert!(field(&mut it, "sr.UpperBound").is_infinite());
+    assert_eq!(scalar(&it, "n"), 3.0);
+    let shown = it.run("Gf").0;
+    assert!(shown.starts_with("Gf = uncertain frequency-response data: 100 frequencies"), "{shown}");
+    for bad in ["Gf * 2", "feedback(Gf, 1)", "wcdiskmargin(Sf)", "usubs(Gf, struct(\"k\", 2))"] {
+        assert!(it.eval(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn recursive_estimators() {
+    let it = run(
+        "rng(0); N = 400; u = randn(N, 1); y = filter([0 0.5 0.3], [1 -0.6 0.2], u) + 0.01*randn(N, 1); \
+         obj = recursiveARX([2 2 1]); for t = 1:N, [A, B, yh] = obj(y(t), u(t)); end; \
+         obj2 = recursiveARX([2 2 1]); [A2, B2, yh2] = step(obj2, y, u); dab = max(abs([A2 - A, B2 - B])); \
+         m = arx(y, u, 1, [2 2 1]); [nm, dn] = tfdata(m); dls = max(abs([dn - A, nm - B(2:3)])); \
+         [thm, yhat] = rarx([y u], [2 2 1], \"ff\", 1); dr = max(abs(thm(end, :) - [A(2:3) B(2:3)])); dy = max(abs(yhat - yh2)); \
+         H = randn(50, 2); z = H * [2; -3]; ls = recursiveLS(2); [th, zh] = ls(z, H); p = ls.Parameters; reset(ls); p0 = ls.Parameters; \
+         kk = [ones(200, 1); 3*ones(200, 1)]; yv = kk .* u; f = recursiveLS(1, \"ForgettingFactor\", 0.9); f(yv(1:200), u(1:200)); tf2 = f(yv(201:end), u(201:end)); \
+         kf = recursiveLS(1, \"EstimationMethod\", \"KalmanFilter\", \"ProcessNoiseCovariance\", 0.01, \"NoiseCovariance\", 0.01); tk = kf(yv, u); \
+         g = recursiveLS(1, \"EstimationMethod\", \"NormalizedGradient\", \"AdaptationGain\", 0.5); tg = g(yv(1:200), u(1:200)); \
+         obj.EstimationEnabled = false; Af = obj.A; A3 = obj(1, 1); frozen = isequal(Af, A3); c = class(obj);",
+    );
+    close(&num(&it, "A"), &[1.0, -0.6, 0.2], 2e-3);
+    close(&num(&it, "B"), &[0.0, 0.5, 0.3], 2e-3);
+    assert_eq!(scalar(&it, "dab"), 0.0, "one sample at a time or all at once give the same");
+    assert!(scalar(&it, "dls") < 1e-4, "recursive least squares approaches the batch fit: {}", scalar(&it, "dls"));
+    assert!(scalar(&it, "dr") < 1e-14 && scalar(&it, "dy") < 1e-14);
+    close(&num(&it, "p"), &[2.0, -3.0], 1e-5);
+    assert_eq!(num(&it, "p0"), vec![0.0, 0.0]);
+    for v in ["tf2", "tk"] {
+        assert!((scalar(&it, v) - 3.0).abs() < 1e-3, "{v} tracks the new gain: {}", scalar(&it, v));
+    }
+    assert!((scalar(&it, "tg") - 1.0).abs() < 1e-3);
+    assert_eq!(scalar(&it, "frozen"), 1.0);
+    assert!(matches!(it.get_var("c"), Some(Value::Char(s)) if s == "recursiveARX"));
+}
+
+#[test]
+fn nonlinear_arx() {
+    let mut it = run(
+        "rng(0); N = 800; u = 2*randn(N, 1); y = zeros(N, 1); \
+         for t = 3:N, y(t) = 0.5*y(t-1) + tanh(u(t-1)) + 0.1*u(t-2)*y(t-2); end; y = y + 0.005*randn(N, 1); \
+         ze = iddata(y(1:500), u(1:500), 0.1); zv = iddata(y(501:end), u(501:end), 0.1); \
+         nl = nlarx(ze, [2 2 1]); lin = arx(ze, [2 2 1]); [~, fn] = compare(zv, nl); [~, fl] = compare(zv, lin); [~, f1] = compare(zv, nl, 1); \
+         nll = nlarx(ze, [2 2 1], idLinear); [~, fll] = compare(zv, nll); nl5 = nlarx(ze, [2 2 1], idSigmoidNetwork(5)); u5 = nl5.NumberOfUnits; \
+         yp = predict(nl, zv, 1); sp = size(yp.OutputData); r = nl.Regressors; nr = numel(r);",
+    );
+    let (fnl, flin, f1) = (scalar(&it, "fn"), scalar(&it, "fl"), scalar(&it, "f1"));
+    assert!(fnl > 95.0 && flin < 70.0 && f1 > 95.0, "nonlinear {fnl}, linear {flin}, one-step {f1}");
+    assert!((scalar(&it, "fll") - flin).abs() < 1.0, "a linear output function is the ARX model");
+    assert_eq!(scalar(&it, "u5"), 5.0);
+    assert_eq!(num(&it, "sp"), vec![300.0, 1.0]);
+    assert_eq!(scalar(&it, "nr"), 4.0);
+    let shown = it.run("nl").0;
+    assert!(shown.contains("nonlinear ARX model") && shown.contains("y1(t-1), y1(t-2), u1(t-1), u1(t-2)"), "{shown}");
+    assert!(it.eval("nlarx(ze, [2 2 1], \"wavenet\")").is_err());
+}

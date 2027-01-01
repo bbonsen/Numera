@@ -1258,9 +1258,12 @@ fn minimise(f: impl Fn(&[f64]) -> f64, mut t: Vec<f64>) -> Vec<f64> {
 /// Maximum-likelihood estimates from censored data with frequencies: closed forms for the
 /// exponential and Rayleigh fits, the profile equation of the shape for the Weibull fit,
 /// Newton's method on the log-likelihood otherwise.
-fn fit_censored(fam: Fam, s: &Sample) -> Result<Vec<f64>> {
+fn fit_censored(fam: Fam, s: &Sample, theta: f64) -> Result<Vec<f64>> {
     let name = fam.name();
-    if matches!(fam, Fam::Poisson | Fam::Binomial | Fam::Uniform | Fam::GeneralizedPareto) {
+    if fam == Fam::GeneralizedPareto {
+        return fit_censored_gp(s, if theta.is_nan() { 0.0 } else { theta });
+    }
+    if matches!(fam, Fam::Poisson | Fam::Binomial | Fam::Uniform) {
         return Err(Error::msg(format!("censored data cannot be fitted with the {name} distribution")));
     }
     let r = s.observed();
@@ -1303,6 +1306,41 @@ fn fit_censored(fam: Fam, s: &Sample) -> Result<Vec<f64>> {
     })
 }
 
+/// The censored generalized Pareto fit: the threshold theta stays fixed, k and sigma maximise
+/// the likelihood, from the fit that takes each value at a representative point as exact.
+fn fit_censored_gp(s: &Sample, theta: f64) -> Result<Vec<f64>> {
+    let fam = Fam::GeneralizedPareto;
+    let below = (0..s.x.len()).any(|i| match s.c[i] {
+        -1 => s.x[i] <= theta,
+        _ => s.x[i] < theta,
+    });
+    if below {
+        return Err(Error::msg(format!("generalized Pareto data must be at least the threshold theta = {theta}")).hint("set the threshold with \"Theta\""));
+    }
+    if s.c.iter().all(|&c| c == 1) {
+        return Err(Error::msg("a censored fit needs at least one value that is not censored"));
+    }
+    let rep: Vec<f64> = (0..s.x.len())
+        .flat_map(|i| {
+            let v = match s.c[i] {
+                2 => (s.x[i] + s.u[i]) / 2.0,
+                -1 => (s.x[i] + theta) / 2.0,
+                _ => s.x[i],
+            };
+            std::iter::repeat_n(v, s.f[i] as usize)
+        })
+        .collect();
+    let start = fit(fam, &rep, theta).unwrap_or_else(|_| vec![0.0, 1.0, theta]);
+    // k > −1, where the likelihood is bounded: k = −1 + e^t
+    let k0 = start[0].max(-0.9);
+    let t = minimise(|t| Dist { fam, p: vec![t[0].exp() - 1.0, t[1].exp(), theta] }.nll_censored(s), vec![(k0 + 1.0).ln(), start[1].ln()]);
+    let p = vec![t[0].exp() - 1.0, t[1].exp(), theta];
+    if !(Dist { fam, p: p.clone() }).nll_censored(s).is_finite() {
+        return Err(Error::msg("the censored generalized Pareto fit did not converge"));
+    }
+    Ok(p)
+}
+
 /// The censored fit by Newton's method on the log-likelihood (on the log of the positive
 /// parameters), from the fit that takes each value at a representative point as exact: the
 /// value, the finite end of a one-sided bound, or the middle of an interval.
@@ -1327,6 +1365,12 @@ fn fit_by_newton(fam: Fam, s: &Sample) -> Vec<f64> {
 fn covariance_censored(d: &Dist, s: &Sample) -> Matrix {
     if d.fam == Fam::Exponential && s.right_only() {
         return Matrix::new(1, 1, vec![d.p[0] * d.p[0] / s.observed()]);
+    }
+    if d.fam == Fam::GeneralizedPareto {
+        // the threshold theta is fixed: no variance
+        let p = &d.p;
+        let h = hessian_inverse(&p[..2], |q| Dist { fam: d.fam, p: vec![q[0], q[1], p[2]] }.nll_censored(s));
+        return Matrix::new(3, 3, vec![h.get(0, 0), h.get(1, 0), 0.0, h.get(0, 1), h.get(1, 1), 0.0, 0.0, 0.0, 0.0]);
     }
     hessian_inverse(&d.p, |q| Dist { fam: d.fam, p: q.to_vec() }.nll_censored(s))
 }
@@ -1751,6 +1795,7 @@ fn ksdensity2(it: &mut Interpreter, x: &Matrix, a: &[Value], nargout: usize) -> 
     };
     let (mut shape, mut bw, mut weights, mut cdf, mut npts) = (Shape::Normal, None, None, false, 30usize);
     let mut support = [(f64::NEG_INFINITY, f64::INFINITY); 2];
+    let mut reflect = false;
     while i < a.len() {
         let opt = a[i].text().ok_or_else(|| Error::msg(format!("ksdensity: argument {} should be an option name", i + 1)))?.to_lowercase();
         let val = a.get(i + 1).ok_or_else(|| Error::msg(format!("ksdensity: option \"{opt}\" needs a value")))?;
@@ -1801,8 +1846,10 @@ fn ksdensity2(it: &mut Interpreter, x: &Matrix, a: &[Value], nargout: usize) -> 
                 npts = n as usize;
             }
             "boundarycorrection" => {
-                if !val.text().is_some_and(|t| t.eq_ignore_ascii_case("log")) {
-                    return Err(Error::msg("ksdensity: only the \"log\" boundary correction is supported"));
+                reflect = match val.text().map(str::to_lowercase).as_deref() {
+                    Some("log") => false,
+                    Some("reflection") => true,
+                    _ => return Err(Error::msg("ksdensity: the boundary correction is \"log\" or \"reflection\"")),
                 }
             }
             "censoring" => return Err(Error::msg("ksdensity: censoring is supported for one-column data only")),
@@ -1815,9 +1862,15 @@ fn ksdensity2(it: &mut Interpreter, x: &Matrix, a: &[Value], nargout: usize) -> 
     let col = |c: usize| keep.iter().map(|&r| x.get(r, c)).collect::<Vec<f64>>();
     let ws: Vec<f64> = keep.iter().map(|&r| weights.as_ref().map_or(1.0, |w| w[r])).collect();
     let n = keep.len() as f64;
+    let reflect = reflect && support.iter().any(|s| s.0.is_finite() || s.1.is_finite());
     let mut ks = Vec::new();
     for c in 0..2 {
-        let k = Kernel::weighted(col(c), ws.clone(), shape, bw.map(|b| b[c]), support[c], false).map_err(|e| Error::msg(e.to_string().replace("fitdist", "ksdensity")))?;
+        // reflection works on the raw scale: the data are checked against the support here
+        if reflect && col(c).iter().any(|&v| v < support[c].0 || v > support[c].1) {
+            return Err(Error::msg(format!("ksdensity: the data of column {} must lie inside the support [{}, {}]", c + 1, support[c].0, support[c].1)));
+        }
+        let sup = if reflect { (f64::NEG_INFINITY, f64::INFINITY) } else { support[c] };
+        let k = Kernel::weighted(col(c), ws.clone(), shape, bw.map(|b| b[c]), sup, false).map_err(|e| Error::msg(e.to_string().replace("fitdist", "ksdensity")))?;
         // the 1-D rule is σ(4/(3n))^(1/5); in d = 2 dimensions it is σ(4/((d + 2) n))^(1/(d + 4)) = σ n^(−1/6)
         let k = if bw.is_some() { k } else { k.with_bandwidth(k.h / (4.0 / (3.0 * n)).powf(0.2) * n.powf(-1.0 / 6.0)) };
         ks.push(k);
@@ -1825,7 +1878,17 @@ fn ksdensity2(it: &mut Interpreter, x: &Matrix, a: &[Value], nargout: usize) -> 
     let xi = match pts {
         Some(p) => p,
         None => {
-            let (g1, g2) = (ks[0].default_points(npts), ks[1].default_points(npts));
+            // with reflection the grid stays inside the support
+            let clip = |c: usize| -> Vec<f64> {
+                let g = ks[c].default_points(npts);
+                if !reflect {
+                    return g;
+                }
+                let (l, u) = support[c];
+                let (a, b) = (g[0].max(l), g[npts - 1].min(u));
+                (0..npts).map(|k| if npts == 1 { (a + b) / 2.0 } else { a + (b - a) * k as f64 / (npts - 1) as f64 }).collect()
+            };
+            let (g1, g2) = (clip(0), clip(1));
             let mut m = Matrix::zeros(npts * npts, 2);
             for (j, &a1) in g1.iter().enumerate() {
                 for (r, &a2) in g2.iter().enumerate() {
@@ -1837,7 +1900,7 @@ fn ksdensity2(it: &mut Interpreter, x: &Matrix, a: &[Value], nargout: usize) -> 
         }
     };
     let at: Vec<(f64, f64)> = (0..xi.rows).map(|r| (xi.get(r, 0), xi.get(r, 1))).collect();
-    let f = Matrix::col_vec(kernel::density2(&ks[0], &ks[1], &at, cdf));
+    let f = Matrix::col_vec(if reflect { kernel::density2_reflect(&ks[0], &ks[1], support, &at, cdf) } else { kernel::density2(&ks[0], &ks[1], &at, cdf) });
     let h = Matrix::row_vec(vec![ks[0].h, ks[1].h]);
     if nargout == 0 {
         if a.get(1).is_some_and(|v| v.text().is_none()) {
@@ -1950,7 +2013,7 @@ fn fitdist(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     }
     let s = sample(&x.data, cens, freq, "fitdist")?;
     let (p, data) = if s.censored() {
-        (fit_censored(fam, &s).map_err(|e| Error::msg(format!("fitdist: {e}")))?, s.x.clone())
+        (fit_censored(fam, &s, ntrials).map_err(|e| Error::msg(format!("fitdist: {e}")))?, s.x.clone())
     } else {
         let all = s.expand();
         (fit(fam, &all, ntrials)?, all)
@@ -2138,7 +2201,7 @@ fn censored_args(a: &[Value], fname: &str) -> Result<Option<Sample>> {
 /// The estimates and intervals of a sample with censoring or frequencies.
 fn fit_sample(fam: Fam, s: &Sample, alpha: f64, fname: &str) -> Result<(Vec<f64>, Matrix)> {
     if s.censored() {
-        let p = fit_censored(fam, s).map_err(|e| Error::msg(format!("{fname}: {e}")))?;
+        let p = fit_censored(fam, s, f64::NAN).map_err(|e| Error::msg(format!("{fname}: {e}")))?;
         let ci = intervals_censored(&Dist { fam, p: p.clone() }, s, alpha);
         return Ok((p, ci));
     }
@@ -2297,7 +2360,7 @@ pub fn register(it: &mut Interpreter) {
     it.register("mle", "[phat, pci] = mle(x) — maximum-likelihood estimates of the normal distribution (sigma with n, not n − 1) and 95% intervals;\n  mle(x, \"Distribution\", name) for the distributions of fitdist (\"Binomial\" with \"NTrials\"), mle(..., \"Alpha\", a),\n  mle(..., \"Censoring\", c, \"Frequency\", f) for censored data (c: 1 right-censored, -1 left-censored, 0 exact) and counts;\n  mle(X) with an n×2 matrix X of intervals [lower upper]: equal ends for an exact value, -Inf or Inf for a one-sided bound.\n  Custom pdfs are not supported.", mle);
     it.register(
         "fitdist",
-        "pd = fitdist(x, name) — fit a probability distribution to the data x (NaN left out) by maximum likelihood:\n  \"Normal\" (mu, sigma), \"Lognormal\" (mu, sigma), \"Exponential\" (mu), \"Gamma\" (a, b), \"Weibull\" (A, B), \"Beta\" (a, b),\n  \"Rayleigh\" (B), \"Logistic\" (mu, sigma), \"Nakagami\" (mu, omega),\n  \"Rician\" (s, sigma), \"tLocationScale\" (mu, sigma, nu), \"Burr\" (alpha, c, k), \"BirnbaumSaunders\" (beta, gamma),\n  \"InverseGaussian\" (mu, lambda), \"GeneralizedExtremeValue\" (k, sigma, mu; \"gev\"), \"GeneralizedPareto\" (k, sigma, theta;\n  \"gp\"; theta is the fixed threshold, \"Theta\", default 0), \"Poisson\" (lambda), \"Binomial\" (N, p; with \"NTrials\", N).\n  The normal and lognormal sigma use n − 1, as MATLAB.\n  pd.mu etc. give the parameters; pd.ParameterValues, ParameterNames, ParameterCovariance, DistributionName, InputData.\n  Use pdf(pd, x), cdf, icdf, random(pd, m, n), mean, median, std, var, iqr, paramci(pd) and negloglik(pd).\n  Gamma, Weibull and beta fits solve the likelihood equations exactly; MATLAB's iterations agree to about 6 digits.\n  fitdist(x, name, \"Censoring\", c, \"Frequency\", f) for right-censored data (c is 1 for values that are lower bounds) and counts.\n  fitdist(x, \"Kernel\") is a kernel density: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", all with unit variance),\n  \"Bandwidth\" (default: Silverman's rule with MAD/0.6745, as ksdensity), \"Support\" (\"unbounded\", \"positive\" or [L U],\n  through a log transform). truncate(pd, lower, upper) restricts any distribution to an interval.\n  Example: pd = fitdist([4.1 5.2 6.3 5.0], \"Normal\"); pd.mu gives 5.15.",
+        "pd = fitdist(x, name) — fit a probability distribution to the data x (NaN left out) by maximum likelihood:\n  \"Normal\" (mu, sigma), \"Lognormal\" (mu, sigma), \"Exponential\" (mu), \"Gamma\" (a, b), \"Weibull\" (A, B), \"Beta\" (a, b),\n  \"Rayleigh\" (B), \"Logistic\" (mu, sigma), \"Nakagami\" (mu, omega),\n  \"Rician\" (s, sigma), \"tLocationScale\" (mu, sigma, nu), \"Burr\" (alpha, c, k), \"BirnbaumSaunders\" (beta, gamma),\n  \"InverseGaussian\" (mu, lambda), \"GeneralizedExtremeValue\" (k, sigma, mu; \"gev\"), \"GeneralizedPareto\" (k, sigma, theta;\n  \"gp\"; theta is the fixed threshold, \"Theta\", default 0), \"Poisson\" (lambda), \"Binomial\" (N, p; with \"NTrials\", N).\n  The normal and lognormal sigma use n − 1, as MATLAB.\n  pd.mu etc. give the parameters; pd.ParameterValues, ParameterNames, ParameterCovariance, DistributionName, InputData.\n  Use pdf(pd, x), cdf, icdf, random(pd, m, n), mean, median, std, var, iqr, paramci(pd) and negloglik(pd).\n  Gamma, Weibull and beta fits solve the likelihood equations exactly; MATLAB's iterations agree to about 6 digits.\n  fitdist(x, name, \"Censoring\", c, \"Frequency\", f) for right-censored data (c is 1 for values that are lower bounds) and counts;\n  a censored generalized Pareto fit keeps theta fixed and needs k > −1 (where the likelihood has a maximum).\n  fitdist(x, \"Kernel\") is a kernel density: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", all with unit variance),\n  \"Bandwidth\" (default: Silverman's rule with MAD/0.6745, as ksdensity), \"Support\" (\"unbounded\", \"positive\" or [L U],\n  through a log transform). truncate(pd, lower, upper) restricts any distribution to an interval.\n  Example: pd = fitdist([4.1 5.2 6.3 5.0], \"Normal\"); pd.mu gives 5.15.",
         fitdist,
     );
     it.register(
@@ -2346,7 +2409,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "ksdensity",
-        "[f, xi, bw] = ksdensity(x) — a kernel estimate of the density of the data x at 100 points xi from 3 bandwidths below\n  the data to 3 above; bw is the bandwidth (Silverman's rule with MAD/0.6745 by default, as MATLAB). ksdensity(x, pts) at\n  the points pts. Options: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", unit variance), \"Bandwidth\",\n  \"Support\" (\"unbounded\", \"positive\" or [L U], by a log transform), \"Function\" (\"pdf\", \"cdf\", \"icdf\" at probabilities,\n  default 0.01 to 0.99, \"survivor\", \"cumhazard\"), \"Weights\", \"NumPoints\", \"Censoring\" (1 for right-censored values: the exact values are\n  weighted by the jumps of the Kaplan–Meier estimate, which stops below 1 when the largest value is censored; the rest of\n  the probability is not placed, and icdf beyond it gives NaN). Without outputs it plots the estimate.\n  Two columns: ksdensity(X) with X n×2 is a bivariate product-kernel estimate on a 30×30 grid (xi = [x1(:) x2(:)] of\n  meshgrid; NumPoints per dimension), or at the m×2 points pts; bw has two values (σ·n^(-1/6) each by default), and\n  \"Bandwidth\" takes one or two. \"Function\" \"pdf\" or \"cdf\"; \"Support\" [L1 L2; U1 U2]. Without outputs it draws a surface.\n  Example: f = ksdensity([1 2 2 3], 2, \"Bandwidth\", 1) gives 0.3205.",
+        "[f, xi, bw] = ksdensity(x) — a kernel estimate of the density of the data x at 100 points xi from 3 bandwidths below\n  the data to 3 above; bw is the bandwidth (Silverman's rule with MAD/0.6745 by default, as MATLAB). ksdensity(x, pts) at\n  the points pts. Options: \"Kernel\" (\"normal\", \"box\", \"triangle\", \"epanechnikov\", unit variance), \"Bandwidth\",\n  \"Support\" (\"unbounded\", \"positive\" or [L U], by a log transform), \"Function\" (\"pdf\", \"cdf\", \"icdf\" at probabilities,\n  default 0.01 to 0.99, \"survivor\", \"cumhazard\"), \"Weights\", \"NumPoints\", \"Censoring\" (1 for right-censored values: the exact values are\n  weighted by the jumps of the Kaplan–Meier estimate, which stops below 1 when the largest value is censored; the rest of\n  the probability is not placed, and icdf beyond it gives NaN). Without outputs it plots the estimate.\n  Two columns: ksdensity(X) with X n×2 is a bivariate product-kernel estimate on a 30×30 grid (xi = [x1(:) x2(:)] of\n  meshgrid; NumPoints per dimension), or at the m×2 points pts; bw has two values (σ·n^(-1/6) each by default), and\n  \"Bandwidth\" takes one or two. \"Function\" \"pdf\" or \"cdf\"; \"Support\" [L1 L2; U1 U2]; \"BoundaryCorrection\",\n  \"reflection\" mirrors the data about the support's finite ends instead of the log transform (the grid then stays\n  inside the support). Without outputs it draws a surface.\n  Example: f = ksdensity([1 2 2 3], 2, \"Bandwidth\", 1) gives 0.3205.",
         ksdensity,
     );
     it.register(

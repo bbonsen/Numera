@@ -244,7 +244,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         | "imshow" | "image" | "imwrite" | "heatmap" | "violin" | "surf" | "mesh" | "plot3" | "scatter3" | "quiver" | "quiver3" | "contour3" | "triplot" | "trisurf" | "trimesh" | "tetramesh" | "pdeplot3D" | "xline" | "yline" | "xregion" | "yregion" | "text" | "gtext" | "annotation" | "title" | "xlabel" | "ylabel" | "zlabel" | "subtitle" | "sgtitle" | "plotyy" | "xticklabels" | "yticklabels" | "triangulation" | "figure" | "close" | "legend" | "axis" | "set" | "get" | "view" | "print" | "syms" | "diff" | "taylor" | "matlabFunction" | "dsolve" | "pdsolve"
         | "char" | "containers.Map" | "global" | "persistent" | "addParameter" | "addParamValue" | "parse" | "tf" | "zpk" | "ss" | "step" | "impulse" | "bode" | "nyquist" | "sigma" | "nichols" | "pzmap" | "usubs" => return Some(None),
         "blkdiag" | "kron" => return Some(None),
-        "arx" | "iddata" | "tfest" | "oe" | "armax" | "bj" | "ar" | "compare" | "predict" | "resid" | "wcdiskmargin" => return Some(None),
+        "arx" | "iddata" | "tfest" | "oe" | "armax" | "bj" | "ar" | "recursiveARX" | "recursiveLS" | "rarx" | "reset" | "nlarx" | "idSigmoidNetwork" | "idLinear" | "compare" | "predict" | "resid" | "wcdiskmargin" => return Some(None),
         "compose" | "textscan" => return Some(None),
         _ => return None,
     }))
