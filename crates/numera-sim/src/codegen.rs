@@ -2175,7 +2175,10 @@ fn script_c(c: &Compiled, i: usize, when: &str, par: &Params) -> Result<String, 
         decl(&mut s, n, c.sig_w[c.outs[i][p]], &|_| "0.0".into());
         known.insert(n.clone());
     }
-    let voids: String = known.iter().map(|n| format!("(void)v_{n}; ")).collect();
+    // in name order: the generated C is the same on every run
+    let mut names: Vec<&String> = known.iter().collect();
+    names.sort();
+    let voids: String = names.into_iter().map(|n| format!("(void)v_{n}; ")).collect();
     let _ = writeln!(s, "{pad}    {}", voids.trim_end());
     let stmts = crate::script::parse(code, &format!("{id}: code"))?;
     let funcs = HashMap::new();
