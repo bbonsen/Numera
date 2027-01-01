@@ -1021,6 +1021,87 @@ in the repository.
     against a spring (0.08 m), and a 4/3 valve driving one out at the orifice limit
     (≈ 0.107 m/s), back in, and stopping at the closed centre.
 
+### Round 16 as built: time, sources, Brake and Clutch, single precision, messages
+
+- **`time` in component equations.** `Ex::Name("time")` (when the component has no variable of
+  that name) becomes the symbol `time`, one more input of the network after the components' own
+  (`Network::uses_time`). The model feeds it from a hidden Ramp block, slope 1 from 0
+  (`<network>_time`), which is exactly t in the simulator and in C, so the Jacobians, events and
+  generated C need nothing new. A comparison with `time` is a mode crossing like any other, and
+  the engine's bisection lands on it to rounding (within 4 ε of the step time, as for the Step
+  block). In a triggered subsystem a network's inputs are held between the triggers, and time
+  must not be, so a network there that reads `time` is refused with the component named.
+- **Sources.** SineVoltage, SineCurrent (`offset + V sin(2π f (time − startTime) + phase)` from
+  `startTime`, the offset before), StepVoltage, StepCurrent (`offset`, then `offset + V`), and the
+  same for force (`F`, one flange) and torque (`tau0`). Electrical.Analog.Sources.SineVoltage,
+  StepVoltage, SineCurrent, StepCurrent and Translational.Sources.ForceStep and
+  Rotational.Sources.TorqueStep are imported. `tests/time_sources.rs`: an RC stepped between
+  output points (all four variable-step solvers land on the step), a sine across a resistor to
+  1e-12, sine and step currents charging a capacitor, forces on a mass, torques on an inertia, a
+  fixed-step solver taking the step at its step, the triggered refusal and the import; in
+  generated C (`sil.rs`).
+- **Stick/slip that stays sound at zero force.** The curve parameter `sa` was a fraction of the
+  break-away force while stuck (`f = F_s sa`), which leaves the stuck equations without `sa` when
+  `F_s` is 0. Now, as in the MSL, `sa` is the friction force itself while stuck (`f = sa unit_f`)
+  and the acceleration while sliding (`a = sa unit_a`); it breaks away when `sa unit_f` exceeds
+  `F_s`, and a starting mode returns to stuck when `sa < 0`. `unit_f` and `unit_a` are
+  `constant`s, a new declaration: a parameter with a fixed value that is not listed or set.
+  Friction and RotationalFriction use it (with `F_s = F_c = 0` a mass is simply free).
+- **Brake and Clutch** (MSL names and parameters: `mu`, `peak`, `cgeo`, `fn_max`, input
+  `f_normalized`; `mu` is a constant rather than the MSL's table over speed). `fn = fn_max
+  f_normalized`; `free = fn <= 0` is a mode of its own (3): no torque, the acceleration free. Held
+  until `|sa| unit_tau > peak mu cgeo fn`, slipping against `mu cgeo fn`; leaving free it is held
+  or slipping as its speed says. The Brake is a rigid shaft (flange_a, flange_b) against the
+  housing; the Clutch is between two shafts. `tests/brake.rs`: stopping a shaft (−10 rad/s²,
+  held from 1 s), free at zero and negative force (turning, and speeding up at τ/J from rest),
+  break-away above 5.5 N·m and not below, applied while turning, released while held, a clutch
+  bringing two shafts together at 5 rad/s and open with no force, friction of zero; brake and
+  clutch pulsed on and off in generated C.
+- **Single precision.** The firmware session makes float C really float (`FloatScope`,
+  `c_real`, `c_math`, `c_float_text` in codegen.rs, with small changes in tape.rs and
+  network/c.rs), and the network solver follows it. `tests/physical_float.rs` runs this round's
+  networks in C with `REAL_T=float` against the simulator: time sources 8e-7 of their largest
+  values, brake and clutch 3.5e-3 (their switching times move by rounding), the round-15 library
+  2e-7 to 1.3e-3, except a temperature difference: a heat capacitor near 300 K, where float
+  resolves 3e-5 K, gains 5e-5 K a step at 0.5 ms and loses most of each increment (23 % of the
+  small difference after 3 s). No solver fixes that; on a float board take a reference near the
+  operating point, a longer step, or double.
+- **Messages when a network cannot be solved.** Alias elimination keeps what each equation was
+  made of. A contradiction (an equation left with parameters only) follows the aliases back to
+  the equations that fix a variable to parameters alone (the sources) and names those
+  components, what they fix twice (the potential, or the flow through a branch, in the domain's
+  words) and the fix: remove one, or put a resistor, spring, torsion spring or thermal conductor
+  between them (across one, for flows). An ideal op amp named there gets a note that it needs
+  feedback. Start values that cannot all hold name the parameters they come from (`C1.v0`), and
+  "no initial value" and "fixed = true but determined" say what to change. At run time a network
+  that cannot be solved (`Network::why_unsolved`) re-runs its steps, finds the first block that
+  fails, and finds a combination of its equations that adds up to zero (elimination with the
+  row operations kept). It names those equations, the modes of their components, and any zero
+  parameter among them (`S1.Ron = 0`: give it 1e-5 Ω, or put a resistor in the loop), and it
+  does so at the event where the switches close. A Newton iteration that fails on a regular
+  matrix says so and lists its equations. `tests/start_values.rs`: two voltage sources in
+  parallel (agreeing or not), two current sources in series, no ground, a loop of closed ideal
+  switches, a current source against an open one, a mass fixed at two places, two fixed
+  temperatures joined, capacitors in parallel with different start values, an op amp without
+  feedback.
+- **Runs that repeat.** A network starts its Newton iterations from its latest solution. That
+  guess now goes back to the one it was built with at the start of every run
+  (`Network::reset`, called from `init_networks`), so the same compiled model simulated twice
+  gives the same numbers. The slider crank differed by whole turns of its angle and by 2e-7 in
+  its signals (`tests/planar.rs`).
+- **simfit and recordings** (for the UI session's Fit dialog): NaN samples are missing and left
+  out of the residual and the fit percentage, while infinity is still refused. A column named
+  after a top-level knob, slider, toggle or push button replaces it with a From Workspace block
+  holding those values (interpolation `previous`), so a live run in which the controls were
+  moved can be fitted. "Poorly determined" compares the standard deviation with the value or the
+  parameter's scale (start or bounds), so a parameter fitted to 0 with a tiny deviation is no
+  longer flagged.
+- Not done: a start value the user set that a source overrides (a capacitor with `v0 = 1` across
+  5 V) is still dropped without a word, as Modelica's non-fixed start values are. A warning
+  would need a channel for warnings from the network build. Time in float C is a `real_t`
+  input, so it loses resolution after 2^24 steps like any float signal; keeping it double is
+  for the firmware session's `c_time`.
+
 ### Round 15 as built: simfit for real use, pneumatic heat and 4/3 valve, triggered networks, more MSL
 
 - **`simfit` with several experiments** (`fit.rs`): `data` may be a cell array; each experiment
@@ -1072,10 +1153,10 @@ in the repository.
   **RelativeTemperatureSensor** (PrescribedHeatFlow is the existing Heater). Each against a hand
   calculation (`tests/msl.rs`) and all together in generated C. Friction and RotationalFriction
   now leave the stuck mode when the slip speed exceeds `v_small`/`w_small` (1e-6): they started
-  stuck before, so an inertia set spinning against friction never slowed. Not done: SineVoltage
-  and StepVoltage (component equations cannot use `time` yet; a signal block driving
-  SignalVoltage does it) and Brake (friction scaled by a normal-force signal, singular at zero
-  force with this stick/slip formulation).
+  stuck before, so an inertia set spinning against friction never slowed. Not done then (round
+  16 added them): SineVoltage and StepVoltage (component equations could not use `time`) and
+  Brake (friction scaled by a normal-force signal, singular at zero force with that stick/slip
+  formulation).
 
 ### Round 14 as built: pneumatics and fitting parameters
 

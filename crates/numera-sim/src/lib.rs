@@ -272,8 +272,8 @@ pub fn unknown_keys(json: &serde_json::Value) -> Vec<String> {
             }
             if let Some(c) = physical::component_info(ty) {
                 for k in obj.keys().filter(|k| !physical::BLOCK_KEYS.contains(&k.as_str()) && !EDITOR_KEYS.contains(&k.as_str())) {
-                    if !c.params.iter().any(|p| &p.name == k) {
-                        let names: Vec<&str> = c.params.iter().map(|p| p.name.as_str()).collect();
+                    if !c.params.iter().any(|p| &p.name == k && !p.constant) {
+                        let names: Vec<&str> = c.params.iter().filter(|p| !p.constant).map(|p| p.name.as_str()).collect();
                         out.push(format!("block {at}: unknown key \"{k}\" (a {ty} has {})", if names.is_empty() { "no parameters".into() } else { format!("the parameters {}", names.join(", ")) }));
                     }
                 }

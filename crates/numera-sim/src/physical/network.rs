@@ -55,6 +55,8 @@ pub struct Network {
     pub state_names: Vec<String>,
     pub x0: Vec<f64>,
     n_in: usize,
+    /// The equations read `time`: it is the last input (the model gives it the clock).
+    pub uses_time: bool,
     n_slots: usize,
     steps: Vec<Step>,
     /// Solves states and unknowns together at the start.
@@ -70,10 +72,16 @@ pub struct Network {
     tap: Vec<usize>,
     tap_feedthrough: Vec<bool>,
     guess: Mutex<Vec<f64>>,
+    /// The guesses as built, which every run starts from (see [`Network::reset`]).
+    guess0: Vec<f64>,
     /// Where the modes are in the values (after the inputs, states and unknowns).
     mode_base: usize,
     /// Names of the modes (`D1.off`, `S1.$c0` for a condition).
     pub mode_names: Vec<String>,
+    /// The modes that are Booleans, for messages.
+    mode_bool: BTreeSet<String>,
+    /// The parameters that are zero (`S1.Ron`), for messages.
+    zero_params: Vec<String>,
     /// The modes at the start (settled with zero inputs).
     pub m0: Vec<i64>,
     /// How each mode follows from the values, the crossing functions and the other modes.
@@ -221,8 +229,8 @@ impl Step {
     fn parts(&self) -> (Vec<usize>, Vec<&Tape>) {
         match self {
             Step::Assign(s, t) => (vec![*s], vec![t]),
-            Step::Linear { slots, a, b } => (slots.clone(), a.iter().chain(b).collect()),
-            Step::Newton { slots, f, jac } => (slots.clone(), f.iter().chain(jac).collect()),
+            Step::Linear { slots, a, b, .. } => (slots.clone(), a.iter().chain(b).collect()),
+            Step::Newton { slots, f, jac, .. } => (slots.clone(), f.iter().chain(jac).collect()),
         }
     }
 }
@@ -231,10 +239,10 @@ impl Step {
 enum Step {
     /// `slot = tape`
     Assign(usize, Tape),
-    /// `A x = b` for the slots, `A` by rows.
-    Linear { slots: Vec<usize>, a: Vec<Tape>, b: Vec<Tape> },
+    /// `A x = b` for the slots, `A` by rows; `eqs` are the equations' origins, for messages.
+    Linear { slots: Vec<usize>, a: Vec<Tape>, b: Vec<Tape>, eqs: Vec<String> },
     /// `f(x) = 0` by Newton's method with the Jacobian `jac` (by rows).
-    Newton { slots: Vec<usize>, f: Vec<Tape>, jac: Vec<Tape> },
+    Newton { slots: Vec<usize>, f: Vec<Tape>, jac: Vec<Tape>, eqs: Vec<String> },
 }
 
 thread_local! {
@@ -277,6 +285,16 @@ impl Network {
     /// Whether the network changes its choice of states as it moves.
     pub fn selects_states(&self) -> bool {
         !self.variants.is_empty()
+    }
+
+    /// Back to the guesses it was built with, so that a run does not depend on the runs before
+    /// it (Newton starts from the latest solution, which a run would otherwise leave behind).
+    pub fn reset(&self) {
+        for net in std::iter::once(self).chain(&self.variants) {
+            if let Ok(mut g) = net.guess.lock() {
+                g.clone_from(&net.guess0);
+            }
+        }
     }
 
     /// The variant that runs in modes `m`.
@@ -529,7 +547,7 @@ impl Network {
             for step in steps {
                 match step {
                     Step::Assign(s, t) => v[*s] = t.eval(v, st),
-                    Step::Linear { slots, a, b } => {
+                    Step::Linear { slots, a, b, .. } => {
                         let n = slots.len();
                         let mut m: Vec<f64> = a.iter().map(|t| t.eval(v, st)).collect();
                         let mut r: Vec<f64> = b.iter().map(|t| t.eval(v, st)).collect();
@@ -540,7 +558,7 @@ impl Network {
                             v[*s] = r[k];
                         }
                     }
-                    Step::Newton { slots, f, jac } => {
+                    Step::Newton { slots, f, jac, .. } => {
                         newton = true;
                         let n = slots.len();
                         let mut ok = false;
@@ -634,6 +652,86 @@ impl Network {
             dx[k] = v[*s];
         }
     }
+
+    /// Why the equations cannot be solved at inputs `u`, states `x` and modes `m`: the block
+    /// of equations that fails and, when it is singular there, the ones among them that
+    /// depend on each other (they fix one quantity twice and leave another free), the modes
+    /// they are in, and what to change.
+    pub fn why_unsolved(&self, u: &[f64], x: &[f64], m: &[i64]) -> String {
+        let net = self.at(m);
+        let r = self.rules.len();
+        let mut v = net.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| vec![0.0; net.n_slots]);
+        v[..net.n_in].copy_from_slice(&u[..net.n_in]);
+        v[net.n_in..net.n_in + x.len()].copy_from_slice(x);
+        net.put_modes(&mut v, &m[..r]);
+        for step in &net.steps {
+            let before = v.clone();
+            Self::run(std::slice::from_ref(step), &mut v);
+            let (slots, a, eqs) = match step {
+                Step::Assign(..) => continue,
+                Step::Linear { slots, a, eqs, .. } => (slots, a, eqs),
+                Step::Newton { slots, jac, eqs, .. } => (slots, jac, eqs),
+            };
+            if slots.iter().all(|s| v[*s].is_finite()) {
+                continue;
+            }
+            if before.iter().any(|x| !x.is_finite()) {
+                break;
+            }
+            let mat: Vec<f64> = STACK.with(|st| {
+                let st = &mut *st.borrow_mut();
+                a.iter().map(|t| t.eval(&before, st)).collect()
+            });
+            let dep = dependent_rows(slots.len(), &mat);
+            if dep.is_empty() {
+                return format!(
+                    "the Newton iteration for {} did not converge from the values so far: try a smaller step or tighter tolerances, or start values nearer the solution",
+                    eqs.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
+                );
+            }
+            let ids: BTreeSet<String> = dep.iter().flat_map(|&k| origin_ids(&eqs[k])).collect();
+            let modes: Vec<String> = net
+                .mode_names
+                .iter()
+                .zip(m)
+                .filter(|(n, _)| !n.contains('$') && n.split_once('.').is_some_and(|(id, _)| ids.contains(id)))
+                .map(|(n, v)| format!("{n} = {}", if net.mode_bool.contains(n) { (if *v != 0 { "true" } else { "false" }).to_string() } else { v.to_string() }))
+                .collect();
+            let zero: Vec<&String> = net.zero_params.iter().filter(|p| p.split_once('.').is_some_and(|(id, _)| ids.contains(id))).collect();
+            let list = dep.iter().map(|&k| eqs[k].as_str()).collect::<Vec<_>>().join("; ");
+            let mut msg = if dep.len() == 1 {
+                format!("the equation {list} gives nothing to solve for")
+            } else {
+                format!("these equations depend on each other, so together they fix one quantity twice and leave another free: {list}")
+            };
+            if !modes.is_empty() {
+                msg.push_str(&format!(" (with {})", modes.join(", ")));
+            }
+            msg.push_str(". ");
+            if !zero.is_empty() {
+                let shown: Vec<String> = zero.iter().map(|p| format!("{p} = 0")).collect();
+                let name = |p: &str| p.rsplit('.').next().unwrap_or_default().to_string();
+                let hint = match name(zero[0]).as_str() {
+                    "Ron" => " (Ron = 1e-5 Ω, say), or put a resistor in the loop",
+                    "Goff" => " (Goff = 1e-5 S, say), or put a resistor across it",
+                    _ => "",
+                };
+                msg.push_str(&format!(
+                    "{} {} ideal here: give {} a small value above 0{hint}",
+                    shown.join(" and "),
+                    if zero.len() == 1 { "makes it" } else { "make them" },
+                    if zero.len() == 1 { "it" } else { "them" }
+                ));
+            } else {
+                msg.push_str(&format!(
+                    "Look for sources or closed switches that fix the same voltage (position, temperature), or sources or open switches that fix the same current (force, heat flow), among {}: remove one, or put a resistor (spring, conductor) between them",
+                    ids.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            return msg;
+        }
+        "a value came out infinite or NaN (a division by zero, or the root or logarithm of a negative number, in one of its equations)".into()
+    }
 }
 
 use crate::ode::lu_solve;
@@ -709,6 +807,18 @@ struct Var {
     potential_pin: bool,
     /// Kept as a state where there is a choice (`stateSelect = StateSelect.prefer`).
     prefer: bool,
+    /// The parameter its start value is (`C1.v0`), for messages.
+    start_from: Option<String>,
+}
+
+impl Var {
+    /// How to change its start value, for messages.
+    fn set_start(&self) -> String {
+        match &self.start_from {
+            Some(p) => format!("the parameter {p}"),
+            None => format!("the start value of {}", self.name),
+        }
+    }
 }
 
 struct Equation {
@@ -809,7 +919,7 @@ fn to_expr(e: &Ex, id: &str, comp: &Component, names: &Names) -> Result<Expr, St
                 Expr::float(*x)
             }
         }
-        Ex::Name(n) if n == "time" => return Err("`time` is not supported yet in component equations".into()),
+        Ex::Name(n) if n == "time" && !comp.knows(n) => Expr::sym("time"),
         Ex::Name(n) => {
             if !comp.knows(n) {
                 return Err(format!("`{n}` is not declared"));
@@ -1045,8 +1155,8 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
     for inst in insts {
         let (id, comp) = (inst.id, inst.comp);
         for k in inst.params.keys() {
-            if !comp.params.iter().any(|p| &p.name == k) {
-                let all: Vec<&str> = comp.params.iter().map(|p| p.name.as_str()).collect();
+            if !comp.params.iter().any(|p| &p.name == k && !p.constant) {
+                let all: Vec<&str> = comp.params.iter().filter(|p| !p.constant).map(|p| p.name.as_str()).collect();
                 return Err(format!("{id}: a {} has no parameter `{k}` (its parameters: {})", comp.name, if all.is_empty() { "none".into() } else { all.join(", ") }));
             }
         }
@@ -1084,15 +1194,29 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
             }
             names.var_index.insert(name.clone(), names.vars.len());
             let user_start = v.start.as_ref().is_some_and(|s| uses_any(s, &|n| inst.params.contains_key(n)));
-            names.vars.push(Var { name, explicit_start: start.is_some(), start, fixed: v.fixed, user_start, own: true, potential_pin: false, prefer: v.prefer });
+            let start_from = match &v.start {
+                Some(Ex::Name(p)) if comp.params.iter().any(|q| q.name == *p && !q.constant) => Some(format!("{id}.{p}")),
+                _ => None,
+            };
+            names.vars.push(Var { name, explicit_start: start.is_some(), start, fixed: v.fixed, user_start, own: true, potential_pin: false, prefer: v.prefer, start_from });
         }
         for p in &comp.ports {
             for cv in &p.vars {
                 let name = format!("{id}.{}.{}", p.name, cv.name);
                 names.var_index.insert(name.clone(), names.vars.len());
-                names.vars.push(Var { name, start: None, explicit_start: false, fixed: false, user_start: false, own: false, potential_pin: !cv.flow && p.connector == "Pin", prefer: false });
+                names.vars.push(Var { name, start: None, explicit_start: false, fixed: false, user_start: false, own: false, potential_pin: !cv.flow && p.connector == "Pin", prefer: false, start_from: None });
             }
         }
+    }
+
+    // `time` is an input after the components' own, which the model feeds from a clock
+    let reads_time = |e: &Ex| e.uses(&|n| n == "time");
+    let uses_time = insts.iter().any(|i| {
+        !i.comp.knows("time") && i.comp.equations.iter().chain(&i.comp.initial_equations).any(|eq| reads_time(&eq.lhs) || reads_time(&eq.rhs))
+    });
+    if uses_time {
+        let k = names.inputs.len();
+        names.inputs.insert("time".into(), k);
     }
 
     // the components' equations
@@ -1172,7 +1296,7 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
         for cv in &port.vars {
             let sym = |k: usize| Expr::sym(&format!("{}.{}", port_name(k), cv.name));
             if cv.flow {
-                eqs.push(Equation { r: Expr::add(group.iter().map(|&k| sym(k)).collect()), origin: format!("{what}: the sum of the {}s is 0", cv.name) });
+                eqs.push(Equation { r: Expr::add(group.iter().map(|&k| sym(k)).collect()), origin: format!("{what}: the {} into it add up to 0 ({})", domain_words(&port.connector).1, cv.name) });
             } else {
                 for &k in &group[1..] {
                     eqs.push(Equation { r: Expr::add(vec![sym(group[0]), sym(k).neg()]), origin: format!("{what}: equal {}", cv.name) });
@@ -1200,16 +1324,24 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
         return Err(format!("the circuit of {} has no Ground: add a Ground component and connect it to the circuit", island.join(", ")));
     }
 
-    // alias elimination
+    // alias elimination; what each equation was made of and each alias's equation are kept
+    // to name the parts of a contradiction
     let mut alias: Vec<(usize, Expr)> = Vec::new();
     let mut alias_of: HashMap<usize, usize> = HashMap::new(); // var -> index in `alias`
+    let syms_of = |r: &Expr| -> BTreeSet<String> { r.symbols().iter().filter_map(|s| s.as_sym().map(str::to_string)).collect() };
+    let mut made_of: Vec<BTreeSet<String>> = eqs.iter().map(|e| syms_of(&e.r)).collect();
+    // (origin, symbols, whether it fixes its variable to parameters alone)
+    let mut alias_src: Vec<(String, BTreeSet<String>, bool)> = Vec::new();
     loop {
         let mut changed = false;
         let mut k = 0;
         while k < eqs.len() {
+            let before = syms_of(&eqs[k].r);
+            made_of[k].extend(before);
             substitute(&mut eqs[k].r, &alias, &alias_of, &names)?;
             if eqs[k].r.is_zero() {
                 eqs.remove(k);
+                made_of.remove(k);
                 continue;
             }
             if let Some((v, val)) = find_alias(&eqs[k].r, &names) {
@@ -1220,9 +1352,13 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
                 }
                 check_starts(v, &val, &names)?;
                 pass_start(v, &val, &mut names);
+                // as written it held one variable and parameters: it fixes that variable
+                let fixes = made_of[k].iter().filter(|s| matches!(names.kind(s), Kind::Var(_))).count() <= 1;
                 alias_of.insert(v, alias.len());
                 alias.push((v, val));
+                alias_src.push((eqs[k].origin.clone(), made_of[k].clone(), fixes));
                 eqs.remove(k);
+                made_of.remove(k);
                 changed = true;
                 continue;
             }
@@ -1232,9 +1368,29 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
             break;
         }
     }
-    for e in &eqs {
+    for (k, e) in eqs.iter().enumerate() {
         if e.r.symbols().iter().all(|s| matches!(names.kind(s.as_sym().unwrap_or_default()), Kind::Param)) {
-            return Err(format!("the network contradicts itself: {} cannot hold (for example two sources fix the same voltage or position)", e.origin));
+            // the equations it was reduced with, through the aliases it used
+            let mut origins = vec![(e.origin.clone(), false)];
+            let mut seen = BTreeSet::new();
+            let mut todo: Vec<String> = made_of[k].iter().cloned().collect();
+            let mut connector = None;
+            while let Some(sy) = todo.pop() {
+                if connector.is_none() {
+                    if let Some(c) = sy.rsplit_once('.').and_then(|(port, _)| port_index.get(port)).map(|&q| insts[port_ids[q].0].comp.ports[port_ids[q].1].connector.clone()) {
+                        connector = Some(c);
+                    }
+                }
+                if let Kind::Var(v) = names.kind(&sy) {
+                    if let Some(&ai) = alias_of.get(&v) {
+                        if seen.insert(ai) {
+                            origins.push((alias_src[ai].0.clone(), alias_src[ai].2));
+                            todo.extend(alias_src[ai].1.iter().cloned());
+                        }
+                    }
+                }
+            }
+            return Err(contradiction(&origins, connector.as_deref().unwrap_or("")));
         }
     }
 
@@ -1516,7 +1672,11 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
     let mut inc: Vec<Vec<usize>> = init_eqs.iter().map(incid).collect();
     let (mut eq_of, mut var_of) = matching(&inc, init_unknowns.len());
     if let Some(e) = (0..init_eqs.len()).find(|&e| var_of[e].is_none()) {
-        return Err(format!("the initial conditions of the network of {} conflict: {} cannot hold as well", members.join(", "), init_eqs[e].origin));
+        return Err(format!(
+            "the initial conditions of the network of {} conflict: {} cannot hold as well, because the other equations already determine everything it reads; remove it (or the start value, fixed = true or steady start that it comes from)",
+            members.join(", "),
+            init_eqs[e].origin
+        ));
     }
     for ((v, k), must) in candidates {
         if eq_of.iter().all(Option::is_some) {
@@ -1534,17 +1694,31 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
             inc.pop();
             var_of.pop();
             if must {
-                return Err(format!("{name} has fixed = true, but the other equations already determine it"));
+                let id = names.vars[v].name.split('.').next().unwrap_or_default().to_string();
+                return Err(format!(
+                    "{name} has fixed = true, but the other equations already determine it (a source, or a part joined rigidly to one that is fixed): take fixed = true away from {id}, or remove what sets it"
+                ));
             }
         }
     }
     if let Some(u) = (0..init_unknowns.len()).find(|&u| eq_of[u].is_none()) {
-        return Err(format!("the network of {} has no initial value for {}: give it a start value", members.join(", "), init_unknowns[u].0));
+        let name = &init_unknowns[u].0;
+        let how = names.var_index.get(name.as_str()).map_or_else(|| format!("the start value of {name}"), |&v| names.vars[v].set_start());
+        return Err(format!("the network of {} has no initial value for {name}: set {how}", members.join(", ")));
     }
     let init_refs: Vec<&Equation> = init_eqs.iter().collect();
     let init_steps = match plan(&init_refs, &init_unknowns, &leaf, &is_mode)? {
         Ok(s) => s,
-        Err(_) => return Err(format!("the initial conditions of the network of {} are singular", members.join(", "))),
+        Err((ue, uv)) => {
+            let eqs_left: Vec<&str> = ue.iter().take(4).map(|&e| init_refs[e].origin.as_str()).collect();
+            let vars_left: Vec<&str> = uv.iter().take(6).map(|&u| init_unknowns[u].0.as_str()).collect();
+            return Err(format!(
+                "the initial conditions of the network of {} are singular{}{}: change the start values (or fixed = true) there",
+                members.join(", "),
+                if eqs_left.is_empty() { String::new() } else { format!(": {} fix what is already fixed", eqs_left.join("; ")) },
+                if vars_left.is_empty() { String::new() } else { format!(", and {} is left free", vars_left.join(", ")) }
+            ));
+        }
     };
 
     let der_slots = states.iter().map(|&(v, k)| slot[&dname(&names.vars[v].name, k + 1)]).collect();
@@ -1585,6 +1759,8 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
         output_names,
         mode_base,
         mode_names: mode_list.iter().map(|m| m.0.clone()).collect(),
+        mode_bool: insts.iter().flat_map(|i| i.comp.vars.iter().filter(|v| v.boolean).map(move |v| format!("{}.{}", i.id, v.name))).collect(),
+        zero_params: { let mut z: Vec<String> = names.params.iter().filter(|(_, &x)| x == 0.0).map(|(n, _)| n.clone()).collect(); z.sort(); z },
         m0: m_start.clone(),
         rules,
         cross,
@@ -1592,6 +1768,7 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
         state_names: states.iter().map(sym).collect(),
         x0: vec![0.0; states.len()],
         n_in,
+        uses_time,
         n_slots,
         steps,
         init_steps,
@@ -1601,6 +1778,7 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
         main,
         tap,
         tap_feedthrough,
+        guess0: guess.clone(),
         guess: Mutex::new(guess),
     };
     let mut m = m_start;
@@ -1613,6 +1791,8 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
         None if n_in > 0 || force.is_some() => net.x0 = states.iter().map(|&(v, k)| if k == 0 { names.vars[v].start.unwrap_or(0.0) } else { 0.0 }).collect(),
         None => return Err(format!("no consistent initial values found for the network of {}: check the start values", net.members.join(", "))),
     }
+    // the guesses the settling above found are where every run starts
+    net.guess0 = net.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| net.guess0.clone());
     Ok(Built { net, slot, top })
 }
 
@@ -1859,13 +2039,13 @@ fn plan(eqs: &[&Equation], unknowns: &[(String, usize)], leaf: &dyn Fn(&str) -> 
                 // the coefficient changes with the modes: solved as it is evaluated (an error,
                 // not a division by zero, if it vanishes in some mode)
                 let rest = subs_many(r, &[(x.clone(), Expr::zero())]);
-                steps.push(Step::Linear { slots, a: vec![tape(&d, e)?], b: vec![tape(&rest.neg(), e)?] });
+                steps.push(Step::Linear { slots, a: vec![tape(&d, e)?], b: vec![tape(&rest.neg(), e)?], eqs: vec![eqs[e].origin.clone()] });
             } else if d.free_of(x) {
                 let rest = subs_many(r, &[(x.clone(), Expr::zero())]);
                 let sol = Expr::mul(vec![Expr::int(-1), rest, d.recip()]);
                 steps.push(Step::Assign(slots[0], tape(&sol, e)?));
             } else {
-                steps.push(Step::Newton { slots, f: vec![tape(r, e)?], jac: vec![tape(&d, e)?] });
+                steps.push(Step::Newton { slots, f: vec![tape(r, e)?], jac: vec![tape(&d, e)?], eqs: vec![eqs[e].origin.clone()] });
             }
             continue;
         }
@@ -1883,13 +2063,118 @@ fn plan(eqs: &[&Equation], unknowns: &[(String, usize)], leaf: &dyn Fn(&str) -> 
         if linear {
             let zero: Vec<(Expr, Expr)> = syms.iter().map(|x| (x.clone(), Expr::zero())).collect();
             let b = blk.iter().map(|&e| tape(&subs_many(&eqs[e].r, &zero).neg(), e)).collect::<Result<Vec<_>, _>>()?;
-            steps.push(Step::Linear { slots, a: jac_t, b });
+            steps.push(Step::Linear { slots, a: jac_t, b, eqs: blk.iter().map(|&e| eqs[e].origin.clone()).collect() });
         } else {
             let f = blk.iter().map(|&e| tape(&eqs[e].r, e)).collect::<Result<Vec<_>, _>>()?;
-            steps.push(Step::Newton { slots, f, jac: jac_t });
+            steps.push(Step::Newton { slots, f, jac: jac_t, eqs: blk.iter().map(|&e| eqs[e].origin.clone()).collect() });
         }
     }
     Ok(Ok(steps))
+}
+
+/// What a connector's potential and flow are called, and the element that joins two points.
+fn domain_words(connector: &str) -> (&'static str, &'static str, &'static str) {
+    match connector {
+        "Pin" => ("voltage", "currents", "resistor"),
+        "Flange" | "Frame" => ("position", "forces", "spring"),
+        "RotFlange" => ("angle", "torques", "torsion spring"),
+        "HeatPort" => ("temperature", "heat flows", "thermal conductor"),
+        "FluidPort" | "GasPort" => ("pressure", "flows", "orifice"),
+        _ => ("potential", "flows", "resistance"),
+    }
+}
+
+/// The message for equations that cannot hold together (the first one, and the ones it was
+/// reduced with, each marked if it fixes a variable to parameters alone, as a source does):
+/// which components fix the same quantity twice, and what to change.
+fn contradiction(origins: &[(String, bool)], connector: &str) -> String {
+    let (pot, flows, elem) = domain_words(connector);
+    let flow = origins[0].0.contains(" add up to 0");
+    let fixing: Vec<&str> = origins[1..].iter().filter(|(_, f)| *f).map(|(o, _)| o.as_str()).collect();
+    // the components that fix it (a ground only if nothing else does)
+    let mut who: Vec<String> = Vec::new();
+    for o in fixing.iter().filter(|o| !o.contains(" (Ground): ")) {
+        for id in origin_ids(o) {
+            if !who.contains(&id) {
+                who.push(id);
+            }
+        }
+    }
+    if who.len() < 2 {
+        // a component whose equation ties two points (an op amp's inputs) takes part too
+        for id in origins.iter().filter(|(o, _)| !o.starts_with("the connection of ") && !o.contains(" (Ground): ")).flat_map(|(o, _)| origin_ids(o)) {
+            if !who.contains(&id) {
+                who.push(id);
+            }
+        }
+    }
+    who.sort();
+    let opamp = origins.iter().any(|(o, _)| o.contains(" (IdealOpAmp): "));
+    let who = match who.len() {
+        0 => "two of its parts".to_string(),
+        1 => who[0].clone(),
+        n => format!("{} and {}", who[..n - 1].join(", "), who[n - 1]),
+    };
+    let mut msg = format!("the network contradicts itself: {} cannot hold", origins[0].0);
+    if !fixing.is_empty() {
+        msg.push_str(&format!(" together with {}", fixing.join("; ")));
+    }
+    if flow {
+        let one = flows.trim_end_matches('s');
+        msg.push_str(&format!(". {who} fix the {one} through the same branch (sources in series, or a source with nothing to close its loop): remove one, or put a {elem} across one of them"));
+    } else {
+        msg.push_str(&format!(". {who} fix the {pot} between the same points (sources in parallel, or two fixed points on one rigid part): remove one, or put a {elem} between them"));
+    }
+    if opamp {
+        msg.push_str(" (an ideal op amp holds its inputs at the same voltage, so it needs feedback from out to in_n, not a source across its inputs)");
+    }
+    msg
+}
+
+/// Rows of the n×n matrix `a` (by rows) that add up to zero with some weights (c with
+/// cᵀa ≈ 0): the indices with a weight, or none if the matrix is regular.
+fn dependent_rows(n: usize, a: &[f64]) -> Vec<usize> {
+    let mut m = a.to_vec();
+    let mut t: Vec<f64> = (0..n * n).map(|q| if q / n == q % n { 1.0 } else { 0.0 }).collect();
+    let scale = a.iter().fold(0.0_f64, |s, x| s.max(x.abs())).max(f64::MIN_POSITIVE);
+    let tol = 1e-10 * scale * n as f64;
+    let mut used = vec![false; n];
+    for c in 0..n {
+        let Some(p) = (0..n).filter(|&r| !used[r]).max_by(|&i, &j| m[i * n + c].abs().total_cmp(&m[j * n + c].abs())) else { break };
+        if m[p * n + c].abs() <= tol {
+            continue;
+        }
+        used[p] = true;
+        for r in (0..n).filter(|&r| !used[r]) {
+            let f = m[r * n + c] / m[p * n + c];
+            if f != 0.0 {
+                for k in 0..n {
+                    m[r * n + k] -= f * m[p * n + k];
+                    t[r * n + k] -= f * t[p * n + k];
+                }
+            }
+        }
+    }
+    let Some(r) = (0..n).find(|&r| !used[r]) else { return Vec::new() };
+    let w = &t[r * n..(r + 1) * n];
+    let big = w.iter().fold(0.0_f64, |s, x| s.max(x.abs()));
+    (0..n).filter(|&k| w[k].abs() > 1e-9 * big).collect()
+}
+
+/// The components an equation's origin names (`R1 (Resistor): …`, `the connection of R1.n,
+/// C1.p: …`, `d/dt of …`).
+fn origin_ids(origin: &str) -> Vec<String> {
+    let mut o = origin;
+    while let Some(rest) = o.strip_prefix("d/dt of ") {
+        o = rest;
+    }
+    if let Some(rest) = o.strip_prefix("the connection of ") {
+        return rest.split(':').next().unwrap_or_default().split(", ").map(|p| p.split('.').next().unwrap_or_default().to_string()).collect();
+    }
+    if let Some((port, _)) = o.split_once(" is not connected") {
+        return vec![port.split('.').next().unwrap_or_default().to_string()];
+    }
+    o.split_once(" (").map(|(id, _)| vec![id.to_string()]).unwrap_or_default()
 }
 
 /// Why a network cannot be solved: the equations and unknowns that the matching of the
@@ -1959,10 +2244,12 @@ fn check_starts(gone: usize, val: &Expr, names: &Names) -> Result<(), String> {
     let Some(c) = diff(val, k).as_num().map(|n| n.to_f64()) else { return Ok(()) };
     if subs_many(val, &[(k.clone(), Expr::zero())]).is_zero() && (sg - c * sk).abs() > 1e-12 * (1.0 + sg.abs()) {
         return Err(format!(
-            "{} and {} are joined rigidly, so they cannot start at different values ({sg} and {})",
+            "{} and {} are joined rigidly, so they cannot start at different values ({sg} and {}): give {} and {} values that agree, or leave one of them at its default",
             g.name,
             kv.name,
-            c * sk
+            c * sk,
+            g.set_start(),
+            kv.set_start()
         ));
     }
     Ok(())

@@ -39,6 +39,8 @@ pub struct Param {
     pub default: Option<Ex>,
     pub unit: Option<String>,
     pub doc: String,
+    /// Declared `constant`: its value is fixed, and it is not listed or set.
+    pub constant: bool,
 }
 
 /// A variable of the component itself (inputs and outputs included).
@@ -52,6 +54,8 @@ pub struct Var {
     pub fixed: bool,
     /// A `Boolean` or `Integer`: it changes only at events.
     pub discrete: bool,
+    /// A `Boolean` (shown as true or false).
+    pub boolean: bool,
     /// `stateSelect = StateSelect.prefer`: kept as a state where index reduction has a choice.
     pub prefer: bool,
 }
@@ -162,7 +166,12 @@ pub fn resolve(c: &Class, lib: &HashMap<String, Class>) -> Result<Component, Str
                 units::parse(u).map_err(|m| at(&m))?;
             }
             match e.prefix {
-                Prefix::Parameter => comp.params.push(Param { name: e.name.clone(), default: e.value.clone(), unit: e.unit().map(str::to_string), doc: e.doc.clone() }),
+                Prefix::Parameter | Prefix::Constant => {
+                    if e.prefix == Prefix::Constant && e.value.is_none() {
+                        return Err(at("a constant needs a value"));
+                    }
+                    comp.params.push(Param { name: e.name.clone(), default: e.value.clone(), unit: e.unit().map(str::to_string), doc: e.doc.clone(), constant: e.prefix == Prefix::Constant })
+                }
                 Prefix::Flow => return Err(at("`flow` variables belong in connectors")),
                 p => {
                     if e.value.is_some() {
@@ -175,7 +184,7 @@ pub fn resolve(c: &Class, lib: &HashMap<String, Class>) -> Result<Component, Str
                         Some(ModVal::Expr(Ex::Name(n))) if matches!(n.as_str(), "StateSelect.default" | "StateSelect.avoid" | "StateSelect.never") => false,
                         Some(_) => return Err(at(&format!("`{}`: stateSelect is StateSelect.prefer, always, default, avoid or never", e.name))),
                     };
-                    comp.vars.push(Var { name: e.name.clone(), prefix: p, unit: e.unit().map(str::to_string), start, fixed, discrete: false, prefer })
+                    comp.vars.push(Var { name: e.name.clone(), prefix: p, unit: e.unit().map(str::to_string), start, fixed, discrete: false, boolean: false, prefer })
                 }
             }
             continue;
@@ -193,7 +202,7 @@ pub fn resolve(c: &Class, lib: &HashMap<String, Class>) -> Result<Component, Str
                 Some(_) => return Err(at(&format!("the start value of `{}` must be a number, true or false", e.name))),
                 None => None,
             };
-            comp.vars.push(Var { name: e.name.clone(), prefix: Prefix::None, unit: None, start, fixed: false, discrete: true, prefer: false });
+            comp.vars.push(Var { name: e.name.clone(), prefix: Prefix::None, unit: None, start, fixed: false, discrete: true, boolean: e.ty == "Boolean", prefer: false });
             continue;
         }
         let conn = lib.get(&e.ty).ok_or_else(|| at(&format!("there is no type `{}`", e.ty)))?;
