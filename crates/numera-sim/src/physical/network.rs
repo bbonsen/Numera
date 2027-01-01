@@ -72,6 +72,8 @@ pub struct Network {
     tap: Vec<usize>,
     tap_feedthrough: Vec<bool>,
     guess: Mutex<Vec<f64>>,
+    /// The guesses as built, which every run starts from (see [`Network::reset`]).
+    guess0: Vec<f64>,
     /// Where the modes are in the values (after the inputs, states and unknowns).
     mode_base: usize,
     /// Names of the modes (`D1.off`, `S1.$c0` for a condition).
@@ -283,6 +285,16 @@ impl Network {
     /// Whether the network changes its choice of states as it moves.
     pub fn selects_states(&self) -> bool {
         !self.variants.is_empty()
+    }
+
+    /// Back to the guesses it was built with, so that a run does not depend on the runs before
+    /// it (Newton starts from the latest solution, which a run would otherwise leave behind).
+    pub fn reset(&self) {
+        for net in std::iter::once(self).chain(&self.variants) {
+            if let Ok(mut g) = net.guess.lock() {
+                g.clone_from(&net.guess0);
+            }
+        }
     }
 
     /// The variant that runs in modes `m`.
@@ -1766,6 +1778,7 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
         main,
         tap,
         tap_feedthrough,
+        guess0: guess.clone(),
         guess: Mutex::new(guess),
     };
     let mut m = m_start;
@@ -1778,6 +1791,8 @@ fn build_with(insts: &[Instance], links: &[(String, String)], opts: Options, for
         None if n_in > 0 || force.is_some() => net.x0 = states.iter().map(|&(v, k)| if k == 0 { names.vars[v].start.unwrap_or(0.0) } else { 0.0 }).collect(),
         None => return Err(format!("no consistent initial values found for the network of {}: check the start values", net.members.join(", "))),
     }
+    // the guesses the settling above found are where every run starts
+    net.guess0 = net.guess.lock().map(|g| g.clone()).unwrap_or_else(|_| net.guess0.clone());
     Ok(Built { net, slot, top })
 }
 

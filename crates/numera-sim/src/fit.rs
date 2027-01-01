@@ -168,7 +168,8 @@ impl Problem {
         for (e, ex) in self.experiments.iter().enumerate() {
             let ys = self.simulate(it, z, e)?;
             for (o, y) in ex.outputs.iter().zip(&ys) {
-                r.extend(y.iter().zip(&o.y).map(|(a, b)| o.weight * (a - b) / o.norm));
+                // a sample that is NaN is missing (a recorded point before its first message)
+                r.extend(y.iter().zip(&o.y).filter(|(_, b)| !b.is_nan()).map(|(a, b)| o.weight * (a - b) / o.norm));
             }
             all.push(ys);
         }
@@ -390,14 +391,19 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
             if y.len() != t.len() {
                 return Err(Error::msg(format!("simfit: the column {column} of {what} has {} values, t has {}", y.len(), t.len())));
             }
-            if y.iter().any(|v| !v.is_finite()) {
-                return Err(Error::msg(format!("simfit: the column {column} of {what} has missing or infinite values")));
+            // NaN is a missing sample, left out of the fit (as compare does); infinity is an error
+            if y.iter().any(|v| v.is_infinite()) {
+                return Err(Error::msg(format!("simfit: the column {column} of {what} has infinite values")));
             }
-            let mean = y.iter().sum::<f64>() / y.len() as f64;
-            let mut norm = y.iter().map(|v| (v - mean).powi(2)).sum::<f64>().sqrt();
+            let known: Vec<f64> = y.iter().copied().filter(|v| !v.is_nan()).collect();
+            if known.len() < 2 {
+                return Err(Error::msg(format!("simfit: the column {column} of {what} has fewer than two values that are not NaN")));
+            }
+            let mean = known.iter().sum::<f64>() / known.len() as f64;
+            let mut norm = known.iter().map(|v| (v - mean).powi(2)).sum::<f64>().sqrt();
             if norm == 0.0 {
                 // a constant measurement: relative to its size
-                norm = (y.iter().map(|v| v * v).sum::<f64>()).sqrt().max(1e-300);
+                norm = (known.iter().map(|v| v * v).sum::<f64>()).sqrt().max(1e-300);
             }
             let weight = weights.iter().find(|(s, _)| *s == signal).map_or(1.0, |w| w.1);
             outputs.push(Output { signal, column, y: y.clone(), norm, weight });
@@ -409,6 +415,28 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
         let mut json = json.clone();
         let tmax = *t.last().unwrap();
         json["t_end"] = serde_json::json!(tmax);
+        // a column named after a control on the model's top level (a knob, slider, toggle or push
+        // button moved during a recorded live run) drives that control with its values, held
+        // from sample to sample (NaN samples left out)
+        if let Some(blocks) = json["blocks"].as_array_mut() {
+            for (name, col) in cols.iter().enumerate().filter(|&(k, _)| k != ti).map(|(_, (n, c))| (n, c)) {
+                if outputs.iter().any(|o: &Output| &o.column == name) {
+                    continue;
+                }
+                let Some(b) = blocks.iter_mut().find(|b| b["id"].as_str() == Some(name.as_str()) && matches!(b["type"].as_str(), Some("knob" | "slider" | "toggle" | "push_button"))) else { continue };
+                let rows: Vec<serde_json::Value> = t.iter().zip(col).filter(|(_, v)| v.is_finite()).map(|(t, v)| serde_json::json!([t, v])).collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                let mut nb = serde_json::json!({"id": name, "type": "from_workspace", "data": rows, "interp": "previous"});
+                for key in ["pos", "size", "rotation"] {
+                    if let Some(v) = b.get(key) {
+                        nb[key] = v.clone();
+                    }
+                }
+                *b = nb;
+            }
+        }
         let saved: Vec<(String, Option<Value>)> = vars.iter().map(|(n, _)| (n.clone(), it.get_var(n).cloned())).collect();
         for (n, v) in &vars {
             it.set_var(n, v.clone());
@@ -449,7 +477,7 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
             entries.push((p, None));
         }
     }
-    let n_res: usize = experiments.iter().map(|e| e.t.len() * e.outputs.len()).sum();
+    let n_res: usize = experiments.iter().flat_map(|e| &e.outputs).map(|o| o.y.iter().filter(|v| !v.is_nan()).count()).sum();
     if n_res <= entries.len() {
         return Err(Error::msg(format!("simfit: {n_res} measured values cannot determine {} parameters", entries.len())));
     }
@@ -607,7 +635,9 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
             }
         }
         for a in 0..nk {
-            if determined[a] && std[a].is_finite() && std[a] > 0.5 * x[a].abs() {
+            // relative to the value, or to the parameter's scale (its start or bounds) where the
+            // value is at or near 0
+            if determined[a] && std[a].is_finite() && std[a] > 0.5 * x[a].abs().max(scale[a]) {
                 notes.push(format!("{} is poorly determined: ±{} for {} (one standard deviation)", prob.label(a), sig(std[a], 2), sig(x[a], 4)));
             }
             for b in a + 1..nk {
@@ -685,7 +715,7 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
                     .zip(&ys)
                     .map(|(ex, y)| {
                         ex.outputs.iter().zip(y).find(|(o, _)| o.signal == *s).map_or(f64::NAN, |(o, y)| {
-                            let e = y.iter().zip(&o.y).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
+                            let e = y.iter().zip(&o.y).filter(|(_, b)| !b.is_nan()).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
                             100.0 * (1.0 - e / o.norm)
                         })
                     })
@@ -727,7 +757,7 @@ pub fn simfit(it: &mut Interpreter, a: Vec<Value>, nargout: usize) -> Result<Vec
 pub fn register(it: &mut Interpreter) {
     it.register(
         "simfit",
-        "p = simfit(model, data, params) — fit parameters of a block model (physical or not) to measured data.\n  model is a file name or its JSON; its blocks use the parameters as workspace variables (set after its init code).\n  data is a struct or a table with t (the sample times) and one column per measured signal, named as the model's\n  scope, outport or To Workspace block (a recorded run read into a table works as it is); a cell array of them is\n  several experiments, and a struct's field vars holds workspace values for that run only (vars.Vin = [t u] for a\n  From Workspace input). params is struct(\"J\", [start lower upper], …) (the bounds optional), or\n  struct(\"w0\", struct(\"start\", 0, \"lower\", -10, \"upper\", 10, \"each\", true)) for one value per experiment\n  (initial conditions).\n  [p, info] = simfit(…, opts): opts.outputs picks the signals to match (names, or struct(\"w\", \"speed\") for a\n  model signal and the data column it is measured in), opts.weights weighs them (struct(\"w\", 2)); other fields go\n  to lsqnonlin (MaxIterations, Display, OutputFcn, …; an OutputFcn(x, optimValues, state) gets x in the parameters' own\n  units, in the order of info.names, and optimValues.fval is the resnorm; returning true stops with the values so far). info.fit is compare's fit percentage per signal (one per\n  experiment), 100 (1 - norm(y - yhat) / norm(y - mean(y))); info.std and info.ci95 the standard deviations and\n  95% intervals, info.correlation (over info.names), info.determined (false where the data cannot determine a\n  parameter), info.notes (why), info.sim the simulated signals at the data's times (a cell array for several\n  experiments), info.resnorm, info.exitflag and info.iterations.",
+        "p = simfit(model, data, params) — fit parameters of a block model (physical or not) to measured data.\n  model is a file name or its JSON; its blocks use the parameters as workspace variables (set after its init code).\n  data is a struct or a table with t (the sample times) and one column per measured signal, named as the model's\n  scope, outport or To Workspace block (a recorded run read into a table works as it is; NaN samples, such as a\n  recorded point before its first message, are left out, and a column named after a knob, slider, toggle or\n  push button drives it, as it was moved during the recorded run); a cell array of them is\n  several experiments, and a struct's field vars holds workspace values for that run only (vars.Vin = [t u] for a\n  From Workspace input). params is struct(\"J\", [start lower upper], …) (the bounds optional), or\n  struct(\"w0\", struct(\"start\", 0, \"lower\", -10, \"upper\", 10, \"each\", true)) for one value per experiment\n  (initial conditions).\n  [p, info] = simfit(…, opts): opts.outputs picks the signals to match (names, or struct(\"w\", \"speed\") for a\n  model signal and the data column it is measured in), opts.weights weighs them (struct(\"w\", 2)); other fields go\n  to lsqnonlin (MaxIterations, Display, OutputFcn, …; an OutputFcn(x, optimValues, state) gets x in the parameters' own\n  units, in the order of info.names, and optimValues.fval is the resnorm; returning true stops with the values so far). info.fit is compare's fit percentage per signal (one per\n  experiment), 100 (1 - norm(y - yhat) / norm(y - mean(y))); info.std and info.ci95 the standard deviations and\n  95% intervals, info.correlation (over info.names), info.determined (false where the data cannot determine a\n  parameter), info.notes (why), info.sim the simulated signals at the data's times (a cell array for several\n  experiments), info.resnorm, info.exitflag and info.iterations.",
         simfit,
     );
 }

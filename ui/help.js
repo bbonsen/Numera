@@ -2145,7 +2145,8 @@ own inputs in a field <code>vars</code> (for example <code>vars.Vin = [t v]</cod
 signal to the data column measuring it (<code>struct("w", "speed")</code>); <code>opts.weights</code> weighs them; other fields go to
 <code>lsqnonlin</code>; an <code>OutputFcn</code> is called every iteration with the parameters in their own units (in the order of
 <code>info.names</code>) and <code>optimValues.fval</code> the residual, and returning true stops with the values so far. A recorded live run read with <code>nrecread</code> is data like any other (a vector point's element
-<code>block_2</code> matches the model's <code>block[2]</code>). <code>info.notes</code> is a cell array of strings.</p>
+<code>block_2</code> matches the model's <code>block[2]</code>): samples that are NaN (a point before its first message) are left out, and a
+column named after a knob, slider, toggle or push button drives that control in the fit as it was moved during the run. <code>info.notes</code> is a cell array of strings.</p>
 <p><b>Fit in the block editor.</b> <b>Fit</b> in the toolbar opens the same fit as a dialog. Tick the parameters to fit (the names the
 blocks use; start values come from the init code or the workspace) and give limits if you like; choose the measured data, a struct or
 table in the workspace, its time column and, for each measured column, the model signal it matches (simulate once first so the dialog

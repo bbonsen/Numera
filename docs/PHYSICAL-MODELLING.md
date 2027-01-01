@@ -1084,6 +1084,18 @@ in the repository.
   switches, a current source against an open one, a mass fixed at two places, two fixed
   temperatures joined, capacitors in parallel with different start values, an op amp without
   feedback.
+- **Runs that repeat.** A network starts its Newton iterations from its latest solution. That
+  guess now goes back to the one it was built with at the start of every run
+  (`Network::reset`, called from `init_networks`), so the same compiled model simulated twice
+  gives the same numbers. The slider crank differed by whole turns of its angle and by 2e-7 in
+  its signals (`tests/planar.rs`).
+- **simfit and recordings** (for the UI session's Fit dialog): NaN samples are missing and left
+  out of the residual and the fit percentage, while infinity is still refused. A column named
+  after a top-level knob, slider, toggle or push button replaces it with a From Workspace block
+  holding those values (interpolation `previous`), so a live run in which the controls were
+  moved can be fitted. "Poorly determined" compares the standard deviation with the value or the
+  parameter's scale (start or bounds), so a parameter fitted to 0 with a tiny deviation is no
+  longer flagged.
 - Not done: a start value the user set that a source overrides (a capacitor with `v0 = 1` across
   5 V) is still dropped without a word, as Modelica's non-fixed start values are. A warning
   would need a channel for warnings from the network build. Time in float C is a `real_t`

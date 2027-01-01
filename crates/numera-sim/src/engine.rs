@@ -1181,6 +1181,13 @@ impl Compiled {
     /// their inputs have at the start ([`Compiled::initial_state`] assumes zero inputs).
     /// Twice, for networks whose inputs depend on other networks.
     pub fn init_networks(&self, rs: &mut RunState, x: &mut [f64]) {
+        // every run starts its networks' Newton iterations from the same guesses, whatever the
+        // runs before left behind (a run must not depend on them)
+        for b in &self.model.blocks {
+            if let BlockKind::PhysicalNetwork(n) = &b.kind {
+                n.reset();
+            }
+        }
         // FMUs for Model Exchange: their states after initialization
         if let Some(rt) = rs.rt.clone() {
             for (&i, inst) in rt.borrow_mut().fmus.iter_mut() {
