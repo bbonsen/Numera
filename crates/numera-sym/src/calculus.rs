@@ -686,21 +686,74 @@ pub fn integrate_definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Option<Expr
 /// from one-sided limits. A numeric value is checked against quadrature before it is
 /// returned.
 pub fn definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> {
+    match definite_core(e, x, a, b)? {
+        Improper::Value(r) => Ok(r),
+        Improper::Infinite(_, m) | Improper::Undefined(m) => Err(m),
+    }
+}
+
+/// `∫_a^b e dx` as MATLAB gives it: `Inf` or `-Inf` when every piece that diverges
+/// diverges the same way (`∫_{−1}^{1} dx/x² = Inf`, `∫_1^∞ dx/x = Inf`), `NaN` when
+/// pieces diverge both ways (`∫_{−1}^{1} dx/x`, `∫_0^2 tan(x)`).
+pub fn definite_value(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> {
+    match definite_core(e, x, a, b)? {
+        Improper::Value(r) => Ok(r),
+        Improper::Infinite(s, _) => Ok(Expr::float(if s > 0 { f64::INFINITY } else { f64::NEG_INFINITY })),
+        Improper::Undefined(_) => Ok(Expr::float(f64::NAN)),
+    }
+}
+
+/// What [`definite_core`] found.
+enum Improper {
+    Value(Expr),
+    /// Diverges to `±∞` (the sign), with the message for [`definite`].
+    Infinite(i8, String),
+    /// Pieces that diverge in both directions.
+    Undefined(String),
+}
+
+/// The sign of the divergence of `Σ parts` when each part is a real number or `±∞`:
+/// `Some(Ok(s))` when all infinite parts have the sign `s`, `Some(Err(()))` when they
+/// differ, None when a part is not such a number.
+fn divergence(parts: &[Expr]) -> Option<Result<i8, ()>> {
+    let mut sign = 0i8;
+    for p in parts {
+        // log of a negative number has a finite imaginary part: only the real part diverges
+        let z = crate::eval::eval_const(p).ok()?;
+        if z.re.is_nan() || z.im.is_nan() || z.im.is_infinite() {
+            return None;
+        }
+        if z.re.is_infinite() {
+            let s = if z.re > 0.0 { 1 } else { -1 };
+            if sign != 0 && sign != s {
+                return Some(Err(()));
+            }
+            sign = s;
+        }
+    }
+    (sign != 0).then_some(Ok(sign))
+}
+
+fn definite_core(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Improper, String> {
     use crate::limit::{limit, Dir};
     let num = |v: &Expr| crate::eval::eval_const(v).ok().filter(|z| z.im == 0.0 && !z.re.is_nan()).map(|z| z.re);
     let (av, bv) = (num(a), num(b));
     if let (Some(p), Some(q)) = (av, bv) {
         if p > q {
-            return definite(e, x, b, a).map(|r| r.neg());
+            return Ok(match definite_core(e, x, b, a)? {
+                Improper::Value(r) => Improper::Value(r.neg()),
+                Improper::Infinite(s, m) => Improper::Infinite(-s, m),
+                u => u,
+            });
         }
         if p == q {
-            return Ok(Expr::zero());
+            return Ok(Improper::Value(Expr::zero()));
         }
     }
     let Some(f) = integrate(e, x) else {
         if let (Some(lo), Some(hi)) = (av, bv) {
             if let Some(r) = split_at_kinks(e, x, a, b, lo, hi) {
-                return r;
+                return r.map(Improper::Value);
             }
         }
         return Err(format!("could not find an antiderivative of {e}"));
@@ -709,10 +762,11 @@ pub fn definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> 
         (Some(lo), Some(hi)) => breakpoints(e, &f, x, lo, hi)?,
         _ => Vec::new(),
     };
+    let singular = std::cell::RefCell::new(None);
     let side = |v: &Expr, dir: Dir| -> Result<Expr, String> {
         let r = limit(&f, x, v, dir)?;
         if has_infinity(&r) || has_nan(&r) {
-            return Err(format!("the integrand is singular at {x} = {v} inside the interval, so the integral does not converge"));
+            singular.borrow_mut().get_or_insert_with(|| format!("the integrand is singular at {x} = {v} inside the interval, so the integral does not converge"));
         }
         Ok(r)
     };
@@ -721,8 +775,34 @@ pub fn definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> 
             return limit(&f, x, v, Dir::Both);
         }
         let direct = subs(&f, x, v);
-        if !has_infinity(&direct) && !has_nan(&direct) {
+        // 0^(a + 1) is 0, ∞ or undefined by the sign of a + 1: that needs the limit
+        fn zero_power(e: &Expr) -> bool {
+            match e.node() {
+                Node::Pow(b, p) if b.is_zero() && p.as_num().is_none() => true,
+                _ => e.args().iter().any(zero_power),
+            }
+        }
+        if !has_infinity(&direct) && !has_nan(&direct) && !zero_power(&direct) {
             return Ok(direct);
+        }
+        if zero_power(&direct) && !has_infinity(&direct) && !has_nan(&direct) {
+            // 0^p = 0 when p > 0 is known (assume(a > -1) for ∫_0^1 x^a); otherwise the
+            // limit decides, and says when the sign is unknown
+            let mut known = true;
+            let d = direct.map(&mut |y: &Expr| match y.node() {
+                Node::Pow(b, p) if b.is_zero() && p.as_num().is_none() => {
+                    if crate::assume::decide(&Expr::relation(crate::expr::Cmp::Gt, p.clone(), Expr::zero())) == Some(true) {
+                        Expr::zero()
+                    } else {
+                        known = false;
+                        y.clone()
+                    }
+                }
+                _ => y.clone(),
+            });
+            if known {
+                return Ok(crate::algebra::simplify(&d));
+            }
         }
         limit(&f, x, v, dir)
     };
@@ -734,18 +814,35 @@ pub fn definite(e: &Expr, x: &Expr, a: &Expr, b: &Expr) -> Result<Expr, String> 
         parts.push(side(p, Dir::Left)?);
         parts.push(side(p, Dir::Right)?.neg());
     }
-    let r = Expr::add(parts);
+    if let Some(m) = singular.borrow().clone() {
+        // a pole inside: the pieces on its two sides diverge the same way or not
+        return Ok(match divergence(&parts) {
+            Some(Ok(s)) => Improper::Infinite(s, m),
+            Some(Err(())) => Improper::Undefined(m),
+            None => return Err(m),
+        });
+    }
+    let r = Expr::add(parts.clone());
     if has_nan(&r) {
-        return Err("the integral has no limit at an endpoint (it oscillates)".into());
+        // ∞ − ∞ from two endpoints (∫ x/(x² + 1) over ℝ), or no limit at all
+        if let Some(Err(())) = divergence(&parts) {
+            return Ok(Improper::Undefined("the integral diverges at both ends in opposite directions".into()));
+        }
+        return Ok(Improper::Undefined("the integral has no limit at an endpoint (it oscillates)".into()));
     }
     if has_infinity(&r) {
-        return Err(format!("the integral diverges (it is {})", crate::algebra::simplify(&r)));
+        let m = format!("the integral diverges (it is {})", crate::algebra::simplify(&r));
+        return Ok(match divergence(&parts) {
+            Some(Ok(s)) => Improper::Infinite(s, m),
+            Some(Err(())) => Improper::Undefined(m),
+            None => return Err(m),
+        });
     }
     let r = crate::algebra::simplify(&r);
     if crate::check::definite(e, x, a, b, &r) == Some(false) {
         return Err(format!("the result {r} from the antiderivative {f} disagrees with numeric quadrature"));
     }
-    Ok(r)
+    Ok(Improper::Value(r))
 }
 
 /// The points strictly inside `(lo, hi)` where the integrand `e` or its antiderivative `f`

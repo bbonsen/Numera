@@ -608,6 +608,11 @@ fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
         Node::Pfun(f, a, k) if cas::special::is_bessel(f) && k.iter().all(|&o| o == 0) => {
             A::Call(Box::new(A::Ident(f.to_string())), vec![sym_to_ast(&a[0])?, sym_to_ast(&a[1])?])
         }
+        Node::Pfun(f, a, _) if &**f == "eulergamma" && a.is_empty() => A::Num(cas::eval::EULER_GAMMA),
+        Node::Pfun(f, a, k) if matches!(&**f, "gamma" | "factorial" | "harmonic") && a.len() == 1 && k[0] == 0 => call(f, sym_to_ast(&a[0])?),
+        Node::Pfun(f, a, k) if &**f == "nchoosek" && a.len() == 2 && k.iter().all(|&o| o == 0) => {
+            A::Call(Box::new(A::Ident("nchoosek".into())), vec![sym_to_ast(&a[0])?, sym_to_ast(&a[1])?])
+        }
         Node::Ufun(..) | Node::Pfun(..) => return Err(Error::msg(format!("{e} is an unknown function, which has no numeric value"))),
     })
 }
@@ -867,7 +872,7 @@ fn int_builtin(a: &[Value]) -> Result<Vec<Value>> {
                 };
                 Error::msg(format!("could not find a closed-form integral of {e} with respect to {x}{why}")).hint(hint)
             }),
-            Some((lo, hi)) => calculus::definite(e, &x, lo, hi).map_err(|m| Error::msg(format!("int: {m}")).hint(hint)),
+            Some((lo, hi)) => calculus::definite_value(e, &x, lo, hi).map_err(|m| Error::msg(format!("int: {m}")).hint(hint)),
         }
     })?;
     one(sym_val(out))
@@ -913,6 +918,22 @@ fn solve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
             }
         }
     };
+    // an inequality in one unknown: the condition on it (x < 1 | 2 < x); with
+    // 'ReturnConditions' as MATLAB gives it, [x, x, condition]
+    if eqs.numel() == 1 && vars.len() == 1 && matches!(eqs.data[0].node(), Node::Rel(..)) {
+        let c = cas::conditions::solve_inequality(&eqs.data[0], &vars[0]).map_err(|e| Error::msg(format!("solve: {e}")))?;
+        if conditions {
+            let x = vars[0].clone();
+            return Ok(match nargout {
+                0 | 1 => {
+                    let fields = vec![(x.to_string(), scalar_val(x.clone())), ("parameters".into(), scalar_val(x.clone())), ("conditions".into(), scalar_val(c))];
+                    vec![Value::Struct(Rc::new(crate::containers::StructArray::scalar(fields)))]
+                }
+                _ => vec![scalar_val(x.clone()), scalar_val(x), scalar_val(c)],
+            });
+        }
+        return one(scalar_val(c));
+    }
     if conditions {
         return solve_with_conditions(&eqs, &vars, nargout, principal);
     }
@@ -1335,6 +1356,19 @@ pub fn register(it: &mut Interpreter) {
         let g = f.jacobian(&vars).transpose();
         one(sym_val(g.jacobian(&vars)))
     });
+    for (name, doc, right) in [
+        ("lhs", "lhs(eqn) — the left side of an equation or inequality (an expression is its own left side)", false),
+        ("rhs", "rhs(eqn) — the right side of an equation or inequality (0 for an expression)", true),
+    ] {
+        it.register(name, doc, move |_, a, _| {
+            let m = sym_arg(&a, 0)?;
+            let side = |e: &Expr| match e.node() {
+                Node::Eq(l, r) | Node::Rel(_, l, r) => if right { r.clone() } else { l.clone() },
+                _ => if right { Expr::zero() } else { e.clone() },
+            };
+            one(sym_val(SymMatrix::new(m.rows, m.cols, m.data.iter().map(side).collect())))
+        });
+    }
     it.register("symvar", "symvar(f) — the symbolic variables in f, sorted by name", |_, a, _| {
         let v = symbols_of(&sym_arg(&a, 0)?);
         let n = v.len();

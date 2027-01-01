@@ -41,14 +41,15 @@ fn sy1_two_sided_limits_of_one_to_the_infinity() {
 #[test]
 fn sy2_definite_integrals_across_poles_and_jumps() {
     let mut it = syms();
-    for (src, at) in [
-        ("int(tan(x)^2, x, 0, pi)", "pi/2"),
-        ("int(1/sin(x)^2, x, 4, 8)", "2*pi"),
-        ("int(1/cos(x)^2, x, 4, 5)", "3*pi/2"),
-        ("int(tan(x), x, 0, pi)", "pi/2"),
+    // a pole inside: Inf when both sides diverge upwards, NaN when they go both ways
+    // (as MATLAB; round 16 — they were errors before)
+    for (src, want) in [
+        ("int(tan(x)^2, x, 0, pi)", "Inf"),
+        ("int(1/sin(x)^2, x, 4, 8)", "Inf"),
+        ("int(1/cos(x)^2, x, 4, 5)", "Inf"),
+        ("int(tan(x), x, 0, pi)", "NaN"),
     ] {
-        let e = error(&mut it, src);
-        assert!(e.contains(&format!("singular at x = {at}")), "{src}: {e}");
+        assert_eq!(ans(&mut it, src), want, "{src}");
     }
     // the antiderivative jumps at pi/2, the integrand does not
     assert_eq!(ans(&mut it, "int(1/(1+tan(x)^2), x, 0, pi)"), "pi/2");

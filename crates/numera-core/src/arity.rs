@@ -138,7 +138,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "string" | "isstring" | "upper" | "lower" | "strtrim" | "strlength" | "str2double" | "which" | "milliseconds" | "seconds" | "minutes" | "hours" |
         "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "tzoffset" | "timezones" | "exceltime" | "isdatetime" |
         "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "xlim" | "ylim" | "zlim" | "clim" | "caxis" | "hold" |
-        "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "harmonic" | "double" | "sym2poly" | "isAlways" | "assumptions" |
+        "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "lhs" | "rhs" | "harmonic" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "margin" | "piddata" | "pidstddata" |
         "hsvd" | "allmargin" | "acosh" | "asinh" | "atanh" | "erf" | "erfc" | "sinint" | "cosint" | "ischar" | "isfinite" | "isinf" | "digits" |
         "hankelsv" | "hinfnorm" | "colormap" | "theme" | "im2double" | "rgb2gray" | "imread" | "viridis" | "plasma" | "inferno" | "magma" | "cividis" | "gray" | "hot" | "cool" | "jet" | "robstab" | "wcgain" | "frdata" => 1,

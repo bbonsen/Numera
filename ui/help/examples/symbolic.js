@@ -176,6 +176,28 @@ S = solve([x + y == 3, x - y == 1], [x y]);
 <pre class="out">s = a^3
 p = [](0×0 sym)
 c = -pi/3 &lt; angle(a) &amp; angle(a) &lt;= pi/3</pre>
+<pre class="ex" data-fn="solve">syms x
+solve(x^2 - 3*x + 2 &gt; 0, x)
+solve(exp(2*x) - 3*exp(x) + 2 == 0, x)</pre>
+<pre class="out">ans = x &lt; 1 | 2 &lt; x
+ans =
+
+  [     0]
+  [log(2)]</pre>
+<pre class="ex" data-fn="dsolve">syms y(t)
+dsolve(diff(y, t) == (y + t)^2)</pre>
+<pre class="out">ans = tan(C1 + t) - t</pre>
+<pre class="ex" data-fn="lhs">syms x
+e = x^2 + 1 == 2*x;
+lhs(e)
+rhs(e)</pre>
+<pre class="out">ans = x^2 + 1
+ans = 2*x</pre>
+<pre class="ex" data-fn="int">syms x
+int(1/x^2, x, -1, 1)
+int(1/x, x, -1, 1)</pre>
+<pre class="out">ans = Inf
+ans = NaN</pre>
 <pre class="ex" data-fig="fn-dsolve">syms y(t)
 sol = dsolve(diff(y, t, 2) + 0.4*diff(y, t) + 4*y == 0, y(0) == 1, subs(diff(y, t), t, 0) == 0)
 f = matlabFunction(sol);
@@ -226,6 +248,11 @@ laplace(exp(-2*t)*sin(3*t), t, s)</pre>
 <pre class="ex" data-fn="ilaplace">syms s t
 ilaplace(1/(s^2 + 3*s + 2), s, t)</pre>
 <pre class="out">ans = exp(-t) - exp(-2*t)</pre>
+<pre class="ex" data-fn="ilaplace">syms s t a
+ilaplace(1/(s^2 + a^2), s, t)
+laplace(log(t), t, s)</pre>
+<pre class="out">ans = sin(a*t)/a
+ans = (-eulergamma - log(s))/s</pre>
 <pre class="ex" data-fn="ztrans">syms n z
 ztrans(2^n, n, z)</pre>
 <pre class="out">ans = z/(z - 2)</pre>

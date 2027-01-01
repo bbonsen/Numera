@@ -260,6 +260,19 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
                 (0..kv.re as u64).fold(Complex::real(1.0), |acc, i| acc.mul(nv.sub(Complex::real(i as f64))).div(Complex::real(i as f64 + 1.0)))
             }
         }
+        // conditions: all of (a & b), any of (a | b)
+        Node::Pfun(f, a, _) if &**f == "&" || &**f == "|" => {
+            let vals: Vec<bool> = a.iter().map(|x| eval_complex(x, env).map(|z| z.re != 0.0)).collect::<Result<_, _>>()?;
+            Complex::real(if &**f == "&" { vals.iter().all(|&v| v) } else { vals.iter().any(|&v| v) } as i32 as f64)
+        }
+        Node::Pfun(f, a, _) if &**f == "eulergamma" && a.is_empty() => Complex::real(EULER_GAMMA),
+        Node::Pfun(f, a, k) if &**f == "gamma" && a.len() == 1 && k[0] == 0 => {
+            let v = eval_complex(&a[0], env)?;
+            if v.im != 0.0 || !v.re.is_finite() || (v.re <= 0.0 && v.re.fract() == 0.0) {
+                return Err("gamma(...)".into());
+            }
+            Complex::real(gamma_real(v.re))
+        }
         // the derivatives of dirac vanish away from 0
         Node::Ufun(f, a, _) if &**f == "dirac" => match eval_complex(a, env)? {
             z if z.im == 0.0 && z.re != 0.0 && z.re.is_finite() => Complex::real(0.0),
@@ -335,6 +348,36 @@ pub fn harmonic(x: f64) -> Option<f64> {
     let series = w2 * (1.0 / 12.0 - w2 * (1.0 / 120.0 - w2 * (1.0 / 252.0 - w2 * (1.0 / 240.0 - w2 / 132.0))));
     Some(w.ln() - 0.5 / w - series + std::f64::consts::EULER_GAMMA + acc)
 }
+
+/// Γ(x) for a real `x` that is not a whole number ≤ 0 (Lanczos, g = 7, with the
+/// reflection formula below 1/2).
+pub fn gamma_real(x: f64) -> f64 {
+    if x < 0.5 {
+        return std::f64::consts::PI / ((std::f64::consts::PI * x).sin() * gamma_real(1.0 - x));
+    }
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let x = x - 1.0;
+    let mut a = C[0];
+    let t = x + 7.5;
+    for (i, c) in C.iter().enumerate().skip(1) {
+        a += c / (x + i as f64);
+    }
+    (2.0 * std::f64::consts::PI).sqrt() * t.powf(x + 0.5) * (-t).exp() * a
+}
+
+/// Euler's constant γ (the value of `eulergamma`).
+#[allow(clippy::approx_constant)]
+pub const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
 #[cfg(test)]
 mod tests {
