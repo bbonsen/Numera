@@ -1340,6 +1340,19 @@ pub fn register(it: &mut Interpreter) {
         let g = f.jacobian(&vars).transpose();
         one(sym_val(g.jacobian(&vars)))
     });
+    for (name, doc, right) in [
+        ("lhs", "lhs(eqn) — the left side of an equation or inequality (an expression is its own left side)", false),
+        ("rhs", "rhs(eqn) — the right side of an equation or inequality (0 for an expression)", true),
+    ] {
+        it.register(name, doc, move |_, a, _| {
+            let m = sym_arg(&a, 0)?;
+            let side = |e: &Expr| match e.node() {
+                Node::Eq(l, r) | Node::Rel(_, l, r) => if right { r.clone() } else { l.clone() },
+                _ => if right { Expr::zero() } else { e.clone() },
+            };
+            one(sym_val(SymMatrix::new(m.rows, m.cols, m.data.iter().map(side).collect())))
+        });
+    }
     it.register("symvar", "symvar(f) — the symbolic variables in f, sorted by name", |_, a, _| {
         let v = symbols_of(&sym_arg(&a, 0)?);
         let n = v.len();

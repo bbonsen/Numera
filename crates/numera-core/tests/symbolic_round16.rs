@@ -104,3 +104,51 @@ fn transforms_of_log_erf_powers_and_factorials() {
     assert_eq!(value(&mut it, "iztrans(exp(1/z), z, n)"), "1/factorial(n)");
     assert_eq!(value(&mut it, "iztrans(3*exp(2/z), z, n)"), "3*2^n/factorial(n)");
 }
+
+/// First-order equations: homogeneous, exact as `y' = M/N`, Riccati with a particular
+/// solution `α·tᵏ`, `y' = F(k·t + y)`. Each answer is put back into its equation: an
+/// explicit `y` through `y' − h(t, y)`, an implicit `F(t, y) == C1` through
+/// `F_t + F_y·h`.
+#[test]
+fn first_order_types_satisfy_their_equations() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms y(t) Y");
+    let cases = [
+        "Y/(t + Y)",
+        "(2*t*Y + 1)/(-t^2 - 2*Y)",
+        "Y^2 - 2/t^2",
+        "1 + t^2 - 2*t*Y + Y^2",
+        "(Y + t)^2",
+        "-Y^2 + 2/t^2",
+        "(2*t - Y + 1)^2",
+        "sin(t + Y)",
+        "Y^2/t^2 + Y/t + 1",
+        "t*Y^2 - Y/t",
+        "(Y^2 - t^2)/(2*t*Y)",
+    ];
+    for h in cases {
+        shown(&mut it, &format!("h = {h}; S = dsolve(diff(y, t) == subs(h, Y, y));"));
+        let n = number(&mut it, "numel(S)") as usize;
+        assert!(n >= 1, "{h}");
+        for j in 1..=n {
+            let s = value(&mut it, &format!("S({j})"));
+            if s.contains("==") {
+                shown(&mut it, &format!("F = subs(lhs(S({j})), y(t), Y); r = diff(F, t) + diff(F, Y)*h;"));
+                for (tv, yv) in [(0.7, 0.4), (1.9, -0.6)] {
+                    let v = number(&mut it, &format!("subs(subs(r, t, {tv}), Y, {yv})"));
+                    assert!(v.abs() < 1e-9, "{h}: {s} at ({tv}, {yv}): {v}");
+                }
+            } else {
+                shown(&mut it, &format!("r = subs(diff(S({j}), t) - subs(h, Y, S({j})), sym('C1'), 0.3);"));
+                for tv in [0.7, 1.9] {
+                    let v = number(&mut it, &format!("subs(r, t, {tv})"));
+                    assert!(v.abs() < 1e-9, "{h}: {s} at t = {tv}: {v}");
+                }
+            }
+        }
+    }
+    assert_eq!(value(&mut it, "dsolve(diff(y, t) == (y + t)^2)"), "tan(C1 + t) - t");
+    assert_eq!(value(&mut it, "dsolve(diff(y, t) == 1 + t^2 - 2*t*y + y^2)"), "(-t^2 + C1*t + 1)/(C1 - t)");
+    assert_eq!(value(&mut it, "lhs(Y + 1 == t)"), "Y + 1");
+    assert_eq!(value(&mut it, "rhs(Y + 1 == t)"), "t");
+}

@@ -13,7 +13,7 @@
 //!
 //! Initial conditions (`y(0) == 1`, `y'(0) == 0`) fix the constants `C1, C2, …`.
 
-use crate::algebra::{cancel, expand, expand_poly, simplify, subs, subs_many};
+use crate::algebra::{cancel, coeffs, expand, expand_poly, numden, simplify, subs, subs_many};
 use crate::calculus::{diff, diff_n, integrate};
 use crate::expr::{Expr, Node};
 use crate::matrix::SymMatrix;
@@ -468,7 +468,7 @@ fn first_order_nonlinear(g: &Expr, name: &str, y0: &Expr, y1: &Expr, t: &Expr, f
     if let Ok(rhs) = crate::solve::solve(g, y1) {
         for h in &rhs {
             let attempts: [&dyn Fn(&mut dyn FnMut() -> Expr) -> Result<General, String>; 3] =
-                [&|f| separable(h, y0, t, f), &|f| homogeneous(h, y0, t, f), &|f| bernoulli(h, y0, t, f)];
+                [&|f| separable(h, y0, t, f), &|f| homogeneous(h, name, y0, t, f), &|f| bernoulli(h, y0, t, f)];
             for at in attempts {
                 match at(fresh) {
                     Ok(r) if rhs.len() == 1 => return Ok(r),
@@ -491,14 +491,26 @@ fn first_order_nonlinear(g: &Expr, name: &str, y0: &Expr, y1: &Expr, t: &Expr, f
             }
         }
     }
-    match exact(g, name, y0, y1, t, fresh) {
-        Ok(r) => Ok(r),
-        Err(m) => Err(if last.is_empty() { m } else { format!("{last}; {m}") }),
+    let m = match exact(g, name, y0, y1, t, fresh) {
+        Ok(r) => return Ok(r),
+        Err(m) => m,
+    };
+    // then Riccati with a particular solution, and y' = F(k·t + y)
+    if let Ok(rhs) = crate::solve::solve(g, y1) {
+        if let [h] = rhs.as_slice() {
+            for at in [riccati(h, y0, t, fresh), linear_argument(h, name, y0, t, fresh)] {
+                match at {
+                    Ok(r) => return Ok(r),
+                    Err(e) => last = e,
+                }
+            }
+        }
     }
+    Err(if last.is_empty() { m } else { format!("{last}; {m}") })
 }
 
 /// `y' = F(y/t)`: with `y = t v`, `t v' = F(v) - v` is separable.
-fn homogeneous(h: &Expr, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+fn homogeneous(h: &Expr, name: &str, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
     let v = Expr::sym("\u{1}v");
     let f = simplify(&subs(h, y0, &(&v * t)));
     if !f.free_of(t) {
@@ -511,11 +523,85 @@ fn homogeneous(h: &Expr, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -
     let lhs = integrate(&simplify(&d.recip()), &v).ok_or_else(|| format!("could not integrate 1/({d})"))?;
     let c = fresh();
     let rhs = t.log() + c.clone();
-    let vs = crate::solve::solve(&Expr::equation(lhs, rhs), &v).map_err(|m| format!("homogeneous equation: {m}"))?;
+    let vs = crate::solve::solve(&Expr::equation(lhs.clone(), rhs), &v).unwrap_or_default();
     if vs.is_empty() {
-        return Err("could not solve the homogeneous equation for y".into());
+        // implicit: G(y/t) − log(t) == C1 (y' = y/(t + y): log(y) − t/y == C1)
+        let yt = Expr::ufun(name, t.clone(), 0);
+        // log(v) = log(y) − log(t), so the log(t) cancels
+        let split = lhs.map(&mut |x: &Expr| match x.node() {
+            Node::Fun(crate::expr::Func::Log, a) if *a == v => yt.log() - t.log(),
+            _ => x.clone(),
+        });
+        let g = simplify(&(subs(&split, &v, &(yt.clone() / t.clone())) - t.log()));
+        return Ok((vec![Expr::equation(g, c.clone())], vec![c]));
     }
     Ok((vs.iter().map(|s| simplify(&(s * t))).collect(), vec![c]))
+}
+
+/// `y' = F(k·t + y)` for a constant `k`: `u = k·t + y` has `u' = k + F(u)`, separable
+/// (`y' = (y + t)²` → `y = tan(t + C1) − t`).
+fn linear_argument(h: &Expr, name: &str, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let hy = diff(h, y0);
+    if hy.is_zero() {
+        return Err("no linear argument".into());
+    }
+    let k = simplify(&(diff(h, t) / hy));
+    if !k.is_constant() || k.is_zero() {
+        return Err(format!("{h} is not a function of a linear combination of t and y"));
+    }
+    let u = Expr::sym("\u{1}u");
+    let f = simplify(&subs(h, y0, &(&u - &(&k * t))));
+    if !f.free_of(t) {
+        return Err(format!("{h} is not a function of a linear combination of t and y"));
+    }
+    let g = simplify(&(k.clone() + f));
+    if g.is_zero() {
+        return Err("degenerate equation".into());
+    }
+    // ∫ du/(k + F(u)) = t + C1
+    let lhs = integrate(&simplify(&g.recip()), &u).ok_or_else(|| format!("could not integrate 1/({g})"))?;
+    let c = fresh();
+    let us = crate::solve::solve(&Expr::equation(lhs.clone(), t + &c), &u).unwrap_or_default();
+    if us.is_empty() {
+        // implicit: G(k·t + y) − t == C1
+        let yt = Expr::ufun(name, t.clone(), 0);
+        let imp = simplify(&(subs(&lhs, &u, &(&k * t + yt)) - t.clone()));
+        return Ok((vec![Expr::equation(imp, c.clone())], vec![c]));
+    }
+    Ok((us.iter().map(|s| simplify(&(s.clone() - &k * t))).collect(), vec![c]))
+}
+
+/// Riccati `y' = a(t) + b(t)·y + c(t)·y²` with a particular solution `α·tᵏ`
+/// (`k = −2 … 2`, `α` a root of the leading coefficient of the residual): then
+/// `y = y_p + 1/w` with `w' = −(b + 2·c·y_p)·w − c`, linear.
+fn riccati(h: &Expr, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
+    let e = expand_poly(h);
+    let cy = coeffs(&e, y0).filter(|c| c.len() == 3).ok_or("not a Riccati equation")?;
+    if cy.iter().any(|c| !c.free_of(y0)) || cy[2].is_zero() || cy[0].is_zero() {
+        return Err("not a Riccati equation".into());
+    }
+    let alpha = Expr::sym("\u{1}alpha");
+    for k in [-1i128, 1, 0, 2, -2] {
+        let yp = &alpha * &t.powi(k);
+        let res = cancel(&(diff(&yp, t) - subs(&e, y0, &yp)));
+        let (num, _) = numden(&res);
+        let Some(ct) = coeffs(&expand_poly(&num), t) else { continue };
+        let Some(lead) = ct.iter().rev().find(|c| !crate::algebra::is_zero(c)) else { continue };
+        let Ok(roots) = crate::solve::solve(lead, &alpha) else { continue };
+        for r in roots {
+            if !r.is_constant() || r.contains(&Expr::i()) {
+                continue;
+            }
+            let ypr = simplify(&subs(&yp, &alpha, &r));
+            if !crate::algebra::is_zero(&cancel(&subs(&res, &alpha, &r))) || ypr.is_zero() {
+                continue;
+            }
+            let b = simplify(&(cy[1].clone() + Expr::int(2) * &cy[2] * &ypr));
+            let (ws, consts) = first_order_linear(&[b, Expr::one()], &cy[2], t, fresh)?;
+            return Ok((ws.iter().map(|w| simplify(&(ypr.clone() + w.recip()))).collect(), consts));
+        }
+    }
+    Err("a Riccati equation without a particular solution of the form a*t^k".into())
 }
 
 /// `y' = -P y + Q y^n`: `v = y^(1-n)` solves `v' + (1-n) P v = (1-n) Q`.
@@ -560,7 +646,8 @@ fn bernoulli(h: &Expr, y0: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> 
 /// `M(t, y) + N(t, y) y' = 0` with `∂M/∂y = ∂N/∂t` (after an integrating factor `μ(t)` or
 /// `μ(y)` if needed): the solution is `F = C` with `F_t = M`, `F_y = N`.
 fn exact(g: &Expr, name: &str, y0: &Expr, y1: &Expr, t: &Expr, fresh: &mut dyn FnMut() -> Expr) -> Result<General, String> {
-    let e = expand_poly(g);
+    // y' = M/N as N·y' − M = 0: the numerator over a common denominator
+    let e = expand_poly(&numden(&cancel(g)).0);
     let nn = cancel(&diff(&e, y1));
     if !nn.free_of(y1) {
         return Err("the equation is not of the form M + N y' = 0".into());
