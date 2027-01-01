@@ -13,7 +13,10 @@ fn run_in_float(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)
         assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
         return None;
     };
-    let code = generate_c(model).unwrap();
+    // a single-precision board: the header makes real_t float itself
+    let mut m = model.clone();
+    m.target = Some(serde_json::from_value(serde_json::json!({"board": "nucleo_f446re", "precision": "single", "tuning": false})).unwrap());
+    let code = generate_c(&m).unwrap();
     let dir = std::env::temp_dir().join(format!("numera_float_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, body) in &code.files {
@@ -21,7 +24,10 @@ fn run_in_float(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)
     }
     let src = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().0.clone();
     let exe = dir.join("model_test");
-    let st = Command::new(cc).args(["-std=c99", "-O2", "-DREAL_T=float", "-o"]).arg(&exe).arg(dir.join("main.c")).arg(dir.join(&src)).arg("-lm").output().unwrap();
+    // no float promoted to double anywhere in the network's C
+    let st = Command::new(cc).args(["-std=c99", "-O2", "-c", "-Wdouble-promotion", "-Werror=double-promotion"]).arg(dir.join(&src)).arg("-o").arg(dir.join("model.o")).output().unwrap();
+    assert!(st.status.success(), "{tag}: the C computes in double somewhere:\n{}", String::from_utf8_lossy(&st.stderr));
+    let st = Command::new(cc).args(["-std=c99", "-O2", "-o"]).arg(&exe).arg(dir.join("main.c")).arg(dir.join("model.o")).arg("-lm").output().unwrap();
     assert!(st.status.success(), "C compile failed:\n{}", String::from_utf8_lossy(&st.stderr));
     let out = Command::new(&exe).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
