@@ -2032,6 +2032,8 @@ reduces them and solves them while the simulation runs, next to the ordinary blo
 <p><b>Components.</b> The palette has a group per domain:</p>
 <ul>
 <li><b>Electrical</b>: Ground, Resistor, Capacitor, Inductor, ConstantVoltage, ConstantCurrent, SignalVoltage, SignalCurrent,
+SineVoltage and SineCurrent (<code>offset + V sin(2π f (t − startTime) + phase)</code> from <code>startTime</code>, the offset before),
+StepVoltage and StepCurrent (the offset, then <code>offset + V</code> from <code>startTime</code>: the variable-step solvers land on the step),
 Conductor (<code>i = G v</code>), VoltageSensor, CurrentSensor, PotentialSensor (a pin's voltage to ground), PowerSensor (the current
 from <code>pc</code> to <code>nc</code> times the voltage between <code>pv</code> and <code>nv</code>), EMF (an ideal DC machine between a circuit and a shaft), Diode,
 ZDiode (a Zener diode: it also conducts backwards once the reverse voltage reaches <code>Vz</code>), IdealSwitch (closed while its
@@ -2039,10 +2041,14 @@ control signal is above 0.5), VariableResistor (its resistance a signal), IdealO
 feedback, as in an inverting amplifier or an integrator) and IdealTransformer (<code>v1 = n v2</code>, no losses).</li>
 <li><b>Translational</b>: Fixed, Mass, Spring, Damper, SpringDamper, Force, Position, SpeedSource (follows its speed signal
 through a first-order filter of cut-off <code>f_crit</code>), PositionSensor, SpeedSensor, ForceSensor,
-HardStop (end stops between <code>s_min</code> and <code>s_max</code>) and Friction (sticks until the force reaches <code>F_s</code>,
-then slides against <code>F_c</code>; one that starts moving slides from the start).</li>
+HardStop (end stops between <code>s_min</code> and <code>s_max</code>), Friction (sticks until the force reaches <code>F_s</code>,
+then slides against <code>F_c</code>; one that starts moving slides from the start) and SineForce and StepForce (as the voltage
+sources, amplitude or height <code>F</code>).</li>
 <li><b>Rotational</b>: RotationalFixed, Inertia, TorsionSpring, RotationalDamper, RotationalSpringDamper (a flexible shaft or coupling),
 RotationalFriction (a bearing or a brake held on: sticks until the torque reaches <code>tau_s</code>, then slips against <code>tau_c</code>),
+Brake (a shaft held against the housing by a normal force <code>fn_max f_normalized</code> from a signal: held until the torque reaches
+<code>peak μ cgeo fn</code>, then slipping against <code>μ cgeo fn</code>, free with no force), Clutch (the same between two shafts: they turn
+together, slip, or are apart), SineTorque and StepTorque (amplitude or height <code>tau0</code>),
 Torque, LinearSpeedDependentTorque and QuadraticSpeedDependentTorque (<code>tau_nominal</code> at <code>w_nominal</code>, with the speed or its
 square; negative is a load, such as a fan), AngularSpeedSource (as SpeedSource), AngleSensor, AngularSpeedSensor, TorqueSensor,
 IdealGear (<code>ratio</code>) and RackPinion (a shaft driving a rack, radius <code>r</code>).</li>
@@ -2150,7 +2156,15 @@ them in the workspace and in the model's init code where it assigns them.</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are
 <code>Boolean</code> and <code>Integer</code> variables with one equation each (<code>off = s &lt; 0;</code>, with <code>pre(x)</code>
-for the value before the event), used in if-expressions (<code>v = s * (if off then 1 else Ron)</code>) and if-equations.</p>
+for the value before the event), used in if-expressions (<code>v = s * (if off then 1 else Ron)</code>) and if-equations.
+Equations may read <code>time</code> (<code>v = if time &lt; t0 then 0 else V;</code>): a comparison with it is an event the solver lands on.
+A <code>constant Real unit_tau(unit = "N.m") = 1;</code> is a fixed value with a unit that the block does not show or let you set.</p>
+<p><b>When a network cannot be solved</b> the message names the components and equations that cause it and what to change: two
+sources across the same points (or current sources in series, or a rigid part fixed at two places) are named with the fix (remove one,
+or put a resistor, spring or conductor between them); a circuit without a Ground says so; start values that cannot all hold name the
+parameters to change (<code>C1.v0</code>); and a network that becomes singular as it switches (closed ideal switches with
+<code>Ron = 0</code> in a loop with a source, an open one with <code>Goff = 0</code> against a current source) names the switches, their modes
+and the parameter, at the time it happens.</p>
 <p><b>C code.</b> <b>Generate C</b> works with physical components: the network becomes C functions with the same steps as the
 simulator (and Newton's method where an own component needs it), the switching of diodes, switches and stops happens at the steps,
 and the result matches the simulation step by step; a network that changes its choice of states as it moves (a pendulum written in

@@ -94,6 +94,8 @@ impl Ex {
 pub enum Prefix {
     None,
     Parameter,
+    /// A parameter with a fixed value, not shown or set (a unit scale, say).
+    Constant,
     Flow,
     Input,
     Output,
@@ -521,6 +523,8 @@ impl Parser {
     fn declaration(&mut self, elems: &mut Vec<Elem>) -> Result<(), String> {
         let prefix = if self.eat_word("parameter") {
             Prefix::Parameter
+        } else if self.eat_word("constant") {
+            Prefix::Constant
         } else if self.eat_word("flow") {
             Prefix::Flow
         } else if self.eat_word("input") {
