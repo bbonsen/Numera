@@ -919,7 +919,8 @@ fn reduced_at<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, s: &Split, u: &[f6
 }
 
 /// Transient solution at the times in `tlist` (columns of the result), from `u0` (and `v0`
-/// for second order in time). L-stable SDIRK2 (Alexander) with step-size control; each
+/// for second order in time). Alexander's L-stable 3-stage SDIRK of order 3 with step-size
+/// control by an embedded second-order solution (the local error estimate is O(h³)); each
 /// stage solves one sparse system with the same matrix.
 pub fn solve_transient<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, tlist: &[f64], u0: &[f64], v0: Option<&[f64]>, o: &TimeOpts) -> Result<Vec<Vec<f64>>> {
     let np = pb.dofs();
@@ -940,7 +941,17 @@ pub fn solve_transient<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, tlist: &[
     if !second && r.d.nnz() == 0 {
         return Err(Error::msg("solvepde with a time list needs d ≠ 0 or m ≠ 0").hint("for a static problem call solvepde(model) without times"));
     }
-    let gamma = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    // Alexander's 3-stage SDIRK of order 3, L-stable and stiffly accurate; the embedded
+    // solution (b̂, order 2, from stages 1 and 2) gives the error estimate h·Σ(bᵢ − b̂ᵢ)kᵢ = O(h³)
+    let gamma = 0.435_866_521_508_459;
+    let tau = (1.0 + gamma) / 2.0;
+    let b1 = -(6.0 * gamma * gamma - 16.0 * gamma + 1.0) / 4.0;
+    let b2 = (6.0 * gamma * gamma - 20.0 * gamma + 5.0) / 4.0;
+    let tab_a = [[0.0, 0.0], [tau - gamma, 0.0], [b1, b2]];
+    let tab_c = [gamma, tau, 1.0];
+    let tab_b = [b1, b2, gamma];
+    let bh2 = (0.5 - gamma) / (tau - gamma);
+    let tab_bh = [1.0 - bh2, bh2, 0.0];
     let mut u: Vec<f64> = s.free.iter().map(|&n| full[n]).collect();
     let mut v: Vec<f64> = match v0 {
         Some(v0) => s.free.iter().map(|&n| v0[n]).collect(),
@@ -983,13 +994,13 @@ pub fn solve_transient<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, tlist: &[
             }
             let hstep = hs * dir_sign;
             // coefficients at the stage times when they may change
-            let (r1, r2) = if dynamic {
+            let stages: Vec<Reduced> = if dynamic {
                 let ufull = assemble_full(&u, &r.ud);
-                (reduced_at(it, pb, &s, &ufull, t + gamma * hstep, true)?, Some(reduced_at(it, pb, &s, &ufull, t + hstep, true)?))
+                tab_c.iter().map(|&c| reduced_at(it, pb, &s, &ufull, t + c * hstep, true)).collect::<Result<_>>()?
             } else {
-                (Reduced { k: r.k.clone(), d: r.d.clone(), m: r.m.clone(), f: r.f.clone(), ud: r.ud.clone() }, None)
+                vec![Reduced { k: r.k.clone(), d: r.d.clone(), m: r.m.clone(), f: r.f.clone(), ud: r.ud.clone() }]
             };
-            let r2ref = r2.as_ref().unwrap_or(&r1);
+            let at = |i: usize| if dynamic { &stages[i] } else { &stages[0] };
             let gh = gamma * hstep;
             let matrix = |rr: &Reduced| -> SparseMatrix {
                 if second {
@@ -999,28 +1010,25 @@ pub fn solve_transient<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, tlist: &[
                     rr.d.add(&rr.k, 1.0, gh)
                 }
             };
-            if dynamic || cached.as_ref().is_none_or(|(hc, _)| *hc != hstep) {
-                cached = Some((hstep, factor(&matrix(&r1))?));
+            if !dynamic && cached.as_ref().is_none_or(|(hc, _)| *hc != hstep) {
+                cached = Some((hstep, factor(&matrix(&stages[0]))?));
             }
-            let lu1 = &cached.as_ref().expect("factored").1;
+            let own: Vec<Lu> = if dynamic { stages.iter().map(|rr| factor(&matrix(rr))).collect::<Result<_>>()? } else { vec![] };
+            let lu_at = |i: usize| -> &Lu { if dynamic { &own[i] } else { &cached.as_ref().expect("factored").1 } };
+            let comb = |base: &[f64], ks: &[Vec<f64>], w: &[f64]| -> Vec<f64> { (0..nf).map(|q| base[q] + hstep * ks.iter().zip(w).map(|(k, wj)| wj * k[q]).sum::<f64>()).collect() };
             let (unew, vnew, err) = if !second {
-                // stage 1: (D + γhK) k1 = F(t1) − K u
-                let ku = mulv(&r1.k, &u);
-                let rhs1: Vec<f64> = (0..nf).map(|i| r1.f[i] - ku[i]).collect();
-                let k1 = lu_solve(lu1, &rhs1);
-                let lu2_own;
-                let lu2 = if dynamic {
-                    lu2_own = factor(&matrix(r2ref))?;
-                    &lu2_own
-                } else {
-                    lu1
-                };
-                let y1: Vec<f64> = (0..nf).map(|i| u[i] + hstep * (1.0 - gamma) * k1[i]).collect();
-                let ky = mulv(&r2ref.k, &y1);
-                let rhs2: Vec<f64> = (0..nf).map(|i| r2ref.f[i] - ky[i]).collect();
-                let k2 = lu_solve(lu2, &rhs2);
-                let unew: Vec<f64> = (0..nf).map(|i| y1[i] + hstep * gamma * k2[i]).collect();
-                let est: Vec<f64> = (0..nf).map(|i| hstep * (1.0 - gamma) * (k1[i] - k2[i])).collect();
+                // stage i: (D + γhK) kᵢ = F(tᵢ) − K (u + h Σⱼ aᵢⱼ kⱼ)
+                let mut ks: Vec<Vec<f64>> = Vec::with_capacity(3);
+                for i in 0..3 {
+                    let y = comb(&u, &ks, &tab_a[i][..i]);
+                    let rr = at(i);
+                    let ky = mulv(&rr.k, &y);
+                    let rhs: Vec<f64> = (0..nf).map(|q| rr.f[q] - ky[q]).collect();
+                    ks.push(lu_solve(lu_at(i), &rhs));
+                }
+                let unew = comb(&u, &ks, &tab_b);
+                let w: Vec<f64> = (0..3).map(|i| tab_b[i] - tab_bh[i]).collect();
+                let est = comb(&vec![0.0; nf], &ks, &w);
                 let err = norm(&est, &u, &unew);
                 (unew, v.clone(), err)
             } else {
@@ -1034,20 +1042,18 @@ pub fn solve_transient<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, tlist: &[
                     let up: Vec<f64> = (0..nf).map(|i| vt[i] + gh * vp[i]).collect();
                     (up, vp)
                 };
-                let (u1, v1) = stage(&r1, lu1, &u, &v);
-                let lu2_own;
-                let lu2 = if dynamic {
-                    lu2_own = factor(&matrix(r2ref))?;
-                    &lu2_own
-                } else {
-                    lu1
-                };
-                let ut: Vec<f64> = (0..nf).map(|i| u[i] + hstep * (1.0 - gamma) * u1[i]).collect();
-                let vt: Vec<f64> = (0..nf).map(|i| v[i] + hstep * (1.0 - gamma) * v1[i]).collect();
-                let (u2, v2) = stage(r2ref, lu2, &ut, &vt);
-                let unew: Vec<f64> = (0..nf).map(|i| ut[i] + hstep * gamma * u2[i]).collect();
-                let vnew: Vec<f64> = (0..nf).map(|i| vt[i] + hstep * gamma * v2[i]).collect();
-                let eu: Vec<f64> = (0..nf).map(|i| hstep * (1.0 - gamma) * (u1[i] - u2[i])).collect();
+                let (mut us, mut vs): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (Vec::with_capacity(3), Vec::with_capacity(3));
+                for i in 0..3 {
+                    let ut = comb(&u, &us, &tab_a[i][..i]);
+                    let vt = comb(&v, &vs, &tab_a[i][..i]);
+                    let (up, vp) = stage(at(i), lu_at(i), &ut, &vt);
+                    us.push(up);
+                    vs.push(vp);
+                }
+                let unew = comb(&u, &us, &tab_b);
+                let vnew = comb(&v, &vs, &tab_b);
+                let w: Vec<f64> = (0..3).map(|i| tab_b[i] - tab_bh[i]).collect();
+                let eu = comb(&vec![0.0; nf], &us, &w);
                 let err = norm(&eu, &u, &unew);
                 (unew, vnew, err)
             };
@@ -1056,15 +1062,15 @@ pub fn solve_transient<P: Disc + ?Sized>(it: &mut Interpreter, pb: &P, tlist: &[
                 u = unew;
                 v = vnew;
                 if dynamic {
-                    r = r2.unwrap_or(r1);
+                    r = stages.into_iter().next_back().expect("three stages");
                 }
                 // grow the step only by large factors so the factorization is reused
-                let fac = 0.9 / err.max(1e-10).sqrt();
+                let fac = 0.9 / err.max(1e-10).cbrt();
                 if fac > 2.0 && hs >= h * 0.999 {
                     h = hs * fac.min(4.0);
                 }
             } else {
-                h = hs * (0.9 / err.sqrt()).clamp(0.1, 0.5);
+                h = hs * (0.9 / err.cbrt()).clamp(0.1, 0.5);
             }
         }
         out.push(assemble_full(&u, &r.ud));

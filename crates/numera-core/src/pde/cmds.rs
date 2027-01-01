@@ -516,7 +516,7 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "solvepde",
-        "results = solvepde(model) — the static solution; results.NodalSolution (one value per node of model.Mesh), XGradients,\n  YGradients, Mesh. Coefficients that depend on state.u are handled by fixed-point iteration.\n  results = solvepde(model, tlist) — the solution at the times in tlist (one column each; SolutionTimes), for d ≠ 0 (parabolic)\n  or m ≠ 0 (hyperbolic), from setInitialConditions. L-stable SDIRK2 with step-size control (model.SolverOptions).",
+        "results = solvepde(model) — the static solution; results.NodalSolution (one value per node of model.Mesh), XGradients,\n  YGradients, Mesh. Coefficients that depend on state.u are handled by fixed-point iteration.\n  results = solvepde(model, tlist) — the solution at the times in tlist (one column each; SolutionTimes), for d ≠ 0 (parabolic)\n  or m ≠ 0 (hyperbolic), from setInitialConditions. L-stable third-order SDIRK with step-size control (model.SolverOptions).",
         |it, a, _| {
             if let Some(m) = three::solid_model(&a, "solvepde") {
                 return three::solvepde(it, &m?, &a);

@@ -1392,7 +1392,7 @@ triangles, curved edges followed exactly.</p>
 <li><code>applyBoundaryCondition(model, "dirichlet", "Edge", 1:4, "u", 0)</code>; Neumann/Robin n·(c∇u) + q·u = g with
 <code>"neumann", "Edge", k, "g", g, "q", q</code>. Edges without a condition are insulated.</li>
 <li><code>result = solvepde(model)</code> for static problems; with <code>setInitialConditions(model, u0)</code> (and u'(0) for
-m ≠ 0) <code>solvepde(model, tlist)</code> integrates in time (L-stable SDIRK2 with error control; <code>model.SolverOptions</code>).
+m ≠ 0) <code>solvepde(model, tlist)</code> integrates in time (L-stable third-order SDIRK with an embedded error estimate; <code>model.SolverOptions</code>).
 <code>result.NodalSolution</code>, <code>XGradients</code>, <code>YGradients</code>; <code>interpolateSolution</code>,
 <code>evaluateGradient</code>.</li>
 <li><code>solvepdeeig(model, [lo hi])</code> finds the eigenvalues of −∇·(c∇u) + a·u = λ·d·u in a range, or with m ≠ 0

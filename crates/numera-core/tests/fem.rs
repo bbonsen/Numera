@@ -372,3 +372,32 @@ fn crossing_shapes_solve_with_coefficients_per_face() {
     assert_eq!(scalar(&it, "nf1"), 1.0);
     assert_eq!(scalar(&it, "inner1"), 0.0);
 }
+
+/// The transient solver's error estimate (third-order SDIRK with an embedded second-order
+/// solution) keeps the time error below the tolerance and follows it: against a solution at
+/// RelTol 1e-10 on the same mesh, the error at RelTol 1e-3 and 1e-6 stays under the tolerance
+/// and falls by more than 100 between them.
+#[test]
+fn the_time_error_follows_the_tolerance() {
+    let it = run(
+        r#"
+        m = createpde(); geometryFromEdges(m, decsg([3 4 0 1 1 0 0 0 1 1]'));
+        generateMesh(m, "Hmax", 0.2, "GeometricOrder", "linear");
+        specifyCoefficients(m, "m", 0, "d", 1, "c", 1, "a", 0, "f", 1);
+        applyBoundaryCondition(m, "dirichlet", "Edge", 1:4, "u", 0);
+        setInitialConditions(m, @(loc) sin(pi*loc.x).*sin(pi*loc.y));
+        t = [0 0.02 0.1 0.5];
+        m.SolverOptions.RelativeTolerance = 1e-10; m.SolverOptions.AbsoluteTolerance = 1e-12;
+        ref = solvepde(m, t).NodalSolution; scale = max(abs(ref(:)));
+        e = zeros(1, 2); tols = [1e-3 1e-6];
+        for k = 1:2
+            m.SolverOptions.RelativeTolerance = tols(k); m.SolverOptions.AbsoluteTolerance = tols(k)*1e-2;
+            r = solvepde(m, t).NodalSolution; e(k) = max(abs(r(:) - ref(:))) / scale;
+        end
+    "#,
+    );
+    let e = num(&it, "e");
+    eprintln!("relative time errors at RelTol 1e-3 and 1e-6: {e:?}");
+    assert!(e[0] < 1e-3 && e[1] < 1e-6, "{e:?}");
+    assert!(e[0] / e[1] > 100.0, "{e:?}");
+}
