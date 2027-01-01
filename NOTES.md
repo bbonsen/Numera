@@ -561,8 +561,12 @@ ports are filled field by field in their data types.
 model's C in `float`: constants with `f` (`0.5f`, a value beyond float's range as `INFINITY`), the
 float functions (`sqrtf`, `powf`, `fabsf`, …), also in the physical networks, charts, MATLAB
 Function blocks and the shared helpers. Double stays only where it is meant, cast explicitly: time
-(`(double)K * DT`, a chart's entry times and timers), the breakpoints of lookup tables, and the
-conversion to whole-number bus types. `-Wdouble-promotion` finds no float promoted to double in the
+(`(double)K * DT`, a chart's entry times, kept in a `double` array, and its timers), the
+breakpoints of lookup tables, and the conversion to whole-number bus types. So a chart's
+`after(0.03)` still lasts exactly 3 steps of 10 ms after 28 hours (t = 1e5 s), where a float time
+is only good to 8 ms. A signal is float, though: a network that reads `time` gets it as a float
+input, good to about 2^24 steps, and a temperature near 300 K integrated in small steps loses
+increments below float's resolution (about 3e-5 K there). `-Wdouble-promotion` finds no float promoted to double in the
 C of any example (it found 4749 places in 103 of 119 example variants before: 406 in the pneumatic
 example); `tests/single_precision.rs` builds every example this way with
 `-Werror=double-promotion`, and the board projects build the model with `-Wdouble-promotion`. The

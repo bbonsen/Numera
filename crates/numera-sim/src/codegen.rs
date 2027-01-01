@@ -116,7 +116,7 @@ pub(crate) fn fl() -> &'static str {
 }
 
 /// A number where it is a `real_t`: [`c_num`] in double, a float literal in float (beyond float's
-/// range, an infinity, as the conversion would give).
+/// range, an infinity, and below its smallest value, zero, as the conversion would give).
 pub(crate) fn c_real(v: f64) -> String {
     if !in_float() || !v.is_finite() {
         return c_num(v);
@@ -124,8 +124,18 @@ pub(crate) fn c_real(v: f64) -> String {
     if v.abs() > f32::MAX as f64 {
         return c_num(if v > 0.0 { f64::INFINITY } else { f64::NEG_INFINITY });
     }
-    let s = format!("{v:?}f");
+    let s = if v != 0.0 && v as f32 == 0.0 { "0.0f".to_string() } else { format!("{v:?}f") };
     if v < 0.0 { format!("({s})") } else { s }
+}
+
+/// A real literal's text in float: with `f`, or where float cannot hold it, what the conversion
+/// gives (`INFINITY`, `0.0f`), so the compiler has nothing to warn about.
+fn float_literal(text: &str) -> String {
+    match text.parse::<f64>() {
+        Ok(v) if v > f64::from(f32::MAX) => "INFINITY".into(),
+        Ok(v) if v != 0.0 && v as f32 == 0.0 => "0.0f".into(),
+        _ => format!("{text}f"),
+    }
 }
 
 /// A number in double arithmetic with time, in code that [`c_float_text`] turns to float (a
@@ -218,9 +228,10 @@ pub(crate) fn c_float_text(text: &str) -> String {
             }
             let suffixed = i < b.len() && ident(b[i]);
             let double = out.trim_end().ends_with("(double)");
-            out.push_str(&text[start..i]);
             if real && !suffixed && !double {
-                out.push('f');
+                out.push_str(&float_literal(&text[start..i]));
+            } else {
+                out.push_str(&text[start..i]);
             }
         } else {
             let ch = text[i..].chars().next().unwrap_or(' ');
@@ -878,6 +889,10 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     let _ = writeln!(s, "static real_t X[NX_ALLOC];  /* continuous states */");
     if nxd > 0 {
         let _ = writeln!(s, "static real_t XD[{nxd}];  /* discrete states and block memory */");
+    }
+    if in_float() && !c.charts.is_empty() {
+        // a chart's entry times (at XD's places), as float would lose its timers on a long run
+        let _ = writeln!(s, "static double CT[{nxd}];  /* charts' entry times, in double */");
     }
     if has_discrete {
         let _ = writeln!(s, "static real_t H[NY_ALLOC];  /* held outputs of discrete blocks */");
@@ -1994,7 +2009,10 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 if n == 0 || div[i] == 0 {
                     continue;
                 }
-                format!("int j; for (j = 0; j < {n}; ++j) XD[{od} + j] = XD[{} + j];", od + n)
+                match &b.kind {
+                    BlockKind::Chart { .. } => format!("int j; {}", crate::chart::c_copy_state(n, od, od + n)),
+                    _ => format!("int j; for (j = 0; j < {n}; ++j) XD[{od} + j] = XD[{} + j];", od + n),
+                }
             }
             BlockKind::DiscreteTf { .. } if tf_tuned.contains_key(&i) => {
                 let (_, next) = tf_tuned[&i].step_c(&format!("TF{i}"), &|j| format!("XD[{}]", od + j), &u(0));

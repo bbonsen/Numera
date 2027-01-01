@@ -179,3 +179,56 @@ fn every_example_computes_in_float() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(checked >= 40, "only {checked} examples were checked");
 }
+
+/// A chart's timers after a long run in float: entry times are kept in double (`CT`), so at
+/// t = 1e5 s (where float's step is 8 ms) `after(0.03)` still waits exactly 3 steps of 10 ms. The
+/// model's own C is stepped 1e7 times by a small program that prints how long each state lasted
+/// over the last 60 changes.
+#[test]
+fn chart_timers_keep_time_on_a_long_run_in_float() {
+    let Some(cc) = compiler() else { return };
+    let m = parse_model(
+        r#"{"name":"blink","dt":0.01,"t_end":1,"blocks":[
+         {"id":"c","type":"chart","outputs":["y"],"ts":0.01,
+          "states":[{"name":"A","entry":"y = 0;"},{"name":"B","entry":"y = 1;"}],
+          "transitions":[{"from":"A","to":"B","after":0.03},{"from":"B","to":"A","after":0.03}]},
+         {"id":"o","type":"outport"}],"connections":[["c","o"]]}"#,
+    )
+    .unwrap();
+    let code = generate_c(&on_single(&m, false)).unwrap();
+    let (src, body) = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap();
+    assert!(body.contains("static double CT["), "the entry times are not in double");
+    let dir = std::env::temp_dir().join(format!("numera_float_timers_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, b) in &code.files {
+        std::fs::write(dir.join(name), b).unwrap();
+    }
+    let main = r#"#include <stdio.h>
+#include "blink.h"
+int main(void) {
+    unsigned long k, n = 10000000UL, last = 0, changes = 0;
+    float prev = -1.0f;
+    blink_init();
+    for (k = 0; k < n; ++k) {
+        blink_step();
+        if (blink_Y.o != prev) {
+            if (k > n - 1000 && changes < 60) { printf("%lu\n", k - last); ++changes; }
+            prev = blink_Y.o; last = k;
+        }
+    }
+    return blink_fault;
+}
+"#;
+    std::fs::write(dir.join("timers_main.c"), main).unwrap();
+    let exe = dir.join("timers");
+    let st = Command::new(cc).args(["-std=c99", "-O2", "-c"]).args(FLOAT_ONLY).arg(dir.join(src)).arg("-o").arg(dir.join("model.o")).output().unwrap();
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let st = Command::new(cc).args(["-std=c99", "-O2", "-o"]).arg(&exe).arg(dir.join("timers_main.c")).arg(dir.join("model.o")).arg("-lm").output().unwrap();
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let out = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "the C stopped");
+    let runs: Vec<u64> = String::from_utf8(out.stdout).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert!(runs.len() > 20, "{runs:?}");
+    assert!(runs.iter().all(|&r| r == 3), "each state should last 3 steps at t = 1e5 s: {runs:?}");
+}

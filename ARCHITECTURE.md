@@ -2359,8 +2359,12 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   `c_float_text` converts text written in C once for both (the network, tape and chart C, MATLAB
   Function blocks, the helpers) lexically: it adds `f` to real literals and to the math calls it
   knows, and leaves strings, comments, integers, hexadecimal and suffixed numbers and a literal
-  after `(double)` alone. Double stays, cast explicitly, for time (`c_time`, `c_time_var`: a
-  chart's entry times and timers), lookup breakpoints and the whole-number bus conversion. Outside
+  after `(double)` alone (a literal float cannot hold becomes `INFINITY` or `0.0f`). Double stays,
+  cast explicitly, for time (`c_time`, `c_time_var`: a chart's timers), lookup breakpoints and the
+  whole-number bus conversion. A chart's entry times go to `static double CT[]` at `XD`'s places
+  (`chart::entry_time`, copied along with the chart's pending state by `chart::c_copy_state`):
+  kept in `real_t`, they would be rounded to float's step, 8 ms at 1e5 s, and `after(0.03)` at
+  dt 10 ms lasted 3 or 4 steps (test `chart_timers_keep_time_on_a_long_run_in_float`). Outside
   a single-precision generation every helper returns what it did before, so the C for double is
   byte for byte the same (checked over 119 example variants). The board projects no longer need
   `-fsingle-precision-constant` and `tgmath.h` (which also made the time constants float); they
