@@ -1858,8 +1858,17 @@ serial receive blocks, each value with the step that took it) and the parameter 
 recording in <code>info.recording</code>). <code>simulate("m.nsim", "Replay", "run.nrec")</code> (or <code>info.recording</code>) runs the
 same model on the recording as fast as possible, without opening a connection or sending anything, and gives the signals of the
 live run. A recording holds values, never a connection's address or passwords. It is written as the run goes (a <code>.nrec</code>
-file is JSON Lines), so a long run does not fill the memory; one in <code>info.recording</code> stops at 64 MB. A replay of a model whose
-live blocks changed is refused; one whose parameters changed runs, with a note. <code>rec = nrecread("run.nrec")</code> reads a
+file is JSON Lines), so a long run does not fill the memory; one in <code>info.recording</code> stops at 64 MB.</p>
+<p><b>Replaying a changed model.</b> A recording also replays a changed model, as long as its inputs still fit: every live
+input of the model (by block name) must be in the recording, of the same kind and width; outputs and the order of the blocks
+may change, a control that was not recorded keeps its setting, and a recorded input the model no longer has is left out (the
+note says so). The parameter changes made during the recorded run apply to the blocks the model has as they were recorded;
+a change to a block you changed yourself is left out. <code>[t, y, names, info] = simulate("new.nsim", "Replay", "run.nrec",
+"Compare", true)</code> also replays the model the recording was made with (the recording keeps it, without the names of its
+connections): <code>info.recorded</code> has its <code>t</code>, <code>y</code> and <code>names</code>, and <code>info.difference</code> the largest
+difference of each of the new run's signals from the recorded run (NaN for a signal it did not have), to see what the change
+did to the response to the same inputs.</p>
+<p><code>rec = nrecread("run.nrec")</code> reads a
 recording as data: <code>rec.t</code> and one column per recorded input, held between its messages, for <code>simfit</code> or
 <code>iddata</code>.</p>
 <p><b>Replaying a recording through the firmware's C.</b> <code>numera replay model.nsim run.nrec</code> runs a recorded run through the

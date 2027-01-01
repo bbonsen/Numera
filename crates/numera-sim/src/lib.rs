@@ -699,6 +699,23 @@ struct SimOptions {
     record: Option<RecordTo>,
     /// A recording to replay: its file, or its text.
     replay: Option<String>,
+    /// With `replay`: also replay the model the recording was made with, to compare.
+    compare: bool,
+}
+
+/// The recorded run of a comparison as simulate gives a run: struct t, y, names.
+fn recorded_value(r: &SimResult) -> Value {
+    let mut y = Matrix::zeros(r.t.len(), r.signals.len());
+    for (c, v) in r.signals.values().enumerate() {
+        for (row, x) in v.iter().enumerate() {
+            y.set(row, c, *x);
+        }
+    }
+    Value::Struct(std::rc::Rc::new(numera_core::containers::StructArray::scalar(vec![
+        ("t".to_string(), Value::Num(Matrix::col_vec(r.t.clone()))),
+        ("y".to_string(), Value::Num(y)),
+        ("names".to_string(), Value::Str(r.signals.keys().cloned().collect::<Vec<_>>().join(","))),
+    ])))
 }
 
 fn sim_options(a: &[Value]) -> Result<SimOptions, Error> {
@@ -730,8 +747,12 @@ fn sim_options(a: &[Value]) -> Result<SimOptions, Error> {
                 }
             }
             "replay" => o.replay = Some(v.as_str().map_err(|_| Error::msg("simulate: Replay takes a recording: its file, or info.recording"))?.to_string()),
-            _ => return Err(Error::msg(format!("simulate: unknown option `{}`; use RealTime, Duration, Live, Record or Replay", pair[0].as_str()?))),
+            "compare" => o.compare = v.as_scalar()? != 0.0,
+            _ => return Err(Error::msg(format!("simulate: unknown option `{}`; use RealTime, Duration, Live, Record, Replay or Compare", pair[0].as_str()?))),
         }
+    }
+    if o.compare && o.replay.is_none() {
+        return Err(Error::msg("simulate: Compare compares a replay with the recorded run: give \"Replay\", the recording"));
     }
     if o.replay.is_some() && (rt.is_some() || duration.is_some() || live.is_some() || o.record.is_some()) {
         return Err(Error::msg("simulate: Replay runs a recording as fast as possible, without RealTime, Duration, Live or Record"));
@@ -833,13 +854,14 @@ pub fn register(it: &mut Interpreter) {
     );
     it.register(
         "simulate",
-        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.\n  Live data: knobs and live_in/live_out blocks take the program's live connections (\"Live\", false: none),\n  or the connection \"loopback\"; info also has live_points, live_received, live_overwritten, live_timeouts\n  and live_sent.\n  \"Record\", \"run.nrec\" records what the live points gave the steps (and parameter changes) to a file;\n  \"Record\", true into info.recording. simulate(\"model.nsim\", \"Replay\", \"run.nrec\") (or info.recording) runs the\n  model on a recording as fast as possible, without connections, and gives the live run's signals.\n  info.units has the unit of each signal whose block has a `unit` (or gets one along the connections).",
+        "[t, y] = simulate(\"model.nsim\") — run a block-diagram model.\n  y has one column per scope/outport, sorted by block id.\n  [t, y, names, info] = simulate(\"model.nsim\", \"RealTime\", speed, \"Duration\", seconds) runs a fixed-step\n  model paced to the clock (speed 1: real time); info has steps, overruns, max_late, load and wall.\n  Live data: knobs and live_in/live_out blocks take the program's live connections (\"Live\", false: none),\n  or the connection \"loopback\"; info also has live_points, live_received, live_overwritten, live_timeouts\n  and live_sent.\n  \"Record\", \"run.nrec\" records what the live points gave the steps (and parameter changes) to a file;\n  \"Record\", true into info.recording. simulate(\"model.nsim\", \"Replay\", \"run.nrec\") (or info.recording) runs the\n  model on a recording as fast as possible, without connections, and gives the live run's signals; a changed model\n  replays while its live inputs fit the recording, and \"Compare\", true also replays the recorded model: info.recorded\n  (t, y, names) and info.difference (the largest difference of each signal).\n  info.units has the unit of each signal whose block has a `unit` (or gets one along the connections).",
         |it, a, nargout| {
             let src = a.first().ok_or_else(|| Error::msg("missing model file"))?.as_str()?.to_string();
             let o = sim_options(&a[1..])?;
             // parameters may name variables of the caller's workspace
             let model = load_model_with(&src, Some(it)).map_err(Error::msg)?;
             let mut recording_text = None;
+            let mut compared: Option<SimResult> = None;
             let (r, stats) = match (&o.rt, &o.replay) {
                 (Some((opts, live)), _) => {
                     // live connections: the program's (installed with live::set_factory), or loopback
@@ -857,10 +879,17 @@ pub fn register(it: &mut Interpreter) {
                 }
                 (None, Some(src)) => {
                     // a recording's text starts with its header; anything else is a file
-                    let rec = if src.trim_start().starts_with('{') { record::Recording::from_text(src.clone()) } else { record::Recording::open(src) }.map_err(Error::msg)?;
+                    let open = || if src.trim_start().starts_with('{') { record::Recording::from_text(src.clone()) } else { record::Recording::open(src) };
+                    let rec = open().map_err(Error::msg)?;
                     let (r, s) = record::replay(&model, rec, &RealTime::default(), &mut |_, _| realtime::Control::Go).map_err(Error::msg)?;
                     if let Some(n) = &s.note {
                         it.print(&format!("simulate: {n}\n"));
+                    }
+                    if o.compare {
+                        let (ro, _) = record::replay_recorded(open().map_err(Error::msg)?, &RealTime::default(), &mut |_, _| realtime::Control::Go)
+                            .ok_or_else(|| Error::msg("simulate: the recording holds no model (it was made before Numera kept it), so there is nothing to compare with"))?
+                            .map_err(|e| Error::msg(format!("simulate: the recorded model does not replay: {e}")))?;
+                        compared = Some(ro);
                     }
                     (r, Some(s))
                 }
@@ -877,6 +906,7 @@ pub fn register(it: &mut Interpreter) {
             // the unit of each logged signal that has one
             let units = units::of_model(&model).unwrap_or_default();
             let signal_units: Vec<(String, Value)> = r.signals.keys().filter_map(|k| units.get(k).and_then(|u| u.first().cloned().flatten()).map(|u| (k.clone(), Value::Str(u)))).collect();
+            let diff = compared.as_ref().map(|o| record::difference(&r, o));
             let mut out = vec![Value::Num(Matrix::col_vec(r.t)), Value::Num(y)];
             if nargout >= 3 {
                 out.push(Value::Str(r.signals.keys().cloned().collect::<Vec<_>>().join(",")));
@@ -903,6 +933,8 @@ pub fn register(it: &mut Interpreter) {
                     f("replay_events", s.replay_events as f64),
                     f("replay_updates", s.replay_updates as f64),
                     ("units".to_string(), Value::Struct(std::rc::Rc::new(numera_core::containers::StructArray::scalar(signal_units)))),
+                    ("recorded".to_string(), compared.as_ref().map_or_else(|| Value::Num(Matrix::empty()), recorded_value)),
+                    ("difference".to_string(), Value::Num(diff.map_or_else(Matrix::empty, Matrix::row_vec))),
                 ]))));
             }
             Ok(out)

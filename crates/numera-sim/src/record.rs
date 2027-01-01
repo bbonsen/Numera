@@ -210,7 +210,11 @@ impl Recorder {
             })
             .collect();
         self.started = true;
-        self.line(&json!({ "numera_recording": VERSION, "model": model.name, "dt": model.dt, "model_hash": model_hash(model), "points": pts }));
+        // the model as it started, so that a replay of a changed model can be compared with it
+        // (without the names of its connections and topics: the header holds no addresses)
+        let mut recorded = serde_json::to_value(model).unwrap_or(Value::Null);
+        unnamed(&mut recorded);
+        self.line(&json!({ "numera_recording": VERSION, "model": model.name, "dt": model.dt, "model_hash": model_hash(model), "points": pts, "recorded_model": recorded }));
     }
 
     /// Point `p` gave `v`, taken by step `k`.
@@ -245,6 +249,39 @@ impl Recorder {
         self.pending.clear();
         self.end_line();
     }
+}
+
+/// What a recorded model has for the name of a connection or topic.
+const UNNAMED: &str = "(recorded)";
+
+/// Put [`UNNAMED`] for the connection and topic of every block (inside subsystems too).
+fn unnamed(v: &mut Value) {
+    let Some(blocks) = v.get_mut("blocks").and_then(Value::as_array_mut) else { return };
+    for b in blocks {
+        for k in ["connection", "topic"] {
+            if let Some(x) = b.get_mut(k).filter(|x| x.as_str().is_some_and(|s| !s.is_empty())) {
+                *x = Value::String(UNNAMED.into());
+            }
+        }
+        unnamed(b);
+    }
+}
+
+/// Two blocks (as JSON) are the same but for the names of connections and topics; with
+/// `blocks`, also their blocks inside.
+fn same_block(a: &Value, b: &Value, blocks: bool) -> bool {
+    let norm = |v: &Value| {
+        let mut w = json!({ "blocks": [v.clone()] });
+        unnamed(&mut w);
+        let mut v = w["blocks"][0].take();
+        if !blocks {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("blocks");
+            }
+        }
+        v
+    };
+    norm(a) == norm(b)
 }
 
 /// The setting a control starts from (a knob's or slider's value, a toggle's 1 or 0).
@@ -349,6 +386,8 @@ pub struct Header {
     pub dt: f64,
     pub model_hash: String,
     pub points: Vec<RecordedPoint>,
+    /// The model as the run started (recordings made before round 16 have none).
+    pub recorded: Option<Box<Model>>,
 }
 
 enum Line {
@@ -410,6 +449,7 @@ impl Recording {
             dt: h.get("dt").and_then(Value::as_f64).ok_or("the recording has no step size (dt)")?,
             model_hash: h.get("model_hash").and_then(Value::as_str).unwrap_or_default().to_string(),
             points,
+            recorded: h.get("recorded_model").filter(|m| m.is_object()).and_then(|m| serde_json::from_value(m.clone()).ok()).map(Box::new),
         };
         let mut r = Recording { reader, header, next: None, line_no: 1, end: None, last_k: 0, events: 0, updates: 0, error: None };
         r.advance();
@@ -466,15 +506,17 @@ impl Recording {
         Ok(Line::Event(k, p, vals))
     }
 
-    /// The values that step `k` takes in.
-    fn feed(&mut self, k: u64, inbox: &mut LiveInbox) {
+    /// The values that step `k` takes in; `map` gives the model's point of each recorded one.
+    fn feed(&mut self, k: u64, inbox: &mut LiveInbox, map: &[Option<usize>]) {
         while let Some(Line::Event(ek, p, _)) = &self.next {
             if *ek > k {
                 break;
             }
             let p = *p;
             if let Some(Line::Event(_, _, v)) = self.next.take() {
-                inbox.set(p, &v);
+                if let Some(&Some(q)) = map.get(p) {
+                    inbox.set(q, &v);
+                }
                 self.events += 1;
             }
             self.advance();
@@ -540,36 +582,73 @@ pub fn info(path: &str) -> Result<Value, String> {
 struct ReplayIo {
     rec: Rc<RefCell<Recording>>,
     dt: f64,
+    /// The model's point of each recorded point (None: not in the model).
+    map: Vec<Option<usize>>,
+    /// What of the recording the model does not use, or has no recording of.
+    notes: Vec<String>,
+}
+
+/// A control keeps its setting when a recording has nothing for it.
+fn is_control(k: &BlockKind) -> bool {
+    matches!(k, BlockKind::Knob { .. } | BlockKind::Slider { .. } | BlockKind::Toggle { .. } | BlockKind::PushButton { .. })
 }
 
 impl LiveIo for ReplayIo {
+    /// The points are matched by block: a changed model may have its points in another order,
+    /// more outputs or controls, and fewer points; each input it has needs its recording, of the
+    /// same kind and width ("the inputs fit").
     fn open(&mut self, points: &[LivePoint]) -> Result<Vec<bool>, String> {
         let rec = self.rec.borrow();
         let h = &rec.header;
         if (h.dt - self.dt).abs() > 1e-12 * self.dt.abs() {
             return Err(format!("the recording was made with a step of {} s, the model has {} s", h.dt, self.dt));
         }
-        let differ = |what: String| Err(format!("the recording was made with another model (`{}`): {what}", h.model));
-        if points.len() != h.points.len() {
-            return differ(format!("it has {} live points, the model {}", h.points.len(), points.len()));
-        }
-        for (p, r) in points.iter().zip(&h.points) {
-            if p.block != r.block {
-                return differ(format!("the model has `{}` where the recording has `{}`", p.block, r.block));
-            }
-            if p.input != r.input || p.kind.type_name() != r.kind {
+        let differ = |what: String| Err(format!("the recording was made with another model (`{}`) and its inputs do not fit this one: {what}", h.model));
+        let mut served = vec![false; points.len()];
+        let mut map = vec![None; h.points.len()];
+        let mut unused = Vec::new();
+        for (ri, r) in h.points.iter().enumerate() {
+            let Some(pi) = points.iter().position(|p| p.block == r.block && p.input == r.input) else {
+                if r.input && r.served {
+                    unused.push(format!("`{}`", r.block));
+                }
+                continue;
+            };
+            let p = &points[pi];
+            if p.kind.type_name() != r.kind {
                 return differ(format!("`{}` is a {} in the model and a {} in the recording", p.block, p.kind.type_name(), r.kind));
             }
             if p.input && p.names.len() != r.names.len() {
                 return differ(format!("`{}` has {} values in the model and {} in the recording", p.block, p.names.len(), r.names.len()));
             }
+            map[ri] = Some(pi);
+            served[pi] = r.served;
         }
-        Ok(h.points.iter().map(|p| p.served).collect())
+        let mut kept = Vec::new();
+        for (pi, p) in points.iter().enumerate().filter(|(_, p)| p.input) {
+            if map.contains(&Some(pi)) {
+                continue;
+            }
+            if !is_control(&p.kind) {
+                return differ(format!("the recording has nothing for the input `{}`", p.block));
+            }
+            kept.push(format!("`{}`", p.block));
+        }
+        if !unused.is_empty() {
+            self.notes.push(format!("the recording's {} {} not in the model", unused.join(", "), if unused.len() == 1 { "is" } else { "are" }));
+        }
+        if !kept.is_empty() {
+            let one = kept.len() == 1;
+            self.notes.push(format!("{} {} not recorded and {}", kept.join(", "), if one { "was" } else { "were" }, if one { "keeps its setting" } else { "keep their settings" }));
+        }
+        drop(rec);
+        self.map = map;
+        Ok(served)
     }
 
     fn read(&mut self, t: f64, inbox: &mut LiveInbox) {
         let k = (t / self.dt).round() as u64;
-        self.rec.borrow_mut().feed(k, inbox);
+        self.rec.borrow_mut().feed(k, inbox, &self.map);
     }
 
     fn write(&mut self, _t: f64, _point: usize, _values: &[f64]) {}
@@ -584,14 +663,34 @@ impl LiveIo for ReplayIo {
 /// not used (the replay ends at the recording's last step). `control` is called after every
 /// point as in a real-time run (it may stop the replay early). `RtStats::note` says when the
 /// model is not the one recorded (its parameters differ).
+///
+/// A changed model replays as long as its inputs fit the recording (see [`LiveIo::open`] of the
+/// replay: matched by block). The parameter changes made during the recorded run are applied to
+/// the blocks the model has as they were recorded; a change to a block the model changed itself
+/// is left out (the note counts them).
 pub fn replay(model: &Model, recording: Recording, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control) -> Result<(SimResult, RtStats), String> {
     let same = recording.header.model_hash.is_empty() || recording.header.model_hash == model_hash(model);
+    replay_with(model, recording, opts, control, same)
+}
+
+/// Replay the model a recording was made with (kept in its header; None for a recording made
+/// before round 16): the recorded run, to compare a changed model's replay with.
+pub fn replay_recorded(recording: Recording, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control) -> Option<Result<(SimResult, RtStats), String>> {
+    let model = recording.header.recorded.clone()?;
+    Some(replay_with(&model, recording, opts, control, true))
+}
+
+fn replay_with(model: &Model, recording: Recording, opts: &RealTime, control: &mut dyn FnMut(&SimResult, &RtStats) -> Control, same: bool) -> Result<(SimResult, RtStats), String> {
     // the controls start where they started in the recorded run (the editor may have kept a later setting)
     let mut started = model.clone();
     start_settings(&mut started, &recording.header);
     let model = &started;
+    // for a changed model: the recorded model before each parameter change, and the model run
+    let mut recorded = if same { None } else { recording.header.recorded.as_deref().and_then(|m| serde_json::to_value(m).ok()) };
+    let mut running = serde_json::to_value(model).unwrap_or(Value::Null);
+    let (mut carried, mut left_out) = (0usize, 0usize);
     let rec = Rc::new(RefCell::new(recording));
-    let mut io = ReplayIo { rec: rec.clone(), dt: model.dt };
+    let mut io = ReplayIo { rec: rec.clone(), dt: model.dt, map: Vec::new(), notes: Vec::new() };
     let fast = RealTime { speed: f64::INFINITY, duration: Some(f64::INFINITY), keep: opts.keep };
     let dt = model.dt;
     let mut ctl = |r: &SimResult, s: &RtStats| -> Control {
@@ -600,9 +699,25 @@ pub fn replay(model: &Model, recording: Recording, opts: &RealTime, control: &mu
         if matches!(user, Control::Stop) || rec.borrow().done_at(k) {
             return Control::Stop;
         }
-        match rec.borrow_mut().update_at(k) {
-            Some(m) => Control::Update(m),
-            None => user,
+        let Some(m) = rec.borrow_mut().update_at(k) else { return user };
+        if same {
+            return Control::Update(m);
+        }
+        let Some(before) = recorded.as_mut() else {
+            left_out += 1;
+            return user;
+        };
+        let after = serde_json::to_value(&*m).unwrap_or(Value::Null);
+        let (c, l) = carry(before, &after, &mut running);
+        *before = after;
+        carried += c;
+        left_out += l;
+        if c == 0 {
+            return user;
+        }
+        match serde_json::from_value::<Model>(running.clone()) {
+            Ok(m) => Control::Update(Box::new(m)),
+            Err(_) => user,
         }
     };
     let (r, mut stats) = crate::realtime::simulate_realtime_with(model, &fast, &mut ctl, Some(&mut io), None)?;
@@ -613,14 +728,69 @@ pub fn replay(model: &Model, recording: Recording, opts: &RealTime, control: &mu
     stats.replay_events = rec.events;
     stats.replay_updates = rec.updates;
     stats.live_sent = 0; // the replay's outputs went nowhere
+    let mut notes = Vec::new();
     if !same {
-        let note = "the model is not the one recorded (its parameters or blocks changed), so the signals may differ".to_string();
-        stats.note = Some(match stats.note.take() {
-            Some(n) => format!("{note}; {n}"),
-            None => note,
+        notes.push("the model is not the one recorded (its parameters or blocks changed), so the signals may differ".to_string());
+    }
+    notes.append(&mut io.notes);
+    if carried + left_out > 0 && !same {
+        notes.push(match (carried, left_out) {
+            (c, 0) => format!("{c} recorded parameter change{} applied", if c == 1 { " was" } else { "s were" }),
+            (c, l) => format!("{c} recorded parameter change{} applied and {l} left out (their blocks changed in the model{})", if c == 1 { " was" } else { "s were" }, if rec.header.recorded.is_none() { ", or the recording holds no model" } else { "" }),
         });
     }
+    if let Some(n) = stats.note.take() {
+        notes.push(n);
+    }
+    stats.note = (!notes.is_empty()).then(|| notes.join("; "));
     Ok((r, stats))
+}
+
+/// For each signal of `new` (in its order): the largest difference from the same signal of
+/// `old` over the steps both have; NaN for a signal `old` does not have.
+pub fn difference(new: &SimResult, old: &SimResult) -> Vec<f64> {
+    new.signals
+        .iter()
+        .map(|(name, v)| match old.signals.get(name) {
+            Some(w) => v.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max),
+            None => f64::NAN,
+        })
+        .collect()
+}
+
+/// Carry the parameter changes from `before` to `after` (the recorded model, as JSON) over to
+/// `running` (the model replayed): a block is changed where `running` has it as `before` had it
+/// (by id, inside subsystems too). Returns the number of blocks changed and left out.
+fn carry(before: &Value, after: &Value, running: &mut Value) -> (usize, usize) {
+    let blocks = |v: &Value| v.get("blocks").and_then(Value::as_array).cloned().unwrap_or_default();
+    let id = |b: &Value| b.get("id").and_then(Value::as_str).map(String::from);
+    let old = blocks(before);
+    let (mut carried, mut left_out) = (0, 0);
+    for nb in blocks(after) {
+        let Some(bid) = id(&nb) else { continue };
+        let ob = old.iter().find(|b| id(b).as_deref() == Some(&bid));
+        if ob.is_some_and(|ob| same_block(ob, &nb, true)) {
+            continue;
+        }
+        let Some(rb) = running.get_mut("blocks").and_then(Value::as_array_mut).and_then(|v| v.iter_mut().find(|b| id(b).as_deref() == Some(&bid))) else {
+            left_out += 1;
+            continue;
+        };
+        match ob {
+            Some(ob) if same_block(rb, ob, true) => {
+                *rb = nb;
+                carried += 1;
+            }
+            // a subsystem whose own keys are as recorded: its blocks one by one
+            Some(ob) if nb.get("blocks").is_some() && rb.get("blocks").is_some() && same_block(ob, &nb, false) && same_block(rb, ob, false) => {
+                let (c, l) = carry(ob, &nb, rb);
+                carried += c;
+                left_out += l;
+            }
+            _ => left_out += 1,
+        }
+    }
+    (carried, left_out)
 }
 
 /// A recording as data: the time of every step and, for each served input, its values as the

@@ -160,6 +160,8 @@ struct SimJob {
     live_status: live::Status,
     /// A replay of a recording ([`numera_sim::record`]): the model time it ends at.
     replay_end: Option<f64>,
+    /// A replay to compare with the recorded run: the recording, to replay its own model too.
+    compare: Option<String>,
 }
 
 #[derive(Default)]
@@ -170,6 +172,8 @@ struct SimJobState {
     done: Option<Result<numera_sim::SimResult, String>>,
     /// How a real-time run keeps up with the clock.
     rt: Option<numera_sim::RtStats>,
+    /// With `compare`: the replay of the recorded model.
+    recorded: Option<Result<numera_sim::SimResult, String>>,
 }
 
 /// The `realtime` argument of `simulate_model_start`: a speed, `true`, or
@@ -1834,6 +1838,7 @@ impl Kernel {
                     control_ids,
                     live_status: live::Status::default(),
                     replay_end,
+                    compare: replay_path.filter(|_| args.get("compare").and_then(Json::as_bool).unwrap_or(false)).map(String::from),
                 });
                 let mut io = job.realtime.is_some().then(|| live::KernelLive::new(grant, trusted, job.controls.clone(), job.live_status.clone()).with_wires(live::Wires::from_args(args)));
                 self.sim_jobs.insert(id, job.clone());
@@ -1857,7 +1862,17 @@ impl Kernel {
                             let keep = numera_sim::RealTime { keep: 60.0, ..Default::default() };
                             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| numera_sim::record::replay(&job.model, rec, &keep, &mut control)))
                                 .unwrap_or_else(|_| Err("internal error in the simulator (please report this)".into()));
+                            // the recorded model on the same recording, to compare with
+                            let recorded = job.compare.as_deref().filter(|_| r.is_ok()).map(|p| {
+                                let all = numera_sim::RealTime { keep: f64::INFINITY, ..Default::default() };
+                                numera_sim::record::Recording::open(p).and_then(|rec| {
+                                    numera_sim::record::replay_recorded(rec, &all, &mut |_, _| numera_sim::realtime::Control::Go)
+                                        .unwrap_or_else(|| Err("the recording holds no model (it was made before Numera kept it), so there is nothing to compare with".into()))
+                                        .map(|(r, _)| r)
+                                })
+                            });
                             if let Ok(mut st) = job.state.lock() {
+                                st.recorded = recorded;
                                 st.done = Some(r.map(|(r, s)| {
                                     st.rt = Some(s);
                                     r
@@ -1942,9 +1957,9 @@ impl Kernel {
                 let id = args.get("job").and_then(Json::as_u64).ok_or("missing `job`")?;
                 let job = self.sim_jobs.get(&id).cloned().ok_or("no such simulation")?;
                 let c = numera_sim::Compiled::new(&job.model)?;
-                let (snapshot, done, rt) = {
+                let (snapshot, done, rt, recorded) = {
                     let mut st = job.state.lock().map_err(|e| e.to_string())?;
-                    (st.snapshot.clone(), st.done.take(), st.rt.clone())
+                    (st.snapshot.clone(), st.done.take(), st.rt.clone(), st.recorded.take())
                 };
                 let speed = job.realtime.as_ref().map(|o| o.speed);
                 let replayed = job.replay_end.and(rt.as_ref()).map(|s| json!({ "events": s.replay_events, "updates": s.replay_updates, "note": s.note }));
@@ -1963,6 +1978,16 @@ impl Kernel {
                     out["realtime"] = json!(rt);
                     if let Some(r) = replayed {
                         out["replay"] = r;
+                    }
+                    // a replay compared with the recorded run: its signals and the largest difference of each
+                    if let Some(rec) = recorded {
+                        out["compare"] = match rec {
+                            Ok(o) => {
+                                let d = numera_sim::record::difference(&r, &o);
+                                json!({ "t": o.t, "signals": o.signals, "difference": r.signals.keys().zip(d).map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>() })
+                            }
+                            Err(e) => json!({ "error": e }),
+                        };
                     }
                     return Ok(out);
                 }
