@@ -18,6 +18,7 @@ pub mod fem3;
 pub mod geom;
 pub mod mesh;
 pub mod mesh3;
+mod overlay;
 pub mod solid;
 pub mod surface;
 mod cmds;
