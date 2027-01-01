@@ -120,6 +120,50 @@ equation
   annotation(icon = "signal_current", domain = "electrical");
 end SignalCurrent;
 
+model SineVoltage "Sine voltage source: offset + V sin(2 pi f (time - startTime) + phase) from startTime, offset before"
+  extends OnePort;
+  parameter Real V(unit = "V") = 1 "Amplitude";
+  parameter Real f(unit = "Hz") = 1 "Frequency";
+  parameter Real phase(unit = "rad") = 0 "Phase";
+  parameter Real offset(unit = "V") = 0 "Offset";
+  parameter Real startTime(unit = "s") = 0 "Start time";
+equation
+  v = offset + (if time < startTime then 0 else V * sin(2 * 3.141592653589793 * f * (time - startTime) + phase));
+  annotation(icon = "sine_voltage", label = f, domain = "electrical");
+end SineVoltage;
+
+model StepVoltage "Step voltage source: offset before startTime, offset + V from startTime on"
+  extends OnePort;
+  parameter Real V(unit = "V") = 1 "Height of the step";
+  parameter Real offset(unit = "V") = 0 "Offset";
+  parameter Real startTime(unit = "s") = 0 "Time of the step";
+equation
+  v = offset + (if time < startTime then 0 else V);
+  annotation(icon = "step_voltage", label = V, domain = "electrical");
+end StepVoltage;
+
+model SineCurrent "Sine current source: offset + I sin(2 pi f (time - startTime) + phase) from startTime, offset before"
+  extends OnePort;
+  parameter Real I(unit = "A") = 1 "Amplitude";
+  parameter Real f(unit = "Hz") = 1 "Frequency";
+  parameter Real phase(unit = "rad") = 0 "Phase";
+  parameter Real offset(unit = "A") = 0 "Offset";
+  parameter Real startTime(unit = "s") = 0 "Start time";
+equation
+  i = offset + (if time < startTime then 0 else I * sin(2 * 3.141592653589793 * f * (time - startTime) + phase));
+  annotation(icon = "sine_current", label = f, domain = "electrical");
+end SineCurrent;
+
+model StepCurrent "Step current source: offset before startTime, offset + I from startTime on"
+  extends OnePort;
+  parameter Real I(unit = "A") = 1 "Height of the step";
+  parameter Real offset(unit = "A") = 0 "Offset";
+  parameter Real startTime(unit = "s") = 0 "Time of the step";
+equation
+  i = offset + (if time < startTime then 0 else I);
+  annotation(icon = "step_current", label = I, domain = "electrical");
+end StepCurrent;
+
 model VoltageSensor "Measures the voltage between its pins"
   Pin p, n;
   output Real v(unit = "V") "Voltage p - n";
@@ -317,6 +361,32 @@ equation
   annotation(icon = "spring_damper", label = c, domain = "translational");
 end SpringDamper;
 
+model SineForce "Sine force source: offset + F sin(2 pi f (time - startTime) + phase) from startTime, offset before"
+  Flange flange;
+  Real force(unit = "N") "Force on the flange in the positive direction";
+  parameter Real F(unit = "N") = 1 "Amplitude";
+  parameter Real f(unit = "Hz") = 1 "Frequency";
+  parameter Real phase(unit = "rad") = 0 "Phase";
+  parameter Real offset(unit = "N") = 0 "Offset";
+  parameter Real startTime(unit = "s") = 0 "Start time";
+equation
+  flange.f = -force;
+  force = offset + (if time < startTime then 0 else F * sin(2 * 3.141592653589793 * f * (time - startTime) + phase));
+  annotation(icon = "sine_force", label = f, domain = "translational");
+end SineForce;
+
+model StepForce "Step force source: offset before startTime, offset + F from startTime on"
+  Flange flange;
+  Real force(unit = "N") "Force on the flange in the positive direction";
+  parameter Real F(unit = "N") = 1 "Height of the step";
+  parameter Real offset(unit = "N") = 0 "Offset";
+  parameter Real startTime(unit = "s") = 0 "Time of the step";
+equation
+  flange.f = -force;
+  force = offset + (if time < startTime then 0 else F);
+  annotation(icon = "step_force", label = F, domain = "translational");
+end StepForce;
+
 model Force "Force on a flange, from a signal"
   Flange flange;
   input Real f(unit = "N") "Force in the positive direction";
@@ -369,20 +439,22 @@ model Friction "Dry friction between two flanges: they stick until the force exc
   parameter Real F_c(unit = "N") = 8 "Sliding (Coulomb) friction";
   parameter Real d(unit = "N.s/m") = 0 "Viscous friction";
   parameter Real v_small(unit = "m/s") = 1e-6 "Sliding speed above which it slides from the start (it starts stuck below)";
+  constant Real unit_f(unit = "N") = 1;
+  constant Real unit_a(unit = "m/s2") = 1;
   Real v_rel(unit = "m/s") "Sliding speed";
   Real a_rel(unit = "m/s2") "Sliding acceleration";
-  Real sa "Curve parameter: f / F_s while stuck, a_rel + 1 or a_rel - 1 while sliding";
+  Real sa "Curve parameter: the force (in N) while stuck, the sliding acceleration (in m/s2) while sliding";
   Integer mode(start = 0) "0 stuck, 1 forward, -1 backward, 2 and -2 starting";
 equation
   v_rel = der(s_rel);
   a_rel = der(v_rel);
-  mode = if pre(mode) == 0 then (if v_rel > v_small then 1 elseif v_rel < -v_small then -1 elseif sa > 1 then 2 elseif sa < -1 then -2 else 0)
-    elseif pre(mode) == 2 then (if v_rel > 0 then 1 elseif sa < 1 then 0 else 2)
-    elseif pre(mode) == -2 then (if v_rel < 0 then -1 elseif sa > -1 then 0 else -2)
+  mode = if pre(mode) == 0 then (if v_rel > v_small then 1 elseif v_rel < -v_small then -1 elseif sa * unit_f > F_s then 2 elseif sa * unit_f < -F_s then -2 else 0)
+    elseif pre(mode) == 2 then (if v_rel > 0 then 1 elseif sa < 0 then 0 else 2)
+    elseif pre(mode) == -2 then (if v_rel < 0 then -1 elseif sa > 0 then 0 else -2)
     elseif pre(mode) == 1 then (if v_rel < 0 then 0 else 1)
     else (if v_rel > 0 then 0 else -1);
-  a_rel = if mode == 0 then 0 elseif mode > 0 then sa - 1 else sa + 1;
-  f = if mode == 0 then F_s * sa elseif mode > 0 then F_c + d * v_rel else -F_c + d * v_rel;
+  a_rel = if mode == 0 then 0 else sa * unit_a;
+  f = if mode == 0 then sa * unit_f elseif mode > 0 then F_c + d * v_rel else -F_c + d * v_rel;
   annotation(icon = "friction", label = F_s, domain = "translational");
 end Friction;
 
@@ -480,22 +552,95 @@ model RotationalFriction "Dry friction between two flanges (a bearing, a brake h
   parameter Real tau_c(unit = "N.m") = 0.8 "Sliding (Coulomb) friction";
   parameter Real d(unit = "N.m.s/rad") = 0 "Viscous friction";
   parameter Real w_small(unit = "rad/s") = 1e-6 "Slip speed above which it slips from the start (it starts stuck below)";
+  constant Real unit_tau(unit = "N.m") = 1;
+  constant Real unit_a(unit = "rad/s2") = 1;
   Real w_rel(unit = "rad/s") "Slip speed";
   Real a_rel(unit = "rad/s2") "Slip acceleration";
-  Real sa "Curve parameter: tau / tau_s while stuck, a_rel + 1 or a_rel - 1 while slipping";
+  Real sa "Curve parameter: the torque (in N.m) while stuck, the slip acceleration (in rad/s2) while slipping";
   Integer mode(start = 0) "0 stuck, 1 forward, -1 backward, 2 and -2 starting";
 equation
   w_rel = der(phi_rel);
   a_rel = der(w_rel);
-  mode = if pre(mode) == 0 then (if w_rel > w_small then 1 elseif w_rel < -w_small then -1 elseif sa > 1 then 2 elseif sa < -1 then -2 else 0)
-    elseif pre(mode) == 2 then (if w_rel > 0 then 1 elseif sa < 1 then 0 else 2)
-    elseif pre(mode) == -2 then (if w_rel < 0 then -1 elseif sa > -1 then 0 else -2)
+  mode = if pre(mode) == 0 then (if w_rel > w_small then 1 elseif w_rel < -w_small then -1 elseif sa * unit_tau > tau_s then 2 elseif sa * unit_tau < -tau_s then -2 else 0)
+    elseif pre(mode) == 2 then (if w_rel > 0 then 1 elseif sa < 0 then 0 else 2)
+    elseif pre(mode) == -2 then (if w_rel < 0 then -1 elseif sa > 0 then 0 else -2)
     elseif pre(mode) == 1 then (if w_rel < 0 then 0 else 1)
     else (if w_rel > 0 then 0 else -1);
-  a_rel = if mode == 0 then 0 elseif mode > 0 then sa - 1 else sa + 1;
-  tau = if mode == 0 then tau_s * sa elseif mode > 0 then tau_c + d * w_rel else -tau_c + d * w_rel;
+  a_rel = if mode == 0 then 0 else sa * unit_a;
+  tau = if mode == 0 then sa * unit_tau elseif mode > 0 then tau_c + d * w_rel else -tau_c + d * w_rel;
   annotation(icon = "rotational_friction", label = tau_s, domain = "rotational");
 end RotationalFriction;
+
+model Brake "Brake: a shaft (flange_a and flange_b are one rigid shaft) held against the housing by a normal force fn = fn_max f_normalized from a signal; it holds until the torque exceeds peak mu cgeo fn, then slips against mu cgeo fn; no force (fn <= 0), no friction"
+  RotFlange flange_a, flange_b;
+  input Real f_normalized "Normal force over fn_max (0 to 1)";
+  parameter Real mu = 0.5 "Sliding friction coefficient";
+  parameter Real peak = 1.1 "Static over sliding friction (1 or more)";
+  parameter Real cgeo(unit = "m") = 0.1 "Geometry: torque = cgeo mu fn (the mean radius times the number of friction surfaces)";
+  parameter Real fn_max(unit = "N") = 100 "Normal force at f_normalized = 1";
+  parameter Real w_small(unit = "rad/s") = 1e-6 "Speed above which it slips from the start (it starts held below)";
+  constant Real unit_tau(unit = "N.m") = 1;
+  constant Real unit_a(unit = "rad/s2") = 1;
+  Real phi(unit = "rad") "Angle of the shaft";
+  Real w(unit = "rad/s") "Speed of the shaft";
+  Real a(unit = "rad/s2") "Acceleration of the shaft";
+  Real fn(unit = "N") "Normal force";
+  Real tau(unit = "N.m") "Friction torque, against the speed";
+  Real sa "Curve parameter: the torque (in N.m) while held, the acceleration (in rad/s2) while slipping or free";
+  Boolean free "No normal force";
+  Integer mode(start = 0) "0 held, 1 forward, -1 backward, 2 and -2 starting, 3 free";
+equation
+  phi = flange_a.phi;
+  phi = flange_b.phi;
+  w = der(phi);
+  a = der(w);
+  flange_a.tau + flange_b.tau = tau;
+  fn = fn_max * f_normalized;
+  free = fn <= 0;
+  mode = if free then 3
+    elseif pre(mode) == 3 then (if w > w_small then 1 elseif w < -w_small then -1 else 0)
+    elseif pre(mode) == 0 then (if w > w_small then 1 elseif w < -w_small then -1 elseif sa * unit_tau > peak * mu * cgeo * fn then 2 elseif sa * unit_tau < -peak * mu * cgeo * fn then -2 else 0)
+    elseif pre(mode) == 2 then (if w > 0 then 1 elseif sa < 0 then 0 else 2)
+    elseif pre(mode) == -2 then (if w < 0 then -1 elseif sa > 0 then 0 else -2)
+    elseif pre(mode) == 1 then (if w < 0 then 0 else 1)
+    else (if w > 0 then 0 else -1);
+  a = if mode == 0 then 0 else sa * unit_a;
+  tau = if mode == 0 then sa * unit_tau elseif mode == 3 then 0 elseif mode > 0 then mu * cgeo * fn else -mu * cgeo * fn;
+  annotation(icon = "brake", label = fn_max, domain = "rotational");
+end Brake;
+
+model Clutch "Clutch: friction between two shafts pressed together by a normal force fn = fn_max f_normalized from a signal; they turn together until the torque exceeds peak mu cgeo fn, then slip against mu cgeo fn; no force (fn <= 0), no torque"
+  extends PartialRotCompliant;
+  input Real f_normalized "Normal force over fn_max (0 to 1)";
+  parameter Real mu = 0.5 "Sliding friction coefficient";
+  parameter Real peak = 1.1 "Static over sliding friction (1 or more)";
+  parameter Real cgeo(unit = "m") = 0.1 "Geometry: torque = cgeo mu fn (the mean radius times the number of friction surfaces)";
+  parameter Real fn_max(unit = "N") = 100 "Normal force at f_normalized = 1";
+  parameter Real w_small(unit = "rad/s") = 1e-6 "Slip speed above which it slips from the start (it starts engaged below)";
+  constant Real unit_tau(unit = "N.m") = 1;
+  constant Real unit_a(unit = "rad/s2") = 1;
+  Real w_rel(unit = "rad/s") "Slip speed";
+  Real a_rel(unit = "rad/s2") "Slip acceleration";
+  Real fn(unit = "N") "Normal force";
+  Real sa "Curve parameter: the torque (in N.m) while engaged, the slip acceleration (in rad/s2) while slipping or open";
+  Boolean free "No normal force (open)";
+  Integer mode(start = 0) "0 engaged, 1 forward, -1 backward, 2 and -2 starting, 3 open";
+equation
+  w_rel = der(phi_rel);
+  a_rel = der(w_rel);
+  fn = fn_max * f_normalized;
+  free = fn <= 0;
+  mode = if free then 3
+    elseif pre(mode) == 3 then (if w_rel > w_small then 1 elseif w_rel < -w_small then -1 else 0)
+    elseif pre(mode) == 0 then (if w_rel > w_small then 1 elseif w_rel < -w_small then -1 elseif sa * unit_tau > peak * mu * cgeo * fn then 2 elseif sa * unit_tau < -peak * mu * cgeo * fn then -2 else 0)
+    elseif pre(mode) == 2 then (if w_rel > 0 then 1 elseif sa < 0 then 0 else 2)
+    elseif pre(mode) == -2 then (if w_rel < 0 then -1 elseif sa > 0 then 0 else -2)
+    elseif pre(mode) == 1 then (if w_rel < 0 then 0 else 1)
+    else (if w_rel > 0 then 0 else -1);
+  a_rel = if mode == 0 then 0 else sa * unit_a;
+  tau = if mode == 0 then sa * unit_tau elseif mode == 3 then 0 elseif mode > 0 then mu * cgeo * fn else -mu * cgeo * fn;
+  annotation(icon = "clutch", label = fn_max, domain = "rotational");
+end Clutch;
 
 model AngularSpeedSource "Turns a flange at the angular speed of a signal, followed through a first-order filter of cut-off f_crit (an ideal speed-controlled motor)"
   RotFlange flange;
@@ -511,6 +656,32 @@ equation
   der(w) = (w_ref - w) * 2 * 3.141592653589793 * f_crit;
   annotation(icon = "angular_speed_source", domain = "rotational");
 end AngularSpeedSource;
+
+model SineTorque "Sine torque source: offset + tau0 sin(2 pi f (time - startTime) + phase) from startTime, offset before"
+  RotFlange flange;
+  Real tau(unit = "N.m") "Torque on the flange in the positive direction";
+  parameter Real tau0(unit = "N.m") = 1 "Amplitude";
+  parameter Real f(unit = "Hz") = 1 "Frequency";
+  parameter Real phase(unit = "rad") = 0 "Phase";
+  parameter Real offset(unit = "N.m") = 0 "Offset";
+  parameter Real startTime(unit = "s") = 0 "Start time";
+equation
+  flange.tau = -tau;
+  tau = offset + (if time < startTime then 0 else tau0 * sin(2 * 3.141592653589793 * f * (time - startTime) + phase));
+  annotation(icon = "sine_torque", label = f, domain = "rotational");
+end SineTorque;
+
+model StepTorque "Step torque source: offset before startTime, offset + tau0 from startTime on"
+  RotFlange flange;
+  Real tau(unit = "N.m") "Torque on the flange in the positive direction";
+  parameter Real tau0(unit = "N.m") = 1 "Height of the step";
+  parameter Real offset(unit = "N.m") = 0 "Offset";
+  parameter Real startTime(unit = "s") = 0 "Time of the step";
+equation
+  flange.tau = -tau;
+  tau = offset + (if time < startTime then 0 else tau0);
+  annotation(icon = "step_torque", label = tau0, domain = "rotational");
+end StepTorque;
 
 model Torque "Torque on a flange, from a signal"
   RotFlange flange;

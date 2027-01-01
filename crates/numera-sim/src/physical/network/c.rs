@@ -264,7 +264,7 @@ fn steps_c(s: &mut String, name: &str, helper: &str, steps: &[Step]) {
             Step::Assign(slot, t) => {
                 let _ = writeln!(body, "    v[{slot}] = {};", t.to_c(&v));
             }
-            Step::Linear { slots, a, b } => {
+            Step::Linear { slots, a, b, .. } => {
                 let n = slots.len();
                 let _ = writeln!(body, "    {{\n        real_t A[{}], r[{n}];", n * n);
                 for (k, t) in a.iter().enumerate() {
@@ -279,7 +279,7 @@ fn steps_c(s: &mut String, name: &str, helper: &str, steps: &[Step]) {
                 }
                 let _ = writeln!(body, "    }}");
             }
-            Step::Newton { slots, f, jac } => {
+            Step::Newton { slots, f, jac, .. } => {
                 let n = slots.len();
                 let (fname, jname) = (format!("{helper}_f{q}"), format!("{helper}_j{q}"));
                 let _ = writeln!(helpers, "static void {fname}(const real_t *v, real_t *f)\n{{");

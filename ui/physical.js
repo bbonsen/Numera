@@ -74,6 +74,11 @@
     voltage_source: { w: 40, h: 60, ports: upright(40, 60), body: roundUpright(40, 60) + path(`M17,22 h6 M20,19 v6 M17,39 h6`) },
     signal_voltage: { w: 40, h: 60, ports: upright(40, 60), ins: [[0, 30, L]], body: path(`M0,30 H6`) + roundUpright(40, 60) + path(`M17,22 h6 M20,19 v6 M17,39 h6`) },
     current_source: { w: 40, h: 60, ports: upright(40, 60), body: roundUpright(40, 60) + path(`M20,20 V39 M15,34 L20,40 L25,34`) },
+    // sources that follow time: a sine or a step in the circle, the polarity or the arrow beside it
+    sine_voltage: { w: 40, h: 60, ports: upright(40, 60), body: roundUpright(40, 60) + path(`M12,30 q4,-9 8,0 t8,0 M31,14 h6 M34,11 v6`) },
+    step_voltage: { w: 40, h: 60, ports: upright(40, 60), body: roundUpright(40, 60) + path(`M12,35 h8 v-10 h8 M31,14 h6 M34,11 v6`) },
+    sine_current: { w: 40, h: 60, ports: upright(40, 60), body: roundUpright(40, 60) + path(`M12,30 q4,-9 8,0 t8,0 M36,8 V18 M33,15 L36,19 L39,15`) },
+    step_current: { w: 40, h: 60, ports: upright(40, 60), body: roundUpright(40, 60) + path(`M12,35 h8 v-10 h8 M36,8 V18 M33,15 L36,19 L39,15`) },
     signal_current: { w: 40, h: 60, ports: upright(40, 60), ins: [[0, 30, L]], body: path(`M0,30 H6`) + roundUpright(40, 60) + path(`M20,20 V39 M15,34 L20,40 L25,34`) },
     voltmeter: { w: 40, h: 60, ports: upright(40, 60), outs: [[40, 30, R]], body: roundUpright(40, 60, 13) + path(`M33,30 H40`), texts: [[20, 30, "V"]] },
     ammeter: { w: 80, h: 40, ports: pins(80, 40), outs: [[40, 40, B]], body: roundOnLine(80, 40, 13) + path(`M40,33 V40`), texts: [[40, 20, "A"]] },
@@ -145,6 +150,16 @@
       w: 80, h: 50, ports: flanges(80, 50),
       body: path(`M0,25 H30 M50,25 H80`, "thick") + `<rect class="sym fill" x="30" y="5" width="9" height="40"/><rect class="sym fill" x="41" y="5" width="9" height="40"/>`,
     },
+    // a shaft through two pads held by the housing (hatched), pressed from the signal above
+    brake: {
+      w: 80, h: 60, ports: { flange_a: [0, 30, L], flange_b: [80, 30, R] }, ins: [[40, 0, T]],
+      body: path(`M0,30 H80`, "thick") + `<rect class="sym fill" x="30" y="16" width="20" height="9"/><rect class="sym fill" x="30" y="35" width="20" height="9"/>` + path(`M40,0 V16 M26,52 H54 M30,52 l-4,4 M40,52 l-4,4 M50,52 l-4,4 M40,44 V52`),
+    },
+    // two friction plates, pressed together from the signal above
+    clutch: {
+      w: 80, h: 60, ports: { flange_a: [0, 30, L], flange_b: [80, 30, R] }, ins: [[40, 0, T]],
+      body: path(`M0,30 H33 M47,30 H80`, "thick") + `<rect class="sym fill" x="33" y="12" width="6" height="36"/><rect class="sym fill" x="41" y="12" width="6" height="36"/>` + path(`M40,0 V6 M30,6 H50 M30,6 V10 M50,6 V10`),
+    },
     angular_speed_source: {
       w: 60, h: 40, ports: { flange: [60, 20, R] }, ins: [[0, 20, L]],
       body: path(`M0,20 H14`) + `<rect class="sym fill" x="14" y="6" width="30" height="28" rx="2"/>` + path(`M44,20 H60`, "thick"), texts: [[29, 20, "ω"]],
@@ -152,6 +167,16 @@
     torque: {
       w: 60, h: 40, ports: { flange: [60, 20, R] }, ins: [[0, 20, L]],
       body: path(`M0,20 H14`) + path(`M20,29 A11,11 0 1 1 40,29`) + `<path class="sym solid" d="M35,26 L43,33 L44,23 Z"/>` + path(`M46,20 H60`, "thick"),
+    },
+    sine_force: { w: 60, h: 30, ports: { flange: [60, 15, R] }, body: path(`M2,15 q4,-9 8,0 t8,0`) + path(`M20,15 H44`, "thick") + `<path class="sym solid" d="M40,7 L56,15 L40,23 Z"/>` + path(`M56,15 H60`) },
+    step_force: { w: 60, h: 30, ports: { flange: [60, 15, R] }, body: path(`M2,20 h8 v-10 h8`) + path(`M20,15 H44`, "thick") + `<path class="sym solid" d="M40,7 L56,15 L40,23 Z"/>` + path(`M56,15 H60`) },
+    sine_torque: {
+      w: 60, h: 40, ports: { flange: [60, 20, R] },
+      body: path(`M0,20 q3,-8 6,0 t6,0`) + path(`M20,29 A11,11 0 1 1 40,29`) + `<path class="sym solid" d="M35,26 L43,33 L44,23 Z"/>` + path(`M46,20 H60`, "thick"),
+    },
+    step_torque: {
+      w: 60, h: 40, ports: { flange: [60, 20, R] },
+      body: path(`M0,25 h6 v-10 h6`) + path(`M20,29 A11,11 0 1 1 40,29`) + `<path class="sym solid" d="M35,26 L43,33 L44,23 Z"/>` + path(`M46,20 H60`, "thick"),
     },
     // a torque that follows the speed: a fan's blades
     speed_torque: {

@@ -80,7 +80,7 @@ pub fn catalog() -> serde_json::Value {
                 "variables": c.vars.iter().filter(|v| v.prefix != lang::Prefix::Input).map(sig)
                     .chain(c.ports.iter().flat_map(|p| p.vars.iter().map(move |v| json!({ "name": format!("{}.{}", p.name, v.name), "unit": v.unit }))))
                     .collect::<Vec<_>>(),
-                "params": c.params.iter().map(|p| json!({
+                "params": c.params.iter().filter(|p| !p.constant).map(|p| json!({
                     "name": p.name,
                     "default": p.default.as_ref().map(|d| number(d).map_or_else(|| json!(d.to_string()), |x| json!(x))),
                     "unit": p.unit,
@@ -206,6 +206,9 @@ pub fn lower(model: &Model) -> Result<Model, String> {
     let mut n_net = 0;
     // tap blocks and their networks
     let mut taps: Vec<(Block, String)> = Vec::new();
+    // the clocks of networks that read `time`, and their connections
+    let mut clocks: Vec<Block> = Vec::new();
+    let mut clock_conns: Vec<(String, String)> = Vec::new();
     for members in groups.values() {
         let mut net_id;
         loop {
@@ -281,6 +284,34 @@ pub fn lower(model: &Model) -> Result<Model, String> {
         // like an integrator there: its states move all the time with the inputs held from the
         // latest trigger, its modes switch when they must, and its outputs are taken at the
         // triggers
+        // `time` in its equations: the last input, from a ramp of slope 1 (exactly t, in the
+        // simulation and in C); in a triggered subsystem the inputs are held between the
+        // triggers, and time must not be
+        if net.uses_time {
+            let triggered = first.cond.as_ref().and_then(|c| model.blocks.iter().find(|b| &b.id == c)).is_some_and(|b| matches!(&b.kind, BlockKind::Condition { control, .. } if control.has_trigger()));
+            if triggered {
+                let user = comps.iter().find(|(_, c, _)| c.equations.iter().any(|eq| eq.lhs.uses(&|n| n == "time") || eq.rhs.uses(&|n| n == "time"))).map_or(first.id.as_str(), |(b, _, _)| b.id.as_str());
+                return Err(format!(
+                    "{}: its equations use `time`, and it is in a triggered subsystem, whose network sees its inputs held between the triggers; move the source out of the triggered subsystem and drive it from there",
+                    user.replace(PATH_SEP, "/")
+                ));
+            }
+            let mut k = 0;
+            let clock_id = loop {
+                let id = format!("{net_id}_time{}", if k == 0 { String::new() } else { k.to_string() });
+                if !taken.contains(id.as_str()) {
+                    break id;
+                }
+                k += 1;
+            };
+            let mut cb = Block::new(&clock_id, BlockKind::Ramp { slope: 1.0, start: 0.0 });
+            cb.pos = first.pos;
+            clock_conns.push((format!("{clock_id}:1"), format!("{net_id}:{}", ni + 1)));
+            if let Some(t) = &tap_id {
+                clock_conns.push((format!("{clock_id}:1"), format!("{t}:{}", ni + 1)));
+            }
+            clocks.push(cb);
+        }
         let net = Arc::new(net);
         let mut nb = Block::new(&net_id, BlockKind::PhysicalNetwork(net.clone()));
         nb.pos = first.pos;
@@ -305,6 +336,7 @@ pub fn lower(model: &Model) -> Result<Model, String> {
     for (tb, _) in &taps {
         blocks.push(tb.clone());
     }
+    blocks.extend(clocks);
     let mut connections = Vec::with_capacity(model.connections.len());
     for (src, dst) in &model.connections {
         let (sid, sp) = split_port(src);
@@ -329,6 +361,7 @@ pub fn lower(model: &Model) -> Result<Model, String> {
         connections.push((src, dst));
     }
     connections.extend(tap_conns);
+    connections.extend(clock_conns);
     // linearization points on component outputs and probes name the network's outputs
     let mut linearization = model.linearization.clone();
     for lp in &mut linearization {

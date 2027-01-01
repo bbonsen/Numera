@@ -214,3 +214,68 @@ fn several_experiments_share_parameters_and_fit_their_initial_conditions() {
     // the experiments' workspace values are not left behind
     assert_eq!(n("vin"), 0.0);
 }
+
+/// Missing samples (NaN, as a recorded point has before its first message) are left out of the
+/// fit and of the fit percentage; an infinite one is still refused.
+#[test]
+fn missing_samples_are_left_out() {
+    let (mut it, path) = setup(0.0);
+    it.eval("wm(1:5) = NaN; wm(40:44) = NaN; data = struct(\"t\", tt, \"w\", wm);").unwrap();
+    it.eval(&format!(r#"[p, info] = simfit("{path}", data, struct("J", [1e-3 1e-5 1e-1], "b", [1e-3 0 1e-1])); J = p.J; b = p.b; fit = info.fit.w;"#)).unwrap();
+    let (j, b, fit) = (num(&it, "J"), num(&it, "b"), num(&it, "fit"));
+    assert!((j / 2e-3 - 1.0).abs() < 1e-5 && (b / 4e-4 - 1.0).abs() < 1e-4, "J = {j}, b = {b}");
+    assert!(fit > 99.99, "fit {fit}");
+    it.eval("wm(7) = Inf; data = struct(\"t\", tt, \"w\", wm);").unwrap();
+    let e = it.eval(&format!(r#"p = simfit("{path}", data, struct("J", [1e-3 1e-5 1e-1]));"#)).unwrap_err().to_string();
+    assert!(e.contains("infinite"), "{e}");
+}
+
+/// A parameter that fits to 0 with a tiny standard deviation is not called poorly determined
+/// (the test compares the deviation with the parameter's scale there, not with 0).
+#[test]
+fn a_parameter_that_fits_to_zero_is_not_poorly_determined() {
+    let (mut it, path) = setup(0.0);
+    it.eval(&format!(
+        r#"[p, info] = simfit("{path}", data, struct("J", [1e-3 1e-5 1e-1], "b", [1e-3 0 1e-1], "w0", [0 -10 10])); w0 = p.w0;
+           poor = any(cellfun(@(s) ~isempty(strfind(s, "poorly")), info.notes));"#
+    ))
+    .unwrap();
+    assert!(num(&it, "w0").abs() < 1e-6, "w0 = {}", num(&it, "w0"));
+    assert_eq!(num(&it, "poor"), 0.0);
+}
+
+/// A recorded live run: the knob was moved during it, and its column drives the knob in the
+/// fit (held between samples), so the gain behind it is found.
+#[test]
+fn a_recorded_control_drives_its_block_in_the_fit() {
+    let model = r#"{"name":"knobfit","dt":0.01,"t_end":2,"solver":"rk4","init":"k = 1;",
+      "blocks":[{"id":"u","type":"knob","value":0,"min":-5,"max":5},{"id":"g","type":"gain","k":"k"},{"id":"I","type":"integrator","x0":0},{"id":"y","type":"scope"}],
+      "connections":[["u","g"],["g","I"],["I","y"]]}"#;
+    let file = std::env::temp_dir().join(format!("numera_simfit_knob_{}.nsim", std::process::id()));
+    std::fs::write(&file, model).unwrap();
+    let path = file.display().to_string().replace('\\', "/");
+    let mut it = Interpreter::new();
+    numera_sim::register(&mut it);
+    // u: 0, then 1 from 0.5 s, then −2 from 1.2 s (its first sample missing); y from the same
+    // model with k = 3 and u played from a table, as the knob was moved
+    let t: Vec<f64> = (0..=200).map(|k| k as f64 * 0.01).collect();
+    let u: Vec<f64> = t.iter().map(|&t| if t >= 1.2 - 1e-9 { -2.0 } else if t >= 0.5 - 1e-9 { 1.0 } else { 0.0 }).collect();
+    let rows: Vec<serde_json::Value> = t.iter().zip(&u).skip(1).map(|(t, u)| serde_json::json!([t, u])).collect();
+    let mut played: serde_json::Value = serde_json::from_str(model).unwrap();
+    played["blocks"][0] = serde_json::json!({"id": "u", "type": "from_workspace", "data": rows, "interp": "previous"});
+    let m = numera_sim::prepare_model_setting(&played, &mut it, None, &[("k".into(), 3.0)]).unwrap();
+    let r = numera_sim::simulate(&m).unwrap();
+    let col = |v: &[f64]| Value::Num(numera_core::matrix::Matrix::new(v.len(), 1, v.to_vec()));
+    let mut um = u.clone();
+    um[0] = f64::NAN;
+    it.set_var("t", col(&t));
+    it.set_var("u", col(&um));
+    it.set_var("y", col(&r.signals["y"]));
+    it.eval(r#"data = struct("t", t, "u", u, "y", y);"#).unwrap();
+    it.eval(&format!(r#"[p, info] = simfit("{path}", data, struct("k", [1 0.1 10]), struct("outputs", {{"y"}})); k = p.k; fit = info.fit.y;"#)).unwrap();
+    let (k, fit) = (num(&it, "k"), num(&it, "fit"));
+    assert!((k - 3.0).abs() < 1e-6, "k = {k}");
+    assert_eq!(r.t.len(), t.len());
+    assert!(fit > 99.99, "fit {fit}");
+    let _ = std::fs::remove_file(&file);
+}

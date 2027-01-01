@@ -144,6 +144,22 @@ fn example_slider_crank() {
     assert!(*r.signals["crank_angle"].last().unwrap() > 15.0);
 }
 
+/// The same compiled slider crank simulated twice gives the same numbers: each run starts the
+/// network's Newton iterations from the guesses it was built with, not from where the last run
+/// left them (which moved the crank's angle by whole turns and the signals by 2e-7).
+#[test]
+fn a_compiled_model_simulates_the_same_twice() {
+    let m = load_model(&format!("{}/../../examples/slider_crank.nsim", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let c = Compiled::new(&m).unwrap();
+    let (a, xa, _) = numera_sim::engine::simulate_final(&c).unwrap();
+    let (b, xb, _) = numera_sim::engine::simulate_final(&c).unwrap();
+    assert_eq!(a.t, b.t);
+    assert_eq!(xa, xb);
+    for (k, v) in &a.signals {
+        assert_eq!(v, &b.signals[k], "{k}");
+    }
+}
+
 /// A wheel rolling down a slope without slipping: s'' = -g sin α / (1 + J / (m R²)), and the
 /// ground holds it with the normal force m g cos α.
 #[test]

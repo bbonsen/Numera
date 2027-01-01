@@ -1757,6 +1757,48 @@ fn generated_c_matches_simulation_msl_components() {
     }
 }
 
+/// Round 16: sources that read `time` (sine and step voltage, current, force and torque) in
+/// generated C, with a step between the steps and one on a step.
+#[test]
+fn generated_c_matches_simulation_time_sources() {
+    for solver in ["rk4", "ros2"] {
+        let json = r#"{"name":"time16","dt":0.001,"t_end":0.5,"solver":"SOLVER",
+          "blocks":[{"id":"V","type":"SineVoltage","V":3,"f":5,"phase":0.3,"offset":0.5,"startTime":0.0125},{"id":"R","type":"Resistor","R":100},{"id":"C","type":"Capacitor","C":1e-3},
+            {"id":"I","type":"StepCurrent","I":0.01,"offset":-0.002,"startTime":0.2},{"id":"GND","type":"Ground"},{"id":"VM","type":"VoltageSensor"},
+            {"id":"FS","type":"StepForce","F":4,"startTime":0.1},{"id":"FW","type":"SineForce","F":1,"f":3},{"id":"M","type":"Mass","m":2},{"id":"D","type":"Damper","d":1},{"id":"FX","type":"Fixed"},{"id":"P","type":"PositionSensor"},
+            {"id":"TS","type":"StepTorque","tau0":1,"offset":0.2,"startTime":0.3},{"id":"TW","type":"SineTorque","tau0":0.5,"f":2},{"id":"J","type":"Inertia","J":0.25},{"id":"W","type":"AngularSpeedSensor"},
+            {"id":"vc","type":"outport"},{"id":"s","type":"outport"},{"id":"w","type":"outport"}],
+          "connections":[["VM","vc"],["P","s"],["W","w"]],
+          "links":[["V.p","R.p"],["R.n","C.p"],["C.n","GND.p"],["V.n","GND.p"],["I.p","GND.p"],["I.n","C.p"],["VM.p","C.p"],["VM.n","GND.p"],
+            ["FS.flange","M.flange_a"],["FW.flange","M.flange_a"],["M.flange_b","D.flange_a"],["D.flange_b","FX.flange"],["P.flange","M.flange_b"],
+            ["TS.flange","J.flange_a"],["TW.flange","J.flange_a"],["W.flange","J.flange_b"]]}"#;
+        let m = parse_model(&json.replace("SOLVER", solver)).unwrap();
+        let r = simulate(&m).unwrap();
+        assert!(r.signals["w"].last().unwrap().abs() > 0.5, "the inertia turns");
+        check_sil(&m, &format!("time16_{solver}"));
+    }
+}
+
+/// Round 16: a brake and a clutch on a motor's shafts, the force on and off by pulses (free
+/// at zero force), in generated C.
+#[test]
+fn generated_c_matches_simulation_brake_and_clutch() {
+    for solver in ["rk4", "ros2"] {
+        let json = r#"{"name":"brake16","dt":0.0005,"t_end":3,"solver":"SOLVER",
+          "blocks":[{"id":"tq","type":"constant","value":2},{"id":"T","type":"Torque"},{"id":"J1","type":"Inertia","J":0.5},
+            {"id":"K","type":"Clutch","mu":0.5,"cgeo":0.1,"fn_max":100},{"id":"J2","type":"Inertia","J":0.2},
+            {"id":"B","type":"Brake","mu":0.4,"cgeo":0.1,"fn_max":50},{"id":"pc","type":"pulse","amplitude":1,"period":1,"duty":0.6},
+            {"id":"pb","type":"pulse","amplitude":0.8,"period":0.75,"duty":0.3,"delay":0.2},
+            {"id":"W1","type":"AngularSpeedSensor"},{"id":"W2","type":"AngularSpeedSensor"},{"id":"w1","type":"outport"},{"id":"w2","type":"outport"}],
+          "connections":[["tq","T"],["pc","K"],["pb","B"],["W1","w1"],["W2","w2"]],
+          "links":[["T.flange","J1.flange_a"],["J1.flange_b","K.flange_a"],["K.flange_b","J2.flange_a"],["J2.flange_b","B.flange_a"],["W1.flange","J1.flange_a"],["W2.flange","B.flange_b"]]}"#;
+        let m = parse_model(&json.replace("SOLVER", solver)).unwrap();
+        let r = simulate(&m).unwrap();
+        assert!(r.signals["w1"].last().unwrap() > &1.0, "the motor turns");
+        check_sil(&m, &format!("brake16_{solver}"));
+    }
+}
+
 /// The pneumatic example (a 5/2 valve, a double-acting cylinder, end stops): gas chambers with
 /// choked and subsonic orifices, temperatures that follow compression, in generated C.
 #[test]
