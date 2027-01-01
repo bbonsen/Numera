@@ -2377,17 +2377,40 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   The inputs come from `record::replay` of the model with an extra outport on every signal the C
   takes (an `Io` port's block output, or the inport's own block) or gives (the source of a hardware
   output's input or a `live_out`'s), so the C gets exactly what the simulator's blocks gave and
-  is compared step by step with what they put out. Recordings with parameter changes are refused.
-  A double-precision model agrees bit for bit (test `tests/replay.rs`).
+  is compared step by step with what they put out. Parameter changes in the recording (whole
+  models at a step) are applied the way live tuning applies them: the C is made with `tuning`
+  on, each changed model goes through the same lowering, and its code version (the number
+  `generate_versioned_with` gives apart from the tunable values, which the board's tuning checks)
+  must equal the original's. Then the tunable values that differ are written into `<name>_P`
+  before the step after the change, followed by `<name>_params_changed()`. The recording is
+  replayed in the simulator with the tap outports added to its changed models as well, since
+  the runner takes a change only with the same layout. Bus ports are filled and read per leaf
+  (`port_struct`), converted to each field's data type as the desktop board's `ports_in` does.
+  A double-precision model agrees bit for bit, also across parameter changes (tests
+  `tests/replay.rs`).
 - **Single precision** (`tests/single_precision.rs`): the pneumatic example (ROS2), a hydraulic
   network solved by Newton's method and a `pdeReduce` state-space model in `float` stay within
   1.5e-4, 1e-4 and 2.3e-5 of their largest values. Two constants were sized for double: the ROS2
   Jacobian's difference step (`codegen.rs`; in float the step vanished and the matrix was singular)
   and the Newton convergence test (`physical/network/c.rs`, 1e-12, which float cannot reach); both
-  now depend on `sizeof(real_t)` and are unchanged in double. Still open: the generated C writes
-  constants as `double` literals and calls `sqrt`/`pow` in double, so a `float` build promotes to
-  double in many places (`-Wdouble-promotion`: 406 in the pneumatic example, 65 in the reduced
-  plate), which a Cortex-M4F computes in software.
+  now depend on `sizeof(real_t)` and are unchanged in double. The C of a single-precision target
+  is float throughout: `generate_versioned_with` sets a thread-local `FloatScope` for the whole
+  generation (dropped at the end, also on an error), and the emitters ask it: `c_real` writes a
+  constant with `f` (beyond float's range `INFINITY`), `c_math` picks `sqrtf`/`powf`/…, and
+  `c_float_text` converts text written in C once for both (the network, tape and chart C, MATLAB
+  Function blocks, the helpers) lexically: it adds `f` to real literals and to the math calls it
+  knows, and leaves strings, comments, integers, hexadecimal and suffixed numbers and a literal
+  after `(double)` alone (a literal float cannot hold becomes `INFINITY` or `0.0f`). Double stays,
+  cast explicitly, for time (`c_time`, `c_time_var`: a chart's timers), lookup breakpoints and the
+  whole-number bus conversion. A chart's entry times go to `static double CT[]` at `XD`'s places
+  (`chart::entry_time`, copied along with the chart's pending state by `chart::c_copy_state`):
+  kept in `real_t`, they would be rounded to float's step, 8 ms at 1e5 s, and `after(0.03)` at
+  dt 10 ms lasted 3 or 4 steps (test `chart_timers_keep_time_on_a_long_run_in_float`). Outside
+  a single-precision generation every helper returns what it did before, so the C for double is
+  byte for byte the same (checked over 119 example variants). The board projects no longer need
+  `-fsingle-precision-constant` and `tgmath.h` (which also made the time constants float); they
+  build the model with `-Wdouble-promotion`, and the tests build every example in float with
+  `-Werror=double-promotion`.
 - **Test benches** (`firmware/hil.rs`, `numera hil MODEL --dut SUB`): `split` makes three models from one.
   The board's is `from_bench` (serial receive) → the subsystem as it is (fixed point, nesting and
   its hardware blocks kept) → `to_bench` (serial transmit). The bench's is the rest of the model for

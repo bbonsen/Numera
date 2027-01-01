@@ -1949,15 +1949,18 @@ impl Emit<'_> {
             if let Some(ev) = t.event {
                 conds.push(format!("e_{}", info.events[ev].name));
             }
-            let tin = format!("(t - XD[{}])", p + info.off_tin(st));
+            // times in double (also on a single-precision board: see `codegen::c_time`)
+            use crate::codegen::{c_time, c_time_var};
+            let tin = format!("(t - {})", entry_time(p + info.off_tin(st)));
+            let eps = c_time_var("eps");
             if let Some(a) = t.after {
-                conds.push(format!("{tin} >= {} - eps", crate::codegen::c_num(a)));
+                conds.push(format!("{tin} >= {} - {eps}", c_time(a)));
             }
             if let Some(b) = t.before {
-                conds.push(format!("{tin} < {} - eps", crate::codegen::c_num(b)));
+                conds.push(format!("{tin} < {} - {eps}", c_time(b)));
             }
             if let (Some(pd), Some(slot)) = (t.every, t.slot) {
-                conds.push(format!("{tin} >= (XD[{}] + 1.0) * {} - eps", p + info.off_counter(slot), crate::codegen::c_num(pd)));
+                conds.push(format!("{tin} >= ({} + {}) * {} - {eps}", c_time_var(&format!("XD[{}]", p + info.off_counter(slot))), c_time(1.0), c_time(pd)));
             }
             if let (Some(c), Some(slot)) = (t.count, t.slot) {
                 conds.push(format!("XD[{}] >= {c}.0", p + info.off_counter(slot)));
@@ -2015,7 +2018,7 @@ impl Emit<'_> {
     fn enter_self(&self, st: usize, ind: usize, s: &mut String) -> Result<(), String> {
         let info = self.info;
         let pad = "    ".repeat(ind);
-        let _ = writeln!(s, "{pad}{} = 1.0; XD[{}] = t;  /* enter {} */", self.active(st), self.p + info.off_tin(st), self.name(st));
+        let _ = writeln!(s, "{pad}{} = 1.0; {} = t;  /* enter {} */", self.active(st), entry_time(self.p + info.off_tin(st)), self.name(st));
         for t in &info.trans {
             if let (true, Some(slot)) = (t.from == st, t.slot) {
                 let _ = writeln!(s, "{pad}XD[{}] = 0.0;", self.p + info.off_counter(slot));
@@ -2124,6 +2127,23 @@ impl Emit<'_> {
     }
 }
 
+/// Where a state's entry time `XD[k]` is kept in C: in `XD` itself, or on a single-precision board
+/// in `CT[k]`, a `double` array of the same size (`codegen` declares it), as a time in float would
+/// lose the chart's timers after about a day (float's step at 1e5 s is 8 ms).
+pub(crate) fn entry_time(k: usize) -> String {
+    if crate::codegen::in_float() { format!("CT[{k}]") } else { format!("XD[{k}]") }
+}
+
+/// C that copies a chart's `n` state values from `XD[from]` to `XD[to]` (and on a single-precision
+/// board its entry times in `CT`, see [`entry_time`]).
+pub(crate) fn c_copy_state(n: usize, to: usize, from: usize) -> String {
+    if crate::codegen::in_float() {
+        format!("for (j = 0; j < {n}; ++j) {{ XD[{to} + j] = XD[{from} + j]; CT[{to} + j] = CT[{from} + j]; }}")
+    } else {
+        format!("for (j = 0; j < {n}; ++j) XD[{to} + j] = XD[{from} + j];")
+    }
+}
+
 /// C for one chart execution. `base` is the offset of the chart state in `XD` (the
 /// committed copy; the pending copy follows), `ins`/`evs` the C expressions of the data
 /// input elements (one after the other) and input events, `fired` (exact charts) the C
@@ -2141,7 +2161,7 @@ pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[St
     let _ = writeln!(s, "{pad}{{");
     let _ = writeln!(s, "{pad}    int j, nm_pass, nm_q[{MAX_EVENTS}], nm_qh = 0, nm_qn = 0;");
     let _ = writeln!(s, "{pad}    real_t nm_g = 0.0, nm_sn = 0.0;");
-    let _ = writeln!(s, "{pad}    for (j = 0; j < {n}; ++j) XD[{p} + j] = XD[{base} + j];");
+    let _ = writeln!(s, "{pad}    {}", c_copy_state(n, p, base));
     c_decls(info, p, ins, false, &format!("{pad}    "), &mut s);
     for ev in &info.events {
         let _ = writeln!(s, "{pad}    int e_{} = 0;", ev.name);
@@ -2274,12 +2294,13 @@ pub fn emit_c_triggers(info: &ChartInfo, id: &str, base: usize, ins: &[String], 
             }
             Trigger::Timer(j) => {
                 let t = &info.trans[j];
-                let t0 = format!("XD[{}]", base + info.off_tin(t.from));
+                use crate::codegen::{c_time, c_time_var};
+                let t0 = entry_time(base + info.off_tin(t.from));
                 let at = match (t.every, t.slot) {
-                    (Some(pd), Some(slot)) => format!("{t0} + (XD[{}] + 1.0) * {}", base + info.off_counter(slot), crate::codegen::c_num(pd)),
-                    _ => format!("{t0} + {}", crate::codegen::c_num(t.after.unwrap_or(0.0))),
+                    (Some(pd), Some(slot)) => format!("{t0} + ({} + {}) * {}", c_time_var(&format!("XD[{}]", base + info.off_counter(slot))), c_time(1.0), c_time(pd)),
+                    _ => format!("{t0} + {}", c_time(t.after.unwrap_or(0.0))),
                 };
-                format!("({}) ? t - ({at}) : -1.0", on(t.from))
+                format!("({}) ? t - ({at}) : -{}", on(t.from), c_time(1.0))
             }
         };
         let _ = writeln!(s, "{pad}    {z}[{n}] = {v};");

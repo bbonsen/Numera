@@ -44,7 +44,8 @@ impl Tape {
         let mut st: Vec<String> = Vec::new();
         for op in &self.ops {
             match *op {
-                Op::Num(x) => st.push(crate::codegen::c_num(x)),
+                // a float literal on a single-precision board (the rest: `codegen::c_float_text`)
+                Op::Num(x) => st.push(crate::codegen::c_real(x)),
                 Op::Load(s) => st.push(slot(s)),
                 Op::Add(n) | Op::Mul(n) => {
                     let at = st.len() - n as usize;

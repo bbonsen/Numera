@@ -536,9 +536,10 @@ port, local_port: 0 }`; can `{ interface }` (SocketCAN) or `{ port, bitrate: 500
 connection that fails for good (`LiveIo::error`) stops the run. `LiveLinks::new(serial, can,
 read, write)` serves receiving blocks only with `read` and sending blocks only with `write`.
 SocketCAN is tested on a virtual interface (`frames_on_a_virtual_can_interface`: `NUMERA_VCAN`
-names it, default `vcan0`; skipped without one unless `NUMERA_REQUIRE_VCAN=1`). CI sets up
-`vcan0` when its runner can load the `vcan` module, which on GitHub's Azure kernel is in the
-package `linux-modules-extra-$(uname -r)`, not installed there yet: until it is, the test skips.
+names it, default `vcan0`; skipped without one unless `NUMERA_REQUIRE_VCAN=1`). CI's Linux job
+installs `linux-modules-extra-$(uname -r)` (where GitHub's Azure kernel keeps the `vcan` module),
+makes `vcan0` and sets `NUMERA_REQUIRE_VCAN=1`, so the test must pass; when the package for the
+runner's kernel cannot be installed, the test skips and the run shows a warning.
 
 Adapters that need their maker's driver are not there yet. PEAK (PCAN-USB) needs PCANBasic
 (`PCANBasic.dll` on Windows, `libPCBUSB` on macOS) loaded at run time: `CAN_Initialize(channel,
@@ -553,21 +554,49 @@ every step is compared with the simulator: `numera replay model.nsim run.nrec [-
 [--tolerance x]` (needs a C compiler on this computer; exits with an error when an output differs
 by more than 1e-9, or 1e-3 on a single-precision board, of the larger of 1 and its value). The C's
 inputs are what the simulator's blocks gave at each step, so this checks the firmware's arithmetic,
-not its drivers.
+not its drivers. Parameter changes made while recording reach the C through its live-tuning
+parameters before the step after the change; a change live tuning cannot make is refused. Bus
+ports are filled field by field in their data types.
+
+**Single precision is float throughout.** With `"precision": "single"` the generator writes the
+model's C in `float`: constants with `f` (`0.5f`, a value beyond float's range as `INFINITY`), the
+float functions (`sqrtf`, `powf`, `fabsf`, …), also in the physical networks, charts, MATLAB
+Function blocks and the shared helpers. Double stays only where it is meant, cast explicitly: time
+(`(double)K * DT`, a chart's entry times, kept in a `double` array, and its timers), the
+breakpoints of lookup tables, and the conversion to whole-number bus types. So a chart's
+`after(0.03)` still lasts exactly 3 steps of 10 ms after 28 hours (t = 1e5 s), where a float time
+is only good to 8 ms. A signal is float, though: a network that reads `time` gets it as a float
+input, good to about 2^24 steps, and a temperature near 300 K integrated in small steps loses
+increments below float's resolution (about 3e-5 K there). `-Wdouble-promotion` finds no float promoted to double in the
+C of any example (it found 4749 places in 103 of 119 example variants before: 406 in the pneumatic
+example); `tests/single_precision.rs` builds every example this way with
+`-Werror=double-promotion`, and the board projects build the model with `-Wdouble-promotion`. The
+C for double is byte for byte what it was.
 
 Measured on this computer (Apple silicon, `-O2`; a Cortex-M4F is far slower, and computes
-`double` in software), the model's C alone:
+`double` in software), the model's C alone (the time per step varies by about 20% between runs):
 
 | Model | Format | Time per step | Code | Static data | Largest error vs simulator |
 |---|---|---|---|---|---|
-| pneumatic example, ROS2, dt 1e-4 | float | 2.6 µs | 6.8 KB | 860 B | 1.5e-4 |
-| pneumatic example | double | 2.6 µs | 6.5 KB | 1.7 KB | bit for bit |
-| 2-D plate, `pdeReduce` 10 modes, RK4 | float | 0.09 µs | 4.6 KB | 56 B | 2.3e-5 |
-| 2-D plate | double | 0.02 µs | 2.2 KB | 96 B | bit for bit |
+| pneumatic example, ROS2, dt 1e-4 | float | 1.85 µs (3.3 µs with double inside) | 5.9 KB | 860 B | 1.4e-4 |
+| pneumatic example | double | 3.8 µs | 6.5 KB | 1.7 KB | bit for bit |
+| 2-D plate, `pdeReduce` 10 modes, RK4 | float | 0.035 µs (0.095 µs with double inside) | 2.1 KB | 56 B | 2.3e-5 |
+| 2-D plate | double | 0.037 µs | 2.2 KB | 96 B | bit for bit |
 
-In `float` many expressions still go through `double` (`-Wdouble-promotion` counts 406 places in the
-pneumatic example and 65 in the plate: constants written as double literals, `sqrt` and `pow`), so
-on a board the pneumatic example at dt = 1e-4 is unlikely to keep up; not measured on hardware.
+**Estimate: the pneumatic example on a Cortex-M4F at 168 MHz (the Nucleo-F446RE as Numera sets it
+up) takes about 0.3–0.7 ms per step, so it does not keep up with dt = 0.1 ms; it would at about
+dt = 1 ms.** This is an estimate from counting, not a measurement. Counted by running the float C
+with every float operation counted (operations on constants left out, as the compiler folds
+them), per step: 2181 additions, 4070 multiplications, 554 divisions, 306 comparisons, 338 `fabsf`,
+68 `sqrtf` and 204 `powf`, and no conversion between float and double except for the time. Most of
+it is the implicit solver: ROS2 builds its Jacobian from 6 extra derivative evaluations, each of
+which solves the network's algebraic equations with Newton's method. Assumed cycles on the M4F's
+FPU: 1 for an addition, multiplication, comparison or `fabsf`; 14 for a division or a square root;
+150–400 for newlib's `powf` (the float version, as newlib builds for a chip without a double FPU);
+plus 30–100% for loads, stores and branches on everything but `powf`. That gives 7.2k cycles of
+simple operations, 8.7k of divisions and square roots, 31–82k of `powf`: 51–113k cycles, 0.30–0.67
+ms. `powf` is most of it: the flow of the orifices raises pressure ratios to constant powers. Step
+10 of `docs/HARDWARE-CHECKLIST.md` measures it on the board.
 
 `--lockstep` makes the board's timer the only clock: the bench (run with `--lockstep`) takes a step
 whenever the board's outputs of a step have arrived, and answers at once, so the board's next step

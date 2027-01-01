@@ -594,7 +594,8 @@ fn component_cmake(name: &str, plan: &Plan) -> String {
         format!(
             "# signals are 32-bit floats, which the ESP32 computes in hardware
 target_compile_definitions(${{COMPONENT_LIB}} PRIVATE REAL_T=float)
-set_source_files_properties({name}.c PROPERTIES COMPILE_OPTIONS \"-fsingle-precision-constant;-include;tgmath.h\")
+# the model's C is float throughout (float literals, sqrtf, powf); time stays double
+set_source_files_properties({name}.c PROPERTIES COMPILE_OPTIONS \"-Wdouble-promotion\")
 "
         )
     } else {

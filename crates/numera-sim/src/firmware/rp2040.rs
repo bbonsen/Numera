@@ -584,7 +584,8 @@ fn cmake(name: &str, plan: &Plan) -> String {
         format!(
             "# signals are 32-bit floats, which this chip computes faster than 64-bit ones (neither in hardware)
 target_compile_definitions({name}.elf PRIVATE REAL_T=float)
-set_source_files_properties(src/{name}.c PROPERTIES COMPILE_OPTIONS \"-fsingle-precision-constant;-include;tgmath.h\")
+# the model's C is float throughout (float literals, sqrtf, powf); time stays double
+set_source_files_properties(src/{name}.c PROPERTIES COMPILE_OPTIONS \"-Wdouble-promotion\")
 "
         )
     } else {

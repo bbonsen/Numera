@@ -1789,7 +1789,10 @@ the <b>Hardware</b> group: digital and analog inputs, digital and PWM outputs, e
 serial lines of numbers, CAN messages, and devices on the I²C and SPI buses such as converters and sensors. <b>Generate C</b> then makes a
 complete project that builds with CMake: firmware for an STM32 board, or a Linux program for a Raspberry Pi. Its README says how to
 build and start it. Clashes between
-pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>
+pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.
+<b>Number format</b> <i>single</i> (STM32, Pico, ESP32; the STM32 and ESP32 compute float in hardware) makes the model's C compute in
+<code>float</code> throughout: constants such as <code>0.5f</code> and the float functions <code>sqrtf</code>, <code>powf</code> and so on.
+Time stays <code>double</code>, so sources and delays do not drift over long runs, as do the breakpoints of lookup tables.</p>
 <p>Set <b>simulation input</b> on a hardware input to feed it from a model of your machine: the loop closes in the simulator,
 and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nsim</code>.</p>
 <p><b>Encoders.</b> An <b>Encoder</b> counts the two signals A and B of a quadrature encoder; its outputs are the angle in rad (0 at start-up)
@@ -1867,8 +1870,12 @@ block gave (the recorded control or <code>live_in</code> value, the CAN or seria
 simulated value), and every output of the C (outports, the values for PWM, CAN and serial transmit, <code>live_out</code>) is compared with
 the simulator's. It prints the largest difference of each output and where it is; within 1e-9 (double) or 1e-3 (single precision) of
 the larger of 1 and the value it passes (<code>--tolerance</code> changes that). The C, its inputs and outputs stay in <code>-o DIR</code>
-(default <code>replay</code>). Not covered: the board's drivers (pins, timers, decoding the CAN frames and serial lines, which have tests
-of their own) and recordings with parameter changes (refused).</p>
+(default <code>replay</code>). <b>Parameter changes</b> made while the run was recorded reach the C as live tuning makes them on the
+board: the C is made with its parameters as variables and takes the new values before the step after the change (the report lists
+each change). A change that live tuning cannot make, such as a new block or connection, another step, or a parameter that is not
+tunable, is refused. Inports and outports that carry a <b>nonvirtual bus</b> are filled and read field by field, in the bus type's
+data types (whole numbers held in range, as on the board). Not covered: the board's drivers (pins, timers, decoding the CAN frames
+and serial lines, which have tests of their own).</p>
 <p><b>Units on signals.</b> Any block can say what its output is: <b>unit</b> in its properties (<code>"V"</code>, <code>"m/s"</code>,
 <code>"°C"</code>, written as for <code>unit("km/h")</code>; for a block with several outputs a list, <code>["V", "A"]</code>). Units go along
 the connections: a sum, switch, saturation, delay and the ports of subsystems pass theirs on, an integrator multiplies by s, a

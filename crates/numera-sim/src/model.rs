@@ -652,10 +652,10 @@ impl DataType {
         match self {
             DataType::Double => e.to_string(),
             DataType::Single => format!("(real_t)(float)({e})"),
-            DataType::Boolean => format!("(({e}) != 0.0 ? 1.0 : 0.0)"),
+            DataType::Boolean => format!("(({e}) != 0.0{} ? 1.0 : 0.0)", crate::codegen::fl()),
             _ => {
                 let (lo, hi) = self.int_range().unwrap();
-                format!("nm_to_int({e}, {lo:.1}, {hi:.1})")
+                format!("nm_to_int({}, {lo:.1}, {hi:.1})", if crate::codegen::in_float() { format!("(double)({e})") } else { e.to_string() })
             }
         }
     }

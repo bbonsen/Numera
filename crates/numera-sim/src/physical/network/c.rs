@@ -325,7 +325,7 @@ fn dx_c(d: &Dx) -> String {
     let t = |d: &Dx| format!("({} != 0.0)", dx_c(d));
     let rel = |op: &str| if matches!(op, "<" | "<=" | ">" | ">=" | "==") { op.to_string() } else { "!=".to_string() };
     match d {
-        Dx::Num(x) => c_num(*x),
+        Dx::Num(x) => crate::codegen::c_real(*x),
         Dx::Mode(k) => format!("cur[{k}]"),
         Dx::Pre(k) => format!("pre[{k}]"),
         Dx::Neg(a) => format!("(-{})", dx_c(a)),
