@@ -1324,7 +1324,7 @@
   const GRID = PH.GRID;
   const up20 = (v) => Math.ceil(v / 20) * 20, upGrid = (v) => Math.ceil(v / GRID) * GRID;
   const portsLen = (b) => 20 * Math.max(nInputs(b) - ctlPorts(b).length + cportsOn(b, "left").length, nOutputs(b) + cportsOn(b, "right").length) + 14;
-  const minH = (b) => up20(Math.max(b.type === "library_block" ? 64 : ctlPorts(b).length ? 56 : 40, (vertical(b) ? 0 : portsLen(b)) + headerH(b)));
+  const minH = (b) => up20(Math.max(b.type === "library_block" ? 64 : b.type === "pde2d" ? 100 : ctlPorts(b).length ? 56 : 40, (vertical(b) ? 0 : portsLen(b)) + headerH(b)));
   const minW = (b) => up20(Math.max(MIN_W, vertical(b) ? portsLen(b) : 0));
   /** Where the k-th of n ports goes along an edge of length `len` that starts at `from`: 20 or a
    * multiple of 20 apart, centred, on a whole grid step from the corner. */
@@ -1533,7 +1533,7 @@
         </span>
         ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
         ${barButton("linearize", "Linearize", "The linear model between the linearization points marked on wires (select a wire to mark one)")}
-        ${barButton("fit", "Fit", "Fit parameters of the model to measured data")}
+        ${barButton("fit", "Fit data", "Fit parameters of the model to measured data")}
         ${barButton("tune", "Live tuning", "Change parameters and watch signals while the program runs on the board", "hidden")}
         <span class="sep"></span>
         ${inOwnWindow
@@ -1993,6 +1993,7 @@
           const kind = svgEl("text", { class: "kind", x: w / 2, y: 13, "text-anchor": "middle" }, g);
           kind.textContent = clip(blockLabel(b), Math.round(w / 6));
           if (b.type === "library_block") drawLibBlock(g, b, w, h);
+          if (b.type === "pde2d") drawPdePicture(g, b, w, h);
         }
       }
       if (LIVE_BLOCKS.has(b.type)) {
@@ -2045,6 +2046,10 @@
             sm.textContent = clip(text, Math.round((w - 8) / 5.9));
           }
         }
+      } else if (!round && !tri && b.type === "pde2d" && pdePicture(b)) {
+        // the mesh fills the block: the summary goes along the bottom
+        const sm = svgEl("text", { class: "summary small", x: w / 2, y: h - 5, "text-anchor": "middle" }, g);
+        sm.textContent = clip(summary(b), Math.round((w - 8) / 5.9));
       } else if (!round && !tri && b.type !== "led" && b.type !== "library_block") {
         const sm = svgEl("text", { class: b.type === "display" ? "summary dvalue" : "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 10, "text-anchor": "middle" }, g);
         sm.textContent = clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 6.8));
@@ -3544,6 +3549,52 @@
         : s === "broken" ? "\nThe link to the library is broken: this instance has its own copy. Double-click to open it."
         : s === "outdated" ? "\nThe library holds a newer version of this block: select it to read what changed."
         : "\nDouble-click to edit the library block.");
+  }
+  // ---- the pde2d block's picture: its mesh with the inputs and outputs marked (PDE's picture(),
+  // through the kernel's block_picture, which runs the model's init: asked for only once the model
+  // has run, so trust is settled). Cached by what it depends on; asked again after a change.
+  const pdePics = new Map();
+  const PDE_KEYS = ["pde", "value_inputs", "flux_inputs", "source_inputs", "output_points", "output_edges", "output_faces", "equations", "output_cells"];
+  const pdeKey = (b) => JSON.stringify([st.path || "", st.model?.init || "", PDE_KEYS.map((k) => b[k] ?? null)]);
+  let pdeTimer = 0, noBlockPicture = false;
+  /** The picture's SVG text, or null (none yet: it is asked for when the model has run). */
+  function pdePicture(b) {
+    if (noBlockPicture || !b.pde) return null;
+    const key = pdeKey(b), got = pdePics.get(key);
+    if (got !== undefined) return got?.svg || null;
+    if (st.result) {
+      clearTimeout(pdeTimer);
+      pdeTimer = setTimeout(() => askPdePicture(b, key), 600);
+    }
+    return null;
+  }
+  async function askPdePicture(b, key) {
+    if (pdePics.has(key)) return;
+    pdePics.set(key, null);
+    try {
+      const r = await call("block_picture", { model: st.model, block: b, path: st.path || null });
+      pdePics.set(key, r?.svg ? { svg: r.svg } : { error: r?.error || "no picture" });
+    } catch (e) {
+      if (/unknown command/i.test(String(e))) noBlockPicture = true;
+      pdePics.set(key, { error: String(e?.message || e) });
+    }
+    if (pdePics.get(key)?.svg && isOpen()) renderDiagram();
+  }
+  function drawPdePicture(g, b, w, h) {
+    const svg = pdePicture(b);
+    if (!svg) return;
+    const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+    const pic = doc.documentElement;
+    if (pic.nodeName !== "svg") return;
+    const top = 17, bottom = 15;
+    pic.setAttribute("x", "4");
+    pic.setAttribute("y", String(top));
+    pic.setAttribute("width", String(w - 8));
+    pic.setAttribute("height", String(Math.max(10, h - top - bottom)));
+    pic.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    pic.setAttribute("class", "me-pde-pic");
+    pic.setAttribute("aria-hidden", "true");
+    g.appendChild(document.importNode(pic, true)); // Numera's own picture of the mesh
   }
   function libIconSvg(def) {
     const img = def?.mask?.image;
@@ -5945,7 +5996,8 @@
         if (p.done) {
           st.result = p;
           st.live = null;
-          if (st.chart) renderDiagram();
+          // the model has run: pde2d blocks may now show their mesh
+          if (st.chart || diagram().blocks.some((b) => b.type === "pde2d")) renderDiagram();
           if (p.saved?.length) window.NumeraApp?.refreshVariables?.();
           break;
         }

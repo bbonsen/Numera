@@ -2140,7 +2140,7 @@ signal to the data column measuring it (<code>struct("w", "speed")</code>); <cod
 <code>lsqnonlin</code>; an <code>OutputFcn</code> is called every iteration with the parameters in their own units (in the order of
 <code>info.names</code>) and <code>optimValues.fval</code> the residual, and returning true stops with the values so far. A recorded live run read with <code>nrecread</code> is data like any other (a vector point's element
 <code>block_2</code> matches the model's <code>block[2]</code>). <code>info.notes</code> is a cell array of strings.</p>
-<p><b>Fit in the block editor.</b> <b>Fit</b> in the toolbar opens the same fit as a dialog. Tick the parameters to fit (the names the
+<p><b>Fit in the block editor.</b> <b>Fit data</b> in the toolbar opens the same fit as a dialog. Tick the parameters to fit (the names the
 blocks use; start values come from the init code or the workspace) and give limits if you like; tick <b>Each</b> for a parameter that
 has one value per experiment, such as an initial speed. Choose the measured data, a struct or table in the workspace or a recorded
 live run (<b>Recorded run (.nrec file)</b>), its time column and, for each measured column, the model signal it matches (simulate once

@@ -2153,7 +2153,7 @@ edit mode each widget is focusable with its type and grid place as its label, it
 `inert`, and a hidden live region (`.db-live`) says what each key did. Pure helpers (layout,
 zones, pages, paste) are tested in `ui/tests/dashboard.test.mjs`.
 
-**Fit in the editor.** *Fit* (toolbar) opens a dialog around physical's `simfit`: the parameters
+**Fit in the editor.** *Fit data* (toolbar) opens a dialog around physical's `simfit`: the parameters
 are the free names of the blocks (`freeNames`, without names the workspace holds as more than one
 number), started from the init code's plain assignments or the workspace; the data is a struct or
 table variable whose columns are read with `eval`, each measured column matched to a recorded signal
@@ -2168,6 +2168,13 @@ reads with `eval_progress` while the call blocks. A fit job off the interpreter'
 a kernel that can run the interpreter there. *Use these values* assigns the workspace variables and
 rewrites the init code's plain assignments. The code and init helpers are `ui/sim-fit.js`, tested in
 `ui/tests/sim-fit.test.mjs`.
+
+**Block pictures.** A `pde2d` block shows its PDE model's mesh with the inputs and outputs
+marked (PDE's `reduce::picture`), from the kernel's `block_picture { model, block }`
+(`numera-kernel/src/block_picture.rs`): it runs the model's init code in the workspace, as
+`check_model` with `evaluate` does, and reads the block's keys as the simulator does. The editor
+asks only once the model has run (trust settled), caches the picture by the block's keys and the
+init code, and otherwise shows the text summary.
 
 **Record, replay and units in the editor.** With Real time on, *● Record* asks for a `.nrec` path
 and passes `record` to `simulate_model_start` for one run (the poll's `realtime.recording` drives

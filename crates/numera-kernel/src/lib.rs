@@ -4,6 +4,7 @@
 //! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
 
 pub mod ai;
+pub mod block_picture;
 pub mod connections;
 pub mod http;
 pub mod live;
@@ -1781,6 +1782,8 @@ impl Kernel {
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
+            // the picture the block editor draws on a block (a pde2d block's mesh)
+            "block_picture" => block_picture::block_picture(args, &mut self.interp),
             "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "fixed_formats" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
             | "library_settings_set" | "save_library_block" | "fmu_info" | "import_model" => {
                 model_command(cmd, args, &mut self.interp)
