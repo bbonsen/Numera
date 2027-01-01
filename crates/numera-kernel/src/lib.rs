@@ -42,6 +42,9 @@ pub struct Kernel {
     /// Requests of the chat panel to model servers on this computer.
     ai: ai::Proxy,
     next_figure: u64,
+    /// The simulations whose thread has not ended, for the app to stop before it quits or
+    /// updates ([`Runs`]).
+    runs: Runs,
     /// Output of the `eval` that is running, for `eval_progress`.
     live: LiveHandle,
 }
@@ -78,6 +81,12 @@ pub fn eval_progress(live: &LiveHandle) -> Json {
     let reply = json!({ "output": new, "running": l.running, "click": l.click.clone().unwrap_or(Json::Null) });
     drop(l);
     with_live_figure(reply, figure)
+}
+
+/// Whether code is running (an `eval` the kernel's thread is busy with), read from another
+/// thread without taking its output as `eval_progress` does.
+pub fn eval_running(live: &LiveHandle) -> bool {
+    live.lock().unwrap_or_else(|e| e.into_inner()).running
 }
 
 /// The `figure` of an `eval_progress` reply: the figure `drawnow` showed, drawn now, or null.
@@ -145,6 +154,58 @@ fn wait_for_clicks(live: &LiveHandle, stop: &AtomicBool, ask: &numera_core::plot
 }
 
 /// A simulation running on its own thread; `simulate_model_poll` reads its progress.
+/// The simulations whose thread has not ended yet. A clone shares the list, so the app can ask
+/// and stop them while the kernel's thread is busy with other code.
+#[derive(Clone, Default)]
+pub struct Runs(Arc<Mutex<std::collections::HashMap<u64, Arc<SimJob>>>>);
+
+impl Runs {
+    fn started(&self, id: u64, job: Arc<SimJob>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(id, job);
+    }
+
+    /// Takes the job off the list when dropped, at the very end of its thread.
+    fn guard(&self, id: u64) -> impl Drop {
+        struct Ended(Runs, u64);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0 .0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+            }
+        }
+        Ended(self.clone(), id)
+    }
+
+    /// How many simulations are running, and how many of them are real-time runs with live
+    /// connections or a recording.
+    pub fn count(&self) -> (usize, usize) {
+        let list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (list.len(), list.values().filter(|j| j.realtime.is_some()).count())
+    }
+
+    /// Asks every running simulation to stop, as its Stop button does.
+    pub fn stop_all(&self) {
+        for job in self.0.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            job.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Stops them all and waits until their threads have ended (safe values sent, connections
+    /// closed, recordings written), for at most `timeout`. True when none is left.
+    pub fn stop_and_wait(&self, timeout: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            self.stop_all();
+            if self.count().0 == 0 {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
 struct SimJob {
     model: numera_sim::Model,
     state: Mutex<SimJobState>,
@@ -1433,7 +1494,7 @@ impl Kernel {
     pub fn new() -> Self {
         // real-time runs from the language use the stored connections (help "Live data")
         live::install_factory();
-        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default(), live: Default::default() }
+        Kernel { interp: new_interp(), sim_jobs: Default::default(), next_job: 0, tuning: None, figures: Default::default(), next_figure: 1, ai: Default::default(), runs: Default::default(), live: Default::default() }
     }
 
     /// Export cells with `{{name}}` in their text replaced by the values in the workspace.
@@ -1487,6 +1548,12 @@ impl Kernel {
     /// running that code; the run then ends with the error "Interrupted".
     pub fn interrupt_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.interp.interrupt_flag()
+    }
+
+    /// The simulations still running, readable and stoppable from another thread while this
+    /// one is busy (the app stops them before it quits or installs an update).
+    pub fn runs(&self) -> Runs {
+        self.runs.clone()
     }
 
     /// The output of the running `eval` as it is printed, for [`eval_progress`].
@@ -1816,7 +1883,7 @@ impl Kernel {
                 if replay_path.is_some() && realtime.is_some() {
                     return Err("a replay runs as fast as possible: leave out `realtime`".into());
                 }
-                let mut recorder = record_path.map(numera_sim::record::Recorder::to_file).transpose()?;
+                let recorder = record_path.map(numera_sim::record::Recorder::to_file).transpose()?;
                 let (replay, replay_end) = match replay_path {
                     Some(p) => {
                         fixed_step()?;
@@ -1843,11 +1910,18 @@ impl Kernel {
                     live_status: live::Status::default(),
                     replay_end,
                 });
-                let mut io = job.realtime.is_some().then(|| live::KernelLive::new(grant, trusted, job.controls.clone(), job.live_status.clone()).with_wires(live::Wires::from_args(args)));
+                let io = job.realtime.is_some().then(|| live::KernelLive::new(grant, trusted, job.controls.clone(), job.live_status.clone()).with_wires(live::Wires::from_args(args)));
                 self.sim_jobs.insert(id, job.clone());
+                let runs = self.runs.clone();
+                runs.started(id, job.clone());
                 std::thread::Builder::new()
                     .name("numera-sim".into())
                     .spawn(move || {
+                        // declared first, so dropped last: the run counts as ended only once its
+                        // connections have sent their safe values and closed (they close when
+                        // `io` is dropped) and the recording is written
+                        let _ended = runs.guard(id);
+                        let (mut io, mut recorder) = (io, recorder);
                         if let Some(rec) = replay {
                             let mut last: Option<std::time::Instant> = None;
                             let mut control = |r: &numera_sim::SimResult, _: &numera_sim::RtStats| {

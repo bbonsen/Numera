@@ -41,16 +41,26 @@ run_case() {
 }
 
 # After the good case: the installer (Windows) or the swap (AppImage, macOS) has put 1.0.1 in
-# place of the copy, and the copy it restarted has ended.
+# place of the copy. On macOS and Linux the copy restarts itself with the self-test still set,
+# finds nothing newer and ends by itself. On Windows the installer starts the new version
+# without the self-test, as it would for a user, so that copy stays open: check that it runs
+# and is 1.0.1, then end it.
 wait_for_update() {
   if [[ "${OS:-}" == Windows_NT ]]; then
-    local v=""
+    local win v="" up=""
+    win=$(cygpath -w "$EXE") # PowerShell cannot open Git Bash's /c/... paths
     for ((i = 0; i < 300; i += 3)); do
-      v=$(powershell -NoProfile -Command "(Get-Item '$EXE').VersionInfo.ProductVersion" 2>/dev/null | tr -d '\r')
+      v=$(powershell -NoProfile -Command "(Get-Item -LiteralPath '$win').VersionInfo.ProductVersion" 2>/dev/null | tr -d '\r')
       [[ $v == 1.0.1* ]] && break
       sleep 3
     done
     echo "installed version: ${v:-unknown}"
+    [[ $v == 1.0.1* ]] || { echo "::error::the installed program is not 1.0.1 (${v:-unknown})"; return 1; }
+    for ((i = 0; i < 60; i += 2)); do app_running && up=1 && break; sleep 2; done
+    [[ -n $up ]] || { echo "::error::the installer did not start the new version"; return 1; }
+    echo "the installer started the new version: ending it"
+    taskkill //F //IM numera-app.exe > /dev/null 2>&1
+    sleep 2
   fi
   wait_gone 120
 }

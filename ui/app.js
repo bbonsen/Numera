@@ -2146,8 +2146,37 @@ if (TAURI) {
   });
 }
 
-// Before an update restarts the app (updates.js): the same question as closing.
+// Before an update restarts the app (updates.js): code that runs and simulations stop only
+// when the user says so (update_busy; the update stops the simulations as their Stop button
+// does, after their live outputs send their safe values), then the same question as closing.
+function askStopRuns(what) {
+  return new Promise((resolve) => {
+    const d = document.createElement("dialog");
+    d.className = "nm-dialog";
+    d.innerHTML = `<form method="dialog"><h3>Stop and restart?</h3><p>Restarting for the update stops:</p><ul class="unsaved-list"></ul><p class="hint"></p>
+      <div class="nm-dialog-buttons"><button value="cancel">Cancel</button><button value="stop" class="primary">Stop and Restart</button></div></form>`;
+    for (const w of what.items) d.querySelector("ul").appendChild(Object.assign(document.createElement("li"), { textContent: w }));
+    d.querySelector(".hint").textContent = what.hint;
+    d.addEventListener("close", () => { d.remove(); resolve(d.returnValue === "stop"); });
+    document.body.appendChild(d);
+    d.showModal();
+    d.querySelector('button[value="cancel"]').focus();
+  });
+}
 window.NumeraApp.prepareForRestart = async () => {
+  const what = window.NumeraUpdates.runsToStop(await TAURI.core.invoke("update_busy").catch(() => null));
+  if (what) {
+    if (!(await askStopRuns(what))) return false;
+    const b = await TAURI.core.invoke("update_busy").catch(() => null);
+    if (b?.code) {
+      call("interrupt").catch(() => {});
+      for (let i = 0; i < 50 && (await TAURI.core.invoke("update_busy").catch(() => null))?.code; i++) await new Promise((r) => setTimeout(r, 100));
+      if ((await TAURI.core.invoke("update_busy").catch(() => null))?.code) {
+        toast("The running code did not stop: stop it, then choose Install and Restart again", true);
+        return false;
+      }
+    }
+  }
   window.NumeraSession?.remember();
   const list = unsavedWork();
   if (list.length) {
@@ -2157,6 +2186,12 @@ window.NumeraApp.prepareForRestart = async () => {
   closing = true;
   await dropRecovery();
   return true;
+};
+// The install failed after prepareForRestart: Numera goes on, so closing asks again and the
+// unsaved work gets its recovery copies back.
+window.NumeraApp.restartFailed = () => {
+  closing = false;
+  autosave();
 };
 
 // ---------------------------------------------------------------- start
@@ -2182,6 +2217,7 @@ window.NumeraApp.prepareForRestart = async () => {
     const tab = rememberedTab();
     if (tab !== "vars") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
+    TAURI?.core.invoke("startup_ready").catch(() => {}); // NUMERA_STARTUP_LOG only
   } catch (e) {
     started = true;
     showPane("showConsole");

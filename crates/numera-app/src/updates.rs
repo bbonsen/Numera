@@ -167,11 +167,25 @@ pub async fn update_download(window: tauri::WebviewWindow, pending: tauri::State
     Ok(())
 }
 
-/// Installs the downloaded update and restarts Numera. The UI has saved open work first.
-/// (The Windows installer ends this process itself and starts the new version.)
+/// What an update's restart would end: `{ code, simulations, realtime }`: whether code is
+/// running (in any window), the running simulations, and how many of them are real-time runs
+/// (live connections, hardware, a recording). The UI asks before it stops them.
+#[tauri::command]
+pub fn update_busy(runs: tauri::State<'_, numera_kernel::Runs>, kernel: tauri::State<'_, crate::KernelHandle>) -> Json {
+    let (simulations, realtime) = runs.count();
+    json!({ "code": numera_kernel::eval_running(&kernel.2), "simulations": simulations, "realtime": realtime })
+}
+
+/// Installs the downloaded update and restarts Numera. The UI has saved open work and asked
+/// about running simulations first; they are stopped here, as with their Stop button, and the
+/// update waits until they have sent their safe values, closed their connections and written
+/// their recordings. (The Windows installer ends this process itself and starts the new version.)
 #[tauri::command]
 pub fn update_install(app: tauri::AppHandle) -> Result<(), String> {
     let pending = app.state::<Pending>();
+    if !app.state::<numera_kernel::Runs>().stop_and_wait(crate::RUNS_END_WAIT) {
+        return Err("A simulation did not stop in time, so the update was not installed. Stop it, then choose Install and Restart again.".into());
+    }
     let (update, bytes) = match pending.0.lock().map_err(err)?.take() {
         Some((u, Some(b))) => (u, b),
         _ => return Err("the update has not been downloaded".into()),
