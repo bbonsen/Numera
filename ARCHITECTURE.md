@@ -2157,7 +2157,11 @@ zones, pages, paste) are tested in `ui/tests/dashboard.test.mjs`.
 are the free names of the blocks (`freeNames`, without names the workspace holds as more than one
 number), started from the init code's plain assignments or the workspace; the data is a struct or
 table variable whose columns are read with `eval`, each measured column matched to a recorded signal
-(from the last run's `signals`), passed as `opts.outputs` (signal → column). simfit runs as Numera
+(from the last run's `signals`), passed as `opts.outputs` (signal → column). Several experiments
+become a cell array of structs (each with its `vars`), a recording is read with `nrecread`,
+parameters ticked *Each* are given as `struct(..., "each", true)`, and weights go in `opts.weights`;
+text goes in as single-quoted literals (no escapes, so a model's JSON and Windows paths stay
+intact). The choices are kept per model. simfit runs as Numera
 code through `eval`, its answer printed as JSON (temporary variables cleared after; Stop is
 `interrupt`); an `OutputFcn` defined in that code prints a line per iteration, which the dialog
 reads with `eval_progress` while the call blocks. A fit job off the interpreter's thread waits for

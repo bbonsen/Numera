@@ -435,3 +435,13 @@ body.model-window { display: block; }
 .me-fit-plot path { fill: none; stroke-width: 1.4; }
 .me-fit-plot .meas { stroke: var(--muted); stroke-dasharray: 3 2; }
 .me-fit-plot .sim { stroke: var(--accent); }
+.me-fit-exp legend { display: flex; align-items: center; gap: 6px; }
+.me-fit-rm { border: none; background: none; color: var(--muted); font-size: 15px; line-height: 1; padding: 0 4px; cursor: pointer; }
+.me-fit-rm:hover, .me-fit-rm:focus-visible { color: var(--text); }
+.me-fit-file { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+.me-fit-dialog .me-fit-file input[type="text"] { width: 28em; max-width: 60vw; }
+.me-fit-vars { display: block; margin-top: 6px; }
+.me-fit-dialog .me-fit-vars input[type="text"] { width: 20em; }
+.me-fit-more { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.me-fit-weights label { margin-right: 10px; }
+.me-fit-dialog .me-fit-weights input[type="text"] { width: 4em; }
