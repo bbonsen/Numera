@@ -644,7 +644,8 @@ when the figure's plot is replaced.</p>
 <pre class="ex">plot(1:10, (1:10).^2)
 [x, y] = ginput(3)        % click three points
 gtext("here", "Color", "r")   % click where the text goes</pre>
-<p>While code waits in <code>ginput(n)</code>, the app shows its current figure over the window: each click inside the
+<p>While code waits in <code>ginput(n)</code>, the app shows its current figure, in the figure's own window when plots open
+in windows (else over the main window): each click inside the
 axes is a point, in the axes' own units (log axes, subplots and time axes too; on a time axis the values are datetimes or
 durations). <code>[x, y, button] = ginput(n)</code> also gives the mouse button (1 left, 2 middle, 3 right), and a key
 pressed with the mouse over the axes counts as a point with the key's character code. <kbd>Enter</kbd> (or Done) ends
@@ -2181,12 +2182,16 @@ signal to the data column measuring it (<code>struct("w", "speed")</code>); <cod
 <code>info.names</code>) and <code>optimValues.fval</code> the residual, and returning true stops with the values so far. A recorded live run read with <code>nrecread</code> is data like any other (a vector point's element
 <code>block_2</code> matches the model's <code>block[2]</code>): samples that are NaN (a point before its first message) are left out, and a
 column named after a knob, slider, toggle or push button drives that control in the fit as it was moved during the run. <code>info.notes</code> is a cell array of strings.</p>
-<p><b>Fit in the block editor.</b> <b>Fit</b> in the toolbar opens the same fit as a dialog. Tick the parameters to fit (the names the
-blocks use; start values come from the init code or the workspace) and give limits if you like; choose the measured data, a struct or
-table in the workspace, its time column and, for each measured column, the model signal it matches (simulate once first so the dialog
-knows the signals). <b>Fit</b> runs it, showing each iteration and its residual (<b>Stop</b> ends it, keeping no values), and shows each value with its standard deviation and 95 % interval, the fit
-percentage per signal, a plot of measured and fitted, and which parameters the data cannot determine. <b>Use these values</b> sets
-them in the workspace and in the model's init code where it assigns them.</p>
+<p><b>Fit in the block editor.</b> <b>Fit data</b> in the toolbar opens the same fit as a dialog. Tick the parameters to fit (the names the
+blocks use; start values come from the init code or the workspace) and give limits if you like; tick <b>Each</b> for a parameter that
+has one value per experiment, such as an initial speed. Choose the measured data, a struct or table in the workspace or a recorded
+live run (<b>Recorded run (.nrec file)</b>; the knobs, sliders and switches moved during it are played back into the fit), its time column and, for each measured column, the model signal it matches (simulate once
+first so the dialog knows the signals). <b>Add experiment</b> fits several measurements together; <b>Workspace values for this run</b>
+sets what that run used, such as <code>Vin = Vin2</code> for the input it was measured with. <b>Weights</b> make a signal count more or
+less. <b>Fit</b> runs it, showing each iteration and its residual (<b>Stop</b> ends it, keeping no values), and shows each value with
+its standard deviation and 95 % interval, the fit percentage per signal and experiment, plots of measured and fitted, and which
+parameters the data cannot determine. <b>Use these values</b> sets them in the workspace and in the model's init code where it assigns
+them (a value per experiment stays out).</p>
 <p><b>In the file</b> a component is <code>{"id": "C1", "type": "Capacitor", "C": 1e-5}</code> and the links are a list of port pairs:</p>
 <pre>"links": [["R1.n", "C1.p"], ["C1.n", "GND1.p"]]</pre>
 <p><b>Own components</b> are written in a Modelica-like language (see <code>docs/PHYSICAL-MODELLING.md</code>). Modes are

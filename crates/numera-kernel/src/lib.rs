@@ -1640,7 +1640,9 @@ impl Kernel {
                 }
                 Ok(json!({
                     "output": output,
-                    "error": err.map(|e| json!({ "message": e.to_string(), "line": e.line, "interrupted": numera_core::interrupt::is_interrupt(&e) })),
+                    // interrupted: the stop was asked for during this run, also when a builtin (the simulator,
+                    // simfit) passed the stop on as an error of its own
+                    "error": err.map(|e| json!({ "message": e.to_string(), "line": e.line, "interrupted": numera_core::interrupt::is_interrupt(&e) || self.interp.interrupted() })),
                     "figures": figures,
                     "figure_ids": ids,
                     "figure_info": info,
@@ -1863,7 +1865,7 @@ impl Kernel {
                 Ok(json!({ "path": path, "format": format }))
             }
             "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "fixed_formats" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
-            | "library_settings_set" | "save_library_block" | "fmu_info" | "import_model" => {
+            | "library_settings_set" | "save_library_block" | "fmu_info" | "import_model" | "pde2d_picture" => {
                 model_command(cmd, args, &mut self.interp)
             }
             // live scopes: start a simulation in the background, then poll it
@@ -2779,6 +2781,37 @@ mod tests {
         let r = k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells })).unwrap();
         assert_eq!(r["format"], "odt");
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn pde2d_picture_is_a_kernel_command() {
+        // the block editor asks for a pde2d block's mesh picture through the kernel's own dispatch
+        let mut k = Kernel::new();
+        let init = "plate_model = createpde(); geometryFromEdges(plate_model, decsg([3 4 0 1 1 0 0 0 1 1]')); generateMesh(plate_model, \"Hmax\", 0.25, \"GeometricOrder\", \"linear\"); specifyCoefficients(plate_model, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", 0);";
+        let block = json!({ "id": "plate", "type": "pde2d", "pde": "plate_model", "value_inputs": [[4]], "output_points": [[0.5, 0.5]] });
+        let r = k.handle("pde2d_picture", &json!({ "model": { "name": "m", "init": init, "blocks": [block] }, "block": block })).unwrap();
+        assert!(r["svg"].as_str().is_some_and(|s| s.starts_with("<svg")), "{r}");
+        assert_eq!((r["inputs"].as_u64(), r["outputs"].as_u64()), (Some(1), Some(1)), "{r}");
+    }
+
+    #[test]
+    fn an_interrupt_passed_on_by_a_builtin_is_still_marked_interrupted() {
+        // the simulator ends a stopped run with an error of its own, which `simulate` passes on
+        let mut k = Kernel::new();
+        let model = r#"{"name": "long", "dt": 0.001, "t_end": 40000, "solver": "euler", "blocks": [{"id": "c", "type": "constant", "value": 1}, {"id": "i", "type": "integrator"}, {"id": "s", "type": "scope"}], "connections": [["c", "i"], ["i", "s"]]}"#;
+        let flag = k.interrupt_handle();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let code = format!("m = '{model}'; [t, y] = simulate(m);");
+        let r = k.handle("eval", &json!({ "code": code })).unwrap();
+        stopper.join().unwrap();
+        assert!(!r["error"].is_null(), "{r}");
+        assert_eq!(r["error"]["interrupted"], true, "{r}");
+        // a later error is not
+        let r = k.handle("eval", &json!({ "code": "error('no')" })).unwrap();
+        assert_eq!(r["error"]["interrupted"], false, "{r}");
     }
 
     #[test]

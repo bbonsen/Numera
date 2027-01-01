@@ -55,18 +55,35 @@ let queue = Promise.resolve();
 // `onOutput(text, svg)`: the text printed so far, a few times a second while the code runs
 // (`eval_progress` is answered at once, like `interrupt`); the reply has all of it. `svg`: the
 // figure `drawnow` (or `pause`) showed since the last call, or null.
+// When plots go to windows, a figure's own window shows what drawnow draws and takes ginput's
+// clicks, relayed from here (figure-relay.js); this window then leaves them out.
 function run(code, console = false, onOutput = null) {
   const p = queue.then(async () => {
     setBusy(1);
     let polling = !!onOutput;
     let live = "";
+    const opened = new Set();
+    liveRun = { figures: new Map(), click: null };
     (async () => {
       while (polling) {
         await new Promise((ok) => setTimeout(ok, 250));
         const r = polling ? await call("eval_progress").catch(() => null) : null;
-        if (polling && r && (r.output || r.figure)) onOutput((live += r.output || ""), r.figure ? r.figure.svg : null);
-        // ginput and gtext: the code waits for clicks in the figure shown
-        if (polling && r && r.click) Figures.askClicks(r.click, call, stopRun);
+        if (polling && r && (r.output || r.figure)) {
+          let svg = r.figure?.svg || null;
+          if (r.figure && (await figureToWindow(r.figure.number, console, opened))) {
+            liveRun.figures.set(r.figure.number, r.figure.svg);
+            relay.send({ type: "figure", number: r.figure.number, svg: r.figure.svg });
+            svg = null;
+          }
+          if (r.output || svg) onOutput((live += r.output || ""), svg);
+        }
+        // ginput and gtext: the code waits for clicks in the figure shown (the request is sent
+        // again each time, so a window that opens late still gets it)
+        liveRun.click = polling && r?.click ? r.click : null;
+        if (liveRun.click) {
+          if (await figureToWindow(r.click.number, console, opened)) relay.send({ type: "click", number: r.click.number, req: r.click });
+          else Figures.askClicks(r.click, call, stopRun);
+        }
       }
     })();
     try {
@@ -78,6 +95,8 @@ function run(code, console = false, onOutput = null) {
     } finally {
       polling = false;
       Figures.endClicks(true);
+      if (opened.size || liveRun.figures.size) relay.send({ type: "end" });
+      liveRun = null;
       setBusy(-1);
     }
   });
@@ -343,7 +362,36 @@ let figureWindows = 0;
 // is shown again in the same window.
 const windowOf = new Map();
 
-// Opens the window `w` = { key, id, title, width, height }, or shows `w` in the window that
+// What the running code draws, and the click it waits for, relayed to plot windows
+// (figure-relay.js); a window that opens late says hello and gets them again.
+let liveRun = null;
+const relay = window.NumeraFigureRelay.open((m) => {
+  if (m?.type !== "hello" || !liveRun) return;
+  const svg = liveRun.figures.get(m.number);
+  if (svg) relay.send({ type: "figure", number: m.number, svg });
+  if (liveRun.click?.number === m.number) relay.send({ type: "click", number: m.number, req: liveRun.click });
+});
+// Figure `n`, drawn or waiting for clicks in running code, goes to a window of its own when plots
+// go to windows: true if a window shows it (one is opened for it, once per run, if need be).
+// A kernel whose click requests carry no figure number keeps them here.
+async function figureToWindow(n, console, opened) {
+  const mode = window.NumeraSettings.get("plotsIn");
+  if (!n || !(mode === "window" || (mode === "console" && console))) return false;
+  if (window.NumeraFigureRelay.alive(n) || opened.has(n)) return true;
+  const known = windowOf.get(n);
+  const w = { key: known ? known.key : `live-${n}`, id: 0, number: n, title: `Figure ${n}`, width: 664, height: 444 };
+  try {
+    if (!(await openFigureWindow(w))) return false;
+  } catch {
+    return false;
+  }
+  opened.add(n);
+  // the run's result then shows in this window
+  if (!known) windowOf.set(n, w);
+  return true;
+}
+
+// Opens the window `w` = { key, id, number, title, width, height }, or shows `w` in the window that
 // already has this key. False if that is not possible (a browser's pop-up blocker).
 // A new window takes the place and size of the plot window last moved on this screen.
 async function openFigureWindow(w, activate = false) {
@@ -353,7 +401,7 @@ async function openFigureWindow(w, activate = false) {
     await TAURI.core.invoke("show_figure", { ...w, ...size, x: at?.x ?? null, y: at?.y ?? null, activate });
     return true;
   }
-  const q = new URLSearchParams({ id: w.id, title: w.title, token: TOKEN });
+  const q = new URLSearchParams({ id: w.id, number: w.number ?? 0, title: w.title, token: TOKEN });
   const place = at?.x != null ? `,left=${at.x},top=${at.y}` : "";
   return !!window.open(`figure.html?${q}`, `numera-${w.key}`, `popup,width=${size.width},height=${size.height}${place}`);
 }
@@ -373,6 +421,7 @@ async function openFigures(r, place, keyOf) {
     const w = {
       key: known ? known.key : keyOf(i),
       id,
+      number: info.number,
       title: `Figure ${info.number}${info.name ? `: ${info.name}` : ""}${info.title ? ` — ${info.title}` : ""}`,
       width: Math.round(Number(size[1])) + 24,
       height: Math.round(Number(size[2])) + 24,

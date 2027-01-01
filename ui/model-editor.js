@@ -109,7 +109,7 @@
       transport_delay: { delay: 0.1, initial: 0 },
       variable_delay: { max_delay: 1, initial: 0 },
       heat1d: { length: 1, nodes: 11, k: 1, rho: 1, cp: 1, left: "temperature", right: "temperature", source: false, t0: 0, points: [] },
-      pde2d: { pde: "", value_inputs: [], flux_inputs: [], source_inputs: [], output_points: [], output_edges: [], output_faces: [], modes: 20, static_correction: true, x0: 0 },
+      pde2d: { pde: "", value_inputs: [], flux_inputs: [], source_inputs: [], output_points: [], output_edges: [], output_faces: [], output_cells: [], input_equations: 1, output_equations: 1, modes: 20, static_correction: true, x0: 0 },
     }],
     ["Discrete", {
       unit_delay: { x0: 0 },
@@ -242,7 +242,7 @@
     transfer_fn: "ratio of polynomials in s",
     state_space: "matrices A, B, C and D",
     heat1d: "heat conduction in a rod (1-D PDE): temperatures or heat fluxes at its ends in, temperatures out",
-    pde2d: "a 2-D PDE model from the init code, reduced to its lowest modes: values, fluxes or sources on edges and faces in (one vector), values at points or means over edges and faces out",
+    pde2d: "a 2-D or 3-D PDE model from the init code, reduced to its lowest modes: values, fluxes or sources on edges and faces in (one vector), values at points or means over edges, faces and cells out",
     pid: "controller with a filtered derivative",
     unit_delay: "1/z: the previous sample, memory",
     discrete_integrator: "sums its samples, accumulator",
@@ -467,9 +467,12 @@
     "pde2d.value_inputs": "edges whose value is an input, one input per set: 4; 1 3 is two inputs, edge 4 and edges 1 and 3 together",
     "pde2d.flux_inputs": "edges with a flux in as an input, one input per set (4; 1 3)",
     "pde2d.source_inputs": "faces with a source as an input, one input per set (1; 2 3)",
-    "pde2d.output_points": "points to put out the value at, x y per row: 0.5 0.5; 0.2 0.8",
-    "pde2d.output_edges": "edges to put out the mean value over, one output per set (2; 1 3)",
-    "pde2d.output_faces": "faces to put out the mean value over, one output per set",
+    "pde2d.output_points": "points to put out the value at, one per row: x y in 2-D (0.5 0.5; 0.2 0.8), x y z in 3-D",
+    "pde2d.output_edges": "2-D: edges to put out the mean value over, one output per set (2; 1 3)",
+    "pde2d.output_faces": "faces to put out the mean value over, one output per set: regions in 2-D, boundary faces in 3-D",
+    "pde2d.output_cells": "3-D: cells to put out the mean value over, one output per set",
+    "pde2d.input_equations": "for a system of equations: the equation each input acts on, one number for all or one per input (value, flux, source inputs in that order)",
+    "pde2d.output_equations": "for a system of equations: the equation each output reads, one number for all or one per output (points, edges, faces, cells in that order)",
     "pde2d.modes": "how many of the lowest modes the reduced model keeps",
     "pde2d.static_correction": "keep the steady-state (DC) response exact, with the modes left out",
     "pde2d.x0": "initial state of the reduced model: one value, or one per state",
@@ -1324,7 +1327,7 @@
   const GRID = PH.GRID;
   const up20 = (v) => Math.ceil(v / 20) * 20, upGrid = (v) => Math.ceil(v / GRID) * GRID;
   const portsLen = (b) => 20 * Math.max(nInputs(b) - ctlPorts(b).length + cportsOn(b, "left").length, nOutputs(b) + cportsOn(b, "right").length) + 14;
-  const minH = (b) => up20(Math.max(b.type === "library_block" ? 64 : ctlPorts(b).length ? 56 : 40, (vertical(b) ? 0 : portsLen(b)) + headerH(b)));
+  const minH = (b) => up20(Math.max(b.type === "library_block" ? 64 : b.type === "pde2d" ? 100 : ctlPorts(b).length ? 56 : 40, (vertical(b) ? 0 : portsLen(b)) + headerH(b)));
   const minW = (b) => up20(Math.max(MIN_W, vertical(b) ? portsLen(b) : 0));
   /** Where the k-th of n ports goes along an edge of length `len` that starts at `from`: 20 or a
    * multiple of 20 apart, centred, on a whole grid step from the corner. */
@@ -1533,7 +1536,7 @@
         </span>
         ${barButton("codegen", "Generate C", "Generate C code, or the whole program for the model's board")}
         ${barButton("linearize", "Linearize", "The linear model between the linearization points marked on wires (select a wire to mark one)")}
-        ${barButton("fit", "Fit", "Fit parameters of the model to measured data")}
+        ${barButton("fit", "Fit data", "Fit parameters of the model to measured data")}
         ${barButton("tune", "Live tuning", "Change parameters and watch signals while the program runs on the board", "hidden")}
         <span class="sep"></span>
         ${inOwnWindow
@@ -1993,6 +1996,7 @@
           const kind = svgEl("text", { class: "kind", x: w / 2, y: 13, "text-anchor": "middle" }, g);
           kind.textContent = clip(blockLabel(b), Math.round(w / 6));
           if (b.type === "library_block") drawLibBlock(g, b, w, h);
+          if (b.type === "pde2d") drawPdePicture(g, b, w, h);
         }
       }
       if (LIVE_BLOCKS.has(b.type)) {
@@ -2045,6 +2049,10 @@
             sm.textContent = clip(text, Math.round((w - 8) / 5.9));
           }
         }
+      } else if (!round && !tri && b.type === "pde2d" && pdePicture(b)) {
+        // the mesh fills the block: the summary goes along the bottom
+        const sm = svgEl("text", { class: "summary small", x: w / 2, y: h - 5, "text-anchor": "middle" }, g);
+        sm.textContent = clip(summary(b), Math.round((w - 8) / 5.9));
       } else if (!round && !tri && b.type !== "led" && b.type !== "library_block") {
         const sm = svgEl("text", { class: b.type === "display" ? "summary dvalue" : "summary", x: w / 2, y: headerH(b) ? (h + headerH(b)) / 2 + 4 : h / 2 + 10, "text-anchor": "middle" }, g);
         sm.textContent = clip(summary(b), Math.round((w - (headerH(b) ? 50 : 0)) / 6.8));
@@ -2461,7 +2469,7 @@
   }
 
   // ------------------------------------------------------------ properties panel
-  const PDE2D_SETS = new Set(["value_inputs", "flux_inputs", "source_inputs", "output_edges", "output_faces"]);
+  const PDE2D_SETS = new Set(["value_inputs", "flux_inputs", "source_inputs", "output_edges", "output_faces", "output_cells"]);
   function vecText(v) { return Array.isArray(v) ? v.map((x) => (Array.isArray(x) ? x.join(" ") : x)).join(Array.isArray(v[0]) ? "; " : " ") : String(v ?? ""); }
   function parseVec(s) {
     const t = s.replace(/[[\],]/g, " ").trim();
@@ -3271,9 +3279,15 @@
           }, { placeholder: "none", hint: PARAM_HINT[`pde2d.${k}`] });
         } else if (b.type === "pde2d" && k === "output_points") {
           field(box, k, vecText(val), (s) => {
-            const v = s.trim() === "" ? [] : orExpr((x) => { const m = parseMat(x.includes(";") ? x : x + ";"); if (m.some((r) => r.length !== 2)) throw new Error("x y per point"); return m; })(s);
+            const v = s.trim() === "" ? [] : orExpr((x) => { const m = parseMat(x.includes(";") ? x : x + ";"); if (m.some((r) => r.length !== 2 && r.length !== 3)) throw new Error("x y (or x y z) per point"); return m; })(s);
             mutate(() => (b[k] = v));
           }, { placeholder: "none", hint: PARAM_HINT["pde2d.output_points"] });
+        } else if (b.type === "pde2d" && (k === "input_equations" || k === "output_equations")) {
+          // one equation number for all, or one per input or output
+          field(box, k, vecText(val ?? 1), (s) => {
+            const v = s.trim() === "" ? 1 : orExpr((x) => { const n = parseVec(x); if (n.some((y) => !Number.isInteger(y) || y < 1)) throw new Error("equation numbers are whole numbers from 1"); return n; })(s);
+            mutate(() => (b[k] = Array.isArray(v) && v.length === 1 ? v[0] : v));
+          }, { placeholder: "1", hint: PARAM_HINT[`pde2d.${k}`] });
         } else if (b.type === "state_space" && SS_MATS.has(k)) {
           // a number, a vector or rows separated by ;
           field(box, k, vecText(val), (s) => {
@@ -3544,6 +3558,52 @@
         : s === "broken" ? "\nThe link to the library is broken: this instance has its own copy. Double-click to open it."
         : s === "outdated" ? "\nThe library holds a newer version of this block: select it to read what changed."
         : "\nDouble-click to edit the library block.");
+  }
+  // ---- the pde2d block's picture: its mesh with the inputs and outputs marked (PDE's picture(),
+  // through the kernel's pde2d_picture, which runs the model's init: asked for only once the model
+  // has run, so trust is settled). Cached by what it depends on; asked again after a change.
+  const pdePics = new Map();
+  const PDE_KEYS = ["pde", "value_inputs", "flux_inputs", "source_inputs", "output_points", "output_edges", "output_faces", "output_cells", "input_equations", "output_equations"];
+  const pdeKey = (b) => JSON.stringify([st.path || "", st.model?.init || "", PDE_KEYS.map((k) => b[k] ?? null)]);
+  let pdeTimer = 0, noBlockPicture = false;
+  /** The picture's SVG text, or null (none yet: it is asked for when the model has run). */
+  function pdePicture(b) {
+    if (noBlockPicture || !b.pde) return null;
+    const key = pdeKey(b), got = pdePics.get(key);
+    if (got !== undefined) return got?.svg || null;
+    if (st.result) {
+      clearTimeout(pdeTimer);
+      pdeTimer = setTimeout(() => askPdePicture(b, key), 600);
+    }
+    return null;
+  }
+  async function askPdePicture(b, key) {
+    if (pdePics.has(key)) return;
+    pdePics.set(key, null);
+    try {
+      const r = await call("pde2d_picture", { model: st.model, block: b });
+      pdePics.set(key, r?.svg ? { svg: r.svg } : { error: r?.error || "no picture" });
+    } catch (e) {
+      if (/unknown command/i.test(String(e))) noBlockPicture = true;
+      pdePics.set(key, { error: String(e?.message || e) });
+    }
+    if (pdePics.get(key)?.svg && isOpen()) renderDiagram();
+  }
+  function drawPdePicture(g, b, w, h) {
+    const svg = pdePicture(b);
+    if (!svg) return;
+    const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+    const pic = doc.documentElement;
+    if (pic.nodeName !== "svg") return;
+    const top = 17, bottom = 15;
+    pic.setAttribute("x", "4");
+    pic.setAttribute("y", String(top));
+    pic.setAttribute("width", String(w - 8));
+    pic.setAttribute("height", String(Math.max(10, h - top - bottom)));
+    pic.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    pic.setAttribute("class", "me-pde-pic");
+    pic.setAttribute("aria-hidden", "true");
+    g.appendChild(document.importNode(pic, true)); // Numera's own picture of the mesh
   }
   function libIconSvg(def) {
     const img = def?.mask?.image;
@@ -5476,14 +5536,15 @@
     try {
       const r = await call("eval", { code: FIT().fitCode(req, FIT_TMP) });
       const out = String(r.output ?? "");
-      if (r.error) throw new Error(r.error.interrupted || /interrupt/i.test(String(r.error.message || r.error)) ? (last ? `interrupted at iteration ${last.iteration}` : "interrupted") : String(r.error.message || r.error).replace(/^error:\s*/, ""));
+      if (r.error?.interrupted) throw Object.assign(new Error("stopped"), { stopped: true, iteration: last?.iteration });
+      if (r.error) throw new Error(String(r.error.message || r.error).replace(/^error:\s*/, ""));
       const line = out.split("\n").reverse().find((l) => l.trim().startsWith("{"));
       if (!line) throw new Error(out.trim().replace(/^error:\s*/, "") || "simfit gave no answer");
       const j = JSON.parse(line);
       return { ...j.info, p: j.p, data: j.data, done: true };
     } finally {
       polling = false;
-      call("eval", { code: `clear ${FIT_TMP.slice(0, 3).join(" ")}` }).catch(() => {});
+      call("eval", { code: `clear ${FIT().fitTemps(req, FIT_TMP).join(" ")}` }).catch(() => {});
     }
   }
   const fitNum = (x) => (Number.isFinite(x) ? +x.toPrecision(6) : x);
@@ -5499,6 +5560,8 @@
   }
   async function openFit() {
     if (!st.model) return;
+    // simfit plays a data column named after a top-level control into that block, as it was moved
+    const playedControls = (columns) => columns.filter((c) => (st.model.blocks || []).some((b) => b.id === c && ["knob", "slider", "toggle", "push_button"].includes(b.type)));
     if (st.job) return toast("Stop the running simulation first", true);
     const vars = await call("variables", {}).catch(() => []);
     const varVal = Object.fromEntries((vars || []).filter((v) => v.size === "1×1" && Number.isFinite(Number(v.preview))).map((v) => [v.name, Number(v.preview)]));
@@ -5508,14 +5571,18 @@
     const names = [...freeNames(st.model.blocks)].filter((n) => !n.includes("__") && !(big.has(n) && !(n in init))).sort();
     const datas = (vars || []).filter((v) => /^(struct|table)$/i.test(v.type));
     const signals = Object.keys(st.result?.signals || {});
-    const fs = (st.fitSettings ??= { params: {}, data: "", time: "t", outputs: {} });
+    // the choices are remembered per model (its file, or its name while unsaved)
+    const fitKey = st.path || `name:${st.model.name || ""}`;
+    const fs = ((st.fitSettings ??= {})[fitKey] ??= { params: {}, experiments: [], weights: {} });
+    if (!fs.experiments.length) fs.experiments.push({ kind: "var", data: "", file: "", time: "t", outputs: {}, vars: "" });
     const d = document.createElement("dialog");
     d.className = "nm-dialog me-fit-dialog";
     d.setAttribute("aria-labelledby", "meFitTitle");
     d.innerHTML = `<form method="dialog"><h3 id="meFitTitle">Fit parameters to measurements</h3>
-      <p class="hint">Choose the workspace parameters to fit, with a start value and optional limits, and the measured data: a struct or table in the workspace with the sample times and one column per measured signal. Each try simulates the model (simfit).</p>
-      <fieldset><legend>Parameters</legend><table class="me-fit-params"><thead><tr><th scope="col">Fit</th><th scope="col">Name</th><th scope="col">Start</th><th scope="col">Lower</th><th scope="col">Upper</th></tr></thead><tbody></tbody></table></fieldset>
-      <fieldset><legend>Data</legend><div class="me-fit-data"></div></fieldset>
+      <p class="hint">Choose the workspace parameters to fit, with a start value and optional limits, and the measured data: a struct or table in the workspace, or a recorded run (.nrec), with the sample times and one column per measured signal. Several experiments are fitted together; a parameter ticked under Each gets one value per experiment (an initial condition). Each try simulates the model (simfit).</p>
+      <fieldset><legend>Parameters</legend><table class="me-fit-params"><thead><tr><th scope="col">Fit</th><th scope="col">Name</th><th scope="col">Start</th><th scope="col">Lower</th><th scope="col">Upper</th><th scope="col" title="One value per experiment, such as an initial condition">Each</th></tr></thead><tbody></tbody></table></fieldset>
+      <div class="me-fit-exps"></div>
+      <div class="me-fit-more"><button type="button" data-fit="add">Add experiment</button><span class="me-fit-weights"></span></div>
       <div class="me-fit-run"><button type="button" class="primary" data-fit="run">Fit</button><button type="button" data-fit="stop" disabled>Stop</button><span class="me-fit-status" role="status"></span></div>
       <div class="me-fit-result"></div>
       <div class="nm-dialog-buttons"><button type="button" data-fit="write" disabled title="Set the fitted values in the workspace, and in the model's init code where it assigns them">Use these values</button><button value="close">Close</button></div></form>`;
@@ -5529,84 +5596,173 @@
       on.checked = !!keep.on;
       el("td", {}, tr, n);
       const inp = (v, label) => el("input", { type: "text", size: "8", value: v == null || v === "" ? "" : String(v), "aria-label": `${label} of ${n}`, placeholder: label === "Start" ? "value" : label === "Lower" ? "−∞" : "∞" }, el("td", {}, tr));
-      rows.set(n, { on, start: inp(start, "Start"), lo: inp(keep.lo ?? "", "Lower"), hi: inp(keep.hi ?? "", "Upper") });
+      const r = { on, start: inp(start, "Start"), lo: inp(keep.lo ?? "", "Lower"), hi: inp(keep.hi ?? "", "Upper") };
+      r.each = el("input", { type: "checkbox", "aria-label": `One value of ${n} per experiment`, title: "One value per experiment (an initial condition)" }, el("td", {}, tr));
+      r.each.checked = !!keep.each;
+      rows.set(n, r);
     }
-    if (!names.length) el("tr", {}, tbody).innerHTML = `<td colspan="5" class="muted">The model's blocks refer to no workspace variables: write a name (such as J) in a parameter to fit it.</td>`;
-    const dataBox = d.querySelector(".me-fit-data");
+    if (!names.length) el("tr", {}, tbody).innerHTML = `<td colspan="6" class="muted">The model's blocks refer to no workspace variables: write a name (such as J) in a parameter to fit it.</td>`;
+    const expBox = d.querySelector(".me-fit-exps");
+    const weightBox = d.querySelector(".me-fit-weights");
     const status = d.querySelector(".me-fit-status");
     const result = d.querySelector(".me-fit-result");
-    let columns = [];
-    const dataSel = el("select", { "aria-label": "Measured data" }, el("label", {}, dataBox, "Measured data "));
-    el("option", { value: "" }, dataSel, datas.length ? "choose a variable…" : "no struct or table in the workspace");
-    for (const v of datas) el("option", { value: v.name }, dataSel, `${v.name} (${v.type} ${v.size})`);
-    dataSel.value = datas.some((v) => v.name === fs.data) ? fs.data : "";
-    const colBox = el("div", { class: "me-fit-cols" }, dataBox);
-    if (!signals.length) el("p", { class: "hint" }, dataBox, "Simulate the model once, so the signals it records can be matched to the data's columns.");
-    async function loadColumns() {
-      colBox.textContent = "";
-      fs.data = dataSel.value;
-      if (!fs.data) return;
-      const v = datas.find((x) => x.name === fs.data);
-      const expr = /table/i.test(v?.type) ? `${fs.data}.Properties.VariableNames` : `fieldnames(${fs.data})`;
-      try {
-        const r = await call("eval", { code: `disp(jsonencode(${expr}))` });
-        columns = JSON.parse(String(r.output).trim().split("\n").pop());
-      } catch { columns = []; }
-      if (!columns.length) { el("p", { class: "err" }, colBox, `${fs.data} has no columns`); return; }
-      const tSel = el("select", { "aria-label": "Time column" }, el("label", {}, colBox, "Times "));
-      for (const c of columns) el("option", { value: c }, tSel, c);
-      tSel.value = columns.includes(fs.time) ? fs.time : columns.find((c) => /^(t|time)$/i.test(c)) || columns[0];
-      fs.time = tSel.value;
-      const tbl = el("table", { class: "me-fit-map" }, colBox);
-      tbl.innerHTML = `<thead><tr><th scope="col">Fit</th><th scope="col">Column</th><th scope="col">Model signal</th></tr></thead>`;
-      const tb = el("tbody", {}, tbl);
-      const draw = () => {
-        tb.textContent = "";
-        for (const c of columns.filter((c) => c !== tSel.value)) {
-          const tr = el("tr", {}, tb);
-          const keep = fs.outputs[c] || {};
-          const on = el("input", { type: "checkbox", "aria-label": `Fit column ${c}` }, el("td", {}, tr));
-          el("td", {}, tr, c);
-          const sel = el("select", { "aria-label": `Signal for ${c}` }, el("td", {}, tr));
-          for (const s of signals.length ? signals : [c]) el("option", { value: s }, sel, s);
-          sel.value = keep.signal && (signals.includes(keep.signal) || !signals.length) ? keep.signal : signals.includes(c) ? c : sel.options[0]?.value;
-          // ticked when its name is a signal's, or when the data has this one column
-          on.checked = keep.on ?? (signals.includes(c) || !signals.length || columns.length === 2);
-          const save = () => { fs.outputs[c] = { on: on.checked, signal: sel.value }; };
-          on.onchange = sel.onchange = save;
-          save();
-        }
-      };
-      tSel.onchange = () => { fs.time = tSel.value; draw(); };
-      draw();
+    // the columns of each experiment's data, as last read
+    const columnsOf = new Map();
+    const sourceExpr = (e) => (e.kind === "file" ? (e.file ? `nrecread(${FIT().nmStr(e.file)})` : "") : e.data);
+    const ticked = () => [...new Set(fs.experiments.flatMap((e) => Object.entries(e.outputs).filter(([c, o]) => o.on && (columnsOf.get(e) || []).includes(c) && c !== e.time).map(([, o]) => o.signal)))];
+    function drawWeights() {
+      weightBox.textContent = "";
+      const sigs = ticked();
+      if (!sigs.length) return;
+      el("span", { class: "muted" }, weightBox, "Weights: ");
+      for (const s of sigs) {
+        const inp = el("input", { type: "text", size: "4", value: fs.weights[s] ?? "1", "aria-label": `Weight of ${s}`, title: `How much ${s} counts in the misfit (1: as measured)` }, el("label", {}, weightBox, `${s} `));
+        inp.onchange = () => { fs.weights[s] = inp.value; };
+      }
     }
-    dataSel.onchange = loadColumns;
-    await loadColumns();
+    function drawExperiments() {
+      expBox.textContent = "";
+      fs.experiments.forEach((e, k) => drawExperiment(e, k));
+      drawWeights();
+    }
+    function drawExperiment(e, k) {
+      const many = fs.experiments.length > 1;
+      const box = el("fieldset", { class: "me-fit-exp" }, expBox);
+      const leg = el("legend", {}, box, many ? `Experiment ${k + 1}` : "Data");
+      if (many) {
+        const rm = el("button", { type: "button", class: "me-fit-rm", "aria-label": `Remove experiment ${k + 1}`, title: "Remove this experiment" }, leg, "×");
+        rm.onclick = () => { fs.experiments.splice(k, 1); columnsOf.delete(e); drawExperiments(); };
+      }
+      const srcRow = el("div", { class: "me-fit-data" }, box);
+      const sel = el("select", { "aria-label": many ? `Measured data of experiment ${k + 1}` : "Measured data" }, el("label", {}, srcRow, "Measured data "));
+      el("option", { value: "" }, sel, datas.length ? "choose a variable…" : "no struct or table in the workspace");
+      for (const v of datas) el("option", { value: v.name }, sel, `${v.name} (${v.type} ${v.size})`);
+      el("option", { value: "\u0000file" }, sel, "Recorded run (.nrec file)…");
+      sel.value = e.kind === "file" ? "\u0000file" : datas.some((v) => v.name === e.data) ? e.data : "";
+      const fileRow = el("div", { class: "me-fit-file" }, box);
+      const path = el("input", { type: "text", value: e.file || "", placeholder: "path of a .nrec file", "aria-label": "Recorded run" }, el("label", {}, fileRow, "File "));
+      const browse = el("button", { type: "button" }, fileRow, "Browse…");
+      fileRow.hidden = e.kind !== "file";
+      const colBox = el("div", { class: "me-fit-cols" }, box);
+      const varsIn = el("input", { type: "text", value: e.vars || "", placeholder: "Vin = Vin2; w0 = 0", "aria-label": `Workspace values for experiment ${k + 1}`,
+        title: "Workspace values set for this run only, such as the input it was measured with (a From Workspace block's variable)" }, el("label", { class: "me-fit-vars" }, box, "Workspace values for this run "));
+      varsIn.onchange = () => { e.vars = varsIn.value; };
+      if (!signals.length && k === 0) el("p", { class: "hint" }, box, "Simulate the model once, so the signals it records can be matched to the data's columns.");
+      async function load() {
+        colBox.textContent = "";
+        const expr = sourceExpr(e);
+        if (!expr) { columnsOf.delete(e); drawWeights(); return; }
+        const v = datas.find((x) => x.name === e.data);
+        const code = e.kind !== "file" && /table/i.test(v?.type) ? `disp(jsonencode(${expr}.Properties.VariableNames))` : `disp(jsonencode(fieldnames(${expr})))`;
+        let columns = [];
+        try {
+          const r = await call("eval", { code });
+          if (r.error) throw new Error(String(r.error.message || r.error).replace(/^error:\s*/, ""));
+          columns = [].concat(JSON.parse(String(r.output).trim().split("\n").pop()));
+        } catch (err) {
+          columnsOf.delete(e);
+          el("p", { class: "err" }, colBox, e.kind === "file" ? `Cannot read the recording: ${err.message || err}` : `${e.data} has no columns`);
+          drawWeights();
+          return;
+        }
+        columnsOf.set(e, columns);
+        if (!columns.length) { el("p", { class: "err" }, colBox, "The data has no columns"); return; }
+        const tSel = el("select", { "aria-label": "Time column" }, el("label", {}, colBox, "Times "));
+        for (const c of columns) el("option", { value: c }, tSel, c);
+        tSel.value = columns.includes(e.time) ? e.time : columns.find((c) => /^(t|time)$/i.test(c)) || columns[0];
+        e.time = tSel.value;
+        const tbl = el("table", { class: "me-fit-map" }, colBox);
+        tbl.innerHTML = `<thead><tr><th scope="col">Fit</th><th scope="col">Column</th><th scope="col">Model signal</th></tr></thead>`;
+        const tb = el("tbody", {}, tbl);
+        const played = playedControls(columns);
+        if (played.length) el("p", { class: "hint" }, colBox, `Played back into their controls during the fit, as they were moved in the run: ${played.join(", ")}.`);
+        const draw = () => {
+          tb.textContent = "";
+          for (const c of columns.filter((c) => c !== tSel.value)) {
+            const tr = el("tr", {}, tb);
+            const keep = e.outputs[c] || {};
+            const on = el("input", { type: "checkbox", "aria-label": `Fit column ${c}` }, el("td", {}, tr));
+            el("td", {}, tr, c);
+            const sig = el("select", { "aria-label": `Signal for ${c}` }, el("td", {}, tr));
+            for (const s of signals.length ? signals : [c]) el("option", { value: s }, sig, s);
+            // a recording's block_2 is the model's block[2]
+            const asSignal = (x) => (signals.includes(x) ? x : signals.find((s) => s === x.replace(/_(\d+)$/, "[$1]")));
+            sig.value = keep.signal && (signals.includes(keep.signal) || !signals.length) ? keep.signal : asSignal(c) || sig.options[0]?.value;
+            // ticked when it names a signal, or when the data has this one column
+            on.checked = keep.on ?? (!!asSignal(c) || !signals.length || columns.length === 2);
+            const save = () => { e.outputs[c] = { on: on.checked, signal: sig.value }; drawWeights(); };
+            on.onchange = sig.onchange = save;
+            e.outputs[c] = { on: on.checked, signal: sig.value };
+          }
+          drawWeights();
+        };
+        tSel.onchange = () => { e.time = tSel.value; draw(); };
+        draw();
+      }
+      sel.onchange = () => {
+        if (sel.value === "\u0000file") { e.kind = "file"; fileRow.hidden = false; if (!e.file) return browse.click(); }
+        else { e.kind = "var"; e.data = sel.value; fileRow.hidden = true; }
+        load();
+      };
+      path.onchange = () => { e.file = path.value.trim(); load(); };
+      browse.onclick = async () => {
+        const p = await pickRecording();
+        if (!p) return;
+        path.value = e.file = String(p);
+        load();
+      };
+      load();
+    }
+    d.querySelector('[data-fit="add"]').onclick = () => {
+      // a new experiment measures the same signals: it starts from the last one's choices
+      const prev = fs.experiments[fs.experiments.length - 1];
+      fs.experiments.push({ kind: "var", data: "", file: "", time: prev?.time || "t", outputs: {}, vars: prev?.vars || "" });
+      drawExperiments();
+      expBox.lastElementChild?.querySelector("select")?.focus();
+    };
+    drawExperiments();
     const num = (s, dflt) => { const t = String(s).trim().replace(/^−/, "-"); if (t === "") return dflt; const x = parseNum(t); if (!Number.isFinite(x) && !/^-?inf$/i.test(t)) throw new Error(`“${s}” is not a number`); return /^-?inf$/i.test(t) ? (t.startsWith("-") ? -Infinity : Infinity) : x; };
     const stopper = {};
     let last = null;
     const runBtn = d.querySelector('[data-fit="run"]'), stopBtn = d.querySelector('[data-fit="stop"]'), writeBtn = d.querySelector('[data-fit="write"]');
+    function request() {
+      const params = {};
+      for (const [n, r] of rows) {
+        fs.params[n] = { on: r.on.checked, start: r.start.value, lo: r.lo.value, hi: r.hi.value, each: r.each.checked };
+        if (!r.on.checked) continue;
+        const s = num(r.start.value, NaN);
+        if (!Number.isFinite(s)) throw new Error(`${n} needs a start value`);
+        const lo = num(r.lo.value, -Infinity), hi = num(r.hi.value, Infinity);
+        if (!(lo <= s && s <= hi)) throw new Error(`the start of ${n} must lie between its limits`);
+        params[n] = r.each.checked ? { start: s, lower: lo, upper: hi, each: true } : [s, lo, hi];
+      }
+      if (!Object.keys(params).length) throw new Error("Tick at least one parameter to fit");
+      const many = fs.experiments.length > 1;
+      const experiments = fs.experiments.map((e, k) => {
+        const where = many ? `Experiment ${k + 1}: ` : "";
+        const data = sourceExpr(e);
+        if (!data) throw new Error(`${where}choose the measured data`);
+        const columns = columnsOf.get(e);
+        if (!columns) throw new Error(`${where}the data's columns could not be read`);
+        const outputs = Object.entries(e.outputs).filter(([c, o]) => o.on && columns.includes(c) && c !== e.time).map(([c, o]) => ({ column: c, signal: o.signal }));
+        if (!outputs.length) throw new Error(`${where}tick at least one measured column`);
+        if (new Set(outputs.map((o) => o.signal)).size < outputs.length) throw new Error(`${where}each column needs a signal of its own`);
+        let vs;
+        try { vs = FIT().splitVars(e.vars); } catch (err) { throw new Error(`${where}${err.message}`); }
+        return { data, time: e.time, outputs, vars: vs, controls: playedControls(columns).filter((c) => c !== e.time) };
+      });
+      const weights = {};
+      for (const s of ticked()) {
+        const w = num(fs.weights[s] ?? "1", 1);
+        if (!(w >= 0)) throw new Error(`the weight of ${s} must be 0 or more`);
+        weights[s] = w;
+      }
+      return { model: JSON.stringify(st.model), path: st.path || null, experiments, params, weights };
+    }
     runBtn.onclick = async () => {
       result.textContent = "";
       let req;
-      try {
-        const params = {};
-        for (const [n, r] of rows) {
-          fs.params[n] = { on: r.on.checked, start: r.start.value, lo: r.lo.value, hi: r.hi.value };
-          if (!r.on.checked) continue;
-          const s = num(r.start.value, NaN);
-          if (!Number.isFinite(s)) throw new Error(`${n} needs a start value`);
-          const lo = num(r.lo.value, -Infinity), hi = num(r.hi.value, Infinity);
-          if (!(lo <= s && s <= hi)) throw new Error(`the start of ${n} must lie between its limits`);
-          params[n] = [s, lo, hi];
-        }
-        if (!Object.keys(params).length) throw new Error("Tick at least one parameter to fit");
-        if (!fs.data) throw new Error("Choose the measured data");
-        const outputs = Object.entries(fs.outputs).filter(([c, o]) => o.on && columns.includes(c) && c !== fs.time).map(([c, o]) => ({ column: c, signal: o.signal }));
-        if (!outputs.length) throw new Error("Tick at least one measured column");
-        if (new Set(outputs.map((o) => o.signal)).size < outputs.length) throw new Error("Each column needs a signal of its own");
-        req = { model: JSON.stringify(st.model), path: st.path || null, data: fs.data, time: fs.time, params, outputs };
-      } catch (e) {
+      try { req = request(); } catch (e) {
         status.textContent = "";
         el("p", { class: "err" }, result, e.message);
         return;
@@ -5621,7 +5777,7 @@
         writeBtn.disabled = false;
       } catch (e) {
         status.textContent = "";
-        el("p", { class: "err" }, result, /interrupt/i.test(String(e)) ? `Stopped${(/at iteration \d+/.exec(String(e)) || [""])[0] ? ` ${/at iteration \d+/.exec(String(e))[0]}` : ""}: no values were kept.` : String(e.message || e));
+        el("p", { class: "err" }, result, e.stopped ? `Stopped${e.iteration != null ? ` at iteration ${e.iteration}` : ""}: no values were kept.` : String(e.message || e));
       } finally {
         runBtn.disabled = false; stopBtn.disabled = true;
       }
@@ -5629,47 +5785,53 @@
     stopBtn.onclick = () => stopper.stop?.();
     function showFit(r, req) {
       result.textContent = "";
-      const names = r.names || Object.keys(r.p || {});
+      const many = req.experiments.length > 1;
       const tbl = el("table", { class: "me-fit-table" }, result);
       tbl.innerHTML = `<caption>Fitted values</caption><thead><tr><th scope="col">Parameter</th><th scope="col">Value</th><th scope="col">± std</th><th scope="col">95 % interval</th><th scope="col"></th></tr></thead>`;
       const tb = el("tbody", {}, tbl);
-      for (const n of names) {
+      for (const x of FIT().fitRows(r)) {
         const tr = el("tr", {}, tb);
-        const ci = r.ci95?.[n] || r.interval?.[n];
-        const det = r.determined?.[n] !== false;
-        el("th", { scope: "row" }, tr, n);
-        el("td", {}, tr, fmt(fitNum(r.p?.[n])));
-        el("td", {}, tr, Number.isFinite(r.std?.[n]) ? fmt(fitNum(r.std[n])) : "–");
-        el("td", {}, tr, ci && Number.isFinite(ci[0]) && Number.isFinite(ci[1]) ? `${fmt(fitNum(ci[0]))} … ${fmt(fitNum(ci[1]))}` : "–");
-        el("td", { class: det ? "muted" : "err" }, tr, det ? "" : "not determined");
+        el("th", { scope: "row" }, tr, x.k != null ? `${x.name}, experiment ${x.k}` : x.name);
+        el("td", {}, tr, fmt(fitNum(x.value)));
+        el("td", {}, tr, x.std != null ? fmt(fitNum(x.std)) : "–");
+        el("td", {}, tr, x.ci ? `${fmt(fitNum(x.ci[0]))} … ${fmt(fitNum(x.ci[1]))}` : "–");
+        el("td", { class: x.determined ? "muted" : "err" }, tr, x.determined ? "" : "not determined");
       }
       const fits = el("p", { class: "me-fit-pct" }, result);
-      fits.textContent = "Fit: " + Object.entries(r.fit || {}).map(([s, f]) => `${s} ${fmt(+f.toFixed(1))} %`).join(", ");
+      fits.textContent = "Fit: " + FIT().fitPercents(r).map(({ signal, values }) =>
+        `${signal} ${values.map((f, k) => `${fmt(+f.toFixed(1))} %${values.length > 1 ? ` (experiment ${k + 1})` : ""}`).join(", ")}`).join("; ");
       for (const n of [].concat(r.notes || [])) if (n) el("p", { class: "me-fit-note" }, result, n);
       const plots = el("div", { class: "me-fit-plots" }, result);
-      const st_ = r.sim || {}, dt = r.data || {};
-      for (const o of req.outputs) {
-        const fig = el("figure", {}, plots);
-        fig.innerHTML = fitPlot(dt.t || st_.t, [].concat(dt[FIT().fieldFor(o)] || []), [].concat(st_[o.signal] || []), o.signal);
-        el("figcaption", {}, fig, `${o.signal}: measured (${o.column}) and fitted`);
-      }
+      const sims = [].concat(r.sim || []), dts = [].concat(r.data || []);
+      // the data's field of a signal: its column's name in the first experiment that has it (sim-fit.js)
+      const field = new Map();
+      for (const e of req.experiments) for (const o of e.outputs) if (!field.has(o.signal)) field.set(o.signal, FIT().fieldFor(o));
+      req.experiments.forEach((e, k) => {
+        const s = sims[k] || {}, dt = dts[k] || {};
+        for (const o of e.outputs) {
+          const fig = el("figure", {}, plots);
+          fig.innerHTML = fitPlot(dt.t || s.t, [].concat(dt[field.get(o.signal)] || []), [].concat(s[o.signal] || []), o.signal);
+          el("figcaption", {}, fig, `${many ? `Experiment ${k + 1}, ` : ""}${o.signal}: measured (${o.column}) and fitted`);
+        }
+      });
     }
     writeBtn.onclick = async () => {
       if (!last?.p) return;
+      // a value per experiment has no one place in the model
+      const perRun = Object.entries(last.p).filter(([, v]) => Array.isArray(v)).map(([n]) => n);
       const entries = Object.entries(last.p).filter(([, v]) => Number.isFinite(v));
       let init = st.model.init || "", inInit = [];
       for (const [n, v] of entries) { const nx = FIT().setInitValue(init, n, String(fitNum(v))); if (nx != null) { init = nx; inInit.push(n); } }
       if (inInit.length) mutate(() => { st.model.init = init; });
-      try { await call("eval", { code: entries.map(([n, v]) => `${n} = ${v};`).join(" ") }); } catch {}
+      try { if (entries.length) await call("eval", { code: entries.map(([n, v]) => `${n} = ${v};`).join(" ") }); } catch {}
       window.NumeraApp?.refreshVariables?.();
-      toast(`${entries.map(([n]) => n).join(", ")} set in the workspace${inInit.length ? ` and in the init code (${inInit.join(", ")})` : ""}`);
+      toast(`${entries.length ? `${entries.map(([n]) => n).join(", ")} set in the workspace${inInit.length ? ` and in the init code (${inInit.join(", ")})` : ""}` : "Nothing set"}${perRun.length ? `; ${perRun.join(", ")} (one value per experiment) left as they were` : ""}`);
     };
     d.addEventListener("close", () => { stopper.stop?.(); d.remove(); });
     document.body.appendChild(d);
     d.showModal();
-    (tbody.querySelector("input") || dataSel).focus();
+    (tbody.querySelector("input") || expBox.querySelector("select"))?.focus();
   }
-
   async function simulate(opts = {}) {
     if (st.job) {
       // second press: stop the running simulation
@@ -5847,7 +6009,8 @@
         if (p.done) {
           st.result = p;
           st.live = null;
-          if (st.chart) renderDiagram();
+          // the model has run: pde2d blocks may now show their mesh
+          if (st.chart || diagram().blocks.some((b) => b.type === "pde2d")) renderDiagram();
           if (p.saved?.length) window.NumeraApp?.refreshVariables?.();
           break;
         }

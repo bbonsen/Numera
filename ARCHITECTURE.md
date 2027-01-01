@@ -1491,6 +1491,13 @@ live output and draws it when `eval_progress` asks, on the front end's thread, s
 not held up by drawing; the reply's `figure` is `{ number, svg }` or null. app.js shows it under
 the printed text of the running cell or console entry until the reply's figures replace it.
 Without a sink (CLI, scripts, MCP) `drawnow` does nothing.
+When plots open in windows, the live figure and a click request (its `number` says which figure)
+go to that figure's own window instead: the main window keeps polling `eval_progress`, which hands
+each drawing out once, and relays both (`ui/figure-relay.js`: Tauri events in the app, a
+BroadcastChannel in a browser). It opens a window for a figure that has none yet (`figure.html`
+with `id` 0 and `number`); the run's result then lands in that window. The window sends
+`figure_click` and, for Esc, `interrupt` itself. Its heartbeat in localStorage says it is open; a
+newly opened window says hello and gets the current figure and click request again.
 
 **Animated GIFs by appending.** `exportgraphics(f, "a.gif", "Append", true)` draws the figure as a
 one-frame GIF through the existing encoder hook and splices its frame blocks in before the end of
@@ -2194,17 +2201,28 @@ edit mode each widget is focusable with its type and grid place as its label, it
 `inert`, and a hidden live region (`.db-live`) says what each key did. Pure helpers (layout,
 zones, pages, paste) are tested in `ui/tests/dashboard.test.mjs`.
 
-**Fit in the editor.** *Fit* (toolbar) opens a dialog around physical's `simfit`: the parameters
+**Fit in the editor.** *Fit data* (toolbar) opens a dialog around physical's `simfit`: the parameters
 are the free names of the blocks (`freeNames`, without names the workspace holds as more than one
 number), started from the init code's plain assignments or the workspace; the data is a struct or
 table variable whose columns are read with `eval`, each measured column matched to a recorded signal
-(from the last run's `signals`), passed as `opts.outputs` (signal → column). simfit runs as Numera
+(from the last run's `signals`), passed as `opts.outputs` (signal → column). Several experiments
+become a cell array of structs (each with its `vars`), a recording is read with `nrecread`,
+parameters ticked *Each* are given as `struct(..., "each", true)`, and weights go in `opts.weights`;
+text goes in as single-quoted literals (no escapes, so a model's JSON and Windows paths stay
+intact). The choices are kept per model. simfit runs as Numera
 code through `eval`, its answer printed as JSON (temporary variables cleared after; Stop is
 `interrupt`); an `OutputFcn` defined in that code prints a line per iteration, which the dialog
 reads with `eval_progress` while the call blocks. A fit job off the interpreter's thread waits for
 a kernel that can run the interpreter there. *Use these values* assigns the workspace variables and
 rewrites the init code's plain assignments. The code and init helpers are `ui/sim-fit.js`, tested in
 `ui/tests/sim-fit.test.mjs`.
+
+**Block pictures.** A `pde2d` block shows its PDE model's mesh with the inputs and outputs
+marked (PDE's `reduce::picture`), from the kernel's `pde2d_picture { model, block }` (sim's
+`pde2d::block_picture`): it runs the model's init code in the workspace, as `check_model` with
+`evaluate` does, and reads the block's keys as the simulator does. The editor
+asks only once the model has run (trust settled), caches the picture by the block's keys and the
+init code, and otherwise shows the text summary.
 
 **Record, replay and units in the editor.** With Real time on, *● Record* asks for a `.nrec` path
 and passes `record` to `simulate_model_start` for one run (the poll's `realtime.recording` drives
