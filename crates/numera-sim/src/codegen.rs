@@ -79,6 +79,158 @@ pub(crate) fn c_comment(text: &str) -> String {
     text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>().replace("*/", "* /").replace("/*", "/ *")
 }
 
+thread_local! {
+    /// Whether the C being generated computes in `float` (a single-precision board): see
+    /// [`FloatScope`].
+    static FLOAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the C being generated is for `float`: [`c_real`], [`fl`], [`c_math`] and
+/// [`c_float_text`] write float literals and call the float functions (`sqrtf`, `powf`…), so a
+/// single-precision board computes in float throughout, except where the code keeps `double` on
+/// purpose (time, lookup breakpoints, the derivative's memory), which keeps [`c_num`] and the
+/// double functions. Without one every function gives exactly the double text.
+pub(crate) struct FloatScope(bool);
+
+impl FloatScope {
+    pub(crate) fn new(float: bool) -> FloatScope {
+        FloatScope(FLOAT.with(|f| f.replace(float)))
+    }
+}
+
+impl Drop for FloatScope {
+    fn drop(&mut self) {
+        FLOAT.with(|f| f.set(self.0));
+    }
+}
+
+/// Is the C being generated for `float`?
+pub(crate) fn in_float() -> bool {
+    FLOAT.with(|f| f.get())
+}
+
+/// The suffix of a `real_t` literal written in a format string: `f` in float, nothing in double
+/// (`"{} != 0.0{f}"`).
+pub(crate) fn fl() -> &'static str {
+    if in_float() { "f" } else { "" }
+}
+
+/// A number where it is a `real_t`: [`c_num`] in double, a float literal in float (beyond float's
+/// range, an infinity, as the conversion would give).
+pub(crate) fn c_real(v: f64) -> String {
+    if !in_float() || !v.is_finite() {
+        return c_num(v);
+    }
+    if v.abs() > f32::MAX as f64 {
+        return c_num(if v > 0.0 { f64::INFINITY } else { f64::NEG_INFINITY });
+    }
+    let s = format!("{v:?}f");
+    if v < 0.0 { format!("({s})") } else { s }
+}
+
+/// A number in double arithmetic with time, in code that [`c_float_text`] turns to float (a
+/// chart's timers): `(double)0.1` in float, which `c_float_text` leaves double; [`c_num`] in double.
+pub(crate) fn c_time(v: f64) -> String {
+    if in_float() { format!("(double){}", c_num(v)) } else { c_num(v) }
+}
+
+/// A `real_t` variable in double arithmetic with time (a chart's entry time): cast to double in
+/// float, so the promotion is on purpose; as it is in double.
+pub(crate) fn c_time_var(x: &str) -> String {
+    if in_float() { format!("(double){x}") } else { x.to_string() }
+}
+
+/// The C library functions that have a float version with the suffix `f`.
+const MATH_F: &[&str] = &[
+    "sqrt", "cbrt", "pow", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh",
+    "cosh", "tanh", "asinh", "acosh", "atanh", "fabs", "fmod", "remainder", "floor", "ceil", "trunc", "round", "nearbyint", "rint", "fmin", "fmax",
+    "hypot", "copysign", "erf", "erfc", "tgamma", "lgamma", "ldexp", "frexp", "fdim", "fma",
+];
+
+/// A C math function where it works on `real_t`: `sqrtf` in float, `sqrt` in double.
+pub(crate) fn c_math(name: &str) -> String {
+    if in_float() && MATH_F.contains(&name) { format!("{name}f") } else { name.to_string() }
+}
+
+/// C text that computes only in `real_t` (a helper function, a solver loop) as it is in double,
+/// and in float with its floating-point literals as float (`0.5f`, `1e-8f`) and its math calls
+/// as the float functions. Integers, hexadecimal numbers, identifiers and a literal right after
+/// a `(double)` cast (see [`c_time`]) stay as they are.
+pub(crate) fn c_float_text(text: &str) -> String {
+    if !in_float() {
+        return text.to_string();
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let mut i = 0;
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            // a string or character constant: as it is
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != c {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(b.len());
+            out.push_str(&text[start..i]);
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            // a comment: as it is
+            let end = text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            out.push_str(&text[i..end]);
+            i = end;
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            let word = &text[start..i];
+            let call = text[i..].trim_start().starts_with('(');
+            out.push_str(word);
+            if call && MATH_F.contains(&word) {
+                out.push('f');
+            }
+        } else if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            if c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) {
+                i += 2;
+                while i < b.len() && ident(b[i]) {
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
+                continue;
+            }
+            let mut real = false;
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+                real |= b[i] == b'.';
+                i += 1;
+            }
+            if i < b.len() && matches!(b[i], b'e' | b'E') {
+                real = true;
+                i += 1;
+                if i < b.len() && matches!(b[i], b'+' | b'-') {
+                    i += 1;
+                }
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let suffixed = i < b.len() && ident(b[i]);
+            let double = out.trim_end().ends_with("(double)");
+            out.push_str(&text[start..i]);
+            if real && !suffixed && !double {
+                out.push('f');
+            }
+        } else {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 pub(crate) fn c_num(v: f64) -> String {
     if v.is_nan() {
         "NAN".into()
@@ -101,8 +253,9 @@ fn c_array(v: &[f64]) -> String {
 /// C condition for "reset trigger fired" between `zp` (previous) and `z` (current); mirrors
 /// [`crate::engine::crossed`].
 pub(crate) fn c_fired(dir: Reset, zp: &str, z: &str) -> String {
-    let up = format!("(({zp} < 0.0 && {z} >= 0.0) || ({zp} == 0.0 && {z} > 0.0))");
-    let down = format!("(({zp} > 0.0 && {z} <= 0.0) || ({zp} == 0.0 && {z} < 0.0))");
+    let f = fl();
+    let up = format!("(({zp} < 0.0{f} && {z} >= 0.0{f}) || ({zp} == 0.0{f} && {z} > 0.0{f}))");
+    let down = format!("(({zp} > 0.0{f} && {z} <= 0.0{f}) || ({zp} == 0.0{f} && {z} < 0.0{f}))");
     match dir {
         Reset::Rising => up,
         Reset::Falling => down,
@@ -112,8 +265,8 @@ pub(crate) fn c_fired(dir: Reset, zp: &str, z: &str) -> String {
 
 /// `a0 + c1*a1 + …` for the nonzero coefficients, or `0.0`.
 fn lin(terms: impl Iterator<Item = (f64, String)>) -> String {
-    let t: Vec<String> = terms.filter(|(c, _)| *c != 0.0).map(|(c, v)| format!("{} * {v}", c_num(c))).collect();
-    if t.is_empty() { "0.0".into() } else { t.join(" + ") }
+    let t: Vec<String> = terms.filter(|(c, _)| *c != 0.0).map(|(c, v)| format!("{} * {v}", c_real(c))).collect();
+    if t.is_empty() { format!("0.0{}", fl()) } else { t.join(" + ") }
 }
 
 const HELPERS_LOOKUP: &str = crate::lookup::C_LOOKUP;
@@ -383,7 +536,7 @@ impl TfLayout {
             let _ = write!(s, " {out}[{}] = {} - ({}) * ({});", n + j, b(n - j), a(n - j), b(0));
         }
         let _ = write!(s, " {out}[{}] = {}; }}", 2 * n, b(0));
-        s
+        c_float_text(&s)
     }
 
     /// The output (from the states `x(j)` and the input `u`) and the next states or derivatives,
@@ -398,7 +551,7 @@ impl TfLayout {
         if n > 0 {
             next.push((0..n).map(|j| format!("{k}[{j}] * {}", x(j))).chain([u.to_string()]).collect::<Vec<_>>().join(" + "));
         }
-        (if y.is_empty() { "0.0".into() } else { y.join(" + ") }, next)
+        (if y.is_empty() { format!("0.0{}", fl()) } else { y.join(" + ") }, next)
     }
 }
 
@@ -412,12 +565,27 @@ struct Params<'a> {
 impl Params<'_> {
     fn one(&self, key: &str, v: f64) -> String {
         match self.model {
-            Some(m) => format!("{m}_P.{}{}{key}", self.block, crate::model::PATH_SEP),
+            // a tuned parameter is a real_t: in double arithmetic on purpose
+            Some(_) if in_float() => format!("(double){}", self.field(key)),
+            Some(_) => self.field(key),
             None => c_num(v),
         }
     }
+    fn field(&self, key: &str) -> String {
+        format!("{}_P.{}{}{key}", self.model.unwrap_or_default(), self.block, crate::model::PATH_SEP)
+    }
+    /// A parameter where it is a `real_t` (the gain of a gain block, a limit): as [`Params::one`],
+    /// with a float literal on a single-precision board. `one` keeps double literals, for the
+    /// parameters that take part in double arithmetic with time (a step's time, a sine's
+    /// frequency).
+    fn real(&self, key: &str, v: f64) -> String {
+        match self.model {
+            Some(_) => self.field(key),
+            None => c_real(v),
+        }
+    }
     fn element(&self, key: &str, v: &crate::model::Vals, k: usize) -> String {
-        let name = self.one(key, v.get(k));
+        let name = self.real(key, v.get(k));
         if self.model.is_some() && v.len() > 1 { format!("{name}[{k}]") } else { name }
     }
 }
@@ -446,6 +614,8 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         )
         .to_lowercase());
     }
+    // a single-precision board computes in float: its literals and math functions too
+    let _float = FloatScope::new(model.target.as_ref().is_some_and(|t| t.precision == Precision::Single));
     let c = Compiled::new(model)?;
     if let Some(b) = c.model.blocks.iter().find(|b| matches!(b.kind, BlockKind::Fmu { .. })) {
         return Err(format!("{}: an FMU block has no generated C (its FMU runs in the simulator only)", b.id.replace(crate::model::PATH_SEP, "/")));
@@ -582,7 +752,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     // the C condition of a sample hit of discrete block i: its rate, or the trigger events of
     // the triggered subsystem it is in
     let hit = |i: usize| match c.trigger_of(i) {
-        Some(g) => format!("y[{}] != 0.0", c.out_idx(g, 0)),
+        Some(g) => format!("y[{}] != 0.0{}", c.out_idx(g, 0), fl()),
         None => c_hit(div[i], doff[i]),
     };
     // conditional subsystems whose continuous states are reset when they are enabled
@@ -614,7 +784,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     let mut h = String::new();
     let _ = writeln!(h, "/* Generated by Numera from model \"{}\". Do not edit by hand. */", c_comment(&model.name));
     let _ = writeln!(h, "#ifndef {up}_H\n#define {up}_H\n");
-    let _ = writeln!(h, "#ifndef REAL_T\n#define REAL_T double\n#endif\ntypedef REAL_T real_t;\n");
+    let _ = writeln!(h, "#ifndef REAL_T\n#define REAL_T {}\n#endif\ntypedef REAL_T real_t;\n", if in_float() { "float" } else { "double" });
     let _ = writeln!(h, "/** Sample time in seconds: call {name}_step() at this period. */");
     let _ = writeln!(h, "#define {up}_DT {}\n", c_num(model.dt));
     // the bus types of nonvirtual buses at the interface, nested ones first
@@ -815,11 +985,12 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     let _ = write!(s, "{}", fixed.bus_port_c());
     for (&i, info) in charts_sorted(&c) {
         if !info.funcs.is_empty() {
-            let _ = writeln!(s, "{}", crate::chart::emit_c_functions(info, &model.blocks[i].id, &format!("nm_cf{i}_"))?);
+            let _ = writeln!(s, "{}", c_float_text(&crate::chart::emit_c_functions(info, &model.blocks[i].id, &format!("nm_cf{i}_"))?));
         }
     }
     for (i, n) in &nets {
-        let _ = write!(s, "\n{}", n.c_functions(&format!("N{i}")));
+        // a network computes only in real_t
+        let _ = write!(s, "\n{}", c_float_text(&n.c_functions(&format!("N{i}"))));
     }
 
     // outputs()
@@ -865,7 +1036,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         if let (Some(g), false) = (c.cond[i], matches!(b.kind, BlockKind::Condition { .. })) {
             let ranges: Vec<(usize, usize)> = c.outs[i].iter().map(|&sg| (c.sig_off[sg], c.sig_w[sg])).collect();
             if !ranges.is_empty() {
-                let _ = writeln!(s, "    if (y[{}] != 0.0) {{  /* {} runs */", c.out_idx(g, 0), b.id);
+                let _ = writeln!(s, "    if (y[{}] != 0.0{}) {{  /* {} runs */", c.out_idx(g, 0), fl(), b.id);
                 let mut cl = String::new();
                 let mut keep: Vec<String> = ranges.iter().flat_map(|&(o, w)| (o..o + w).map(|j| format!("GH[{j}] = y[{j}];"))).collect();
                 let mut held: Vec<String> = match c.cond_outs.get(&i) {
@@ -905,14 +1076,14 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     let _ = writeln!(s, "    if (major && {}) D{i} = {};  {comment}\n    {out} = D{i};", hit(i), ins[0]);
                 }
                 BlockKind::Switch { threshold } => {
-                    let _ = writeln!(s, "    {out} = {} >= {} ? {} : {};  {comment}", u(1, 0), par.one("threshold", *threshold), ins[0], ins[1]);
+                    let _ = writeln!(s, "    {out} = {} >= {} ? {} : {};  {comment}", u(1, 0), par.real("threshold", *threshold), ins[0], ins[1]);
                 }
                 _ => {
                     // a merge: the input of the subsystem that ran last, else the one held
                     let src = &c.merge_src[&i];
                     let mut first = true;
                     for p in (0..nin).rev() {
-                        let cond = src[p].map_or("1".to_string(), |g| format!("y[{}] != 0.0", c.out_idx(g, 0)));
+                        let cond = src[p].map_or("1".to_string(), |g| format!("y[{}] != 0.0{}", c.out_idx(g, 0), fl()));
                         let _ = writeln!(s, "    {}if ({cond}) {{ {out} = {}; if (major) D{i} = {out}; }}  {comment}", if first { "" } else { "else " }, ins[p]);
                         first = false;
                         if src[p].is_none() {
@@ -962,11 +1133,11 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             BlockKind::SignalBuilder { .. } => unreachable!("signal builders become from_workspace blocks"),
             BlockKind::Condition { control, trigger, reset_states, .. } => {
                 let mi = c.mode_offset[i];
-                let parent = c.cond[i].map_or("1".to_string(), |g| format!("y[{}] != 0.0", c.out_idx(g, 0)));
+                let parent = c.cond[i].map_or("1".to_string(), |g| format!("y[{}] != 0.0{}", c.out_idx(g, 0), fl()));
                 let _ = writeln!(s, "    {{  {comment}");
                 let _ = writeln!(s, "        int en, act;");
                 if control.has_enable() {
-                    let _ = writeln!(s, "        if (major) M[{mi}] = {} > 0.0;", u(0, 0));
+                    let _ = writeln!(s, "        if (major) M[{mi}] = {} > 0.0{};", u(0, 0), fl());
                     let _ = writeln!(s, "        en = ({parent}) && M[{mi}];");
                 } else {
                     let _ = writeln!(s, "        en = {parent};");
@@ -1055,14 +1226,14 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                         let uu = |p: usize| u(p, 0);
                         let mut e = es.len().to_string();
                         for (n, ex) in es.iter().enumerate().rev() {
-                            e = format!("{} != 0.0 ? {n} : {e}", ex.c(&uu));
+                            e = format!("{} != 0.0{} ? {n} : {e}", c_float_text(&ex.c(&uu)), fl());
                         }
                         e
                     }
                     BlockKind::SwitchCase { cases, .. } => {
                         let mut e = cases.len().to_string();
                         for (n, cs) in cases.iter().enumerate().rev() {
-                            let any: Vec<String> = cs.as_slice().iter().map(|v| format!("v == {}", c_num(*v))).collect();
+                            let any: Vec<String> = cs.as_slice().iter().map(|v| format!("v == {}", c_real(*v))).collect();
                             e = format!("({}) ? {n} : {e}", any.join(" || "));
                         }
                         e
@@ -1071,7 +1242,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 };
                 let _ = writeln!(s, "    {{  {comment}");
                 if let BlockKind::SwitchCase { .. } = b.kind {
-                    let _ = writeln!(s, "        const real_t v = trunc({});", u(0, 0));
+                    let _ = writeln!(s, "        const real_t v = {}({});", c_math("trunc"), u(0, 0));
                 }
                 let _ = writeln!(s, "        const int sel = {sel};");
                 for (p, &sg) in c.outs[i].iter().enumerate() {
@@ -1084,7 +1255,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 let src = &c.merge_src[&i];
                 let mut first = true;
                 for p in (0..nin).rev() {
-                    let cond = src[p].map_or("1".to_string(), |g| format!("y[{}] != 0.0", c.out_idx(g, 0)));
+                    let cond = src[p].map_or("1".to_string(), |g| format!("y[{}] != 0.0{}", c.out_idx(g, 0), fl()));
                     let body: Vec<String> = (0..w).map(|k| format!("y[{a}] = {}; if (major) H[{a}] = y[{a}];", u(p, k), a = c.out_idx(i, k))).collect();
                     let _ = writeln!(s, "    {}if ({cond}) {{ {} }}  {comment}", if first { "" } else { "else " }, body.join(" "));
                     first = false;
@@ -1126,7 +1297,8 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 continue;
             }
             BlockKind::Script { .. } => {
-                let _ = write!(s, "{}", script_c(&c, i, &hit(i), &par)?);
+                // script and chart code compute in real_t (their times: see `chart::emit_c`)
+                let _ = write!(s, "{}", c_float_text(&script_c(&c, i, &hit(i), &par)?));
                 continue;
             }
             BlockKind::Chart { .. } => {
@@ -1147,7 +1319,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 let _ = writeln!(s, "    {{
     CX{i} = 1;");
                 let fired = |j: usize| format!("CF{i}[{j}]");
-                let _ = write!(s, "{}", crate::chart::emit_c(info, &b.id, od, &ins, &evs, &fired, &outs, &format!("nm_cf{i}_"), 1)?);
+                let _ = write!(s, "{}", c_float_text(&crate::chart::emit_c(info, &b.id, od, &ins, &evs, &fired, &outs, &format!("nm_cf{i}_"), 1)?));
                 let _ = writeln!(s, "    }}");
                 for &sg in &c.outs[i] {
                     for k in 0..c.sig_w[sg] {
@@ -1177,7 +1349,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 let _ = writeln!(s, "    {{  {comment}\n        {}", net_u(i));
                 let _ = writeln!(s, "        N{j}_values(u, x + {}, {});", c.state_offset[j], net_m(j, n));
                 for (k, &o) in which.iter().enumerate() {
-                    let _ = writeln!(s, "        y[{}] = {};", c.out_idx(i, k), n.c_output(&format!("N{j}"), o));
+                    let _ = writeln!(s, "        y[{}] = {};", c.out_idx(i, k), c_float_text(&n.c_output(&format!("N{j}"), o)));
                 }
                 let _ = writeln!(s, "    }}");
                 continue;
@@ -1248,9 +1420,9 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             let expr = match &b.kind {
                 BlockKind::Constant { value } => par.element("value", value, k),
                 // the source blocks' C comes with their simulation code (`crate::sources`)
-                BlockKind::Step { time, before, after } => crate::sources::c_step(&par.one("time", *time), &par.one("before", *before), &par.one("after", *after)),
+                BlockKind::Step { time, before, after } => crate::sources::c_step(&par.one("time", *time), &par.real("before", *before), &par.real("after", *after)),
                 BlockKind::Pulse { amplitude, period, duty, delay } => {
-                    crate::sources::c_pulse(&par.one("amplitude", *amplitude), &par.one("period", *period), &par.one("duty", *duty), &par.one("delay", *delay))
+                    crate::sources::c_pulse(&par.real("amplitude", *amplitude), &par.one("period", *period), &par.one("duty", *duty), &par.one("delay", *delay))
                 }
                 BlockKind::Sine { amplitude, frequency, phase, bias } => {
                     crate::sources::c_sine(&par.one("amplitude", *amplitude), &par.one("frequency", *frequency), &par.one("phase", *phase), &par.one("bias", *bias))
@@ -1279,21 +1451,21 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     }
                     continue;
                 }
-                BlockKind::Abs => format!("({u} < 0.0 ? -{u} : {u})", u = u(0, k)),
-                BlockKind::Sign => format!("({u} > 0.0 ? 1.0 : ({u} < 0.0 ? -1.0 : 0.0))", u = u(0, k)),
+                BlockKind::Abs => format!("({u} < 0.0{f} ? -{u} : {u})", u = u(0, k), f = fl()),
+                BlockKind::Sign => format!("({u} > 0.0{f} ? 1.0{f} : ({u} < 0.0{f} ? -1.0{f} : 0.0{f}))", u = u(0, k), f = fl()),
                 BlockKind::Saturation { lower, upper } => {
-                    format!("({u} < {lo} ? {lo} : ({u} > {hi} ? {hi} : {u}))", u = u(0, k), lo = par.one("lower", *lower), hi = par.one("upper", *upper))
+                    format!("({u} < {lo} ? {lo} : ({u} > {hi} ? {hi} : {u}))", u = u(0, k), lo = par.real("lower", *lower), hi = par.real("upper", *upper))
                 }
                 BlockKind::DeadZone { start, end } => {
-                    format!("({u} < {lo} ? {u} - {lo} : ({u} > {hi} ? {u} - {hi} : 0.0))", u = u(0, k), lo = par.one("start", *start), hi = par.one("end", *end))
+                    format!("({u} < {lo} ? {u} - {lo} : ({u} > {hi} ? {u} - {hi} : 0.0{f}))", u = u(0, k), lo = par.real("start", *start), hi = par.real("end", *end), f = fl())
                 }
-                BlockKind::Quantizer { interval } => format!("{q} * round({} / {q})", u(0, k), q = par.one("interval", *interval)),
-                BlockKind::Switch { threshold } => format!("({} >= {} ? {} : {})", u(1, k), par.one("threshold", *threshold), u(0, k), u(2, k)),
+                BlockKind::Quantizer { interval } => format!("{q} * {}({} / {q})", c_math("round"), u(0, k), q = par.real("interval", *interval)),
+                BlockKind::Switch { threshold } => format!("({} >= {} ? {} : {})", u(1, k), par.real("threshold", *threshold), u(0, k), u(2, k)),
                 // the nearest whole number of input 1, held to 1 … inputs, picks the data input
                 BlockKind::MultiportSwitch { inputs } => {
                     let mut e = u(*inputs, k);
                     for p in (1..*inputs).rev() {
-                        e = format!("({} < {}.5 ? {} : {e})", u(0, k), p, u(p, k));
+                        e = format!("({} < {}.5{} ? {} : {e})", u(0, k), p, fl(), u(p, k));
                     }
                     e
                 }
@@ -1301,16 +1473,16 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     let _ = writeln!(
                         s,
                         "    if (major) {{ if (M[{mi}] == 0 && {u} >= {}) M[{mi}] = 1; else if (M[{mi}] == 1 && {u} <= {}) M[{mi}] = 0; }}",
-                        par.one("on_point", *on_point),
-                        par.one("off_point", *off_point),
+                        par.real("on_point", *on_point),
+                        par.real("off_point", *off_point),
                         u = u(0, k)
                     );
-                    format!("(M[{mi}] ? {} : {})", par.one("on_value", *on_value), par.one("off_value", *off_value))
+                    format!("(M[{mi}] ? {} : {})", par.real("on_value", *on_value), par.real("off_value", *off_value))
                 }
                 BlockKind::Relational { op } => format!("({} {} {} ? 1.0 : 0.0)", u(0, k), op.c_op(), u(1, k)),
                 BlockKind::Logic { op, .. } => {
                     let n = nin;
-                    let count = format!("({})", (0..n).map(|p| format!("({} != 0.0)", u(p, k))).collect::<Vec<_>>().join(" + "));
+                    let count = format!("({})", (0..n).map(|p| format!("({} != 0.0{})", u(p, k), fl())).collect::<Vec<_>>().join(" + "));
                     let cond = match op {
                         LogicOp::And => format!("{count} == {n}"),
                         LogicOp::Or => format!("{count} > 0"),
@@ -1324,7 +1496,8 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     let ax = &c.axes[&i][0];
                     format!(
                         "nm_lookup1({}, L{i}_bp0, {}, L{i}_B0, {}, {}, L{i}_T)",
-                        u(0, k),
+                        // the breakpoints are double (see `lookup.rs`)
+                        c_time_var(&u(0, k)),
                         ax.bp.len(),
                         ax.bounds.len(),
                         ax.kind.code()
@@ -1334,8 +1507,8 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     let ax = &c.axes[&i];
                     format!(
                         "nm_lookup2({}, {}, L{i}_bp0, {}, L{i}_B0, {}, L{i}_bp1, {}, L{i}_B1, {}, {}, L{i}_T)",
-                        u(0, k),
-                        u(1, k),
+                        c_time_var(&u(0, k)),
+                        c_time_var(&u(1, k)),
                         ax[0].bp.len(),
                         ax[0].bounds.len(),
                         ax[1].bp.len(),
@@ -1344,7 +1517,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                     )
                 }
                 BlockKind::Backlash { width, .. } => {
-                    let hw = if tuning.is_some() { format!("0.5 * {}", par.one("width", *width)) } else { c_num(0.5 * width) };
+                    let hw = if tuning.is_some() { format!("0.5{} * {}", fl(), par.real("width", *width)) } else { c_real(0.5 * width) };
                     let _ = writeln!(
                         s,
                         "    {{ const real_t lo = {u} - {hw}, hi = {u} + {hw}; real_t m; if (major) {{ m = XD[{d}]; XD[{d}] = m < lo ? lo : (m > hi ? hi : m); }} m = XD[{d}]; y[{at}] = m < lo ? lo : (m > hi ? hi : m); }}  {comment}",
@@ -1356,10 +1529,10 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 BlockKind::Integrator { lower, upper, .. } => {
                     let mut e = format!("x[{}]", o + k);
                     if let Some(h) = upper {
-                        e = format!("({e} > {h} ? {h} : {e})", h = c_num(*h));
+                        e = format!("({e} > {h} ? {h} : {e})", h = c_real(*h));
                     }
                     if let Some(l) = lower {
-                        e = format!("({e} < {l} ? {l} : {e})", l = c_num(*l));
+                        e = format!("({e} < {l} ? {l} : {e})", l = c_real(*l));
                     }
                     e
                 }
@@ -1396,7 +1569,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 ),
                 BlockKind::Pid { kp, ki, kd, n } => format!(
                     "{} * {e} + {} * x[{}] + {} * {} * ({e} - x[{}])",
-                    par.one("kp", *kp), par.one("ki", *ki), o + k, par.one("kd", *kd), par.one("n", *n), o + w + k, e = u(0, k)
+                    par.real("kp", *kp), par.real("ki", *ki), o + k, par.real("kd", *kd), par.real("n", *n), o + w + k, e = u(0, k)
                 ),
                 BlockKind::UnitDelay { .. }
                 | BlockKind::DiscreteIntegrator { .. }
@@ -1415,7 +1588,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                         BlockKind::RateLimiter { rising, falling, .. } => {
                             let ts = c.sample_time[i].unwrap_or(0.0);
                             let (lo, hi) = crate::rate::step_bounds(*rising, *falling, ts);
-                            let rate = |key: &str, v: f64, folded: f64| if tuning.is_some() { format!("{} * {}", par.one(key, v), c_num(ts)) } else { c_num(folded) };
+                            let rate = |key: &str, v: f64, folded: f64| if tuning.is_some() { format!("{} * {}", par.real(key, v), c_real(ts)) } else { c_real(folded) };
                             crate::rate::c_rate(&format!("XD[{}]", od + k), &u(0, k), &rate("falling", *falling, lo), &rate("rising", *rising, hi))
                         }
                         _ => format!("XD[{}]", od + k),
@@ -1457,7 +1630,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 }
                 if en.is_empty() { "0".to_string() } else { en.join(" || ") }
             } else {
-                format!("y[{}] == 0.0", c.out_idx(g, 0))
+                format!("y[{}] == 0.0{}", c.out_idx(g, 0), fl())
             };
             let _ = writeln!(s, "    if ({stop}) {{ for (i = {o}; i < {}; ++i) dx[i] = 0.0; }} else {{  /* {} */", o + n, b.id);
         }
@@ -1466,10 +1639,10 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 for k in 0..w {
                     let mut held = Vec::new();
                     if let Some(h) = upper {
-                        held.push(format!("(x[{}] >= {} && {} > 0.0)", o + k, c_num(*h), u(k)));
+                        held.push(format!("(x[{}] >= {} && {} > 0.0{})", o + k, c_real(*h), u(k), fl()));
                     }
                     if let Some(l) = lower {
-                        held.push(format!("(x[{}] <= {} && {} < 0.0)", o + k, c_num(*l), u(k)));
+                        held.push(format!("(x[{}] <= {} && {} < 0.0{})", o + k, c_real(*l), u(k), fl()));
                     }
                     if held.is_empty() {
                         let _ = writeln!(s, "    dx[{}] = {};  /* {} */", o + k, u(k), b.id);
@@ -1482,14 +1655,14 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
                 for k in 0..w {
                     let _ = writeln!(s, "    dx[{}] = {};  /* {} integral */", o + k, u(k), b.id);
                     let f = o + w + k;
-                    let _ = writeln!(s, "    dx[{f}] = {} * ({} - x[{f}]);  /* {} derivative filter */", Params { model: tuning, block: &b.id }.one("n", *n), u(k), b.id);
+                    let _ = writeln!(s, "    dx[{f}] = {} * ({} - x[{f}]);  /* {} derivative filter */", Params { model: tuning, block: &b.id }.real("n", *n), u(k), b.id);
                 }
             }
             BlockKind::PhysicalNetwork(n) => {
                 let _ = writeln!(s, "    {{  /* {} */\n        {}", b.id, net_u(i));
                 let _ = writeln!(s, "        N{i}_values(u, x + {o}, {});", net_m(i, n));
                 for k in 0..n.n_states() {
-                    let _ = writeln!(s, "        dx[{}] = {};", o + k, n.c_derivative(&format!("N{i}"), k));
+                    let _ = writeln!(s, "        dx[{}] = {};", o + k, c_float_text(&n.c_derivative(&format!("N{i}"), k)));
                 }
                 let _ = writeln!(s, "    }}");
             }
@@ -1678,7 +1851,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         }
         for (j, (bi, k, dir)) in resets.iter().enumerate() {
             let _ = writeln!(ev, "        z = y[{}];  /* {} reset trigger */", c.in_idx(*bi, 1, *k), model.blocks[*bi].id);
-            let runs = c.cond[*bi].map_or(String::new(), |g| format!(" && y[{}] != 0.0", c.out_idx(g, 0)));
+            let runs = c.cond[*bi].map_or(String::new(), |g| format!(" && y[{}] != 0.0{}", c.out_idx(g, 0), fl()));
             let _ = writeln!(
                 ev,
                 "        if ({}{runs}) {{ X[{}] = y[{}]; reset = 1; }}",
@@ -1707,13 +1880,13 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             let (ins, evs) = chart_ins(&c, i);
             let _ = writeln!(tr, "        {{
             real_t z[{}];", info.triggers.len().max(1));
-            let _ = write!(tr, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, "z", &format!("nm_cf{i}_"), 3)?);
+            let _ = write!(tr, "{}", c_float_text(&crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, "z", &format!("nm_cf{i}_"), 3)?));
             for (n, trig) in info.triggers.iter().enumerate() {
                 let prev = format!("CZ{i}[{n}]");
                 let z = format!("z[{n}]");
                 let cond = match info.trigger_rule(n) {
                     Some(d) => c_fired(d, &prev, &z),
-                    None => format!("({prev} < 0.0 && {z} >= 0.0)"),
+                    None => format!("({prev} < 0.0{f} && {z} >= 0.0{f})", f = fl()),
                 };
                 let ev = match trig {
                     crate::chart::Trigger::Event { port, .. } => format!(" CF{i}[{port}] = 1;"),
@@ -1762,7 +1935,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         }
         if let BlockKind::Derivative { .. } = b.kind {
             // in a conditional subsystem: only while it runs
-            let runs = c.cond[i].map_or("if (1) ".to_string(), |g| format!("if (y[{}] != 0.0) ", c.out_idx(g, 0)));
+            let runs = c.cond[i].map_or("if (1) ".to_string(), |g| format!("if (y[{}] != 0.0{}) ", c.out_idx(g, 0), fl()));
             for k in 0..c.width(i) {
                 let _ = writeln!(
                     s,
@@ -1795,7 +1968,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         let w = c.width(i);
         let u = |k: usize| format!("y[{}]", c.in_idx(i, 0, k));
         if let (Some(ins), BlockKind::UnitDelay { .. }) = (struct_blocks.get(&i), &b.kind) {
-            let runs = c.cond[i].map_or(String::new(), |g| format!(" && y[{}] != 0.0", c.out_idx(g, 0)));
+            let runs = c.cond[i].map_or(String::new(), |g| format!(" && y[{}] != 0.0{}", c.out_idx(g, 0), fl()));
             let _ = writeln!(s, "    if ({}{runs}) D{i} = {};  /* {}: its state, a struct */", hit(i), ins[0], b.id);
             continue;
         }
@@ -1808,7 +1981,7 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
         let body = match &b.kind {
             BlockKind::UnitDelay { .. } => (0..w).map(|k| format!("XD[{}] = {};", od + k, u(k))).collect::<Vec<_>>().join(" "),
             BlockKind::DiscreteIntegrator { k: g, .. } => (0..w)
-                .map(|k| format!("XD[{}] += {} * {} * {};", od + k, Params { model: tuning, block: &b.id }.one("k", *g), c_num(c.sample_time[i].unwrap_or(0.0)), u(k)))
+                .map(|k| format!("XD[{}] += {} * {} * {};", od + k, Params { model: tuning, block: &b.id }.real("k", *g), c_real(c.sample_time[i].unwrap_or(0.0)), u(k)))
                 .collect::<Vec<_>>()
                 .join(" "),
             BlockKind::RateLimiter { .. } => (0..w).map(|k| format!("XD[{}] = H[{}];", od + k, c.out_idx(i, k))).collect::<Vec<_>>().join(" "),
@@ -1859,14 +2032,14 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             let _ = writeln!(s, "    if (CX{i}) {{ {body} CX{i} = 0; }}  /* {} */", b.id);
             continue;
         }
-        let runs = c.cond[i].map_or(String::new(), |g| format!(" && y[{}] != 0.0", c.out_idx(g, 0)));
+        let runs = c.cond[i].map_or(String::new(), |g| format!(" && y[{}] != 0.0{}", c.out_idx(g, 0), fl()));
         let _ = writeln!(s, "    if ({}{runs}) {{ {body} }}  /* {} */", hit(i), b.id);
     }
     for &i in &exact {
         let info = &c.charts[&i];
         let (ins, evs) = chart_ins(&c, i);
         let _ = writeln!(s, "    /* {}: trigger values after the step */", model.blocks[i].id);
-        let _ = write!(s, "{}", crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, &format!("CZ{i}"), &format!("nm_cf{i}_"), 1)?);
+        let _ = write!(s, "{}", c_float_text(&crate::chart::emit_c_triggers(info, &model.blocks[i].id, c.dstate_offset[i], &ins, &evs, &format!("CZ{i}"), &format!("nm_cf{i}_"), 1)?));
     }
     let _ = writeln!(s, "    derivatives(X, y, k1);");
     match model.solver {
@@ -1881,33 +2054,39 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
             let _ = writeln!(s, "        for (c = 0; c < NX; ++c) {{");
             // the difference step: the square root of the number format's epsilon (in float the
             // double's step would vanish, leave the Jacobian zero and the matrix singular)
-            let _ = writeln!(
-                s,
-                "            const real_t d = (sizeof(real_t) == sizeof(float) ? {} : {}) * fmax(fabs(X[c]), 1e-3);",
-                c_num((f32::EPSILON as f64).sqrt()),
-                c_num(f64::EPSILON.sqrt())
-            );
+            if in_float() {
+                let _ = writeln!(s, "            const real_t d = {} * fmaxf(fabsf(X[c]), 1e-3f);", c_real((f32::EPSILON as f64).sqrt()));
+            } else {
+                let _ = writeln!(
+                    s,
+                    "            const real_t d = (sizeof(real_t) == sizeof(float) ? {} : {}) * fmax(fabs(X[c]), 1e-3);",
+                    c_num((f32::EPSILON as f64).sqrt()),
+                    c_num(f64::EPSILON.sqrt())
+                );
+            }
             let _ = writeln!(s, "            real_t dp;\n            for (r = 0; r < NX; ++r) xt[r] = X[r];\n            xt[c] = X[c] + d;\n            dp = xt[c] - X[c];");
             let _ = writeln!(s, "            outputs(t, xt, y, 0); derivatives(xt, y, fp);");
             let _ = writeln!(s, "            for (r = 0; r < NX; ++r) J[r * NX + c] = (fp[r] - k1[r]) / dp;\n        }}");
-            let _ = writeln!(s, "        for (i = 0; i < NX * NX; ++i) W[i] = (i / NX == i % NX ? 1.0 : 0.0) - dt * {} * J[i];", c_num(crate::ode::ROS2_GAMMA));
+            let _ = writeln!(s, "        for (i = 0; i < NX * NX; ++i) W[i] = (i / NX == i % NX ? 1.0{f} : 0.0{f}) - dt * {} * J[i];", c_real(crate::ode::ROS2_GAMMA), f = fl());
             let _ = writeln!(s, "        for (i = 0; i < NX; ++i) r1[i] = k1[i];\n        memcpy(Wc, W, sizeof W);");
             let _ = writeln!(s, "        if (nm_lu(NX, Wc, r1)) {{");
             let _ = writeln!(s, "            for (i = 0; i < NX; ++i) xt[i] = X[i] + dt * r1[i];");
             let _ = writeln!(s, "            outputs(t + {up}_DT, xt, y, 0); derivatives(xt, y, fp);");
-            let _ = writeln!(s, "            for (i = 0; i < NX; ++i) r2[i] = fp[i] - 2.0 * r1[i];\n            memcpy(Wc, W, sizeof W);");
-            let _ = writeln!(s, "            if (nm_lu(NX, Wc, r2)) for (i = 0; i < NX; ++i) X[i] = X[i] + dt * (1.5 * r1[i] + 0.5 * r2[i]);");
+            let f = fl();
+            let _ = writeln!(s, "            for (i = 0; i < NX; ++i) r2[i] = fp[i] - 2.0{f} * r1[i];\n            memcpy(Wc, W, sizeof W);");
+            let _ = writeln!(s, "            if (nm_lu(NX, Wc, r2)) for (i = 0; i < NX; ++i) X[i] = X[i] + dt * (1.5{f} * r1[i] + 0.5{f} * r2[i]);");
             let _ = writeln!(s, "            else NM_FAIL({up}_FAULT_SINGULAR);\n        }} else NM_FAIL({up}_FAULT_SINGULAR);\n    }}");
         }
         _ => {
             let _ = writeln!(s, "    {{\n        real_t k2[NX_ALLOC], k3[NX_ALLOC], k4[NX_ALLOC], xt[NX_ALLOC];");
-            let _ = writeln!(s, "        for (i = 0; i < NX; ++i) xt[i] = X[i] + 0.5 * dt * k1[i];");
+            let f = fl();
+            let _ = writeln!(s, "        for (i = 0; i < NX; ++i) xt[i] = X[i] + 0.5{f} * dt * k1[i];");
             let _ = writeln!(s, "        outputs(t + 0.5 * {up}_DT, xt, y, 0); derivatives(xt, y, k2);");
-            let _ = writeln!(s, "        for (i = 0; i < NX; ++i) xt[i] = X[i] + 0.5 * dt * k2[i];");
+            let _ = writeln!(s, "        for (i = 0; i < NX; ++i) xt[i] = X[i] + 0.5{f} * dt * k2[i];");
             let _ = writeln!(s, "        outputs(t + 0.5 * {up}_DT, xt, y, 0); derivatives(xt, y, k3);");
             let _ = writeln!(s, "        for (i = 0; i < NX; ++i) xt[i] = X[i] + dt * k3[i];");
             let _ = writeln!(s, "        outputs(t + {up}_DT, xt, y, 0); derivatives(xt, y, k4);");
-            let _ = writeln!(s, "        for (i = 0; i < NX; ++i) X[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);\n    }}");
+            let _ = writeln!(s, "        for (i = 0; i < NX; ++i) X[i] += dt / 6.0{f} * (k1[i] + 2.0{f} * k2[i] + 2.0{f} * k3[i] + k4[i]);\n    }}");
         }
     }
     let _ = write!(s, "{}", clamp_c(&c, "    "));
@@ -1919,7 +2098,8 @@ pub(crate) fn generate_versioned_with(model: &Model, fixed: &crate::firmware::fi
     }
     for (i, id, w) in &outports {
         for k in 0..*w {
-            finite.push(format!("if (!isfinite((double){name}_Y.{})) NM_FAIL({up}_FAULT_NOT_FINITE);", pelem(*i, id, *w, k)));
+            // (a cast, as a field of a bus may be a whole number; in float no conversion to double)
+            finite.push(format!("if (!isfinite(({}){name}_Y.{})) NM_FAIL({up}_FAULT_NOT_FINITE);", if in_float() { "real_t" } else { "double" }, pelem(*i, id, *w, k)));
         }
     }
     for line in finite {
@@ -1998,7 +2178,9 @@ const HELPERS_MARK: &str = "/* @helpers@ */";
 /// about unused static functions).
 fn insert_helpers(s: String) -> String {
     let mut all: Vec<(String, String)> = Vec::new();
-    for part in [crate::firmware::fixed::C_HELPERS, HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_VDELAY, HELPER_BUS, HELPER_RANDOM, HELPERS_NET, crate::script::C_HELPERS] {
+    // the ones that compute only in real_t: in float with float literals and functions
+    let (net, script) = (c_float_text(HELPERS_NET), c_float_text(crate::script::C_HELPERS));
+    for part in [crate::firmware::fixed::C_HELPERS, HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_VDELAY, HELPER_BUS, HELPER_RANDOM, &net, &script] {
         // one entry per function, named by what precedes its parameter list
         for f in part.split("\nstatic ").map(|f| if f.starts_with("static ") { f.to_string() } else { format!("static {f}") }) {
             let Some(name) = f.split('(').next().and_then(|h| h.split_whitespace().last()) else { continue };

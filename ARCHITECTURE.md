@@ -2352,10 +2352,20 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   1.5e-4, 1e-4 and 2.3e-5 of their largest values. Two constants were sized for double: the ROS2
   Jacobian's difference step (`codegen.rs`; in float the step vanished and the matrix was singular)
   and the Newton convergence test (`physical/network/c.rs`, 1e-12, which float cannot reach); both
-  now depend on `sizeof(real_t)` and are unchanged in double. Still open: the generated C writes
-  constants as `double` literals and calls `sqrt`/`pow` in double, so a `float` build promotes to
-  double in many places (`-Wdouble-promotion`: 406 in the pneumatic example, 65 in the reduced
-  plate), which a Cortex-M4F computes in software.
+  now depend on `sizeof(real_t)` and are unchanged in double. The C of a single-precision target
+  is float throughout: `generate_versioned_with` sets a thread-local `FloatScope` for the whole
+  generation (dropped at the end, also on an error), and the emitters ask it: `c_real` writes a
+  constant with `f` (beyond float's range `INFINITY`), `c_math` picks `sqrtf`/`powf`/…, and
+  `c_float_text` converts text written in C once for both (the network, tape and chart C, MATLAB
+  Function blocks, the helpers) lexically: it adds `f` to real literals and to the math calls it
+  knows, and leaves strings, comments, integers, hexadecimal and suffixed numbers and a literal
+  after `(double)` alone. Double stays, cast explicitly, for time (`c_time`, `c_time_var`: a
+  chart's entry times and timers), lookup breakpoints and the whole-number bus conversion. Outside
+  a single-precision generation every helper returns what it did before, so the C for double is
+  byte for byte the same (checked over 119 example variants). The board projects no longer need
+  `-fsingle-precision-constant` and `tgmath.h` (which also made the time constants float); they
+  build the model with `-Wdouble-promotion`, and the tests build every example in float with
+  `-Werror=double-promotion`.
 - **Test benches** (`firmware/hil.rs`, `numera hil MODEL --dut SUB`): `split` makes three models from one.
   The board's is `from_bench` (serial receive) → the subsystem as it is (fixed point, nesting and
   its hardware blocks kept) → `to_bench` (serial transmit). The bench's is the rest of the model for

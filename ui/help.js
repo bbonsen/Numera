@@ -1784,7 +1784,10 @@ the <b>Hardware</b> group: digital and analog inputs, digital and PWM outputs, e
 serial lines of numbers, CAN messages, and devices on the I²C and SPI buses such as converters and sensors. <b>Generate C</b> then makes a
 complete project that builds with CMake: firmware for an STM32 board, or a Linux program for a Raspberry Pi. Its README says how to
 build and start it. Clashes between
-pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.</p>
+pins or timers show in the model's settings. Write your own code in <code>src/user.c</code>, which is never overwritten.
+<b>Number format</b> <i>single</i> (STM32, Pico, ESP32; the STM32 and ESP32 compute float in hardware) makes the model's C compute in
+<code>float</code> throughout: constants such as <code>0.5f</code> and the float functions <code>sqrtf</code>, <code>powf</code> and so on.
+Time stays <code>double</code>, so sources and delays do not drift over long runs, as do the breakpoints of lookup tables.</p>
 <p>Set <b>simulation input</b> on a hardware input to feed it from a model of your machine: the loop closes in the simulator,
 and that part of the diagram stays out of the firmware. See <code>examples/motor_drive.nsim</code>.</p>
 <p><b>Encoders.</b> An <b>Encoder</b> counts the two signals A and B of a quadrature encoder; its outputs are the angle in rad (0 at start-up)

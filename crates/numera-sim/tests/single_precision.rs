@@ -1,19 +1,34 @@
-//! The newer kinds of model as C on a single-precision board (`REAL_T=float`, as the STM32,
-//! Pico and ESP32 projects build it), against the simulator in double: the pneumatic example
-//! (an implicit solver), a hydraulic network that needs Newton's method, and a PDE reduced to a
-//! state-space model by `pdeReduce`.
+//! The newer kinds of model as C on a single-precision board (`"precision": "single"`, as the
+//! STM32, Pico and ESP32 projects build it), against the simulator in double: the pneumatic
+//! example (an implicit solver), a hydraulic network that needs Newton's method, and a PDE
+//! reduced to a state-space model by `pdeReduce`. The C computes in float throughout: it
+//! compiles with `-Werror=double-promotion`, as do the examples.
 
 use numera_sim::*;
 use std::process::Command;
 
+/// A C compiler, or `None` (then the tests skip, unless `NUMERA_REQUIRE_CC` is set).
+fn compiler() -> Option<&'static str> {
+    let cc = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok());
+    assert!(cc.is_some() || std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
+    cc
+}
+
+/// `model` for a single-precision board (with live tuning or without).
+fn on_single(model: &Model, tuning: bool) -> Model {
+    let mut m = model.clone();
+    m.target = Some(serde_json::from_value(serde_json::json!({"board": "nucleo_f446re", "precision": "single", "tuning": tuning})).unwrap());
+    m
+}
+
+/// No float promoted to double anywhere in the model's C (and no other warning about it).
+const FLOAT_ONLY: [&str; 2] = ["-Wdouble-promotion", "-Werror=double-promotion"];
+
 /// The C of `model` built in float and run on this computer: the outports' names and one row per
 /// step (time first). `None` without a C compiler.
 fn run_in_float(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
-    let Some(cc) = ["cc", "gcc", "clang"].into_iter().find(|c| Command::new(c).arg("--version").output().is_ok()) else {
-        assert!(std::env::var_os("NUMERA_REQUIRE_CC").is_none(), "NUMERA_REQUIRE_CC is set, but there is no C compiler");
-        return None;
-    };
-    let code = generate_c(model).unwrap();
+    let cc = compiler()?;
+    let code = generate_c(&on_single(model, false)).unwrap();
     let dir = std::env::temp_dir().join(format!("numera_float_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, body) in &code.files {
@@ -21,7 +36,10 @@ fn run_in_float(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)
     }
     let src = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap().0.clone();
     let exe = dir.join("model_test");
-    let st = Command::new(cc).args(["-std=c99", "-O2", "-DREAL_T=float", "-o"]).arg(&exe).arg(dir.join("main.c")).arg(dir.join(&src)).arg("-lm").output().unwrap();
+    // the model's C in float throughout (the test program around it prints in double)
+    let st = Command::new(cc).args(["-std=c99", "-O2", "-c"]).args(FLOAT_ONLY).arg(dir.join(&src)).arg("-o").arg(dir.join("model.o")).output().unwrap();
+    assert!(st.status.success(), "{tag}: the C computes in double somewhere:\n{}", String::from_utf8_lossy(&st.stderr));
+    let st = Command::new(cc).args(["-std=c99", "-O2", "-o"]).arg(&exe).arg(dir.join("main.c")).arg(dir.join("model.o")).arg("-lm").output().unwrap();
     assert!(st.status.success(), "C compile failed:\n{}", String::from_utf8_lossy(&st.stderr));
     let out = Command::new(&exe).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -36,6 +54,7 @@ fn run_in_float(model: &Model, tag: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)
 fn float_error(model: &Model, tag: &str) -> Option<Vec<(String, f64)>> {
     let sim = simulate(model).unwrap();
     let (outs, rows) = run_in_float(model, tag)?;
+    let report = |e: &Vec<(String, f64)>| eprintln!("{tag}: largest differences {e:?}");
     assert_eq!(rows.len(), sim.t.len() - 1, "{tag}");
     Some(
         outs.iter()
@@ -48,6 +67,7 @@ fn float_error(model: &Model, tag: &str) -> Option<Vec<(String, f64)>> {
             })
             .collect(),
     )
+    .inspect(report)
 }
 
 /// The pneumatic example with ROS2: in float the Jacobian's difference step must suit float (a
@@ -119,4 +139,43 @@ fn a_reduced_pde_runs_in_float() {
     for (name, e) in &err {
         assert!(*e < 1e-4, "{name}: {e}");
     }
+}
+
+/// Every example that can run with a fixed-step solver, as C for a single-precision board with
+/// and without live tuning: float literals and float functions throughout, double only where it
+/// is meant (time, lookup breakpoints, the derivative's memory, cast explicitly).
+#[test]
+fn every_example_computes_in_float() {
+    let Some(cc) = compiler() else { return };
+    let dir = std::env::temp_dir().join(format!("numera_float_examples_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let examples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    let mut checked = 0;
+    for e in std::fs::read_dir(examples).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().is_none_or(|x| x != "nsim") {
+            continue;
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["solver"] = serde_json::json!("rk4");
+        v.as_object_mut().unwrap().remove("target");
+        let Ok(m) = parse_model(&v.to_string()) else { continue };
+        for tuning in [false, true] {
+            // models the C does not take (FMUs, hardware blocks without a board, …) are skipped
+            let Ok(code) = generate_c(&on_single(&m, tuning)) else { continue };
+            let (name, body) = code.files.iter().find(|(n, _)| n.ends_with(".c") && n != "main.c").unwrap();
+            assert!(code.files.iter().any(|(n, h)| n.ends_with(".h") && h.contains("#define REAL_T float")), "{name}");
+            let sub = dir.join(format!("{}_{tuning}", path.file_stem().unwrap().to_string_lossy()));
+            std::fs::create_dir_all(&sub).unwrap();
+            for (n, b) in &code.files {
+                std::fs::write(sub.join(n), b).unwrap();
+            }
+            let st = Command::new(cc).args(["-std=c99", "-O2", "-c"]).args(FLOAT_ONLY).arg(sub.join(name)).arg("-o").arg(sub.join("m.o")).output().unwrap();
+            assert!(st.status.success(), "{} (tuning {tuning}) computes in double somewhere:\n{}", path.display(), String::from_utf8_lossy(&st.stderr));
+            assert!(!body.contains("sqrt(") && !body.contains(" pow("), "{name}");
+            checked += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(checked >= 40, "only {checked} examples were checked");
 }

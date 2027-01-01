@@ -1949,15 +1949,18 @@ impl Emit<'_> {
             if let Some(ev) = t.event {
                 conds.push(format!("e_{}", info.events[ev].name));
             }
-            let tin = format!("(t - XD[{}])", p + info.off_tin(st));
+            // times in double (also on a single-precision board: see `codegen::c_time`)
+            use crate::codegen::{c_time, c_time_var};
+            let tin = format!("(t - {})", c_time_var(&format!("XD[{}]", p + info.off_tin(st))));
+            let eps = c_time_var("eps");
             if let Some(a) = t.after {
-                conds.push(format!("{tin} >= {} - eps", crate::codegen::c_num(a)));
+                conds.push(format!("{tin} >= {} - {eps}", c_time(a)));
             }
             if let Some(b) = t.before {
-                conds.push(format!("{tin} < {} - eps", crate::codegen::c_num(b)));
+                conds.push(format!("{tin} < {} - {eps}", c_time(b)));
             }
             if let (Some(pd), Some(slot)) = (t.every, t.slot) {
-                conds.push(format!("{tin} >= (XD[{}] + 1.0) * {} - eps", p + info.off_counter(slot), crate::codegen::c_num(pd)));
+                conds.push(format!("{tin} >= ({} + {}) * {} - {eps}", c_time_var(&format!("XD[{}]", p + info.off_counter(slot))), c_time(1.0), c_time(pd)));
             }
             if let (Some(c), Some(slot)) = (t.count, t.slot) {
                 conds.push(format!("XD[{}] >= {c}.0", p + info.off_counter(slot)));
@@ -2274,12 +2277,13 @@ pub fn emit_c_triggers(info: &ChartInfo, id: &str, base: usize, ins: &[String], 
             }
             Trigger::Timer(j) => {
                 let t = &info.trans[j];
-                let t0 = format!("XD[{}]", base + info.off_tin(t.from));
+                use crate::codegen::{c_time, c_time_var};
+                let t0 = c_time_var(&format!("XD[{}]", base + info.off_tin(t.from)));
                 let at = match (t.every, t.slot) {
-                    (Some(pd), Some(slot)) => format!("{t0} + (XD[{}] + 1.0) * {}", base + info.off_counter(slot), crate::codegen::c_num(pd)),
-                    _ => format!("{t0} + {}", crate::codegen::c_num(t.after.unwrap_or(0.0))),
+                    (Some(pd), Some(slot)) => format!("{t0} + ({} + {}) * {}", c_time_var(&format!("XD[{}]", base + info.off_counter(slot))), c_time(1.0), c_time(pd)),
+                    _ => format!("{t0} + {}", c_time(t.after.unwrap_or(0.0))),
                 };
-                format!("({}) ? t - ({at}) : -1.0", on(t.from))
+                format!("({}) ? t - ({at}) : -{}", on(t.from), c_time(1.0))
             }
         };
         let _ = writeln!(s, "{pad}    {z}[{n}] = {v};");
