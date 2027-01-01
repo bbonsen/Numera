@@ -649,8 +649,9 @@ impl Figure {
     pub fn to_svg_in(&self, theme: Theme) -> String {
         let mut svg = theme_svg(self, theme);
         if let Some(name) = self.accessible_name() {
-            if svg.starts_with("<svg ") && !svg[..svg.find('>').unwrap_or(0)].contains("aria-label") {
-                svg.insert_str(5, &format!("role=\"img\" aria-label=\"{}\" ", esc(&name)));
+            // at the end of the root tag: the SVG still begins with its xmlns
+            if let Some(i) = svg.find('>').filter(|&i| svg.starts_with("<svg ") && !svg[..i].contains("aria-label")) {
+                svg.insert_str(i, &format!(" role=\"img\" aria-label=\"{}\"", esc(&name)));
             }
         }
         svg
