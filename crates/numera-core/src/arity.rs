@@ -90,6 +90,19 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         // files by identifier, paths and JSON (fileio.rs, numera-data json.rs)
         "fclose" | "fgetl" | "feof" | "frewind" | "ftell" | "fileparts" | "jsondecode" => 1,
         "fgets" => 2,
+        "fscanf" => 3,
+        "datenum" => 6,
+        "insert" | "configureDictionary" => 3,
+        "lookup" => 4,
+        "numEntries" | "isConfigured" | "types" | "entries" | "onCleanup" => 1,
+        "fread" | "fwrite" => 5,
+        // dictionaries (dict.rs) and patterns (pattern.rs)
+        "dictionary" => return Some(None),
+        "pattern" | "optionalPattern" | "textBoundary" | "lineBoundary" | "letterBoundary" | "lookAheadBoundary" | "lookBehindBoundary" => 1,
+        "regexpPattern" | "caseInsensitivePattern" | "caseSensitivePattern" => 1,
+        "digitsPattern" | "lettersPattern" | "alphanumericsPattern" | "whitespacePattern" | "wildcardPattern" => 2,
+        "characterListPattern" | "extract" => 2,
+        "asManyOfPattern" | "asFewOfPattern" => 3,
         "fseek" => 3,
         "fopen" => 4,
         "fullfile" | "jsonencode" => return Some(None),
@@ -123,7 +136,7 @@ fn max_args(name: &str) -> Option<Option<usize>> {
         "pinv" | "chol" | "lu" | "expm" | "poly" | "rng" | "disp" | "mat2str" | "str2num" | "class" | "run" | "cd" | "help" | "real" | "imag" | "conj"
         | "angle" | "isreal" | "iscomplex" | "fieldnames" | "isstruct" | "struct2cell" | "iscell" | "iscellstr" | "num2cell" | "cell2mat" | "rethrow" |
         "string" | "isstring" | "upper" | "lower" | "strtrim" | "strlength" | "str2double" | "which" | "milliseconds" | "seconds" | "minutes" | "hours" |
-        "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "tzoffset" | "timezones" | "datenum" | "exceltime" | "isdatetime" |
+        "days" | "years" | "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday" | "posixtime" | "tzoffset" | "timezones" | "exceltime" | "isdatetime" |
         "isduration" | "isnat" | "table2array" | "height" | "width" | "colnames" | "summary" | "xlim" | "ylim" | "zlim" | "clim" | "caxis" | "hold" |
         "grid" | "str2sym" | "expand" | "factor" | "cancel" | "numden" | "symvar" | "harmonic" | "double" | "sym2poly" | "isAlways" | "assumptions" |
         "heaviside" | "dirac" | "tfdata" | "zpkdata" | "ssdata" | "pole" | "zero" | "dcgain" | "isstable" | "margin" | "piddata" | "pidstddata" |

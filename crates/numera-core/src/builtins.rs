@@ -1031,26 +1031,45 @@ pub fn register_all(it: &mut Interpreter) {
             _ => Err(bad()),
         }
     });
-    it.register("strcmp", "strcmp(a, b) — true if the strings are equal; with a cell array of strings, one answer per element", |_, a, _| {
-        let eq = |x: &Value, y: &Value| matches!((x, y), (Value::Str(x), Value::Str(y)) if x == y);
-        match (arg(&a, 0)?, arg(&a, 1)?) {
-            (Value::Cell(c), Value::Cell(d)) if c.numel() == d.numel() => {
-                one(Value::Bool(Matrix::new(c.rows, c.cols, c.data.iter().zip(&d.data).map(|(x, y)| eq(x, y) as u8 as f64).collect())))
+    it.register(
+        "strcmp",
+        "strcmp(a, b) — true if the texts are equal; with a string array or cell array, one answer per element\n  (one text is compared with every element; a missing string equals nothing)",
+        |_, a, _| {
+            // each side as (shape, texts): None for a cell element that is not text
+            let parts = |v: &Value| -> Option<(usize, usize, Vec<Option<String>>)> {
+                Some(match v {
+                    Value::Str(s) | Value::Char(s) => (1, 1, vec![Some(s.clone())]),
+                    Value::Strs(x) => (x.rows, x.cols, x.data.iter().map(|s| Some(s.clone())).collect()),
+                    Value::Cell(c) => (c.rows, c.cols, c.data.iter().map(|e| e.text().map(str::to_string)).collect()),
+                    _ => return None,
+                })
+            };
+            let (x, y) = (arg(&a, 0)?, arg(&a, 1)?);
+            let (Some((r1, c1, p)), Some((r2, c2, q))) = (parts(x), parts(y)) else { return one(Value::boolean(false)) };
+            let eq = |s: &Option<String>, t: &Option<String>| matches!((s, t), (Some(s), Some(t)) if s == t && !crate::strings::is_missing(s));
+            let arrays = |v: &Value| matches!(v, Value::Strs(_) | Value::Cell(_));
+            if !arrays(x) && !arrays(y) {
+                return one(Value::boolean(eq(&p[0], &q[0])));
             }
-            (Value::Cell(c), y) | (y, Value::Cell(c)) => one(Value::Bool(Matrix::new(c.rows, c.cols, c.data.iter().map(|x| eq(x, y) as u8 as f64).collect()))),
-            (x, y) => one(Value::boolean(eq(x, y))),
-        }
-    });
+            let (rows, cols, out): (usize, usize, Vec<f64>) = if q.len() == 1 && !arrays(y) || q.len() == 1 && p.len() != 1 {
+                (r1, c1, p.iter().map(|s| eq(s, &q[0]) as u8 as f64).collect())
+            } else if p.len() == 1 && (!arrays(x) || q.len() != 1) {
+                (r2, c2, q.iter().map(|t| eq(&p[0], t) as u8 as f64).collect())
+            } else if p.len() == q.len() {
+                (r1, c1, p.iter().zip(&q).map(|(s, t)| eq(s, t) as u8 as f64).collect())
+            } else {
+                return Err(Error::msg(format!("strcmp: the arrays have {} and {} elements", p.len(), q.len())).hint("compare arrays of the same size, or one text with an array"));
+            };
+            one(Value::Bool(Matrix::new(rows, cols, out)))
+        },
+    );
     it.register("class", "class(x) — type name", |_, a, _| one(Value::Str(arg(&a, 0)?.type_name().into())));
     it.register(
         "error",
         "error(msg) — raise an error; error(fmt, values…) formats like sprintf.\n  error(\"pkg:id\", fmt, values…) also sets the identifier that err.identifier shows in catch.",
         |_, a, _| {
             if let Value::Struct(s) = arg(&a, 0)? {
-                let text = |f: &str| match s.get(0, f) {
-                    Some(Value::Str(t)) => t.clone(),
-                    _ => String::new(),
-                };
+                let text = |f: &str| s.get(0, f).and_then(Value::text).unwrap_or_default().to_string();
                 let mut e = Error::msg(text("message"));
                 e.info.identifier = Some(text("identifier")).filter(|i| !i.is_empty());
                 return Err(e);

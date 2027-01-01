@@ -1198,4 +1198,182 @@ numel(t0)             % year month day hour minute seconds</pre>
 <pre class="out">ans = 6</pre>
 <pre class="ex" data-fn="etime">etime([2026 12 31 10 0 30], [2026 12 31 9 58 0])</pre>
 <pre class="out">ans = 150</pre>
+<pre class="ex" data-fn="dictionary">d = dictionary(["pump" "valve"], [3 5]);
+d("fan") = 2;
+d
+d("valve")</pre>
+<pre class="out">d =
+
+  dictionary (string ⟼ double) with 3 entries:
+
+    "pump" ⟼ 3
+    "valve" ⟼ 5
+    "fan" ⟼ 2
+
+ans = 5</pre>
+<pre class="ex" data-fn="configureDictionary">d = configureDictionary("string", "cell");
+d("limits") = {[0 10]};
+d("name") = {"pump"};
+d("name")</pre>
+<pre class="out">ans =
+  1×1 cell array
+    {"pump"}</pre>
+<pre class="ex" data-fn="numEntries">numEntries(dictionary(["a" "b" "c"], 1:3))</pre>
+<pre class="out">ans = 3</pre>
+<pre class="ex" data-fn="isConfigured">isConfigured(dictionary), isConfigured(dictionary("a", 1))</pre>
+<pre class="out">ans = 0
+ans = 1</pre>
+<pre class="ex" data-fn="types">[kt, vt] = types(dictionary([1 2], ["one" "two"]))</pre>
+<pre class="out">kt = double
+vt = string</pre>
+<pre class="ex" data-fn="entries">entries(dictionary(["x" "y"], [10 20]))</pre>
+<pre class="out">ans = 2×2 table
+
+    Key    Value
+    ───    ─────
+    x         10
+    y         20</pre>
+<pre class="ex" data-fn="insert">d = dictionary("a", 1);
+d = insert(d, ["b" "c"], [2 3]);
+keys(d)</pre>
+<pre class="out">ans = 3×1 string array
+
+    "a"
+    "b"
+    "c"</pre>
+<pre class="ex" data-fn="lookup">d = dictionary(["a" "b"], [1 2]);
+lookup(d, ["a" "z"], "FallbackValue", 0)</pre>
+<pre class="out">ans =
+
+   1   0</pre>
+<pre class="ex" data-fn="onCleanup">function useFile()
+  c = onCleanup(@() disp("cleaned up"));
+  disp("working")
+end
+useFile()</pre>
+<pre class="out">working
+cleaned up</pre>
+<pre class="ex" data-fn="addCause">outer = MException("app:load", "could not load the settings");
+try
+  error("io:missing", "file not found")
+catch inner
+  outer = addCause(outer, inner);
+end
+disp(getReport(outer))</pre>
+<pre class="out">could not load the settings
+
+Caused by:
+    file not found</pre>
+<pre class="ex" data-fn="fread">f = fullfile(tempdir, "values.bin");
+fid = fopen(f, "w"); fwrite(fid, [1 -2 300], "int16"); fclose(fid);
+fid = fopen(f); x = fread(fid, Inf, "int16")'
+fclose(fid);</pre>
+<pre class="out">x =
+
+     1    -2   300</pre>
+<pre class="ex" data-fn="fwrite">f = fullfile(tempdir, "bytes.bin");
+fid = fopen(f, "w");
+n = fwrite(fid, [72 105], "uint8")
+fclose(fid);
+fileread(f)</pre>
+<pre class="out">n = 2
+ans = Hi</pre>
+<pre class="ex" data-fn="fscanf">f = fullfile(tempdir, "table.txt");
+fid = fopen(f, "w"); fprintf(fid, "1 2 3\\n4 5 6\\n"); fclose(fid);
+fid = fopen(f); A = fscanf(fid, "%d", [3 Inf])'
+fclose(fid);</pre>
+<pre class="out">A =
+
+   1   2   3
+   4   5   6</pre>
+<pre class="ex" data-fn="typecast">typecast(single(1), "uint32")
+typecast(uint32(1065353216), "single")</pre>
+<pre class="out">ans = 1065353216
+ans = 1</pre>
+<pre class="ex" data-fn="extract">extract("order 12 of 345 units", digitsPattern)</pre>
+<pre class="out">ans = 2×1 string array
+
+    "12"
+    "345"</pre>
+<pre class="ex" data-fn="pattern">p = pattern("id") + digitsPattern(3);
+extract("id123, id45, id678", p)</pre>
+<pre class="out">ans = 2×1 string array
+
+    "id123"
+    "id678"</pre>
+<pre class="ex" data-fn="digitsPattern">extract("call 555-1234", digitsPattern(3) + "-" + digitsPattern(4))</pre>
+<pre class="out">ans = 555-1234</pre>
+<pre class="ex" data-fn="lettersPattern">extract("x12 abc 7y", lettersPattern)</pre>
+<pre class="out">ans = 3×1 string array
+
+    "x"
+    "abc"
+    "y"</pre>
+<pre class="ex" data-fn="alphanumericsPattern">extract("a1 b2, c3!", alphanumericsPattern)</pre>
+<pre class="out">ans = 3×1 string array
+
+    "a1"
+    "b2"
+    "c3"</pre>
+<pre class="ex" data-fn="whitespacePattern">split("one  two	three", whitespacePattern)</pre>
+<pre class="out">ans = 3×1 string array
+
+    "one"
+    "two"
+    "three"</pre>
+<pre class="ex" data-fn="wildcardPattern">extract("name: Ann; name: Bo;", "name: " + wildcardPattern + ";")</pre>
+<pre class="out">ans = 2×1 string array
+
+    "name: Ann;"
+    "name: Bo;"</pre>
+<pre class="ex" data-fn="characterListPattern">extract("2026-12-31", characterListPattern("0", "4"))</pre>
+<pre class="out">ans = 7×1 string array
+
+    "2"
+    "0"
+    "2"
+    "1"
+    "2"
+    "3"
+    "1"</pre>
+<pre class="ex" data-fn="optionalPattern">matches(["color" "colour" "colr"], "colo" + optionalPattern("u") + "r")</pre>
+<pre class="out">ans =
+
+   1   1   0</pre>
+<pre class="ex" data-fn="asManyOfPattern">extract("aaab ab b", asManyOfPattern("a", 1) + "b")</pre>
+<pre class="out">ans = 2×1 string array
+
+    "aaab"
+    "ab"</pre>
+<pre class="ex" data-fn="asFewOfPattern">extract("&lt;i&gt;x&lt;/i&gt;&lt;i&gt;y&lt;/i&gt;", "&lt;i&gt;" + asFewOfPattern(wildcardPattern(1)) + "&lt;/i&gt;")</pre>
+<pre class="out">ans = 2×1 string array
+
+    "&lt;i&gt;x&lt;/i&gt;"
+    "&lt;i&gt;y&lt;/i&gt;"</pre>
+<pre class="ex" data-fn="textBoundary">extract("start middle end", textBoundary("start") + lettersPattern)</pre>
+<pre class="out">ans = start</pre>
+<pre class="ex" data-fn="lineBoundary">extract("a=1" + newline + "b=2", lineBoundary("start") + lettersPattern)</pre>
+<pre class="out">ans = 2×1 string array
+
+    "a"
+    "b"</pre>
+<pre class="ex" data-fn="letterBoundary">count("cat concat cats", letterBoundary("start") + "cat")</pre>
+<pre class="out">ans = 2</pre>
+<pre class="ex" data-fn="lookAheadBoundary">extract("30 EUR, 4 USD", digitsPattern + lookAheadBoundary(" EUR"))</pre>
+<pre class="out">ans = 30</pre>
+<pre class="ex" data-fn="lookBehindBoundary">extract("price: \$42", lookBehindBoundary("\$") + digitsPattern)</pre>
+<pre class="out">ans = 42</pre>
+<pre class="ex" data-fn="regexpPattern">extract("x=1, y=22", regexpPattern("[a-z]=\\d+"))</pre>
+<pre class="out">ans = 2×1 string array
+
+    "x=1"
+    "y=22"</pre>
+<pre class="ex" data-fn="caseInsensitivePattern">contains(["HELLO" "world"], caseInsensitivePattern("hello"))</pre>
+<pre class="out">ans =
+
+   1   0</pre>
+<pre class="ex" data-fn="caseSensitivePattern">contains(["Hello" "hello"], caseSensitivePattern("hello"))</pre>
+<pre class="out">ans =
+
+   0   1</pre>
 `);

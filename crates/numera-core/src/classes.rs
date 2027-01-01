@@ -957,7 +957,15 @@ impl Interpreter {
     /// call, or a constant property.
     pub(crate) fn object_member(&mut self, obj: &Value, name: &str, args: Vec<Value>, nargout: usize) -> Result<Vec<Value>> {
         let class = class_of(obj).unwrap_or_default();
-        let Some(info) = self.classes.get(&class).cloned() else { return Err(unknown_property(&class, name)) };
+        let Some(info) = self.classes.get(&class).cloned() else {
+            // methods of the built-in MException class: ME.rethrow(), ME.getReport(), ME.addCause(c)
+            if class == "MException" && matches!(name, "rethrow" | "throw" | "throwAsCaller" | "getReport" | "addCause") {
+                let mut a = vec![obj.clone()];
+                a.extend(args);
+                return self.call_named(name, a, nargout);
+            }
+            return Err(unknown_property(&class, name));
+        };
         if info.method(name).is_some() {
             let mut a = vec![obj.clone()];
             a.extend(args);
@@ -1394,7 +1402,9 @@ pub(crate) fn register(it: &mut Interpreter) {
     wrap(it, "class", |_, a| Some(Ok(vec![Value::Str(class_of(&a[0])?)])));
     wrap(it, "isa", |it, a| {
         let want = a.get(1)?.text()?.to_string();
-        let info = it.classes.get(&class_of(&a[0])?).cloned()?;
+        let class = class_of(&a[0])?;
+        // a built-in class with no classdef (MException): its own name
+        let Some(info) = it.classes.get(&class).cloned() else { return Some(Ok(vec![Value::boolean(class == want)])) };
         Some(Ok(vec![Value::boolean(info.is_a(&want))]))
     });
     wrap(it, "isobject", |_, _| Some(Ok(vec![Value::boolean(true)])));

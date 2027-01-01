@@ -50,7 +50,7 @@ const SPECS: &[Spec] = &[
     spec("strncmp", Some(3), "strncmp(a, b, n) — true if the first n characters are equal", strncmp),
     spec("strncmpi", Some(3), "strncmpi(a, b, n) — strncmp ignoring case", strncmpi),
     spec("strtok", Some(2), "[tok, rest] = strtok(str) — first word, split at white space; strtok(str, delims) at any of delims", strtok),
-    spec("sscanf", Some(3), "A = sscanf(str, fmt) — read numbers from text with a format (%d %f %g %e %x %o %s %c, %*d skips); a column vector", sscanf),
+    spec("sscanf", Some(3), "A = sscanf(str, fmt) — read numbers from text with a format (%d %f %g %e %x %o %s %c, %*d skips); a column vector\n  sscanf(str, fmt, n) reads at most n values, sscanf(str, fmt, [m n]) fills an m-row matrix (n may be Inf);\n  [A, count, errmsg, nextindex] = sscanf(…) also gives how many values were read, a message when the format stopped matching, and where reading stopped", sscanf),
     spec("int2str", Some(1), "int2str(x) — x rounded to whole numbers, as text", int2str),
     spec("isspace", Some(1), "isspace(str) — true at white-space characters", isspace),
     spec("isletter", Some(1), "isletter(str) — true at letters", isletter),
@@ -455,10 +455,11 @@ fn strtok(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
 fn sscanf(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     let s: Vec<char> = text(&a, 0)?.chars().collect();
     let fmt: Vec<char> = text(&a, 1)?.chars().collect();
-    let limit = match a.get(2) {
-        Some(v) => v.to_matrix()?.data.iter().product::<f64>(),
-        None => f64::INFINITY,
+    let size = match a.get(2) {
+        Some(v) => v.to_matrix()?.data.to_vec(),
+        None => vec![f64::INFINITY],
     };
+    let limit = size.iter().product::<f64>();
     let mut out: Vec<f64> = Vec::new();
     let mut all_text = true;
     let mut pos = 0;
@@ -552,10 +553,24 @@ fn sscanf(_: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
             break;
         }
     }
+    // [A, count, errmsg, nextindex]
+    let count = Value::scalar(out.len() as f64);
+    let errmsg = Value::Char(if pos < s.len() { "Matching failure in format.".into() } else { String::new() });
+    let next = Value::scalar((pos + 1) as f64);
     if all_text && !out.is_empty() {
-        return one(Value::Char(out.iter().map(|&x| char::from_u32(x as u32).unwrap_or('?')).collect()));
+        return Ok(vec![Value::Char(out.iter().map(|&x| char::from_u32(x as u32).unwrap_or('?')).collect()), count, errmsg, next]);
     }
-    one(Value::Num(Matrix::col_vec(out)))
+    // sscanf(str, fmt, [m n]) fills an m-row matrix column by column (n may be Inf)
+    let a = match size.as_slice() {
+        [m, _] if m.is_finite() && *m >= 1.0 => {
+            let m = *m as usize;
+            let n = out.len().div_ceil(m);
+            out.resize(m * n, 0.0);
+            Matrix::new(m, n, out)
+        }
+        _ => Matrix::col_vec(out),
+    };
+    Ok(vec![Value::Num(a), count, errmsg, next])
 }
 
 /// Where a floating-point number written from `pos` ends (sign, digits, point,
