@@ -109,7 +109,7 @@
       transport_delay: { delay: 0.1, initial: 0 },
       variable_delay: { max_delay: 1, initial: 0 },
       heat1d: { length: 1, nodes: 11, k: 1, rho: 1, cp: 1, left: "temperature", right: "temperature", source: false, t0: 0, points: [] },
-      pde2d: { pde: "", value_inputs: [], flux_inputs: [], source_inputs: [], output_points: [], output_edges: [], output_faces: [], modes: 20, static_correction: true, x0: 0 },
+      pde2d: { pde: "", value_inputs: [], flux_inputs: [], source_inputs: [], output_points: [], output_edges: [], output_faces: [], output_cells: [], input_equations: 1, output_equations: 1, modes: 20, static_correction: true, x0: 0 },
     }],
     ["Discrete", {
       unit_delay: { x0: 0 },
@@ -242,7 +242,7 @@
     transfer_fn: "ratio of polynomials in s",
     state_space: "matrices A, B, C and D",
     heat1d: "heat conduction in a rod (1-D PDE): temperatures or heat fluxes at its ends in, temperatures out",
-    pde2d: "a 2-D PDE model from the init code, reduced to its lowest modes: values, fluxes or sources on edges and faces in (one vector), values at points or means over edges and faces out",
+    pde2d: "a 2-D or 3-D PDE model from the init code, reduced to its lowest modes: values, fluxes or sources on edges and faces in (one vector), values at points or means over edges, faces and cells out",
     pid: "controller with a filtered derivative",
     unit_delay: "1/z: the previous sample, memory",
     discrete_integrator: "sums its samples, accumulator",
@@ -467,9 +467,12 @@
     "pde2d.value_inputs": "edges whose value is an input, one input per set: 4; 1 3 is two inputs, edge 4 and edges 1 and 3 together",
     "pde2d.flux_inputs": "edges with a flux in as an input, one input per set (4; 1 3)",
     "pde2d.source_inputs": "faces with a source as an input, one input per set (1; 2 3)",
-    "pde2d.output_points": "points to put out the value at, x y per row: 0.5 0.5; 0.2 0.8",
-    "pde2d.output_edges": "edges to put out the mean value over, one output per set (2; 1 3)",
-    "pde2d.output_faces": "faces to put out the mean value over, one output per set",
+    "pde2d.output_points": "points to put out the value at, one per row: x y in 2-D (0.5 0.5; 0.2 0.8), x y z in 3-D",
+    "pde2d.output_edges": "2-D: edges to put out the mean value over, one output per set (2; 1 3)",
+    "pde2d.output_faces": "faces to put out the mean value over, one output per set: regions in 2-D, boundary faces in 3-D",
+    "pde2d.output_cells": "3-D: cells to put out the mean value over, one output per set",
+    "pde2d.input_equations": "for a system of equations: the equation each input acts on, one number for all or one per input (value, flux, source inputs in that order)",
+    "pde2d.output_equations": "for a system of equations: the equation each output reads, one number for all or one per output (points, edges, faces, cells in that order)",
     "pde2d.modes": "how many of the lowest modes the reduced model keeps",
     "pde2d.static_correction": "keep the steady-state (DC) response exact, with the modes left out",
     "pde2d.x0": "initial state of the reduced model: one value, or one per state",
@@ -2466,7 +2469,7 @@
   }
 
   // ------------------------------------------------------------ properties panel
-  const PDE2D_SETS = new Set(["value_inputs", "flux_inputs", "source_inputs", "output_edges", "output_faces"]);
+  const PDE2D_SETS = new Set(["value_inputs", "flux_inputs", "source_inputs", "output_edges", "output_faces", "output_cells"]);
   function vecText(v) { return Array.isArray(v) ? v.map((x) => (Array.isArray(x) ? x.join(" ") : x)).join(Array.isArray(v[0]) ? "; " : " ") : String(v ?? ""); }
   function parseVec(s) {
     const t = s.replace(/[[\],]/g, " ").trim();
@@ -3276,9 +3279,15 @@
           }, { placeholder: "none", hint: PARAM_HINT[`pde2d.${k}`] });
         } else if (b.type === "pde2d" && k === "output_points") {
           field(box, k, vecText(val), (s) => {
-            const v = s.trim() === "" ? [] : orExpr((x) => { const m = parseMat(x.includes(";") ? x : x + ";"); if (m.some((r) => r.length !== 2)) throw new Error("x y per point"); return m; })(s);
+            const v = s.trim() === "" ? [] : orExpr((x) => { const m = parseMat(x.includes(";") ? x : x + ";"); if (m.some((r) => r.length !== 2 && r.length !== 3)) throw new Error("x y (or x y z) per point"); return m; })(s);
             mutate(() => (b[k] = v));
           }, { placeholder: "none", hint: PARAM_HINT["pde2d.output_points"] });
+        } else if (b.type === "pde2d" && (k === "input_equations" || k === "output_equations")) {
+          // one equation number for all, or one per input or output
+          field(box, k, vecText(val ?? 1), (s) => {
+            const v = s.trim() === "" ? 1 : orExpr((x) => { const n = parseVec(x); if (n.some((y) => !Number.isInteger(y) || y < 1)) throw new Error("equation numbers are whole numbers from 1"); return n; })(s);
+            mutate(() => (b[k] = Array.isArray(v) && v.length === 1 ? v[0] : v));
+          }, { placeholder: "1", hint: PARAM_HINT[`pde2d.${k}`] });
         } else if (b.type === "state_space" && SS_MATS.has(k)) {
           // a number, a vector or rows separated by ;
           field(box, k, vecText(val), (s) => {
@@ -3554,7 +3563,7 @@
   // through the kernel's block_picture, which runs the model's init: asked for only once the model
   // has run, so trust is settled). Cached by what it depends on; asked again after a change.
   const pdePics = new Map();
-  const PDE_KEYS = ["pde", "value_inputs", "flux_inputs", "source_inputs", "output_points", "output_edges", "output_faces", "equations", "output_cells"];
+  const PDE_KEYS = ["pde", "value_inputs", "flux_inputs", "source_inputs", "output_points", "output_edges", "output_faces", "output_cells", "input_equations", "output_equations"];
   const pdeKey = (b) => JSON.stringify([st.path || "", st.model?.init || "", PDE_KEYS.map((k) => b[k] ?? null)]);
   let pdeTimer = 0, noBlockPicture = false;
   /** The picture's SVG text, or null (none yet: it is asked for when the model has run). */
