@@ -87,3 +87,16 @@ test("start values from init code, and written back", () => {
   assert.equal(F.setInitValue(init, "missing", "1"), null);
   assert.equal(F.setInitValue("J2 = 5;", "J", "1"), null); // whole names only
 });
+
+test("fitRows: one parameter, whose name jsonencode gives as a string", () => {
+  const rows = F.fitRows({ names: "C", p: { C: 2e-4 }, std: { C: 1e-6 }, ci95: { C: [1.98e-4, 2.02e-4] } });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].label, "C");
+  assert.equal(rows[0].value, 2e-4);
+  assert.deepEqual(rows[0].ci, [1.98e-4, 2.02e-4]);
+});
+
+test("fitCode: recorded controls go into the data, once", () => {
+  const code = F.fitCode({ model: "{}", experiments: [{ data: "rec", time: "t", outputs: [{ column: "reading", signal: "T[1]" }], controls: ["setpoint", "enable", "reading"] }], params: { C: [2e-4, 1e-6, 1] } }, ["d_", "p_", "i_", "out_"]);
+  assert.match(code, /struct\("t", rec\.t\(:\), 'reading', rec\.reading\(:\), 'setpoint', rec\.setpoint\(:\), 'enable', rec\.enable\(:\)\)/);
+});

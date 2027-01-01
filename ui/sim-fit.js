@@ -64,6 +64,12 @@
         seen.add(fl);
         parts.push(`${nmStr(fl)}, ${col(o.column)}(:)`);
       }
+      // recorded controls, which simfit plays into their blocks
+      for (const c of e.controls || []) {
+        if (seen.has(c) || !ident(c)) continue;
+        seen.add(c);
+        parts.push(`${nmStr(c)}, ${col(c)}(:)`);
+      }
       if (e.vars?.length) parts.push(`"vars", struct(${e.vars.map(([n, x]) => `${nmStr(n)}, (${x})`).join(", ")})`);
       return `struct(${parts.join(", ")})`;
     });
@@ -103,7 +109,8 @@
   }
 
   function fitRows(r) {
-    const names = r.names || Object.keys(r.p || {});
+    // one parameter: jsonencode gives its name as a string, not a list
+    const names = [].concat(r.names ?? Object.keys(r.p || {}));
     return names.map((label) => {
       const m = /^(.+)\((\d+)\)$/.exec(label);
       const name = m ? m[1] : label, k = m ? +m[2] : null;

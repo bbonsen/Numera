@@ -5560,6 +5560,8 @@
   }
   async function openFit() {
     if (!st.model) return;
+    // simfit plays a data column named after a top-level control into that block, as it was moved
+    const playedControls = (columns) => columns.filter((c) => (st.model.blocks || []).some((b) => b.id === c && ["knob", "slider", "toggle", "push_button"].includes(b.type)));
     if (st.job) return toast("Stop the running simulation first", true);
     const vars = await call("variables", {}).catch(() => []);
     const varVal = Object.fromEntries((vars || []).filter((v) => v.size === "1×1" && Number.isFinite(Number(v.preview))).map((v) => [v.name, Number(v.preview)]));
@@ -5672,6 +5674,8 @@
         const tbl = el("table", { class: "me-fit-map" }, colBox);
         tbl.innerHTML = `<thead><tr><th scope="col">Fit</th><th scope="col">Column</th><th scope="col">Model signal</th></tr></thead>`;
         const tb = el("tbody", {}, tbl);
+        const played = playedControls(columns);
+        if (played.length) el("p", { class: "hint" }, colBox, `Played back into their controls during the fit, as they were moved in the run: ${played.join(", ")}.`);
         const draw = () => {
           tb.textContent = "";
           for (const c of columns.filter((c) => c !== tSel.value)) {
@@ -5745,7 +5749,7 @@
         if (new Set(outputs.map((o) => o.signal)).size < outputs.length) throw new Error(`${where}each column needs a signal of its own`);
         let vs;
         try { vs = FIT().splitVars(e.vars); } catch (err) { throw new Error(`${where}${err.message}`); }
-        return { data, time: e.time, outputs, vars: vs };
+        return { data, time: e.time, outputs, vars: vs, controls: playedControls(columns).filter((c) => c !== e.time) };
       });
       const weights = {};
       for (const s of ticked()) {
