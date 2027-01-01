@@ -1668,6 +1668,11 @@ impl Interpreter {
                 }
                 match &v {
                     Value::Sys(g) => crate::control::get_field(g, name)?,
+                    // h.Color of a line handle h = plot(…): as get(h, "Color")
+                    Value::Num(_) if self.handles_in(&v).is_some() => {
+                        let hs = self.handles_in(&v).unwrap_or_default();
+                        crate::plot_handles::get(self, &hs, Some(name))?
+                    }
                     Value::Time(t) => crate::time::get_field(t, name)?,
                     Value::Handle(h) => {
                         // a colorbar handle reads its figure (plot_cbar.rs)
@@ -2611,6 +2616,13 @@ impl Interpreter {
                     .hint(format!("set one element: s(k).{f} = value")))
             }
             Some(Value::Sys(g)) if rest.is_empty() => return crate::control::set_field(&g, f, &rhs),
+            // h.Color = "r" on a line handle h = plot(…) (a number): as set(h, "Color", "r")
+            Some(Value::Num(m)) if rest.is_empty() && self.handles_in(&Value::Num(m.clone())).is_some() => {
+                let h = Value::Num(m);
+                let hs = self.handles_in(&h).unwrap_or_default();
+                crate::plot_handles::set(self, hs, &[Value::Str(f.to_string()), rhs])?;
+                return Ok(h);
+            }
             Some(Value::Handle(h)) if crate::plot_cbar::is_colorbar(&Value::Handle(h.clone())) => {
                 // c.Ticks = v, c.Label.String = v: the colorbar of a figure (plot_cbar.rs)
                 let c = Value::Handle(h);
