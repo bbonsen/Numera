@@ -18,6 +18,7 @@ pub mod fem3;
 pub mod geom;
 pub mod mesh;
 pub mod mesh3;
+mod overlay;
 pub mod solid;
 pub mod surface;
 mod cmds;
@@ -25,7 +26,7 @@ mod cmds;
 /// Reducing a linear PDE model to a small state-space system (`pdeReduce`), for Rust callers such
 /// as the simulator's `pde2d` block.
 pub mod reduce {
-    pub use super::cmds::reduce::{picture, reduce_value, Input, Output, Reduced, Spec, MAX_STATES};
+    pub use super::cmds::reduce::{inline_model, picture, reduce_value, Inline, Input, Output, Reduced, Spec, MAX_STATES};
 }
 
 pub use cmds::{boundary_surface, geometry_surface, register, PdeModel, Surface3};

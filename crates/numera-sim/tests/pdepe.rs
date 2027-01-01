@@ -247,3 +247,38 @@ fn cylinder_bessel_mode_converges_at_second_order() {
     }
     assert!(errs[1] < 2e-4 && errs[0] / errs[1] > 3.6, "{errs:?}");
 }
+
+/// c depending on u: (1 + u²)·u_t = u_xx + s with s chosen so that u = e^(−t)·sin(πx). The
+/// differential rows are integrated as u' = G/M, so c is not frozen over a step: at
+/// RelTol 1e-3 and 1e-6 the error against the exact solution falls to the spatial error of
+/// the mesh (what a very tight tolerance gives), and c = 1 + t·u works the same way.
+#[test]
+fn c_depending_on_u_and_t_within_a_step() {
+    let mut it = interp();
+    run(
+        &mut it,
+        r#"
+        x = linspace(0, 1, 41); t = [0 0.1 0.5 1];
+        ex = @(x, t) exp(-t) .* sin(pi*x);
+        f1 = @(x, t, u, dudx) deal(1 + u^2, dudx, -(1 + ex(x, t)^2)*ex(x, t) + pi^2*ex(x, t));
+        f2 = @(x, t, u, dudx) deal(1 + t*u, dudx, -(1 + t*ex(x, t))*ex(x, t) + pi^2*ex(x, t));
+        bc = @(xl, ul, xr, ur, t) deal(ul, 0, ur, 0);
+        ic = @(x) sin(pi*x);
+        [X, T] = meshgrid(x, t); U = ex(X, T);
+        tols = [1e-3 1e-6 1e-9]; e1 = zeros(1, 3); e2 = zeros(1, 3);
+        for k = 1:3
+            o = odeset("RelTol", tols(k), "AbsTol", tols(k)*1e-2);
+            e1(k) = max(max(abs(pdepe(0, f1, ic, bc, x, t, o) - U)));
+            e2(k) = max(max(abs(pdepe(0, f2, ic, bc, x, t, o) - U)));
+        end
+        "#,
+    );
+    let (e1, e2) = (num(&it, "e1"), num(&it, "e2"));
+    eprintln!("c = 1 + u²: {e1:?}\nc = 1 + t·u: {e2:?}");
+    for e in [&e1, &e2] {
+        // the spatial error of 40 intervals is about 2e-4 here; the time error is well below it
+        assert!(e[2] < 1e-3, "{e:?}");
+        assert!((e[1] - e[2]).abs() < 0.02 * e[2], "{e:?}");
+        assert!((e[0] - e[2]).abs() < 0.2 * e[2], "{e:?}");
+    }
+}

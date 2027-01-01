@@ -259,7 +259,8 @@ fn imported_l_prism_reproduces_linear_solutions() {
 
 /// Two parts of an STL that touch across a face (a 1×1×1 box on a 1×1×2 one, the shared face in
 /// both) are two cells: with conductivities 1 and 4, u = 0 at the bottom and 1 at the top, u is
-/// linear in each layer (u(2) = 2/2.25), exact on the mesh; the same with the shared face once.
+/// linear in each layer (u(2) = 2/2.25), exact on the mesh; the same with the shared face once,
+/// and with the shared face triangulated differently by the two parts.
 #[test]
 fn imported_parts_that_touch_are_cells() {
     let mut both = stl::cuboid([0.0, 0.0, 0.0], 1.0, 1.0, 2.0);
@@ -267,7 +268,10 @@ fn imported_parts_that_touch_are_cells() {
     // once: the upper box without its bottom (its first two triangles)
     let mut once = stl::cuboid([0.0, 0.0, 0.0], 1.0, 1.0, 2.0);
     once.extend(stl::cuboid([0.0, 0.0, 2.0], 1.0, 1.0, 1.0).into_iter().skip(2));
-    for (name, tris) in [("touch2", both), ("touch1", once)] {
+    // the upper box triangulated the other way (mirrored in x): its bottom's diagonal crosses the lower box's top
+    let mut crossing = stl::cuboid([0.0, 0.0, 0.0], 1.0, 1.0, 2.0);
+    crossing.extend(stl::cuboid([0.0, 0.0, 2.0], 1.0, 1.0, 1.0).into_iter().map(|t| t.map(|p| [1.0 - p[0], p[1], p[2]])));
+    for (name, tris) in [("touch2", both), ("touch1", once), ("touchx", crossing)] {
         let f = stl::file(name, &tris);
         let it = run(&format!(r#"
             model = createpde(); gm = importGeometry(model, "{f}");

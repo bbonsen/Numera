@@ -491,6 +491,41 @@ mod tests {
         assert!(e.contains("not across faces"), "{e}");
     }
 
+    /// Touching parts whose shared faces are triangulated differently (as CAD exports give):
+    /// a box on a box with the diagonals of the shared square the other way, and a small box on a
+    /// corner of the top of a bigger one; the faces are cut along each other and become cells.
+    #[test]
+    fn differently_triangulated_shared_faces_are_overlaid() {
+        let shift = |t: Vec<[P3; 3]>, d: P3| -> Vec<[P3; 3]> { t.into_iter().map(|tri| tri.map(|p| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])).collect() };
+        // mirrored in x: every quad's diagonal runs the other way
+        let mirror = |t: Vec<[P3; 3]>, a: f64| -> Vec<[P3; 3]> { t.into_iter().map(|tri| tri.map(|p| [a - p[0], p[1], p[2]])).collect() };
+        let vols = |s: &TriSurface, h: f64| -> Vec<f64> {
+            let m = mesh_surface(s, h).unwrap();
+            (0..s.cells()).map(|c| (0..m.t.len()).filter(|&e| m.cell_of(e) == c).map(|e| m.volume(e)).sum::<f64>()).collect()
+        };
+        let mut tris = box_tris(1.0, 1.0, 1.0);
+        tris.extend(shift(mirror(box_tris(1.0, 1.0, 1.0), 1.0), [0.0, 0.0, 1.0]));
+        let s = TriSurface::new(&tris).unwrap();
+        assert_eq!(s.cells(), 2);
+        let v = vols(&s, 0.3);
+        assert!(v.iter().all(|x| (x - 1.0).abs() < 1e-9), "{v:?}");
+        // a 1×1×1 box on the corner [1, 2]² of the top of a 2×2×1 one
+        let mut tris = box_tris(2.0, 2.0, 1.0);
+        tris.extend(shift(box_tris(1.0, 1.0, 1.0), [1.0, 1.0, 1.0]));
+        let s = TriSurface::new(&tris).unwrap();
+        assert_eq!(s.cells(), 2);
+        assert!((s.volume() - 5.0).abs() < 1e-9, "{}", s.volume());
+        let v = vols(&s, 0.3);
+        assert!((v[0] - 4.0).abs() < 1e-9 && (v[1] - 1.0).abs() < 1e-9, "{v:?}");
+        // and in the middle of the top, no vertex of either on the other's edges
+        let mut tris = box_tris(2.0, 2.0, 1.0);
+        tris.extend(shift(box_tris(0.8, 0.6, 0.5), [0.3, 0.7, 1.0]));
+        let s = TriSurface::new(&tris).unwrap();
+        assert_eq!(s.cells(), 2);
+        let v = vols(&s, 0.25);
+        assert!((v[0] - 4.0).abs() < 1e-9 && (v[1] - 0.24).abs() < 1e-9, "{v:?}");
+    }
+
     /// A surface much finer than Hmax (an icosphere of 5120 triangles, edges about 0.08, Hmax
     /// 0.8): layers grade the mesh from the surface to Hmax. Without them the tetrahedra next to
     /// the surface are needles (most have a radius–edge ratio over 2); with them almost none,

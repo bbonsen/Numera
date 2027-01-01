@@ -466,6 +466,51 @@ pub fn reduce_value(it: &mut Interpreter, model: &Value, spec: &Spec) -> Result<
     reduce_model(it, &m, spec)
 }
 
+/// A model written in a model file itself (for the simulator's `pde2d` block without `init`
+/// code): a `decsg` geometry, a mesh size, constant coefficients and edges held at u = 0.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inline {
+    /// decsg's geometry description: one shape per column ([1 xc yc r]' circle, [3 4 x1..x4 y1..y4]'
+    /// rectangle, …)
+    pub geometry: Matrix,
+    /// a set formula over the shapes, named S1, S2, … in column order (None: all shapes, as decsg(gd))
+    pub formula: Option<String>,
+    /// the largest element size (None: generateMesh's default)
+    pub hmax: Option<f64>,
+    pub m: f64,
+    pub d: f64,
+    pub c: f64,
+    pub a: f64,
+    /// edges (1-based) held at u = 0
+    pub fixed: Vec<usize>,
+}
+
+/// The model of an [`Inline`] description, as `createpde`, `geometryFromEdges(model, decsg(…))`,
+/// `generateMesh`, `specifyCoefficients` (f = 0) and `applyBoundaryCondition` would make it; for
+/// [`reduce_value`] and [`picture`].
+pub fn inline_model(it: &mut Interpreter, spec: &Inline) -> Result<Value> {
+    let text = |s: &str| Value::Char(s.to_string());
+    let num = |x: f64| Value::Num(Matrix::scalar(x));
+    let model = it.call_named("createpde", vec![], 1)?.remove(0);
+    let mut dargs = vec![Value::Num(spec.geometry.clone())];
+    if let Some(f) = &spec.formula {
+        dargs.push(text(f));
+    }
+    let dl = it.call_named("decsg", dargs, 1)?.remove(0);
+    it.call_named("geometryFromEdges", vec![model.clone(), dl], 0)?;
+    let mut margs = vec![model.clone()];
+    if let Some(h) = spec.hmax {
+        margs.extend([text("Hmax"), num(h)]);
+    }
+    it.call_named("generateMesh", margs, 0)?;
+    it.call_named("specifyCoefficients", vec![model.clone(), text("m"), num(spec.m), text("d"), num(spec.d), text("c"), num(spec.c), text("a"), num(spec.a), text("f"), num(0.0)], 0)?;
+    if !spec.fixed.is_empty() {
+        let edges = Matrix::row_vec(spec.fixed.iter().map(|&e| e as f64).collect());
+        it.call_named("applyBoundaryCondition", vec![model.clone(), text("dirichlet"), text("Edge"), Value::Num(edges), text("u"), num(0.0)], 0)?;
+    }
+    Ok(model)
+}
+
 /// A small picture of a model for a block icon (SVG, 160×110): the mesh in faint lines, the
 /// inputs coloured and numbered where they act (boundaries as thick lines, regions shaded), the
 /// outputs as numbered dots (points) or dashed lines (boundary means). 3-D models are drawn in an

@@ -3,7 +3,8 @@
 //! from.
 //!
 //! Several closed parts are cells: nested ones, or ones that touch across shared faces (edges
-//! where three or more triangles meet; see `touching`).
+//! where three or more triangles meet; see `touching`). Shared faces triangulated differently by
+//! the two parts are first cut along each other (`overlay`).
 //!
 //! Faces: triangles that meet across an edge at less than [`FEATURE_ANGLE`] between their
 //! normals belong to the same face, numbered in order of first appearance, as MATLAB's
@@ -171,6 +172,8 @@ impl TriSurface {
             }
             t.push(v);
         }
+        // shared faces triangulated differently by each part: cut along each other
+        super::overlay::conform(&mut p, &mut t, tol);
         // a triangle given twice (a face two touching parts share, in each of them) is one triangle
         let mut once: HashMap<[usize; 3], ()> = HashMap::new();
         t.retain(|tri| {
@@ -746,7 +749,7 @@ fn touching(p: &[P3], t: &[[usize; 3]], edges: &HashMap<(usize, usize), Vec<usiz
         count.values().all(|&c| c == 2)
     };
     if !members.iter().all(|l| manifold(l)) {
-        return Err(Error::msg("the parts of the surface touch, but not across faces").hint("touching parts must share whole faces, with the same triangles; parts that meet only along an edge or at a point are not supported"));
+        return Err(Error::msg("the parts of the surface touch, but not across faces").hint("touching parts must share faces (coplanar, overlapping); parts that meet only along an edge or at a point are not supported"));
     }
     let union = TriSurface::new(&corners(&members[outside], true))?;
     // cell 1: behind the first outside triangle in the file
@@ -816,7 +819,7 @@ fn nest(p: &[P3], t: &[[usize; 3]], comp: &[usize], n: usize) -> Result<(Vec<Tri
             }
             let signs: Vec<bool> = parts[j].p.iter().map(|&q| parts[i].distance(q).0 < 0.0).collect();
             if signs.iter().any(|&a| a) && !signs.iter().all(|&a| a) {
-                return Err(Error::msg(format!("the surface has parts that cross each other (parts {} and {})", j + 1, i + 1)).hint("the closed parts of an STL must be nested, or touch across shared faces made of the same triangles"));
+                return Err(Error::msg(format!("the surface has parts that cross each other (parts {} and {})", j + 1, i + 1)).hint("the closed parts of an STL must be nested, or touch across shared faces"));
             }
             inside[j][i] = signs[0];
         }
