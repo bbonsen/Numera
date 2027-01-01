@@ -608,7 +608,7 @@ fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
         Node::Pfun(f, a, k) if cas::special::is_bessel(f) && k.iter().all(|&o| o == 0) => {
             A::Call(Box::new(A::Ident(f.to_string())), vec![sym_to_ast(&a[0])?, sym_to_ast(&a[1])?])
         }
-        Node::Pfun(f, a, _) if &**f == "eulergamma" && a.is_empty() => A::Num(0.577_215_664_901_532_9),
+        Node::Pfun(f, a, _) if &**f == "eulergamma" && a.is_empty() => A::Num(cas::eval::EULER_GAMMA),
         Node::Pfun(f, a, k) if matches!(&**f, "gamma" | "factorial" | "harmonic") && a.len() == 1 && k[0] == 0 => call(f, sym_to_ast(&a[0])?),
         Node::Pfun(f, a, k) if &**f == "nchoosek" && a.len() == 2 && k.iter().all(|&o| o == 0) => {
             A::Call(Box::new(A::Ident("nchoosek".into())), vec![sym_to_ast(&a[0])?, sym_to_ast(&a[1])?])
