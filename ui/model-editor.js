@@ -5476,7 +5476,8 @@
     try {
       const r = await call("eval", { code: FIT().fitCode(req, FIT_TMP) });
       const out = String(r.output ?? "");
-      if (r.error) throw new Error(r.error.interrupted || /interrupt/i.test(String(r.error.message || r.error)) ? (last ? `interrupted at iteration ${last.iteration}` : "interrupted") : String(r.error.message || r.error).replace(/^error:\s*/, ""));
+      if (r.error?.interrupted) throw Object.assign(new Error("stopped"), { stopped: true, iteration: last?.iteration });
+      if (r.error) throw new Error(String(r.error.message || r.error).replace(/^error:\s*/, ""));
       const line = out.split("\n").reverse().find((l) => l.trim().startsWith("{"));
       if (!line) throw new Error(out.trim().replace(/^error:\s*/, "") || "simfit gave no answer");
       const j = JSON.parse(line);
@@ -5621,7 +5622,7 @@
         writeBtn.disabled = false;
       } catch (e) {
         status.textContent = "";
-        el("p", { class: "err" }, result, /interrupt/i.test(String(e)) ? `Stopped${(/at iteration \d+/.exec(String(e)) || [""])[0] ? ` ${/at iteration \d+/.exec(String(e))[0]}` : ""}: no values were kept.` : String(e.message || e));
+        el("p", { class: "err" }, result, e.stopped ? `Stopped${e.iteration != null ? ` at iteration ${e.iteration}` : ""}: no values were kept.` : String(e.message || e));
       } finally {
         runBtn.disabled = false; stopBtn.disabled = true;
       }
