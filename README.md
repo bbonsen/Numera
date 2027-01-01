@@ -21,7 +21,7 @@
   <a href="https://github.com/bbonsen/Numera/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/bbonsen/Numera/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/bbonsen/Numera/releases"><img src="https://img.shields.io/github/v/release/bbonsen/Numera?include_prereleases&label=release" alt="Latest release" /></a>
   <a href="https://discord.gg/GsVyBTpZK"><img src="https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white" alt="Chat on Discord" /></a>
-  <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-67ac09" alt="Licence: MIT OR Apache-2.0" /></a>
+  <a href="#licence"><img src="https://img.shields.io/badge/licence-Apache--2.0-67ac09" alt="Licence: Apache-2.0" /></a>
 </p>
 
 ![Numera: a notebook with a regression plot, plots of a 3-D surface, an electric field, the Lorenz attractor and the temperature in a plate, symbolic math typeset in the text, a motor speed loop simulated in the block editor, its generated C code, its Bode diagram, a DC motor built from physical components, and the Numera website](docs/screenshots/demo.gif)
@@ -94,9 +94,9 @@ hardware, products or anything safety-related.
 
 ## Licence
 
-MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+[Apache License 2.0](LICENSE).
 Code that Numera generates for you (for example C firmware from a block diagram) is yours and is
-not covered by these licences.
+not covered by this licence.
 
 Numera is independent and not affiliated with, sponsored by or endorsed by The MathWorks, Inc. or
 any other vendor. MATLAB and Simulink are registered trademarks of The MathWorks, Inc.; other

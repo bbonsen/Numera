@@ -64,7 +64,7 @@ for t in "${TARGETS[@]}"; do
   else codesign --force --options runtime --timestamp --entitlements "$ROOT/crates/numera-app/Entitlements.plist" -s "$SIGN_ID" "$exe"; fi
   name="numera-$VERSION-$t"
   mkdir "$WORK/$name"
-  cp "$exe" "$SRC"/LICENSE* "$SRC/README.md" "$SRC/NOTES.md" "$WORK/$name/"
+  cp "$exe" "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/README.md" "$SRC/NOTES.md" "$WORK/$name/"
   cp -R "$SRC/examples" "$WORK/$name/"
   tar -C "$WORK" -czf "$OUT/$name.tar.gz" "$name"
   cp "$OUT/$name.tar.gz" "$OUT/numera-cli-$t.tar.gz"

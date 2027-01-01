@@ -42,4 +42,4 @@ node --test "ui/tests/*.test.mjs"
 ## Licence
 
 By contributing you agree that your work is licensed under the project's licence,
-Apache-2.0 OR MIT, as described in [README.md](README.md#licence).
+Apache-2.0, as described in [README.md](README.md#licence).

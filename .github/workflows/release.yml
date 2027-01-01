@@ -673,7 +673,7 @@ jobs:
           mkdir "$name"
           exe=target/${{ matrix.target }}/release/numera
           [[ -f "$exe.exe" ]] && exe="$exe.exe"
-          cp "$exe" LICENSE* README.md NOTES.md "$name/"
+          cp "$exe" LICENSE NOTICE README.md NOTES.md "$name/"
           cp -R examples "$name/"
           if [[ "${{ matrix.archive }}" == zip ]]; then
             7z a -tzip "$name.zip" "$name" >/dev/null

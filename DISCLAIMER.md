@@ -5,8 +5,8 @@ limited to the warranties of merchantability, fitness for a particular purpose a
 non-infringement. In no event shall the authors or copyright holders be liable for any claim,
 damages or other liability, whether in an action of contract, tort or otherwise, arising from,
 out of or in connection with the software or the use or other dealings in the software. This
-restates the warranty and liability terms of the licences ([LICENSE-MIT](LICENSE-MIT),
-[LICENSE-APACHE](LICENSE-APACHE)); where they differ, the licence you use Numera under applies.
+restates the warranty and liability terms of the licence ([Apache-2.0](LICENSE)); where they
+differ, the licence applies.
 
 ## Results and generated code
 

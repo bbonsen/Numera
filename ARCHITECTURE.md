@@ -2646,7 +2646,7 @@ with a normal-force signal), Blocks.Tables, start values of TransferFunction, `.
 
 ## 12. Project hygiene
 
-- **License:** Apache-2.0 OR MIT (Rust norm, friendly to companies shipping generated firmware;
+- **License:** Apache-2.0 (friendly to companies shipping generated firmware, with a patent grant;
   state explicitly that generated code belongs to the user).
 - **CI:** GitHub Actions matrix (windows-latest, macos-latest, ubuntu-latest); `cargo test`,
   `clippy -D warnings`, `--locked`; the desktop app built with `tauri build --no-bundle` on all
