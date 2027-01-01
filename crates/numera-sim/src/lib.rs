@@ -22,6 +22,7 @@ pub mod model;
 pub mod physical;
 pub mod ode;
 mod pde2d;
+pub use pde2d::block_picture as pde2d_picture;
 mod pdepe;
 pub mod realtime;
 pub mod record;

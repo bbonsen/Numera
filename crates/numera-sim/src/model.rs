@@ -2086,7 +2086,11 @@ impl Ss {
             return Err(format!("A must be square ({n}×{n})"));
         }
         let mut b = b.rows(true);
-        let mut c = c.rows(false);
+        let mut c = match c {
+            // a column (n = 1) from an expression comes as a flat list
+            MatParam::Vector(v) if n == 1 && v.len() > 1 => v.iter().map(|&x| vec![x]).collect(),
+            c => c.rows(false),
+        };
         if n == 0 {
             // a pure gain D: B and C are empty
             b.clear();
@@ -2117,6 +2121,8 @@ impl Ss {
             MatParam::One(v) if *v == 0.0 => vec![vec![0.0; m]; p],
             MatParam::One(v) if p == 1 && m == 1 => vec![vec![*v]],
             MatParam::One(_) => return Err(format!("D must be {p}×{m}")),
+            // a column (one input) from an expression comes as a flat list
+            MatParam::Vector(v) if m == 1 && p > 1 && v.len() == p => v.iter().map(|&x| vec![x]).collect(),
             d => d.rows(false),
         };
         if d.len() != p || d.iter().any(|r| r.len() != m) {

@@ -151,3 +151,91 @@ fn the_heated_plate_example_runs() {
     assert!((r.signals["u[1]"][k3] - 1.0).abs() < 0.01, "{}", r.signals["u[1]"][k3]);
     assert!((last(&r, "u[1]") - 2.0).abs() < 0.01 && (last(&r, "u[2]") - 3.0).abs() < 0.01, "{} {}", last(&r, "u[1]"), last(&r, "u[2]"));
 }
+
+/// A unit cube (centred on the z axis, z from 0 to 1), its bottom (face 1) held at 0: a flux into
+/// the top (face 2) gives the steady state u = w·z.
+const CUBE: &str = r#"cube = createpde(); cube.Geometry = multicuboid(1, 1, 1); generateMesh(cube, \"Hmax\", 0.5, \"GeometricOrder\", \"linear\"); specifyCoefficients(cube, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", 0); applyBoundaryCondition(cube, \"dirichlet\", \"Face\", 1, \"u\", 0);"#;
+
+/// Two temperatures exchanging heat, both 0 on the boundary: a source into equation 1 only.
+const PAIR: &str = r#"pair = createpde(2); geometryFromEdges(pair, decsg([3 4 0 1 1 0 0 0 1 1]')); generateMesh(pair, \"Hmax\", 0.2, \"GeometricOrder\", \"linear\"); specifyCoefficients(pair, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", [1; -1; -1; 1], \"f\", [0; 0]); applyBoundaryCondition(pair, \"dirichlet\", \"Edge\", 1:4, \"u\", [0 0]);"#;
+
+fn model_of(init: &str, w: &str, block: &str) -> serde_json::Value {
+    let src = format!(
+        r#"{{"name":"pde","dt":0.05,"t_end":6,"solver":"dopri45","rtol":1e-8,"atol":1e-10,"init":"{init}",
+  "blocks":[{{"id":"w","type":"constant","value":{w}}},{block},{{"id":"y","type":"scope"}}],
+  "connections":[["w","plate"],["plate","y"]]}}"#
+    );
+    serde_json::from_str(&src).unwrap_or_else(|e| panic!("{e}\n{src}"))
+}
+
+/// The same run with the model reduced by pdeReduce in init, in a state_space block.
+fn by_pde_reduce(init: &str, w: &str, call: &str) -> numera_sim::engine::SimResult {
+    let mut v = model_of(init, w, r#"{"id":"plate","type":"state_space","a":"A","b":"B","c":"C","d":"D"}"#);
+    v["init"] = format!("{} [A, B, C, D] = ssdata({call});", v["init"].as_str().unwrap()).into();
+    numera_sim::simulate(&numera_sim::prepare_model(&v, Some(&mut interp()), None).unwrap()).unwrap()
+}
+
+#[test]
+fn a_3d_block_reaches_its_steady_state_as_pde_reduce_gives_it() {
+    let block = r#"{"id":"plate","type":"pde2d","pde":"cube","flux_inputs":[[2]],"output_points":[[0,0,0.5]],"output_faces":[[2]],"output_cells":[[1]],"modes":10}"#;
+    let mut it = interp();
+    let m = numera_sim::prepare_model(&model_of(CUBE, "1", block), Some(&mut it), None).unwrap();
+    let r = numera_sim::simulate(&m).unwrap();
+    // linear elements reproduce u = z: the centre 0.5, the top 1, the mean over the cube 0.5
+    for (name, want) in [("y[1]", 0.5), ("y[2]", 1.0), ("y[3]", 0.5)] {
+        assert!((last(&r, name) - want).abs() < 1e-4, "{name} {} (want {want})", last(&r, name));
+    }
+    let r2 = by_pde_reduce(CUBE, "1", r#"pdeReduce(cube, "FluxInputs", 2, "OutputPoints", [0; 0; 0.5], "OutputFaces", 2, "OutputCells", 1, "Modes", 10)"#);
+    assert_eq!((&r.t, &r.signals), (&r2.t, &r2.signals));
+}
+
+#[test]
+fn equation_numbers_pick_the_equations_of_a_system() {
+    let block = r#"{"id":"plate","type":"pde2d","pde":"pair","source_inputs":[[1]],"input_equations":1,"output_points":[[0.5,0.5],[0.5,0.5]],"output_equations":[1,2],"modes":10}"#;
+    let mut it = interp();
+    let r = numera_sim::simulate(&numera_sim::prepare_model(&model_of(PAIR, "1", block), Some(&mut it), None).unwrap()).unwrap();
+    // equation 2 is heated only through the exchange: it lags equation 1
+    let (y1, y2) = (last(&r, "y[1]"), last(&r, "y[2]"));
+    assert!(y2 > 0.0 && y2 < y1, "{y1} {y2}");
+    let r2 = by_pde_reduce(PAIR, "1", r#"pdeReduce(pair, "SourceInputs", 1, "OutputPoints", [0.5 0.5; 0.5 0.5], "OutputEquations", [1 2], "Modes", 10)"#);
+    assert_eq!((&r.t, &r.signals), (&r2.t, &r2.signals));
+    // an expression for the equations gives the same
+    let block = block.replace(r#""output_equations":[1,2]"#, r#""output_equations":"1:2""#);
+    let r3 = numera_sim::simulate(&numera_sim::prepare_model(&model_of(PAIR, "1", &block), Some(&mut interp()), None).unwrap()).unwrap();
+    assert_eq!(r3.signals, r2.signals);
+}
+
+#[test]
+fn errors_of_systems_and_3d_name_the_key() {
+    let cases = [
+        (CUBE, r#"{"id":"plate","type":"pde2d","pde":"cube","flux_inputs":[2],"output_edges":[1]}"#, "a 3-D model has no edges"),
+        (CUBE, r#"{"id":"plate","type":"pde2d","pde":"cube","flux_inputs":[2],"output_points":[[0.5,0.5]]}"#, "list of [x, y, z] points"),
+        (CUBE, r#"{"id":"plate","type":"pde2d","pde":"cube","flux_inputs":[7],"output_cells":[1]}"#, "face 7 does not exist (the geometry has 6)"),
+        (CUBE, r#"{"id":"plate","type":"pde2d","pde":"cube","flux_inputs":[2],"output_cells":[2]}"#, "cell 2 does not exist"),
+        (INIT, r#"{"id":"plate","type":"pde2d","pde":"pm","flux_inputs":[2],"output_cells":[1]}"#, "a 2-D model has no cells"),
+        (PAIR, r#"{"id":"plate","type":"pde2d","pde":"pair","flux_inputs":[1],"output_points":[[0.5,0.5]],"input_equations":3}"#, "`input_equations`: equation 3 does not exist (the model has 2)"),
+        (PAIR, r#"{"id":"plate","type":"pde2d","pde":"pair","flux_inputs":[[1],[2]],"output_points":[[0.5,0.5]],"input_equations":[1,2,1]}"#, "3 equation numbers for 2 inputs"),
+    ];
+    for (init, block, want) in cases {
+        let e = numera_sim::prepare_model(&model_of(init, "1", block), Some(&mut interp()), None).unwrap_err();
+        assert!(e.contains("plate (pde2d)") && e.contains(want), "{block}: {e}");
+    }
+}
+
+#[test]
+fn the_block_picture_shows_the_mesh_and_gives_the_sizes() {
+    let mut it = interp();
+    let m = model(PLATE);
+    let b: serde_json::Value = serde_json::from_str(PLATE).unwrap();
+    let p = numera_sim::pde2d_picture(&m, &b, &mut it).unwrap();
+    assert!(p["svg"].as_str().unwrap().starts_with("<svg"), "{p}");
+    assert_eq!((p["inputs"].as_u64(), p["outputs"].as_u64(), p["states"].as_u64(), p["three"].as_bool()), (Some(2), Some(2), Some(12), Some(false)));
+    let block = r#"{"id":"plate","type":"pde2d","pde":"cube","flux_inputs":[[2]],"output_points":[[0,0,0.5]],"modes":10}"#;
+    let b: serde_json::Value = serde_json::from_str(block).unwrap();
+    let p = numera_sim::pde2d_picture(&model_of(CUBE, "1", block), &b, &mut interp()).unwrap();
+    assert_eq!((p["inputs"].as_u64(), p["outputs"].as_u64(), p["three"].as_bool()), (Some(1), Some(1), Some(true)));
+    // an error names the key, as the simulation would
+    let b: serde_json::Value = serde_json::from_str(&PLATE.replace("[4]", "[9]")).unwrap();
+    let e = numera_sim::pde2d_picture(&m, &b, &mut interp()).unwrap_err();
+    assert!(e.contains("edge 9 does not exist"), "{e}");
+}

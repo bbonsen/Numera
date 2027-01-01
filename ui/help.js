@@ -1762,7 +1762,11 @@ are [x, y] pairs (or a 2×n matrix), <b>output edges</b> and <b>output faces</b>
 vector input, in the order value, flux, source, and one vector output, in the order points, edges, faces. <b>modes</b> (20,
 at most 200 states) sets the size; with <b>static correction</b> (on) the steady state is exact, through a direct feedthrough.
 When the model runs, the block becomes the state-space block of the reduced model, so it simulates, linearizes and generates
-C like one (and a fixed step too large for its fastest mode is refused the same way). See <code>examples/heated_plate.nsim</code>.</p>
+C like one (and a fixed step too large for its fastest mode is refused the same way). See <code>examples/heated_plate.nsim</code>.
+The model may be 3-D: output points are then [x, y, z], <b>output faces</b> average over boundary faces and <b>output cells</b>
+over cells (edges and faces of a 2-D model become faces and cells). For a system of equations (<code>createpde(2)</code>),
+<b>input equations</b> and <b>output equations</b> give each input's and output's equation (one number for all; 1 by default).
+The block's icon shows the mesh with its inputs and outputs numbered where they act.</p>
 <p><b>Truth tables.</b> A <b>Truth table</b> block (in <b>Custom</b>) decides by a grid: conditions in rows (expressions of its
 inputs and parameters, such as <code>temp &gt; hot</code>), decisions in columns with T, F or – (either) per condition (click a cell
 to change it), and per decision the numbered actions it runs (<code>speed = 2;</code>). Each run the first decision whose column

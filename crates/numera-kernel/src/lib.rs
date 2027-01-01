@@ -1217,6 +1217,8 @@ fn model_command(cmd: &str, args: &Json, it: &mut Interpreter) -> Result<Json, S
             Ok(json!({ "files": code.files.iter().map(|(n, c)| json!({ "name": n, "content": c })).collect::<Vec<_>>() }))
         }
         "linearize_model" => linearize_model(args, it),
+        // the mesh picture of a pde2d block (its inputs and outputs marked) and its sizes, for its icon
+        "pde2d_picture" => numera_sim::pde2d_picture(raw_model(args)?, args.get("block").ok_or("missing `block`")?, it),
         // the formats of the subsystems that run in fixed point, from a simulation
         "fixed_formats" => {
             use numera_sim::firmware::fixed::{plan_fixed, FixedOptions};
