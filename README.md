@@ -24,7 +24,7 @@
   <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-67ac09" alt="Licence: MIT OR Apache-2.0" /></a>
 </p>
 
-![Numera: a notebook with a regression plot, symbolic math typeset in the text, a motor speed loop simulated in the block editor, its generated C code, its Bode diagram, a DC motor built from physical components, and the Numera website](docs/screenshots/demo.gif)
+![Numera: a notebook with a regression plot, plots of a 3-D surface, an electric field, the Lorenz attractor and the temperature in a plate, symbolic math typeset in the text, a motor speed loop simulated in the block editor, its generated C code, its Bode diagram, a DC motor built from physical components, and the Numera website](docs/screenshots/demo.gif)
 
 ## Download
 
