@@ -2194,9 +2194,9 @@ rewrites the init code's plain assignments. The code and init helpers are `ui/si
 `ui/tests/sim-fit.test.mjs`.
 
 **Block pictures.** A `pde2d` block shows its PDE model's mesh with the inputs and outputs
-marked (PDE's `reduce::picture`), from the kernel's `block_picture { model, block }`
-(`numera-kernel/src/block_picture.rs`): it runs the model's init code in the workspace, as
-`check_model` with `evaluate` does, and reads the block's keys as the simulator does. The editor
+marked (PDE's `reduce::picture`), from the kernel's `pde2d_picture { model, block }` (sim's
+`pde2d::block_picture`): it runs the model's init code in the workspace, as `check_model` with
+`evaluate` does, and reads the block's keys as the simulator does. The editor
 asks only once the model has run (trust settled), caches the picture by the block's keys and the
 init code, and otherwise shows the text summary.
 

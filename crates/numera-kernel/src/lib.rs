@@ -4,7 +4,6 @@
 //! browser mode (`numera web`) both call [`Kernel::handle`], so they behave the same.
 
 pub mod ai;
-pub mod block_picture;
 pub mod connections;
 pub mod http;
 pub mod live;
@@ -1789,10 +1788,8 @@ impl Kernel {
                 std::fs::write(path, bytes).map_err(|e| format!("cannot write {path}: {e}"))?;
                 Ok(json!({ "path": path, "format": format }))
             }
-            // the picture the block editor draws on a block (a pde2d block's mesh)
-            "block_picture" => block_picture::block_picture(args, &mut self.interp),
             "open_model" | "save_model" | "check_model" | "simulate_model" | "codegen_model" | "fixed_formats" | "boards" | "physical_components" | "linearize_model" | "link_model" | "list_libraries" | "library_settings"
-            | "library_settings_set" | "save_library_block" | "fmu_info" | "import_model" => {
+            | "library_settings_set" | "save_library_block" | "fmu_info" | "import_model" | "pde2d_picture" => {
                 model_command(cmd, args, &mut self.interp)
             }
             // live scopes: start a simulation in the background, then poll it
@@ -2701,6 +2698,17 @@ mod tests {
         let r = k.handle("export_document", &json!({ "path": p.to_str().unwrap(), "cells": cells })).unwrap();
         assert_eq!(r["format"], "odt");
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn pde2d_picture_is_a_kernel_command() {
+        // the block editor asks for a pde2d block's mesh picture through the kernel's own dispatch
+        let mut k = Kernel::new();
+        let init = "plate_model = createpde(); geometryFromEdges(plate_model, decsg([3 4 0 1 1 0 0 0 1 1]')); generateMesh(plate_model, \"Hmax\", 0.25, \"GeometricOrder\", \"linear\"); specifyCoefficients(plate_model, \"m\", 0, \"d\", 1, \"c\", 1, \"a\", 0, \"f\", 0);";
+        let block = json!({ "id": "plate", "type": "pde2d", "pde": "plate_model", "value_inputs": [[4]], "output_points": [[0.5, 0.5]] });
+        let r = k.handle("pde2d_picture", &json!({ "model": { "name": "m", "init": init, "blocks": [block] }, "block": block })).unwrap();
+        assert!(r["svg"].as_str().is_some_and(|s| s.starts_with("<svg")), "{r}");
+        assert_eq!((r["inputs"].as_u64(), r["outputs"].as_u64()), (Some(1), Some(1)), "{r}");
     }
 
     #[test]

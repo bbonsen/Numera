@@ -3560,7 +3560,7 @@
         : "\nDouble-click to edit the library block.");
   }
   // ---- the pde2d block's picture: its mesh with the inputs and outputs marked (PDE's picture(),
-  // through the kernel's block_picture, which runs the model's init: asked for only once the model
+  // through the kernel's pde2d_picture, which runs the model's init: asked for only once the model
   // has run, so trust is settled). Cached by what it depends on; asked again after a change.
   const pdePics = new Map();
   const PDE_KEYS = ["pde", "value_inputs", "flux_inputs", "source_inputs", "output_points", "output_edges", "output_faces", "output_cells", "input_equations", "output_equations"];
@@ -3581,7 +3581,7 @@
     if (pdePics.has(key)) return;
     pdePics.set(key, null);
     try {
-      const r = await call("block_picture", { model: st.model, block: b, path: st.path || null });
+      const r = await call("pde2d_picture", { model: st.model, block: b });
       pdePics.set(key, r?.svg ? { svg: r.svg } : { error: r?.error || "no picture" });
     } catch (e) {
       if (/unknown command/i.test(String(e))) noBlockPicture = true;
