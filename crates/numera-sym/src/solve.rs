@@ -1,7 +1,7 @@
 //! Equation solving: polynomials (exact up to degree 4 when possible, numeric beyond),
 //! equations solvable by isolating the unknown, and linear systems.
 
-use crate::algebra::{cancel, coeffs, expand, numden, simplify, subs};
+use crate::algebra::{cancel, coeffs, expand, expand_poly, numden, simplify, subs};
 use crate::eval::eval_const;
 use crate::expr::{Const, Expr, Func, Node};
 use crate::num::Num;
@@ -32,7 +32,10 @@ pub fn solve(eq: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
     let (n, d) = numden(&cancel(&e));
     let sols = match coeffs(&n, x) {
         Some(c) => solve_poly_coeffs(&c, x)?,
-        None => isolate(&n, &Expr::zero(), x)?,
+        None => match isolate(&n, &Expr::zero(), x) {
+            Ok(v) => v,
+            Err(m) => exp_substitution(&n, x).or_else(|| one_square_root(&n, x)).ok_or(m)?,
+        },
     };
     let mut out: Vec<Expr> = Vec::new();
     for s in sols {
@@ -53,6 +56,156 @@ pub fn solve(eq: &Expr, x: &Expr) -> Result<Vec<Expr>, String> {
         }
     }
     Ok(out)
+}
+
+/// `P(e^(c·x)) = 0` (also with `cosh`, `sinh`, `tanh` of multiples of `x`): the roots
+/// `t ≠ 0` of `P(t)` give `x = log(t)/c`, principal values as in MATLAB
+/// (`e^(2x) − 3e^x + 2 = 0 → 0, log(2)`; `cosh(x) = 2 → log(2 ± √3)`).
+fn exp_substitution(e: &Expr, x: &Expr) -> Option<Vec<Expr>> {
+    let hyp = e.map(&mut |y: &Expr| match y.node() {
+        Node::Fun(Func::Cosh, u) => (u.exp() + u.neg().exp()) / Expr::int(2),
+        Node::Fun(Func::Sinh, u) => (u.exp() - u.neg().exp()) / Expr::int(2),
+        Node::Fun(Func::Tanh, u) => (u.exp() - u.neg().exp()) / (u.exp() + u.neg().exp()),
+        _ => y.clone(),
+    });
+    // e^(a + k·x) = e^a·(e^x)^k; the exponents k·x must be rational multiples of one c·x
+    let mut ks: Vec<Num> = Vec::new();
+    let split = hyp.map(&mut |y: &Expr| match y.node() {
+        Node::Pow(b, p) if matches!(b.node(), Node::Const(Const::E)) && !p.free_of(x) => {
+            let p = expand_poly(p);
+            let (k, rest): (Vec<Expr>, Vec<Expr>) = p.terms().into_iter().partition(|t| !t.free_of(x));
+            let k = simplify(&(Expr::add(k) / x.clone()));
+            match k.as_num().filter(|n| n.is_exact()) {
+                Some(n) => {
+                    ks.push(n.clone());
+                    Expr::add(rest).exp() * Expr::pow(Expr::sym("\u{1}E"), Expr::num(n))
+                }
+                None => y.clone(),
+            }
+        }
+        _ => y.clone(),
+    });
+    if ks.is_empty() {
+        return None;
+    }
+    // the powers of e^x as they stand after simplification (√(e^x) for e^(x/2))
+    let big_e0 = Expr::sym("\u{1}E");
+    fn powers(e: &Expr, big_e: &Expr, out: &mut Vec<Num>) {
+        match e.node() {
+            Node::Pow(b, p) if b == big_e => {
+                if let Some(n) = p.as_num() {
+                    out.push(n);
+                }
+            }
+            _ if e == big_e => out.push(Num::ONE),
+            _ => {
+                for a in e.args() {
+                    powers(&a, big_e, out);
+                }
+            }
+        }
+    }
+    ks.clear();
+    powers(&split, &big_e0, &mut ks);
+
+    if ks.is_empty() {
+        return None;
+    }
+    // c = gcd of the k (as fractions): numerators' gcd over denominators' lcm
+    let gcd = |mut a: i128, mut b: i128| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.abs()
+    };
+    let (mut g, mut l) = (0i128, 1i128);
+    for k in &ks {
+        let (p, q) = (k.numer().as_integer()?, k.denom().as_integer()?);
+        g = gcd(g, p);
+        l = l / gcd(l, q) * q;
+    }
+    if g == 0 {
+        return None;
+    }
+    let c = Num::rat(g, l);
+    let t = Expr::sym("\u{1}t");
+    let big_e = Expr::sym("\u{1}E");
+    // E^k → t^(k/c)
+    // whole powers first, so √(E) becomes t³ and not √(t⁶)
+    fn rep(e: &Expr, big_e: &Expr, t: &Expr, c: &Num) -> Expr {
+        match e.node() {
+            Node::Pow(b, p) if b == big_e && p.as_num().is_some() => Expr::pow(t.clone(), Expr::num(p.as_num().unwrap().div(c))),
+            _ if e == big_e => Expr::pow(t.clone(), Expr::num(Num::ONE.div(c))),
+            _ => {
+                let a = e.args();
+                if a.is_empty() {
+                    e.clone()
+                } else {
+                    e.with_args(a.iter().map(|x| rep(x, big_e, t, c)).collect())
+                }
+            }
+        }
+    }
+    let in_t = rep(&split, &big_e, &t, &c);
+    let in_t = simplify(&in_t);
+    if !in_t.free_of(x) || !in_t.free_of(&big_e) {
+        return None;
+    }
+    let roots: Vec<Expr> = solve(&in_t, &t).ok()?.into_iter().filter(|r| !r.is_zero()).collect();
+    // real values of e^(c·x) that are negative give complex x: drop them when there is a
+    // positive one (tanh(x) = 1/2 is log(3)/2 alone; e^x = −1 keeps π·i)
+    let sign = |r: &Expr| eval_const(r).ok().filter(|z| z.im == 0.0).map(|z| z.re > 0.0);
+    let any_pos = roots.iter().any(|r| sign(r) == Some(true));
+    let out: Vec<Expr> = roots
+        .into_iter()
+        .filter(|r| !(any_pos && sign(r) == Some(false)))
+        .map(|r| {
+            // log of a negative number r: log(−r) + π·i
+            let l = if sign(&r) == Some(false) { (r.neg()).log() + Expr::pi() * Expr::i() } else { r.log() };
+            simplify(&(l / Expr::num(c.clone())))
+        })
+        .collect();
+    Some(out)
+}
+
+/// `A + B·√u = 0` with one square root: the roots of `A² − B²·u` (the caller keeps only
+/// those that satisfy the equation: `x + √(x + 1) = 5` gives 3, not 8).
+fn one_square_root(e: &Expr, x: &Expr) -> Option<Vec<Expr>> {
+    let mut roots: Vec<Expr> = Vec::new();
+    fn find(e: &Expr, x: &Expr, out: &mut Vec<Expr>) {
+        if let Node::Pow(b, p) = e.node() {
+            if p.as_num().is_some_and(|n| n == Num::rat(1, 2) || n == Num::rat(-1, 2)) && !b.free_of(x) && !out.contains(b) {
+                out.push(b.clone());
+            }
+        }
+        for a in e.args() {
+            find(&a, x, out);
+        }
+    }
+    find(e, x, &mut roots);
+    let [u] = roots.as_slice() else { return None };
+    let w = Expr::sym("\u{1}w");
+    let g = expand_poly(&numden(&cancel(&subs(e, &u.sqrt(), &w))).0);
+    if !g.free_of(x) && g.contains(&u.sqrt()) {
+        return None;
+    }
+    let c = coeffs(&g, &w)?;
+    if c.len() != 2 || !c.iter().all(|k| k.free_of(&w) && !k.contains(&u.sqrt())) {
+        return None;
+    }
+    let p = expand_poly(&(c[0].powi(2) - c[1].powi(2) * u.clone()));
+    // squaring adds roots of A − B·√u = 0: each root must be shown to satisfy the
+    // equation (with a parameter, √(x + a) = x has 1/2 − √(4a + 1)/2 only for some a)
+    let roots = solve(&p, x).ok()?;
+    let mut out = Vec::new();
+    for r in roots {
+        match crate::check::root(&Expr::equation(e.clone(), Expr::zero()), x, &r) {
+            Some(true) => out.push(r),
+            Some(false) => {}
+            None => return None,
+        }
+    }
+    Some(out)
 }
 
 fn solve_poly_coeffs(c: &[Expr], x: &Expr) -> Result<Vec<Expr>, String> {

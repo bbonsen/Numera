@@ -260,6 +260,11 @@ pub fn eval_complex(e: &Expr, env: &dyn Fn(&str) -> Option<Complex>) -> Result<C
                 (0..kv.re as u64).fold(Complex::real(1.0), |acc, i| acc.mul(nv.sub(Complex::real(i as f64))).div(Complex::real(i as f64 + 1.0)))
             }
         }
+        // conditions: all of (a & b), any of (a | b)
+        Node::Pfun(f, a, _) if &**f == "&" || &**f == "|" => {
+            let vals: Vec<bool> = a.iter().map(|x| eval_complex(x, env).map(|z| z.re != 0.0)).collect::<Result<_, _>>()?;
+            Complex::real(if &**f == "&" { vals.iter().all(|&v| v) } else { vals.iter().any(|&v| v) } as i32 as f64)
+        }
         Node::Pfun(f, a, _) if &**f == "eulergamma" && a.is_empty() => Complex::real(0.577_215_664_901_532_9),
         Node::Pfun(f, a, k) if &**f == "gamma" && a.len() == 1 && k[0] == 0 => {
             let v = eval_complex(&a[0], env)?;

@@ -234,6 +234,7 @@ fn text_p(e: &Expr) -> (String, u8) {
         Node::Ufun(f, a, k) => (ufun_text(f, a, *k, &text(a, P_EQ)), P_ATOM),
         // conditions joined by `all_of`
         Node::Pfun(f, a, _) if &**f == "&" => (a.iter().map(|x| text(x, P_EQ)).collect::<Vec<_>>().join(" & "), P_EQ),
+        Node::Pfun(f, a, _) if &**f == "|" => (a.iter().map(|x| text(x, P_EQ)).collect::<Vec<_>>().join(" | "), P_EQ),
         Node::Pfun(f, a, k) => (pfun_text(f, a, k, &|x| text(x, P_EQ)), P_ATOM),
         Node::Add(_) => {
             let mut s = String::new();
@@ -472,6 +473,7 @@ fn tex_p(e: &Expr) -> (String, u8) {
             (format!("{} {op} {}", tex(a, P_ADD), tex(b, P_ADD)), P_EQ)
         }
         Node::Pfun(f, a, _) if &**f == "&" => (a.iter().map(|x| tex(x, P_EQ)).collect::<Vec<_>>().join(" \\land "), P_EQ),
+        Node::Pfun(f, a, _) if &**f == "|" => (a.iter().map(|x| tex(x, P_EQ)).collect::<Vec<_>>().join(" \\lor "), P_EQ),
         Node::Pfun(f, a, _) if &**f == "eulergamma" && a.is_empty() => ("\\gamma".to_string(), P_ATOM),
         Node::Pfun(f, a, k) if &**f == "gamma" && a.len() == 1 && k[0] == 0 => (format!("\\Gamma\\left({}\\right)", tex(&a[0], P_EQ)), P_ATOM),
         Node::Pfun(f, a, k) if crate::special::is_bessel(f) && k.iter().all(|&o| o == 0) => {

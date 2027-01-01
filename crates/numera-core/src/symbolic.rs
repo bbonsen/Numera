@@ -872,7 +872,7 @@ fn int_builtin(a: &[Value]) -> Result<Vec<Value>> {
                 };
                 Error::msg(format!("could not find a closed-form integral of {e} with respect to {x}{why}")).hint(hint)
             }),
-            Some((lo, hi)) => calculus::definite(e, &x, lo, hi).map_err(|m| Error::msg(format!("int: {m}")).hint(hint)),
+            Some((lo, hi)) => calculus::definite_value(e, &x, lo, hi).map_err(|m| Error::msg(format!("int: {m}")).hint(hint)),
         }
     })?;
     one(sym_val(out))
@@ -918,6 +918,22 @@ fn solve_builtin(a: &[Value], nargout: usize) -> Result<Vec<Value>> {
             }
         }
     };
+    // an inequality in one unknown: the condition on it (x < 1 | 2 < x); with
+    // 'ReturnConditions' as MATLAB gives it, [x, x, condition]
+    if eqs.numel() == 1 && vars.len() == 1 && matches!(eqs.data[0].node(), Node::Rel(..)) {
+        let c = cas::conditions::solve_inequality(&eqs.data[0], &vars[0]).map_err(|e| Error::msg(format!("solve: {e}")))?;
+        if conditions {
+            let x = vars[0].clone();
+            return Ok(match nargout {
+                0 | 1 => {
+                    let fields = vec![(x.to_string(), scalar_val(x.clone())), ("parameters".into(), scalar_val(x.clone())), ("conditions".into(), scalar_val(c))];
+                    vec![Value::Struct(Rc::new(crate::containers::StructArray::scalar(fields)))]
+                }
+                _ => vec![scalar_val(x.clone()), scalar_val(x), scalar_val(c)],
+            });
+        }
+        return one(scalar_val(c));
+    }
     if conditions {
         return solve_with_conditions(&eqs, &vars, nargout, principal);
     }

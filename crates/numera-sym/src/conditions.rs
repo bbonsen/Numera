@@ -10,7 +10,7 @@
 //! * Every other solution has the condition `symtrue`.
 
 use crate::algebra::{cancel, coeffs, numden, simplify, subs, subs_many};
-use crate::expr::{Cmp, Expr, Node};
+use crate::expr::{Cmp, Expr, Func, Node};
 use crate::solve::{fresh_name, isolate_in, solve as solve_one, solve_system, Periods};
 
 /// The solutions (one row per solution, one entry per unknown), the parameters they use and
@@ -448,4 +448,231 @@ mod tests {
         let c = solve_conditions(&[Expr::equation(x() * y.clone(), Expr::one())], &[x(), y]).unwrap();
         assert_eq!(show(&c), (vec!["1/z, z".into()], vec!["z".into()], vec!["z ~= 0".into()]));
     }
+}
+
+// ------------------------------------------------------------------ inequalities
+
+/// Any of `cs` (`symfalse` for none), printed `a | b`.
+pub fn any_of(cs: Vec<Expr>) -> Expr {
+    match cs.len() {
+        0 => Expr::sym("symfalse"),
+        1 => cs.into_iter().next().unwrap(),
+        n => Expr::pfun("|", cs, vec![0; n]),
+    }
+}
+
+/// An interval of the real line: the ends (None for ±∞) and whether each is included.
+#[derive(Clone, Debug)]
+struct Seg {
+    lo: Option<(Expr, f64)>,
+    lo_in: bool,
+    hi: Option<(Expr, f64)>,
+    hi_in: bool,
+}
+
+impl Seg {
+    fn all() -> Seg {
+        Seg { lo: None, lo_in: false, hi: None, hi_in: false }
+    }
+    fn lo_v(&self) -> f64 {
+        self.lo.as_ref().map_or(f64::NEG_INFINITY, |l| l.1)
+    }
+    fn hi_v(&self) -> f64 {
+        self.hi.as_ref().map_or(f64::INFINITY, |h| h.1)
+    }
+    fn empty(&self) -> bool {
+        let (a, b) = (self.lo_v(), self.hi_v());
+        a > b || (a == b && !(self.lo_in && self.hi_in))
+    }
+}
+
+/// `a ∩ b` of two unions of intervals.
+fn intersect(a: &[Seg], b: &[Seg]) -> Vec<Seg> {
+    let mut out = Vec::new();
+    for s in a {
+        for t in b {
+            let (lo, lo_in) = if s.lo_v() > t.lo_v() || (s.lo_v() == t.lo_v() && !s.lo_in) { (s.lo.clone(), s.lo_in) } else { (t.lo.clone(), t.lo_in) };
+            let (hi, hi_in) = if s.hi_v() < t.hi_v() || (s.hi_v() == t.hi_v() && !s.hi_in) { (s.hi.clone(), s.hi_in) } else { (t.hi.clone(), t.hi_in) };
+            let r = Seg { lo, lo_in, hi, hi_in };
+            if !r.empty() {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// The real roots of the polynomial `p` in `x`, exact and sorted, or None when it has
+/// parameters, complex roots it cannot tell apart, or no exact form.
+fn real_roots(p: &Expr, x: &Expr) -> Option<Vec<(Expr, f64)>> {
+    if p.free_of(x) {
+        return Some(Vec::new());
+    }
+    if p.symbols().iter().any(|s| s != x) {
+        return None;
+    }
+    let roots = crate::transform::poles(p, x).ok()?;
+    let mut out: Vec<(Expr, f64)> = Vec::new();
+    for (r, _) in roots {
+        let z = crate::eval::eval_const(&r).ok()?;
+        if z.im.abs() > 1e-12 * (1.0 + z.re.abs()) {
+            continue;
+        }
+        if !out.iter().any(|(_, v)| (v - z.re).abs() <= 1e-12 * (1.0 + v.abs())) {
+            out.push((crate::algebra::simplify(&r), z.re));
+        }
+    }
+    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    Some(out)
+}
+
+/// Where the rational function `e` of `x` satisfies `e op 0`.
+fn rational_sign(e: &Expr, op: Cmp, x: &Expr) -> Option<Vec<Seg>> {
+    let (n, d) = numden(&cancel(e));
+    let mut pts = real_roots(&n, x)?;
+    let dr = real_roots(&d, x)?;
+    for p in &dr {
+        if !pts.iter().any(|q| (q.1 - p.1).abs() <= 1e-12 * (1.0 + p.1.abs())) {
+            pts.push(p.clone());
+        }
+    }
+    pts.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    let holds = |v: f64| -> Option<bool> {
+        let val = crate::eval::eval_const(&subs(e, x, &Expr::float(v))).ok()?;
+        if val.im.abs() > 1e-9 || !val.re.is_finite() {
+            return None;
+        }
+        Some(match op {
+            Cmp::Lt => val.re < 0.0,
+            Cmp::Le => val.re <= 0.0,
+            Cmp::Gt => val.re > 0.0,
+            Cmp::Ge => val.re >= 0.0,
+            Cmp::Ne => val.re != 0.0,
+        })
+    };
+    // a point in each open piece, and each critical point itself
+    let is_pole = |v: f64| dr.iter().any(|p| (p.1 - v).abs() <= 1e-12 * (1.0 + v.abs()));
+    let mut pieces: Vec<Seg> = Vec::new();
+    let k = pts.len();
+    for i in 0..=k {
+        let lo = if i == 0 { None } else { Some(pts[i - 1].clone()) };
+        let hi = if i == k { None } else { Some(pts[i].clone()) };
+        let mid = match (&lo, &hi) {
+            (None, None) => 0.0,
+            (None, Some(h)) => h.1 - 1.0 - h.1.abs(),
+            (Some(l), None) => l.1 + 1.0 + l.1.abs(),
+            (Some(l), Some(h)) => (l.1 + h.1) / 2.0,
+        };
+        if holds(mid)? {
+            pieces.push(Seg { lo, lo_in: false, hi, hi_in: false });
+        }
+        if i < k {
+            let p = &pts[i];
+            // a zero of the numerator satisfies ≤, ≥ (never at a pole)
+            let at = !is_pole(p.1) && crate::eval::eval_const(&subs(&n, x, &p.0)).is_ok_and(|z| z.re.abs() < 1e-9) && matches!(op, Cmp::Le | Cmp::Ge);
+            if at {
+                pieces.push(Seg { lo: Some(p.clone()), lo_in: true, hi: Some(p.clone()), hi_in: true });
+            }
+        }
+    }
+    // join pieces that touch: (a, b) ∪ [b, b] ∪ (b, c)
+    let mut out: Vec<Seg> = Vec::new();
+    for s in pieces {
+        if let Some(last) = out.last_mut() {
+            if last.hi_v() == s.lo_v() && (last.hi_in || s.lo_in) {
+                last.hi = s.hi.clone();
+                last.hi_in = s.hi_in;
+                continue;
+            }
+        }
+        out.push(s);
+    }
+    Some(out)
+}
+
+/// Where `e op 0` holds, for `e` rational in `x`, or `f(u) − c` with `f` one of `exp`,
+/// `log`, `sqrt` (increasing) and `u` rational in `x`.
+fn segments(e: &Expr, op: Cmp, x: &Expr) -> Option<Vec<Seg>> {
+    let (n, d) = numden(&cancel(e));
+    if coeffs(&n, x).is_some() && coeffs(&d, x).is_some() {
+        return rational_sign(e, op, x);
+    }
+    // f(u) + c op 0 with one monotone f
+    let ex = crate::algebra::expand_poly(e);
+    let (dep, free): (Vec<Expr>, Vec<Expr>) = ex.terms().into_iter().partition(|t| !t.free_of(x));
+    let [t] = dep.as_slice() else { return None };
+    let c = Expr::add(free).neg(); // f(u)·k op c
+    let (k, f): (Vec<Expr>, Vec<Expr>) = t.factors().into_iter().partition(|y| y.free_of(x));
+    let k = Expr::mul(k);
+    let kv = crate::eval::eval_const(&k).ok()?.re;
+    if kv == 0.0 || c.symbols().iter().any(|s| s != x) {
+        return None;
+    }
+    let [f] = f.as_slice() else { return None };
+    let c = crate::algebra::simplify(&(c / k));
+    let op = if kv < 0.0 { flip(op) } else { op };
+    let cv = crate::eval::eval_const(&c).ok()?.re;
+    match f.node() {
+        Node::Pow(b, u) if matches!(b.node(), Node::Const(crate::expr::Const::E)) => {
+            if cv <= 0.0 {
+                // e^u > c ≤ 0 always; e^u < c ≤ 0 never
+                return Some(if matches!(op, Cmp::Gt | Cmp::Ge | Cmp::Ne) { vec![Seg::all()] } else { Vec::new() });
+            }
+            // log(1/q) as −log(q)
+            let lc = match c.as_num() {
+                Some(q) if q.is_exact() && q.numer().as_integer() == Some(1) => Expr::num(q.denom()).log().neg(),
+                _ => c.log(),
+            };
+            segments(&(u.clone() - lc), op, x)
+        }
+        Node::Fun(Func::Log, u) => {
+            let inside = segments(u, Cmp::Gt, x)?;
+            Some(intersect(&inside, &segments(&(u.clone() - c.exp()), op, x)?))
+        }
+        Node::Pow(u, h) if h.as_num().is_some_and(|q| q == crate::num::Num::rat(1, 2)) => {
+            let inside = segments(u, Cmp::Ge, x)?;
+            if cv < 0.0 {
+                return Some(if matches!(op, Cmp::Gt | Cmp::Ge | Cmp::Ne) { inside } else { Vec::new() });
+            }
+            Some(intersect(&inside, &segments(&(u.clone() - c.powi(2)), op, x)?))
+        }
+        _ => None,
+    }
+}
+
+fn flip(op: Cmp) -> Cmp {
+    match op {
+        Cmp::Lt => Cmp::Gt,
+        Cmp::Le => Cmp::Ge,
+        Cmp::Gt => Cmp::Lt,
+        Cmp::Ge => Cmp::Le,
+        Cmp::Ne => Cmp::Ne,
+    }
+}
+
+/// The values of `x` where the inequality `rel` holds, as a condition in MATLAB's form:
+/// `solve(x^2 - 3*x + 2 > 0, x)` is `x < 1 | 2 < x`. Rational functions of `x` without
+/// parameters, and `exp`, `log`, `sqrt` of them.
+pub fn solve_inequality(rel: &Expr, x: &Expr) -> Result<Expr, String> {
+    let Node::Rel(op, l, r) = rel.node() else { return Err("not an inequality".into()) };
+    let e = l - r;
+    let segs = segments(&e, *op, x).ok_or_else(|| format!("cannot solve the inequality {rel} for {x}"))?;
+    let rel_of = |op: Cmp, a: Expr, b: Expr| Expr::relation(op, a, b);
+    let mut cs = Vec::new();
+    for s in segs {
+        let lo = s.lo.map(|l| l.0);
+        let hi = s.hi.map(|h| h.0);
+        let c = match (lo, hi) {
+            (None, None) => symtrue(),
+            (Some(a), Some(b)) if s.lo_in && s.hi_in && a == b => Expr::equation(x.clone(), a),
+            (None, Some(b)) => rel_of(if s.hi_in { Cmp::Le } else { Cmp::Lt }, x.clone(), b),
+            (Some(a), None) => rel_of(if s.lo_in { Cmp::Le } else { Cmp::Lt }, a, x.clone()),
+            (Some(a), Some(b)) => all_of(vec![rel_of(if s.lo_in { Cmp::Le } else { Cmp::Lt }, a, x.clone()), rel_of(if s.hi_in { Cmp::Le } else { Cmp::Lt }, x.clone(), b)]),
+        };
+        cs.push(c);
+    }
+    if cs.iter().any(|c| *c == symtrue()) {
+        return Ok(symtrue());
+    }
+    Ok(any_of(cs))
 }

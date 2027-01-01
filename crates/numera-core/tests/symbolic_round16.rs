@@ -168,3 +168,88 @@ fn kronecker_delta_keeps_both_arguments() {
     shown(&mut it, "g = matlabFunction(kroneckerDelta(m, n));");
     assert_eq!(number(&mut it, "g(4, 4) + 10*g(4, 5)"), 1.0);
 }
+
+/// The sweep of `solve` and definite `int`: every solution is put back into its
+/// equation, every inequality's condition is compared with the inequality at many
+/// points, and every definite integral with numeric quadrature or MATLAB's Inf/NaN.
+#[test]
+fn solve_and_definite_int_sweep() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms x a");
+    // equations new this round, each root checked
+    for (eq, n) in [
+        ("x + sqrt(x + 1) == 5", 1),
+        ("sqrt(2*x + 3) == x", 1),
+        ("exp(2*x) - 3*exp(x) + 2 == 0", 2),
+        ("cosh(x) == 2", 2),
+        ("sinh(x) == 1", 1),
+        ("tanh(x) == 1/2", 1),
+        ("exp(x/2) == exp(x/3)", 1),
+        ("exp(x) + exp(-x) == 3", 2),
+    ] {
+        shown(&mut it, &format!("S = solve({eq}, x);"));
+        assert_eq!(number(&mut it, "numel(S)") as usize, n, "{eq}: {}", value(&mut it, "S"));
+        for j in 1..=n {
+            let r = number(&mut it, &format!("abs(subs(lhs({eq}) - rhs({eq}), x, S({j})))"));
+            assert!(r < 1e-12, "{eq}: root {j} leaves {r}");
+        }
+    }
+    assert_eq!(value(&mut it, "solve(x + sqrt(x + 1) == 5, x)"), "3");
+    // a root from squaring that cannot be checked for every a is not given
+    assert!(it.eval("solve(sqrt(x + a) == x, x)").is_err());
+    // inequalities
+    let ineqs = [
+        ("x^2 - 3*x + 2 > 0", "x < 1 | 2 < x"),
+        ("x^2 < 4", "-2 < x & x < 2"),
+        ("1/x > 1", "0 < x & x < 1"),
+        ("(x - 1)*(x - 2)*(x - 3) >= 0", "1 <= x & x <= 2 | 3 <= x"),
+        ("(x + 1)/(x - 2) <= 0", "-1 <= x & x < 2"),
+        ("x^3 > x", "-1 < x & x < 0 | 1 < x"),
+        ("exp(x) > 2", "log(2) < x"),
+        ("exp(-x) < 1/2", "log(2) < x"),
+        ("log(x) < 1", "0 < x & x < exp(1)"),
+        ("sqrt(x) < 2", "0 <= x & x < 4"),
+        ("x^2 - 2 > 0", "x < -sqrt(2) | sqrt(2) < x"),
+        ("x^2 + 1 > 0", "symtrue"),
+        ("x^2 + 1 < 0", "symfalse"),
+    ];
+    for (ineq, want) in ineqs {
+        assert_eq!(value(&mut it, &format!("solve({ineq}, x)")), want, "{ineq}");
+    }
+    for (ineq, _) in &ineqs[..7] {
+        shown(&mut it, &format!("c = solve({ineq}, x);"));
+        for k in 0..41 {
+            let v = -4.03 + 0.2 * k as f64;
+            let want = number(&mut it, &format!("subs({ineq}, x, {v})"));
+            let got = number(&mut it, &format!("subs(c, x, {v})"));
+            assert_eq!(want, got, "{ineq} at {v}");
+        }
+    }
+    shown(&mut it, "[s, p, c] = solve(x^2 < 4, x, 'ReturnConditions', true);");
+    assert_eq!(value(&mut it, "c"), "-2 < x & x < 2");
+    assert_eq!(value(&mut it, "latex(solve(x^2 - 3*x + 2 > 0, x))").trim_matches('\''), "x < 1 \\lor 2 < x");
+    // definite integrals: divergent ones as MATLAB gives them
+    for (f, lo, hi, want) in [
+        ("1/x^2", "-1", "1", f64::INFINITY),
+        ("1/x", "1", "Inf", f64::INFINITY),
+        ("1/(x - 1)^2", "0", "2", f64::INFINITY),
+        ("exp(x)", "0", "Inf", f64::INFINITY),
+        ("-1/x^2", "-1", "1", f64::NEG_INFINITY),
+    ] {
+        assert_eq!(number(&mut it, &format!("int({f}, x, {lo}, {hi})")), want, "{f} on [{lo}, {hi}]");
+    }
+    for (f, lo, hi) in [("1/x", "-1", "1"), ("tan(x)", "0", "2"), ("1/(x^2 - 1)", "0", "2"), ("x/(x^2 + 1)", "-Inf", "Inf"), ("cos(x)", "0", "Inf"), ("1/x^3", "-1", "2")] {
+        assert!(number(&mut it, &format!("int({f}, x, {lo}, {hi})")).is_nan(), "{f} on [{lo}, {hi}]");
+    }
+    // convergent ones against quadrature
+    for (f, lo, hi) in [("1/sqrt(abs(x))", "-1", "1"), ("log(x)", "0", "1"), ("abs(x - 1)", "0", "3"), ("log(abs(x))", "-1", "1"), ("1/(2 + cos(x))", "0", "2*pi"), ("x^3/(x^4 + 1)", "0", "1")] {
+        let got = number(&mut it, &format!("int({f}, x, {lo}, {hi})"));
+        let q = number(&mut it, &format!("integral(matlabFunction({f}, 'Vars', x), {lo}, {hi})"));
+        assert!(close(got, q, 1e-6), "{f}: {got} vs {q}");
+    }
+    // 0^(a + 1) at the lower end needs the sign of a + 1
+    shown(&mut it, "syms b; assume(b > -1);");
+    assert_eq!(value(&mut it, "int(x^b, x, 0, 1)"), "1/(b + 1)");
+    shown(&mut it, "syms c");
+    assert!(it.eval("int(x^c, x, 0, 1)").is_err());
+}
