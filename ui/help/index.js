@@ -310,6 +310,9 @@ window.NUMERA_HELP_FIGURES = {
  "fn-ksdensity2": [
   "fn-ksdensity2.svg"
  ],
+ "fn-ksdensity-reflect": [
+  "fn-ksdensity-reflect.svg"
+ ],
  "fn-ecdf": [
   "fn-ecdf.svg"
  ],
@@ -351,6 +354,9 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-pdeReduce": [
   "fn-pdeReduce.svg"
+ ],
+ "fn-elasticityC": [
+  "fn-elasticityC.svg"
  ],
  "fn-adaptmesh": [
   "fn-adaptmesh.svg"
@@ -415,6 +421,15 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-quiver3": [
   "fn-quiver3.svg"
+ ],
+ "fn-quiver-2": [
+  "fn-quiver-2.svg"
+ ],
+ "fn-surf-3": [
+  "fn-surf-3.svg"
+ ],
+ "fn-bar-3": [
+  "fn-bar-3.svg"
  ],
  "fn-triplot": [
   "fn-triplot.svg"
@@ -638,6 +653,12 @@ window.NUMERA_HELP_FIGURES = {
  ],
  "fn-hankelsv": [
   "fn-hankelsv.svg"
+ ],
+ "fn-step-mimo": [
+  "fn-step-mimo.svg"
+ ],
+ "fn-nlarx": [
+  "fn-nlarx.svg"
  ],
  "fn-compare": [
   "fn-compare.svg"
