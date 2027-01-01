@@ -53,12 +53,30 @@
       why = "The administrator's password was not given, so the update was not installed.";
     else if (/restore the previous app/.test(t))
       why = "Installing the update failed, and the previous version could not be put back in its place (the details say where it is).";
+    else if (/did not stop in time/.test(t))
+      return raw; // says what to do: nothing was installed
     else if (/not been downloaded|no update to download/.test(t))
       why = "The update was not downloaded yet.";
     else why = "The update could not be downloaded or installed.";
     const detail = raw ? ` Details: ${raw.replace(/\.$/, "")}.` : "";
     const kept = /restore the previous app/.test(t) ? "You" : "Numera was not changed; you";
     return `${why} ${kept} can download Numera ${version} from ${page}.${detail}`;
+  }
+
+  /**
+   * What a restart for an update would stop, from update_busy's `{ code, simulations, realtime }`:
+   * `{ items, hint }` for the question, or null when nothing runs.
+   */
+  function runsToStop(b) {
+    const items = [];
+    if (b?.code) items.push("the code that is running");
+    const n = b?.simulations || 0;
+    if (n) items.push(n === 1 ? (b.realtime ? "the real-time simulation" : "the simulation") : `${n} simulations${b.realtime ? ` (${b.realtime} in real time)` : ""}`);
+    if (!items.length) return null;
+    const hint = b.realtime
+      ? "Real-time runs stop as with their Stop button: live outputs, CAN and serial send their safe values, connections close and recordings are finished before Numera restarts."
+      : n ? "The simulation results so far are not kept." : "The code stops as with the Stop button; the variables it set stay until Numera restarts.";
+    return { items, hint };
   }
 
   /** Semantic version order: negative when a < b (`v` prefixes and `+build` are ignored). */
@@ -106,6 +124,8 @@
    * Release notes (GitHub Markdown) as blocks to show: { kind: "h" | "li" | "p" | "hr", spans }
    * with spans { text, strong?, code? }. Only headings, bullets, paragraphs, rules, **bold**
    * and `code` are kept; links keep their text, images and HTML tags their text or nothing.
+   * Tables are left out, and so is a "Download" section (up to the next heading of its level
+   * or higher, or a rule): it lists the installers, which an installed app does not need.
    * The dialog builds elements from these, so the notes never become HTML.
    */
   function noteBlocks(md) {
@@ -127,10 +147,16 @@
     };
     const blocks = [];
     let para = null;
+    let skip = 0; // the level of the Download heading being left out, 0 when none
     for (const raw of String(md || "").replace(/\r/g, "").split("\n")) {
       const line = raw.trim();
       let m;
+      const level = (/^(#{1,6})\s/.exec(line) || [, ""])[1].length;
+      if (skip && ((level && level <= skip) || /^(-{3,}|\*{3,}|_{3,}|─+)$/.test(line))) skip = 0;
+      if (level && /^#{1,6}\s+downloads?\s*#*$/i.test(line)) { skip = level; para = null; continue; }
+      if (skip) continue;
       if (!line) para = null;
+      else if (line.startsWith("|")) para = null;
       else if (/^(-{3,}|\*{3,}|_{3,}|─+)$/.test(line)) { blocks.push({ kind: "hr" }); para = null; }
       else if ((m = /^#{1,6}\s+(.*)$/.exec(line))) { blocks.push({ kind: "h", spans: spans(m[1].replace(/\s*#+$/, "")) }); para = null; }
       else if ((m = /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line))) { para = { kind: "li", text: m[1] }; blocks.push(para); }
@@ -140,7 +166,7 @@
     return blocks.map((b) => (b.text !== undefined ? { kind: b.kind, spans: spans(b.text) } : b));
   }
 
-  const api = { checkAtStart, progressText, resultText, failureText, compareVersions, releasesBetween, updatedSince, noteBlocks };
+  const api = { checkAtStart, progressText, resultText, failureText, runsToStop, compareVersions, releasesBetween, updatedSince, noteBlocks };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;
@@ -198,6 +224,7 @@
         try { localStorage.setItem(NOTES_KEY, JSON.stringify({ version: r.version, notes: r.notes || "" })); } catch {}
         await invoke("update_install");
       } catch (e) {
+        root.NumeraApp?.restartFailed?.();
         status.textContent = failureText(e, r.version, r.page);
         install.disabled = later.disabled = false;
       }
@@ -285,5 +312,5 @@
     });
     if (checkAtStart(root.NumeraSettings?.get("checkUpdates"), true)) setTimeout(() => check(false), 8000);
   }
-  root.NumeraUpdates = { check, whatsNew: async () => TAURI && whatsNew(null, await TAURI.app.getVersion()) };
+  root.NumeraUpdates = { check, runsToStop, whatsNew: async () => TAURI && whatsNew(null, await TAURI.app.getVersion()) };
 })(typeof window !== "undefined" ? window : globalThis);

@@ -114,7 +114,9 @@ notebooks, scripts, block diagrams and plot windows: choose one to bring it to t
 <h3>Updates</h3>
 <p>The desktop app looks for a new version a few seconds after it starts (turn that off in <b>Settings</b> &rsaquo;
 Updates) and when you choose <b>Help</b> &rsaquo; Check for Updates…. It shows what is new; <b>Install and Restart</b>
-downloads the update, checks its signature, asks to save your work and restarts. An update whose signature does not
+downloads the update, checks its signature, asks to save your work and restarts. If code or a simulation is running, it
+asks first; a real-time run then stops as with its Stop button, so live outputs, CAN and serial send their safe values
+before Numera restarts. An update whose signature does not
 match is not installed: Numera says why and stays as it was. After an update, Numera shows the
 release notes of every version since the one you had; <b>Help</b> &rsaquo; What’s New in Numera shows them again.</p>
 <p>On Linux, the AppImage updates itself. A copy installed from the <code>.deb</code> or <code>.rpm</code> package

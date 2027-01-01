@@ -83,6 +83,16 @@ test("release notes: headings, bullets, bold and code, never HTML", () => {
   assert.deepEqual(U.noteBlocks("<script>alert(1)</script>plain").map((x) => x.spans), [[{ text: "alert(1)plain" }]]);
 });
 
+test("release notes: the download table and its section are left out, the next release is kept", () => {
+  const rel = "## What's new\n\n- one\n\n## Download\n\n| | |\n|---|---|\n| macOS | [x.dmg](https://x) |\n\nThe Windows build isn't signed yet.\n\n**Full changelog:** https://x";
+  const md = `# Numera 1.0.1\n\n${rel}\n\n---\n\n# Numera 1.0.0\n\n${rel}`;
+  const b = U.noteBlocks(md);
+  assert.deepEqual(b.map((x) => x.kind), ["h", "h", "li", "hr", "h", "h", "li"]);
+  assert.deepEqual(b[4].spans, [{ text: "Numera 1.0.0" }]);
+  // a table elsewhere is left out too, the text around it kept
+  assert.deepEqual(U.noteBlocks("before\n| a | b |\n|---|---|\nafter").map((x) => x.spans[0].text), ["before", "after"]);
+});
+
 test("a refused update says why, in plain words", () => {
   const f = (e) => U.failureText(e, "1.0.0", "https://x");
   // the plugin's texts, as Tauri's updater gives them
@@ -97,4 +107,19 @@ test("a refused update says why, in plain words", () => {
   // every answer keeps the details, says nothing changed and where to get it
   const r = f("error sending request for url (http://127.0.0.1:1/x)");
   assert.equal(r, "The update could not be downloaded or installed. Numera was not changed; you can download Numera 1.0.0 from https://x. Details: error sending request for url (http://127.0.0.1:1/x).");
+});
+
+test("a restart for an update says what it stops, and nothing when nothing runs", () => {
+  assert.equal(U.runsToStop(null), null);
+  assert.equal(U.runsToStop({ code: false, simulations: 0, realtime: 0 }), null);
+  const rt = U.runsToStop({ code: false, simulations: 1, realtime: 1 });
+  assert.deepEqual(rt.items, ["the real-time simulation"]);
+  assert.match(rt.hint, /safe values/);
+  const both = U.runsToStop({ code: true, simulations: 3, realtime: 1 });
+  assert.deepEqual(both.items, ["the code that is running", "3 simulations (1 in real time)"]);
+  assert.match(U.runsToStop({ code: true, simulations: 0 }).hint, /Stop button/);
+  assert.match(U.runsToStop({ simulations: 2, realtime: 0 }).hint, /not kept/);
+  // the update refused because a simulation would not stop: that message itself, nothing installed
+  const t = "A simulation did not stop in time, so the update was not installed. Stop it, then choose Install and Restart again.";
+  assert.equal(U.failureText(t, "1.0.0", "https://x"), t);
 });

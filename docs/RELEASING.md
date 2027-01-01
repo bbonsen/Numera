@@ -12,6 +12,12 @@ build:
 | Windows (x64) | NSIS `.exe` installer and `.msi` | `numera-<version>-x86_64-pc-windows-msvc.zip` |
 | Linux (x64) | `.AppImage`, `.deb`, `.rpm` | `numera-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 
+The Checksums job also uploads copies under names without the version
+(`numera-macos-aarch64.dmg`, `numera-macos-x86_64.dmg`, `numera-windows-x64-setup.exe`,
+`numera-windows-x64.msi`, `numera-linux-x86_64.AppImage`, `numera-linux-amd64.deb`,
+`numera-linux-x86_64.rpm` and `numera-cli-<target>.tar.gz` / `.zip`), so the README, the release
+notes and the website can link to `releases/latest/download/<name>`.
+
 Every release also gets `SHA256SUMS.txt` (the SHA-256 of every asset) and, when a GPG key is
 configured, `SHA256SUMS.txt.asc`. With the update-signing key configured it also gets the
 desktop app's updater artifacts with their `.sig` files and `latest.json`, the update manifest
@@ -266,12 +272,22 @@ the environment; `PREFLIGHT_OFFLINE=1` leaves out the question to Apple.
 
 ## 3. Cutting a release
 
-1. Set the new version in the three places that carry it: `version` in the root `Cargo.toml`
-   (`[workspace.package]`), `package.json` and `crates/numera-app/tauri.conf.json`. Commit
-   (`cargo build` updates `Cargo.lock`; commit that too).
-2. If a secret changed since the last release, run the signing preflight first (*Actions →
+1. Set the new version in the places that carry it: `version` in the root `Cargo.toml`
+   (`[workspace.package]`), `package.json`, the two `"version"` fields of the Numera package at
+   the top of `package-lock.json` (or run `npm install --package-lock-only`), and
+   `crates/numera-app/tauri.conf.json`. `cargo build` updates `Cargo.lock`. The app compares this
+   version with `latest.json`'s, so `tauri.conf.json` must carry the new one, or installed copies
+   are offered an update to the version they already run, or none.
+2. Write the release notes in `docs/release-notes/<tag>.md` (for example
+   `docs/release-notes/v0.3.1.md`): rename `docs/release-notes/next.md` if it was drafted there,
+   and replace `vVERSION` in its links with the tag. Commit them with the version change: the
+   *Create the release* job reads the file from the tagged commit, and without it GitHub
+   generates the notes. The same notes become `latest.json`'s `notes`, which the update dialog
+   shows, and *What's New* shows them after an update (both leave out the *Download* section and
+   tables, and show links as their text).
+3. If a secret changed since the last release, run the signing preflight first (*Actions →
    Signing preflight*, see above); the release runs it too, but only after the tag is pushed.
-3. Tag and push the tag:
+4. Tag and push the tag:
 
    ```bash
    git tag -a v0.2.0 -m "Numera 0.2.0"
@@ -287,9 +303,7 @@ the environment; `PREFLIGHT_OFFLINE=1` leaves out the question to Apple.
    **Checksums** job adds `SHA256SUMS.txt` last and publishes the release, but only when every
    platform built. Releases here are immutable once published (Settings → General → Releases):
    their files and tag can no longer change, so a broken release needs a new version number.
-   Write the release notes first in `docs/release-notes/<tag>.md` (for example
-   `docs/release-notes/v0.3.1.md`); without that file GitHub generates them.
-4. Optional, to build the macOS part on a Mac instead (this also creates the release when it
+5. Optional, to build the macOS part on a Mac instead (this also creates the release when it
    does not exist yet):
 
    ```bash
@@ -301,12 +315,15 @@ the environment; `PREFLIGHT_OFFLINE=1` leaves out the question to Apple.
    assets it did not build. `--dry-run` builds without uploading. For a signed and notarized
    build, set `APPLE_SIGNING_IDENTITY` and the notarization variables first (section 2 lists them);
    without them it signs ad hoc.
-4. When a platform failed, the release stays a draft: fix the cause and run *Actions → Release →
+6. When a platform failed, the release stays a draft: fix the cause and run *Actions → Release →
    Run workflow* with the tag and **all**, **windows-linux** or **macos**. The draft's assets are
    replaced, `SHA256SUMS.txt` is recomputed, and the release is published once every platform is
-   in. A published release cannot be rebuilt; tag a new version instead.
-5. Edit the generated release notes if needed.
-6. The tag also starts the **Help site** workflow, which publishes the help of the new version
+   in. A published release cannot be rebuilt; tag a new version instead. A re-run keeps the
+   draft's notes: edit them on GitHub if the file changed.
+7. Edit the release notes on GitHub if needed, before the Checksums job publishes: it copies
+   them into `latest.json` then. An edit after publishing reaches *What's New* (which reads
+   GitHub's list of releases when online) but not the update dialog.
+8. The tag also starts the **Help site** workflow, which publishes the help of the new version
    at <https://bbonsen.github.io/Numera/> (GitHub Pages). To publish a corrected guide between
    releases, run *Actions → Help site → Run workflow* on `main`.
 
@@ -357,8 +374,10 @@ manifest cannot pair a new version number with an older release's signed file). 
 after start, unless *Settings ▸ Updates ▸ Check for updates when Numera starts* is off, and from
 *Help ▸ Check for Updates…* or *Check Now* in Settings, the app asks for a newer version and shows
 its release notes. *Install and Restart* downloads it (with progress), checks the minisign
-signature against the built-in public key, asks to save open work as closing the window does,
-installs it and restarts; on Windows the installer runs in passive mode and starts the new
+signature against the built-in public key, asks before it stops code or simulations that run
+(`update_busy`), asks to save open work as closing the window does, stops the simulations and
+waits until they have sent their safe values, closed their connections and written their
+recordings (as quitting does too; `numera_kernel::Runs`), installs it and restarts; on Windows the installer runs in passive mode and starts the new
 version. Only the app's own commands are exposed to the page; the plugin's JavaScript commands
 are not granted to any window. A Linux `.deb` or `.rpm` install may need the user's password to
 update, or may not update itself at all; the AppImage does.
