@@ -23,6 +23,30 @@ type Reply = Sender<Result<Json, String>>;
 
 struct KernelHandle(Mutex<Sender<(String, Json, Reply)>>, Arc<AtomicBool>, numera_kernel::LiveHandle);
 
+/// When `main` began, for `NUMERA_STARTUP_LOG`.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// With `NUMERA_STARTUP_LOG=<file>` set, appends `{ "mark", "ms", "epoch_ms" }` to it: the
+/// milliseconds since `main` began and since 1970, to measure start-up from outside. Off otherwise.
+fn startup_mark(mark: &str) {
+    let Some(path) = std::env::var_os("NUMERA_STARTUP_LOG") else { return };
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOCK.lock();
+    let ms = STARTED.get().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let epoch_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let line = serde_json::json!({ "mark": mark, "ms": ms, "epoch_ms": epoch_ms as u64 });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The UI is ready for typing (ui/app.js, at "Numera ready"): `NUMERA_STARTUP_LOG`'s last mark.
+#[tauri::command]
+fn startup_ready() {
+    startup_mark("ready");
+}
+
 /// How long a closing or updating app waits for running simulations to send their safe values
 /// and close their connections.
 const RUNS_END_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -466,7 +490,9 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn main() {
+    STARTED.get_or_init(std::time::Instant::now);
     let (kernel_handle, runs) = spawn_kernel();
+    startup_mark("kernel");
     // Apps launched from Finder or the Start menu start in `/` (or a system folder);
     // the Files tab and relative paths are more useful from the home folder.
     let in_root = std::env::current_dir().map(|d| d.parent().is_none()).unwrap_or(true);
@@ -555,6 +581,7 @@ fn main() {
         .manage(OpenedFiles::default())
         .manage(updates::Pending::default())
         .setup(|app| {
+            startup_mark("setup");
             quit::install(app.handle()); // Dock ▸ Quit and logout ask about unsaved work (macOS, Windows)
             // Windows and Linux pass the files to open as arguments
             let args: Vec<String> = std::env::args().collect();
@@ -563,7 +590,7 @@ fn main() {
             updates::selftest(app.handle()); // .github/workflows/update-test.yml only
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files, quit::set_unsaved, window_menu::set_window_menu, updates::update_check, updates::update_download, updates::update_install, updates::update_support, updates::update_busy])
+        .invoke_handler(tauri::generate_handler![kernel, open_external, set_view_menu, set_recent_menu, show_figure, set_model_menu, show_model_window, take_opened_files, quit::set_unsaved, window_menu::set_window_menu, updates::update_check, updates::update_download, updates::update_install, updates::update_support, updates::update_busy, startup_ready])
         .build(tauri::generate_context!())
         .expect("error while starting Numera")
         .run(|_app, _event| {

@@ -20,10 +20,22 @@ test("every example and tutorial file is loaded by index.html, before help.js", 
   const helpAt = html.indexOf('<script src="help.js"');
   for (const d of ["examples", "tutorial"])
     for (const f of files(d)) {
-      const at = html.indexOf(`<script src="help/${d}/${f}" defer></script>`);
-      assert.ok(at >= 0, `index.html does not load help/${d}/${f}`);
+      // loaded with the help, when it is first opened (help-loader.js)
+      const at = html.indexOf(`<script src="help/${d}/${f}" type="numera/help"></script>`);
+      assert.ok(at >= 0, `index.html does not load help/${d}/${f}: add <script src="help/${d}/${f}" type="numera/help"></script> before help.js`);
       assert.ok(at < helpAt, `help/${d}/${f} must load before help.js`);
     }
+});
+
+test("the help loads when first opened: help.js last, the loader before the app", () => {
+  const html = readFileSync(join(ui, "index.html"), "utf8");
+  const tags = [...html.matchAll(/<script src="([^"]+)"([^>]*)>/g)].map((m) => ({ src: m[1], lazy: /type="numera\/help"/.test(m[2]) }));
+  const lazy = tags.filter((t) => t.lazy).map((t) => t.src);
+  assert.equal(lazy.at(-1), "help.js");
+  assert.ok(lazy.includes("help/index.js"), "the figure list loads with the help");
+  assert.ok(tags.every((t) => t.lazy === (t.src === "help.js" || t.src.startsWith("help/"))), "every help script, and only those, waits for the help");
+  const at = (src) => tags.findIndex((t) => t.src === src);
+  assert.ok(at("help-loader.js") > at("help.js") && at("help-loader.js") < at("app.js"), "help-loader.js stands in for the help before app.js runs");
 });
 
 test("function examples are well formed", () => {

@@ -2217,6 +2217,7 @@ window.NumeraApp.restartFailed = () => {
     const tab = rememberedTab();
     if (tab !== "vars") showTab(tab);
     logConsole("info", "Numera ready. Type commands here, or write a notebook above. Press F1 or type doc for help.");
+    TAURI?.core.invoke("startup_ready").catch(() => {}); // NUMERA_STARTUP_LOG only
   } catch (e) {
     started = true;
     showPane("showConsole");
