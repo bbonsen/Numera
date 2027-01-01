@@ -553,7 +553,9 @@ every step is compared with the simulator: `numera replay model.nsim run.nrec [-
 [--tolerance x]` (needs a C compiler on this computer; exits with an error when an output differs
 by more than 1e-9, or 1e-3 on a single-precision board, of the larger of 1 and its value). The C's
 inputs are what the simulator's blocks gave at each step, so this checks the firmware's arithmetic,
-not its drivers.
+not its drivers. Parameter changes made while recording reach the C through its live-tuning
+parameters before the step after the change; a change live tuning cannot make is refused. Bus
+ports are filled field by field in their data types.
 
 Measured on this computer (Apple silicon, `-O2`; a Cortex-M4F is far slower, and computes
 `double` in software), the model's C alone:

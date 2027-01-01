@@ -2336,8 +2336,17 @@ model ─► typed, discretised IR ─► C99 emitter ─► model.c/.h  (step f
   The inputs come from `record::replay` of the model with an extra outport on every signal the C
   takes (an `Io` port's block output, or the inport's own block) or gives (the source of a hardware
   output's input or a `live_out`'s), so the C gets exactly what the simulator's blocks gave and
-  is compared step by step with what they put out. Recordings with parameter changes are refused.
-  A double-precision model agrees bit for bit (test `tests/replay.rs`).
+  is compared step by step with what they put out. Parameter changes in the recording (whole
+  models at a step) are applied the way live tuning applies them: the C is made with `tuning`
+  on, each changed model goes through the same lowering, and its code version (the number
+  `generate_versioned_with` gives apart from the tunable values, which the board's tuning checks)
+  must equal the original's. Then the tunable values that differ are written into `<name>_P`
+  before the step after the change, followed by `<name>_params_changed()`. The recording is
+  replayed in the simulator with the tap outports added to its changed models as well, since
+  the runner takes a change only with the same layout. Bus ports are filled and read per leaf
+  (`port_struct`), converted to each field's data type as the desktop board's `ports_in` does.
+  A double-precision model agrees bit for bit, also across parameter changes (tests
+  `tests/replay.rs`).
 - **Single precision** (`tests/single_precision.rs`): the pneumatic example (ROS2), a hydraulic
   network solved by Newton's method and a `pdeReduce` state-space model in `float` stay within
   1.5e-4, 1e-4 and 2.3e-5 of their largest values. Two constants were sized for double: the ROS2

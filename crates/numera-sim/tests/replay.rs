@@ -119,7 +119,7 @@ fn a_recorded_run_replays_through_the_c_as_in_the_simulator() {
     assert!(late.worst <= replay::TOLERANCE_DOUBLE);
     // the recorded values reached the C at their steps
     let fed = std::fs::read_to_string(d.join("c").join("inputs.txt")).unwrap();
-    let row = |k: usize| fed.lines().nth(k).unwrap().split_whitespace().map(|w| w.parse::<f64>().unwrap()).collect::<Vec<_>>();
+    let row = |k: usize| fed.lines().filter(|l| l.starts_with('s')).nth(k).unwrap().split_whitespace().skip(1).map(|w| w.parse::<f64>().unwrap()).collect::<Vec<_>>();
     let col = |n: &str| r.inputs.iter().position(|i| i == n).unwrap();
     assert_eq!((row(6)[col("meas__y")], row(7)[col("meas__y")], row(30)[col("meas__y")]), (0.0, 1.25, 2.5));
     assert_eq!((row(8)[col("rx")], row(9)[col("rx")]), (0.0, 0.4));
@@ -164,24 +164,108 @@ fn a_single_precision_board_replays_within_its_tolerance() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-#[test]
-fn a_run_with_parameter_changes_is_refused() {
-    let m = parse_model(CONTROLLER).unwrap();
-    let d = dir("update");
+/// Record a run of `m` that takes the models of `changes` after the given steps (as the
+/// dashboard's parameter changes do).
+fn record_changes(m: &Model, changes: Vec<(usize, Model)>, steps: usize, d: &std::path::Path) -> String {
     let path = d.join("run.nrec").to_string_lossy().to_string();
     let mut rec = Recorder::to_file(&path).unwrap();
-    let mut tuned = Some(m.clone());
-    let opts = RealTime { speed: 1e9, duration: Some(0.2), keep: 1e9 };
+    let mut changes: BTreeMap<usize, Model> = changes.into_iter().collect();
+    let opts = RealTime { speed: 1e9, duration: Some(steps as f64 * m.dt), keep: 1e9 };
+    let mut f = Fake::default();
+    for (k, id, v) in deliveries() {
+        f.deliver.entry(k).or_default().push((id, v));
+    }
     simulate_realtime_with(
-        &m,
+        m,
         &opts,
-        &mut |r, _| if r.t.len() == 5 { tuned.take().map_or(Control::Go, |t| Control::Update(Box::new(t))) } else { Control::Go },
-        Some(&mut Fake::default()),
+        &mut |r, _| match changes.remove(&(r.t.len() - 1)) {
+            Some(t) => Control::Update(Box::new(t)),
+            None => Control::Go,
+        },
+        Some(&mut f),
         Some(&mut rec),
     )
     .unwrap();
     drop(rec);
+    path
+}
+
+/// The controller with other values of tunable parameters (the PID's gains, the integrator's
+/// gain is not one: see the next test).
+fn retuned(kp: f64, ki: f64) -> Model {
+    parse_model(&CONTROLLER.replace(r#""kp":1.5,"ki":4"#, &format!(r#""kp":{kp:?},"ki":{ki:?}"#))).unwrap()
+}
+
+#[test]
+fn parameter_changes_during_the_run_reach_the_c() {
+    if !have_cc() {
+        return;
+    }
+    let m = parse_model(CONTROLLER).unwrap();
+    let d = dir("update");
+    let path = record_changes(&m, vec![(20, retuned(3.0, 4.0)), (45, retuned(3.0, 0.5))], 100, &d);
+    let r = replay::check(&m, &path, &d.join("c"), None).unwrap();
+    // bit for bit as the simulator, which took the changes after steps 20 and 45
+    assert!(r.passed(), "{}", r.text());
+    assert_eq!(r.changes, vec![(21, 1), (46, 1)], "{}", r.text());
+    assert!(r.outputs.iter().all(|o| o.worst == 0.0), "{}", r.text());
+    assert!(r.notes.iter().any(|n| n.contains("live tuning on")), "{:?}", r.notes);
+    let fed = std::fs::read_to_string(d.join("c").join("inputs.txt")).unwrap();
+    assert_eq!(fed.lines().filter(|l| l.starts_with('p')).count(), 2, "{fed}");
+    // without the changes the C would differ: the changes mattered
+    let plain = dir("update_plain");
+    let unchanged = record(&m, &deliveries(), 100, &plain);
+    assert!(replay::check(&m, &unchanged, &plain.join("c"), None).unwrap().passed());
+    let last = |d: &std::path::Path| std::fs::read_to_string(d.join("c").join("outputs.txt")).unwrap().lines().last().unwrap().to_string();
+    assert_ne!(last(&d), last(&plain));
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&plain);
+}
+
+#[test]
+fn a_change_that_live_tuning_cannot_make_is_refused() {
+    let m = parse_model(CONTROLLER).unwrap();
+    let d = dir("refused");
+    // the integrator's initial value is not a tunable parameter
+    let other = parse_model(&CONTROLLER.replace(r#""x0":0.5"#, r#""x0":0.75"#)).unwrap();
+    let path = record_changes(&m, vec![(5, other)], 20, &d);
     let e = replay::check(&m, &path, &d.join("c"), None).unwrap_err();
-    assert!(e.contains("changes parameters"), "{e}");
+    assert!(e.contains("after step 5") && e.contains("live tuning cannot"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Nonvirtual buses at the ports: C structs whose fields have the bus type's data types.
+const TYPED_PORTS: &str = r#"{"name":"typed","dt":0.01,"t_end":0.5,"solver":"rk4",
+ "bus_types":{"Cmd":[{"name":"mode","type":"int8"},{"name":"on","type":"boolean"},{"name":"gain","type":"single"},{"name":"pos","width":2}]},
+ "blocks":[
+ {"id":"set","type":"slider","value":0.25,"min":0,"max":1},
+ {"id":"cmd","type":"inport","bus_type":"Cmd","value":[3,1,0.5,1,2]},
+ {"id":"sel","type":"bus_selector","select":["mode","gain","pos"]},
+ {"id":"r","type":"ramp","slope":100},
+ {"id":"p","type":"product"},
+ {"id":"st","type":"bus_creator","inputs":4,"bus_type":"Cmd","nonvirtual":true},
+ {"id":"state","type":"outport","bus_type":"Cmd"},
+ {"id":"y","type":"outport"},{"id":"pos","type":"outport"}],
+ "connections":[["cmd","sel"],["sel:1","p:1"],["r","p:2"],["sel:2","y"],["sel:3","pos"],
+  ["p","st:1"],["r","st:2"],["set","st:3"],["sel:3","st:4"],["st","state"]]}"#;
+
+#[test]
+fn bus_ports_replay_through_the_c() {
+    if !have_cc() {
+        return;
+    }
+    let m = parse_model(TYPED_PORTS).unwrap();
+    let d = dir("bus");
+    let path = record(&m, &[(10, "set", vec![0.75])], 50, &d);
+    let r = replay::check(&m, &path, &d.join("c"), None).unwrap();
+    assert!(r.passed(), "{}", r.text());
+    for i in ["cmd.mode", "cmd.on", "cmd.gain", "cmd.pos[2]", "set"] {
+        assert!(r.inputs.iter().any(|n| n == i), "{i} not fed: {:?}", r.inputs);
+    }
+    // the int8 field holds its range: 3 * ramp passes 127 within the run
+    let mode = r.outputs.iter().find(|o| o.name == "state.mode").unwrap_or_else(|| panic!("{}", r.text()));
+    assert_eq!(mode.worst, 0.0);
+    let text = std::fs::read_to_string(d.join("c").join("outputs.txt")).unwrap();
+    assert!(text.lines().any(|l| l.split_whitespace().nth(1) == Some("127")), "{text}");
     let _ = std::fs::remove_dir_all(&d);
 }
