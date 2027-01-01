@@ -108,7 +108,13 @@ fn ref_lines(it: &mut Interpreter, a: &[Value], vertical: bool) -> Result<Vec<Va
                     o => return Err(Error::msg(format!("LabelOrientation is \"aligned\" or \"horizontal\", got \"{o}\""))),
                 }
             }
-            "displayname" | "fontsize" | "labelcolor" | "interpreter" | "handlevisibility" => {}
+            // the name shows as the line's label, unless a label was given
+            "displayname" => {
+                if labels.iter().all(Option::is_none) {
+                    labels = labels_for(val, at.len())?.into_iter().map(Some).collect();
+                }
+            }
+            "fontsize" | "labelcolor" | "interpreter" | "handlevisibility" => {}
             _ => {
                 return Err(Error::msg(format!("{name} has no option \"{key}\""))
                     .hint("options: Color, LineStyle, LineWidth, Alpha, Label, LabelVerticalAlignment, LabelHorizontalAlignment, LabelOrientation"))
@@ -152,7 +158,8 @@ fn regions(it: &mut Interpreter, a: &[Value], vertical: bool) -> Result<Vec<Valu
             "facecolor" | "color" => base.color = Some(color_arg(val, "the band")?),
             "facealpha" | "alpha" => base.alpha = alpha_of(val, "FaceAlpha")?,
             "edgecolor" => base.edge = Some(color_arg(val, "the band's edge")?),
-            "displayname" | "handlevisibility" => {}
+            "handlevisibility" => {}
+            "displayname" => return Err(Error::msg(format!("{name} has no \"DisplayName\": a band is not in the legend")).hint("name it with text(x, y, \"name\")")),
             _ => return Err(Error::msg(format!("{name} has no option \"{key}\"")).hint("options: FaceColor, FaceAlpha, EdgeColor")),
         }
         k += 2;

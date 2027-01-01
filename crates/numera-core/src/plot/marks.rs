@@ -2,12 +2,17 @@
 //! box plots and quiver arrows.
 
 use super::layer::{BubbleColors, Bubbles, Boxes, Layer, Polygons, Quiver};
-use super::style::{marker_svg, Marker, MARKER_SIZE};
+use super::style::{marker_svg, Marker, Style, MARKER_SIZE};
 use super::Axes;
 use std::fmt::Write;
 
-/// `msize`: the `"MarkerSize"` of error bars' points (default 6 points).
-pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, msize: Option<f64>, clim: Option<(f64, f64)>) {
+/// `st`: the layer's style: `"MarkerSize"` of error bars' points (default 6 points),
+/// `"LineWidth"` and `"LineStyle"` of its lines.
+pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, st: &Style, clim: Option<(f64, f64)>) {
+    let msize = st.marker_size;
+    // the width and dashes of a layer's lines, with its own default width
+    // (round ends are the marks' own: dotted lines must not set them twice)
+    let line = |default: f64| format!(r#"stroke-width="{}"{}"#, st.width.unwrap_or(default), st.dash.map_or("", super::style::dash_attr).replace(r#" stroke-linecap="round""#, ""));
     match l {
         Layer::Hist(h) => {
             let base = ax.base();
@@ -19,7 +24,14 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super
                 }
                 let (top, hgt) = if y < base { (y, base - y) } else { (base, y - base) };
                 // narrow bars (many bins) get no outline, which would hide them
-                let outline = if (xb - xa).abs() >= 4.0 { r##" stroke="nm:bg" stroke-width="0.8""## } else { "" };
+                // "EdgeColor" and "LineWidth" give every bin an outline of that colour and width
+                let outline = match (st.edge.as_deref(), st.width) {
+                    (Some("none"), _) => String::new(),
+                    (Some(e), w) => format!(r#" stroke="{e}" stroke-width="{}""#, w.unwrap_or(0.8)),
+                    (None, Some(w)) => format!(r##" stroke="nm:ink" stroke-width="{w}""##),
+                    (None, None) if (xb - xa).abs() >= 4.0 => r##" stroke="nm:bg" stroke-width="0.8""##.to_string(),
+                    (None, None) => String::new(),
+                };
                 let _ = write!(
                     s,
                     r##"<rect class="bin" x="{:.2}" y="{top:.2}" width="{:.2}" height="{hgt:.2}" fill="{col}" fill-opacity="0.8"{outline}/>"##,
@@ -42,33 +54,41 @@ pub(crate) fn draw(l: &Layer, ax: &Axes, s: &mut String, col: &str, cmap: &super
                 if ya.is_finite() && yb.is_finite() {
                     let _ = write!(
                         s,
-                        r#"<path class="errorbar" d="M{px:.2},{ya:.2}V{yb:.2}M{:.2},{ya:.2}H{:.2}M{:.2},{yb:.2}H{:.2}" stroke="{col}" stroke-width="1.3"/>"#,
+                        r#"<path class="errorbar" d="M{px:.2},{ya:.2}V{yb:.2}M{:.2},{ya:.2}H{:.2}M{:.2},{yb:.2}H{:.2}" stroke="{col}" stroke-width="{}"/>"#,
                         px - 4.0,
                         px + 4.0,
                         px - 4.0,
-                        px + 4.0
+                        px + 4.0,
+                        // error bars stay solid; only their width follows LineWidth
+                        st.width.unwrap_or(1.3)
                     );
                 }
-                let _ = write!(s, r#"<circle cx="{px:.2}" cy="{py:.2}" r="{r:.2}" fill="{col}"/>"#);
+                match st.marker {
+                    Some(m) => marker_svg(s, m, px, py, r * 1.2, col),
+                    None => {
+                        let _ = write!(s, r#"<circle cx="{px:.2}" cy="{py:.2}" r="{r:.2}" fill="{col}"/>"#);
+                    }
+                }
             }
             if !d.is_empty() {
-                let _ = write!(s, r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="1.6"/>"#);
+                let _ = write!(s, r#"<path d="{d}" fill="none" stroke="{col}" {}/>"#, line(1.6));
             }
         }
-        Layer::Boxes(b) => draw_boxes(b, ax, s),
-        Layer::Quiver(q) => draw_quiver(q, ax, s, col),
+        Layer::Boxes(b) => draw_boxes(b, ax, s, st),
+        Layer::Quiver(q) => draw_quiver(q, ax, s, col, &line(1.3)),
         Layer::Bubbles(b) => draw_bubbles(b, ax, s, col, cmap, msize, clim),
-        Layer::Polygons(p) => draw_polygons(p, ax, s, col, cmap, clim),
+        Layer::Polygons(p) => draw_polygons(p, ax, s, col, cmap, clim, st),
         Layer::Field(_) | Layer::Raster(_) | Layer::Surface(_) | Layer::Pie(_) => {}
     }
 }
 
 /// Filled shapes, rings closed, holes left open (even-odd).
-fn draw_polygons(p: &Polygons, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, clim: Option<(f64, f64)>) {
+fn draw_polygons(p: &Polygons, ax: &Axes, s: &mut String, col: &str, cmap: &super::Colormap, clim: Option<(f64, f64)>, st: &Style) {
     let (lo, hi) = clim.unwrap_or_else(|| p.crange());
     let edge = match p.edge.as_deref() {
+        _ if st.dash == Some(super::Dash::None) => String::from(r#" stroke="none""#),
         Some("none") => String::from(r#" stroke="none""#),
-        e => format!(r#" stroke="{}" stroke-width="0.8" stroke-linejoin="round""#, e.unwrap_or(col)),
+        e => format!(r#" stroke="{}" stroke-width="{}" stroke-linejoin="round"{}"#, e.unwrap_or(col), st.width.unwrap_or(0.8), st.dash.map_or("", super::style::dash_attr)),
     };
     for (k, (xs, ys)) in p.shapes.iter().enumerate() {
         let mut d = String::new();
@@ -204,7 +224,7 @@ pub(crate) fn kde(data: &[f64], h: Option<f64>, n: usize) -> (Vec<f64>, Vec<f64>
     (xs, ds)
 }
 
-fn draw_violins(b: &Boxes, ax: &Axes, s: &mut String) {
+fn draw_violins(b: &Boxes, ax: &Axes, s: &mut String, st: &Style) {
     let unit = (ax.sx(1.0) - ax.sx(0.0)).abs();
     let hw = (unit * 0.4).min(60.0);
     let shapes: Vec<(Vec<f64>, Vec<f64>)> = b.groups.iter().map(|g| kde(g, b.bandwidth, 80)).collect();
@@ -212,7 +232,8 @@ fn draw_violins(b: &Boxes, ax: &Axes, s: &mut String) {
     let peak = shapes.iter().flat_map(|(_, d)| d.iter().copied()).fold(0.0, f64::max);
     for (g, ((xs, ds), data)) in shapes.iter().zip(&b.groups).enumerate() {
         let Some((q1, med, q3, lo, hi, _)) = box_stats(data) else { continue };
-        let col = super::PALETTE[g % super::PALETTE.len()];
+        let col = st.color.as_deref().unwrap_or(super::PALETTE[g % super::PALETTE.len()]);
+        let lw = |w: f64| st.width.map_or(w, |v| v * w / 1.5);
         let x = ax.sx(g as f64 + 1.0);
         let w = |d: f64| if peak > 0.0 { d / peak * hw } else { hw * 0.1 };
         let mut d = String::new();
@@ -228,7 +249,7 @@ fn draw_violins(b: &Boxes, ax: &Axes, s: &mut String) {
             }
             d.push('Z');
         }
-        let _ = write!(s, r#"<path class="violin" d="{d}" fill="{col}" fill-opacity="0.3" stroke="{col}" stroke-width="1.4"/>"#);
+        let _ = write!(s, r#"<path class="violin" d="{d}" fill="{col}" fill-opacity="0.3" stroke="{col}" stroke-width="{}"/>"#, lw(1.4));
         let _ = write!(s, r#"<path d="M{x:.2},{:.2}V{:.2}" stroke="{col}" stroke-width="1.2"/>"#, ax.sy(lo), ax.sy(hi));
         let bw = (hw * 0.12).max(2.5);
         let (y1, y3) = (ax.sy(q1), ax.sy(q3));
@@ -237,34 +258,38 @@ fn draw_violins(b: &Boxes, ax: &Axes, s: &mut String) {
     }
 }
 
-fn draw_boxes(b: &Boxes, ax: &Axes, s: &mut String) {
+/// `st`: `"Color"` (one colour for every group instead of the palette) and `"LineWidth"`.
+fn draw_boxes(b: &Boxes, ax: &Axes, s: &mut String, st: &Style) {
     if b.violin {
-        return draw_violins(b, ax, s);
+        return draw_violins(b, ax, s, st);
     }
     let unit = (ax.sx(1.0) - ax.sx(0.0)).abs();
     let hw = (unit * 0.28).min(40.0);
     for (g, data) in b.groups.iter().enumerate() {
         let Some((q1, med, q3, lo, hi, out)) = box_stats(data) else { continue };
-        let col = super::PALETTE[g % super::PALETTE.len()];
+        let col = st.color.as_deref().unwrap_or(super::PALETTE[g % super::PALETTE.len()]);
+        let lw = |w: f64| st.width.map_or(w, |v| v * w / 1.5);
         let x = ax.sx(g as f64 + 1.0);
         let (y1, ym, y3, yl, yh) = (ax.sy(q1), ax.sy(med), ax.sy(q3), ax.sy(lo), ax.sy(hi));
         let _ = write!(
             s,
-            r#"<path d="M{x:.2},{y3:.2}V{yh:.2}M{x:.2},{y1:.2}V{yl:.2}M{:.2},{yh:.2}H{:.2}M{:.2},{yl:.2}H{:.2}" stroke="{col}" stroke-width="1.3"/>"#,
+            r#"<path d="M{x:.2},{y3:.2}V{yh:.2}M{x:.2},{y1:.2}V{yl:.2}M{:.2},{yh:.2}H{:.2}M{:.2},{yl:.2}H{:.2}" stroke="{col}" stroke-width="{}"/>"#,
             x - hw / 2.0,
             x + hw / 2.0,
             x - hw / 2.0,
-            x + hw / 2.0
+            x + hw / 2.0,
+            lw(1.3)
         );
         let _ = write!(
             s,
-            r#"<rect class="box" x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{col}" fill-opacity="0.25" stroke="{col}" stroke-width="1.5"/>"#,
+            r#"<rect class="box" x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{col}" fill-opacity="0.25" stroke="{col}" stroke-width="{}"/>"#,
             x - hw,
             y3.min(y1),
             2.0 * hw,
-            (y1 - y3).abs()
+            (y1 - y3).abs(),
+            lw(1.5)
         );
-        let _ = write!(s, r#"<line class="median" x1="{:.2}" y1="{ym:.2}" x2="{:.2}" y2="{ym:.2}" stroke="{col}" stroke-width="2.5"/>"#, x - hw, x + hw);
+        let _ = write!(s, r#"<line class="median" x1="{:.2}" y1="{ym:.2}" x2="{:.2}" y2="{ym:.2}" stroke="{col}" stroke-width="{}"/>"#, x - hw, x + hw, lw(2.5));
         for o in out {
             let _ = write!(s, r##"<circle class="outlier" cx="{x:.2}" cy="{:.2}" r="3" fill="none" stroke="{col}" stroke-width="1.3"/>"##, ax.sy(o));
         }
@@ -294,7 +319,7 @@ pub(crate) fn quiver_scale(q: &Quiver) -> f64 {
     if maxlen > 0.0 { 0.9 * spacing / maxlen } else { 1.0 }
 }
 
-fn draw_quiver(q: &Quiver, ax: &Axes, s: &mut String, col: &str) {
+fn draw_quiver(q: &Quiver, ax: &Axes, s: &mut String, col: &str, line: &str) {
     let k = quiver_scale(q);
     let mut d = String::new();
     for i in 0..q.x.len().min(q.y.len()).min(q.u.len()).min(q.v.len()) {
@@ -315,7 +340,7 @@ fn draw_quiver(q: &Quiver, ax: &Axes, s: &mut String, col: &str) {
         let _ = write!(d, "M{x0:.2},{y0:.2}L{x1:.2},{y1:.2}M{:.2},{:.2}L{x1:.2},{y1:.2}L{:.2},{:.2}", hx + px, hy + py, hx - px, hy - py);
     }
     if !d.is_empty() {
-        let _ = write!(s, r#"<path class="quiver" d="{d}" fill="none" stroke="{col}" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#);
+        let _ = write!(s, r#"<path class="quiver" d="{d}" fill="none" stroke="{col}" {line} stroke-linecap="round" stroke-linejoin="round"/>"#);
     }
 }
 

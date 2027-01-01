@@ -1510,9 +1510,26 @@ numbers 1…n (undefined values a gap), all category names as tick labels and li
 the ends unless given. The hover pick reports the tick label at the point it found (`Pick::xname`,
 `yname`), which the readout shows in place of the number, so categorical bars read by name.
 
-Not done yet: `wgpu` 3-D with lighting, `drawnow` in figure windows of their own (the live figure
-shows in the cell or console), colorbar handle properties beyond the six above (Direction, FontSize), `ginput`
-in figure windows of their own (the click view shows over the main window), multi-page TIFF, `imread` of CMYK/JPEG-in-TIFF; maps: MBTiles files, compressed or rotated GeoTIFFs beyond what the TIFF reader takes.
+**Common options: each works or is refused.** Every plot function was checked with Color,
+LineWidth, LineStyle, Marker, MarkerSize, FaceColor, FaceAlpha, EdgeColor and DisplayName
+(`tests/plot_options.rs`, table in the plots hand-over note). An option a function cannot draw is
+refused with a hint (`refuse_options` in plot_cmds.rs), never silently dropped. Layers (quiver,
+error bars, histogram bins, boxes, polygons, contour fields) keep a `Style` in
+`Figure::layer_styles`; a builder pushes its layer *before* `apply_options`, so `set_colors` and
+`style_all` (which now reaches layer styles too) find it, and `marks::draw` / `field::draw` take
+the whole layer style: width and dash for arrows, lines and outlines, marker and size for error
+bars. `Style::edge` is EdgeColor for bars and bins (`face_option` handles FaceColor, FaceAlpha,
+EdgeColor). Surfaces keep `Surface::edge` ("none" or a colour), `edge_width` and a grid `fill`
+(FaceColor); `surf(X, Y, Z, C)` / `surf(Z, C)` put C in `cdata` (laid out as `z`), which colours
+the faces and sets the colour scale. `h.Prop` and `h.Prop = v` on a line handle (a number from
+`plot`, `quiver`, …) go through `plot_handles::get`/`set`, as `get(h, "Prop")` does.
+`quiver` returns handles and takes a line spec and `AutoScale`.
+
+**Plot windows.** A click request in `eval_progress` carries the figure's `number`, as the live
+figure does, so a front end with plot windows can show both in that figure's window (the UI
+session owns that side).
+
+Not done yet: `wgpu` 3-D with lighting, colorbar handle properties beyond the six above (Direction, FontSize), multi-page TIFF, `imread` of CMYK/JPEG-in-TIFF; maps: MBTiles files, compressed or rotated GeoTIFFs beyond what the TIFF reader takes.
 
 ---
 
