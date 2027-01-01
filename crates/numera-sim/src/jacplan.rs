@@ -38,10 +38,13 @@ pub fn plan(c: &Compiled, ft: &[Vec<bool>], sig_block: &[usize]) -> Option<JacPl
     if n < 2 || c.cond.iter().any(Option::is_some) {
         return None;
     }
+    // blocks with state an evaluation changes: a physical network starts its Newton iteration
+    // from its last solution, so evaluating it less often would change the last bits
     let side_effects = |k: &BlockKind| {
         matches!(
             k,
-            BlockKind::Fmu { .. } | BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::StateTable { .. } | BlockKind::Condition { .. } | BlockKind::If { .. } | BlockKind::SwitchCase { .. } | BlockKind::Merge { .. }
+            BlockKind::PhysicalNetwork(_)
+                | BlockKind::Fmu { .. } | BlockKind::Chart { .. } | BlockKind::Script { .. } | BlockKind::StateTable { .. } | BlockKind::Condition { .. } | BlockKind::If { .. } | BlockKind::SwitchCase { .. } | BlockKind::Merge { .. }
         )
     };
     if c.model.blocks.iter().any(|b| side_effects(&b.kind)) {

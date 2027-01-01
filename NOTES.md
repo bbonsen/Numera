@@ -624,7 +624,7 @@ and outputs numbered, for the block's icon.
 differences. They now perturb together the states whose blocks reach different blocks, and
 evaluate only what a state reaches, so a model of many separate loops costs a few evaluations per
 Jacobian instead of one per state. The entries are the same numbers, so the results are too. A
-model whose states are all in one block (a physical network, a reduced PDE) is as before.
+model with a physical network, or whose states are all in one block (a reduced PDE), is as before.
 
 **Replaying a changed model.** `simulate("new.nsim", "Replay", "run.nrec", "Compare", true)` runs the
 changed model on the recorded inputs and the recorded model next to it: `info.recorded` is that run
