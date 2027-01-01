@@ -56,6 +56,8 @@ fn main() {
         ("300 chains (2100 blocks), euler, 10k steps, 300 scopes", chains(300, 1, "euler", 0.001, 10.0)),
         ("50 chains, dopri45, 50 s", chains(50, 5, "dopri45", 0.01, 50.0)),
         ("30 chains, ros2, 20k steps", chains(30, 3, "ros2", 0.001, 20.0)),
+        ("100 chains (200 states), ros2, 2k steps", chains(100, 10, "ros2", 0.001, 2.0)),
+        ("100 chains (200 states), rodas4, 20 s", chains(100, 10, "rodas4", 0.01, 20.0)),
     ];
     let only = std::env::args().nth(1);
     for (name, j) in cases {

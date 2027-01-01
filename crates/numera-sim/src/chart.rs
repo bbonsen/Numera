@@ -2186,8 +2186,11 @@ pub fn emit_c(info: &ChartInfo, id: &str, base: usize, ins: &[String], evs: &[St
         let _ = writeln!(s, "{pad}    {prev} = {};", evs[j]);
     }
     let _ = writeln!(s, "{pad}    const real_t eps = 1e-9 * (1.0 + fabs(t));");
-    let voids: String = known
-        .iter()
+    // in name order: the generated C is the same on every run
+    let mut names: Vec<&String> = known.iter().collect();
+    names.sort();
+    let voids: String = names
+        .into_iter()
         .map(|n| format!("(void)v_{n}; "))
         .chain(info.events.iter().map(|e| format!("(void)e_{}; ", e.name)))
         .collect();
@@ -2276,7 +2279,10 @@ pub fn emit_c_triggers(info: &ChartInfo, id: &str, base: usize, ins: &[String], 
     let tr = CTranslator { known: &known, what: id, vectors: &vectors, funcs: &funcs };
     let _ = writeln!(s, "{pad}{{");
     c_decls(info, base, ins, true, &format!("{pad}    "), &mut s);
-    let voids: String = known.iter().map(|n| format!("(void)v_{n}; ")).collect();
+    // in name order: the generated C is the same on every run
+    let mut names: Vec<&String> = known.iter().collect();
+    names.sort();
+    let voids: String = names.into_iter().map(|n| format!("(void)v_{n}; ")).collect();
     let _ = writeln!(s, "{pad}    real_t nm_g = 0.0;\n{pad}    (void)nm_g; {voids}");
     let on = |k: usize| format!("XD[{base}] != 0.0 && XD[{}] != 0.0", base + info.off_active(k));
     for (n, trig) in info.triggers.iter().enumerate() {

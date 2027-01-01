@@ -7,6 +7,87 @@ use faer::Mat;
 /// Right-hand side of `x' = f(t, x)`.
 pub trait Rhs {
     fn f(&mut self, t: f64, x: &[f64], dx: &mut [f64]);
+    /// Columns of ∂f/∂x that may be perturbed together, if the system knows its structure.
+    fn groups(&self) -> Option<std::sync::Arc<Groups>> {
+        None
+    }
+    /// Before [`Rhs::f_group`]: evaluate at the unperturbed point (t, x).
+    fn group_base(&mut self, _t: f64, _x: &[f64]) {}
+    /// The rows of group `g` of f at (t, x) (the others are left as they are).
+    fn f_group(&mut self, t: f64, x: &[f64], _g: usize, dx: &mut [f64]) {
+        self.f(t, x, dx)
+    }
+}
+
+/// Groups of columns of a Jacobian that share no row (`cols`), and the rows of each column
+/// (`rows`, sorted): a column's entries outside its rows are 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Groups {
+    pub cols: Vec<Vec<usize>>,
+    pub rows: Vec<Vec<usize>>,
+}
+
+/// Finite differences of f at (t, x) (f0 = f(t, x)), column by column or by groups of columns
+/// ([`Rhs::groups`]); `set(r, c, v)` receives each entry that may be nonzero (the others are 0).
+/// A column perturbed in a group gives the same numbers as alone: its rows depend on no other
+/// column of the group.
+fn fd_columns(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], central: bool, rel: f64, set: &mut dyn FnMut(usize, usize, f64)) {
+    let n = x.len();
+    let mut xp = x.to_vec();
+    let (mut fp, mut fm) = (vec![0.0; n], vec![0.0; n]);
+    let step = |c: usize| rel * x[c].abs().max(1e-3);
+    if let Some(g) = f.groups().filter(|g| g.rows.len() == n) {
+        f.group_base(t, x);
+        let mut dp = vec![0.0; n];
+        for (k, cols) in g.cols.iter().enumerate() {
+            for &c in cols {
+                xp[c] = x[c] + step(c);
+                dp[c] = xp[c] - x[c];
+            }
+            f.f_group(t, &xp, k, &mut fp);
+            if central {
+                for &c in cols {
+                    xp[c] = x[c] - step(c);
+                }
+                f.f_group(t, &xp, k, &mut fm);
+                for &c in cols {
+                    let dm = x[c] - xp[c];
+                    for &r in &g.rows[c] {
+                        set(r, c, (fp[r] - fm[r]) / (dp[c] + dm));
+                    }
+                }
+            } else {
+                for &c in cols {
+                    for &r in &g.rows[c] {
+                        set(r, c, (fp[r] - f0[r]) / dp[c]);
+                    }
+                }
+            }
+            for &c in cols {
+                xp[c] = x[c];
+            }
+        }
+        return;
+    }
+    for c in 0..n {
+        let d = step(c);
+        xp[c] = x[c] + d;
+        let dp = xp[c] - x[c];
+        f.f(t, &xp, &mut fp);
+        if central {
+            xp[c] = x[c] - d;
+            let dm = x[c] - xp[c];
+            f.f(t, &xp, &mut fm);
+            for r in 0..n {
+                set(r, c, (fp[r] - fm[r]) / (dp + dm));
+            }
+        } else {
+            for r in 0..n {
+                set(r, c, (fp[r] - f0[r]) / dp);
+            }
+        }
+        xp[c] = x[c];
+    }
 }
 
 impl<F: FnMut(f64, &[f64], &mut [f64])> Rhs for F {
@@ -156,27 +237,8 @@ pub fn jacobian(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], central: bool) -
     let n = x.len();
     let rel = if central { f64::EPSILON.cbrt() } else { f64::EPSILON.sqrt() };
     let mut j = Mat::<f64>::zeros(n, n);
-    let mut xp = x.to_vec();
+    fd_columns(f, t, x, f0, central, rel, &mut |r, c, v| j[(r, c)] = v);
     let (mut fp, mut fm) = (vec![0.0; n], vec![0.0; n]);
-    for c in 0..n {
-        let d = rel * x[c].abs().max(1e-3);
-        xp[c] = x[c] + d;
-        let dp = xp[c] - x[c];
-        f.f(t, &xp, &mut fp);
-        if central {
-            xp[c] = x[c] - d;
-            let dm = x[c] - xp[c];
-            f.f(t, &xp, &mut fm);
-            for r in 0..n {
-                j[(r, c)] = (fp[r] - fm[r]) / (dp + dm);
-            }
-        } else {
-            for r in 0..n {
-                j[(r, c)] = (fp[r] - f0[r]) / dp;
-            }
-        }
-        xp[c] = x[c];
-    }
     let dt = rel * t.abs().max(1.0);
     f.f(t + dt, x, &mut fp);
     let ft = if central {
@@ -243,17 +305,8 @@ pub fn ros2_step(f: &mut dyn Rhs, t: f64, x: &[f64], f0: &[f64], h: f64) -> Opti
     let n = x.len();
     let eps = f64::EPSILON.sqrt();
     let mut jac = vec![0.0; n * n];
+    fd_columns(f, t, x, f0, false, eps, &mut |r, c, v| jac[r * n + c] = v);
     let (mut xt, mut fp) = (x.to_vec(), vec![0.0; n]);
-    for c in 0..n {
-        let d = eps * x[c].abs().max(1e-3);
-        xt.copy_from_slice(x);
-        xt[c] = x[c] + d;
-        let dp = xt[c] - x[c];
-        f.f(t, &xt, &mut fp);
-        for r in 0..n {
-            jac[r * n + c] = (fp[r] - f0[r]) / dp;
-        }
-    }
     let w: Vec<f64> = (0..n * n).map(|q| if q / n == q % n { 1.0 } else { 0.0 } - h * ROS2_GAMMA * jac[q]).collect();
     let solve = |mut r: Vec<f64>| -> Option<Vec<f64>> {
         let mut m = w.clone();

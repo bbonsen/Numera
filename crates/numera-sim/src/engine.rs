@@ -305,6 +305,8 @@ pub struct Compiled {
     /// Bus creators and top-level inports of a bus type with elements that are not
     /// `double`: the data type of each value they output.
     pub bus_cast: BlockMap<Vec<DataType>>,
+    /// The structure of ∂f/∂x for the stiff solvers' finite differences (None: column by column).
+    pub jac: Option<Arc<crate::jacplan::JacPlan>>,
 }
 
 /// The hasher of maps keyed by block index: hashing an index with SipHash cost as much as
@@ -908,6 +910,7 @@ impl Compiled {
             BlockKind::Fmu { .. } => fmu_of(&model.blocks[i].kind).is_none_or(|(f, me)| me && (0..f.outputs.len()).any(|k| f.feedthrough(k, p))),
             _ => true,
         };
+        let ft_ports: Vec<Vec<bool>> = (0..nb).map(|d| (0..inputs_ok[d].len()).map(|p| feedthrough(d, p)).collect()).collect();
         let tap_of: HashMap<usize, usize> = (0..nb)
             .filter_map(|i| match &model.blocks[i].kind {
                 BlockKind::PhysicalTap { of, .. } => model.blocks.iter().position(|b| &b.id == of).map(|j| (i, j)),
@@ -1085,7 +1088,8 @@ impl Compiled {
                 merge_src.insert(i, src);
             }
         }
-        Ok(Compiled {
+        let mut c = Compiled {
+            jac: None,
             model,
             cond,
             members: members.into_iter().collect(),
@@ -1116,7 +1120,9 @@ impl Compiled {
             data_cols: data_cols.into_iter().collect(),
             charts,
             zcs,
-        })
+        };
+        c.jac = crate::jacplan::plan(&c, &ft_ports, &sig_block).map(Arc::new);
+        Ok(c)
     }
 
     /// Number of elements of block i: the width of its (first) output, or of its input for
@@ -2205,65 +2211,70 @@ impl Compiled {
     pub fn derivatives(&self, x: &[f64], y: &[f64], rs: &RunState, dx: &mut [f64]) {
         // only blocks with states write any (each its own)
         for i in (0..self.model.blocks.len()).filter(|&i| self.block_states(i) > 0) {
-            let b = &self.model.blocks[i];
-            let o = self.state_offset[i];
-            if !self.integrates(i, y, rs) {
-                // a disabled subsystem holds its states
+            self.block_derivatives(i, x, y, rs, dx);
+        }
+    }
+
+    /// The derivatives of block i's continuous states (its part of dx).
+    pub fn block_derivatives(&self, i: usize, x: &[f64], y: &[f64], rs: &RunState, dx: &mut [f64]) {
+        let b = &self.model.blocks[i];
+        let o = self.state_offset[i];
+        if !self.integrates(i, y, rs) {
+            // a disabled subsystem holds its states
+            let n = self.block_states(i);
+            dx[o..o + n].fill(0.0);
+            return;
+        }
+        match &b.kind {
+            BlockKind::Integrator { lower, upper, .. } => {
+                for k in 0..self.width(i) {
+                    let (u, xk) = (y[self.in_idx(i, 0, k)], x[o + k]);
+                    // at a limit, the state stops while the input pushes it further out
+                    let held = (upper.is_some_and(|h| xk >= h) && u > 0.0) || (lower.is_some_and(|l| xk <= l) && u < 0.0);
+                    dx[o + k] = if held { 0.0 } else { u };
+                }
+            }
+            BlockKind::Pid { n, .. } => {
+                let w = self.width(i);
+                for k in 0..w {
+                    let e = y[self.in_idx(i, 0, k)];
+                    dx[o + k] = e;
+                    dx[o + w + k] = n * (e - x[o + w + k]);
+                }
+            }
+            BlockKind::PhysicalNetwork(n) => {
+                let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                let ns = n.n_states();
+                let mo = self.mode_offset[i];
+                n.derivatives_at(&u, &x[o..o + ns], &rs.modes[mo..mo + n.n_modes()], &mut dx[o..o + ns]);
+            }
+            BlockKind::Fmu { .. } => {
                 let n = self.block_states(i);
-                dx[o..o + n].fill(0.0);
-                continue;
+                if n == 0 {
+                    return;
+                }
+                // the time and states are those of the outputs just evaluated; the inputs
+                // may have been evaluated after the FMU's outputs
+                let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
+                let r = rs.rt.as_ref().ok_or_else(|| "the FMU is not available".to_string()).and_then(|rt| {
+                    let mut rt = rt.borrow_mut();
+                    let inst = rt.fmus.get_mut(&i).ok_or("the FMU is not available")?;
+                    inst.set_point(inst.time, &x[o..o + n], &u)?;
+                    inst.derivatives()
+                });
+                match r {
+                    Ok(d) => dx[o..o + n].copy_from_slice(&d),
+                    Err(_) => dx[o..o + n].fill(f64::NAN),
+                }
             }
-            match &b.kind {
-                BlockKind::Integrator { lower, upper, .. } => {
-                    for k in 0..self.width(i) {
-                        let (u, xk) = (y[self.in_idx(i, 0, k)], x[o + k]);
-                        // at a limit, the state stops while the input pushes it further out
-                        let held = (upper.is_some_and(|h| xk >= h) && u > 0.0) || (lower.is_some_and(|l| xk <= l) && u < 0.0);
-                        dx[o + k] = if held { 0.0 } else { u };
-                    }
+            BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::Heat1d { .. } => {
+                let s = &self.ss[&i];
+                for r in 0..s.n() {
+                    dx[o + r] = s.a[r].iter().enumerate().map(|(j, a)| a * x[o + j]).sum::<f64>()
+                        + s.b[r].iter().enumerate().map(|(q, b)| b * y[self.ss_in(i, q)]).sum::<f64>();
                 }
-                BlockKind::Pid { n, .. } => {
-                    let w = self.width(i);
-                    for k in 0..w {
-                        let e = y[self.in_idx(i, 0, k)];
-                        dx[o + k] = e;
-                        dx[o + w + k] = n * (e - x[o + w + k]);
-                    }
-                }
-                BlockKind::PhysicalNetwork(n) => {
-                    let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
-                    let ns = n.n_states();
-                    let mo = self.mode_offset[i];
-                    n.derivatives_at(&u, &x[o..o + ns], &rs.modes[mo..mo + n.n_modes()], &mut dx[o..o + ns]);
-                }
-                BlockKind::Fmu { .. } => {
-                    let n = self.block_states(i);
-                    if n == 0 {
-                        continue;
-                    }
-                    // the time and states are those of the outputs just evaluated; the inputs
-                    // may have been evaluated after the FMU's outputs
-                    let u: Vec<f64> = (0..self.inputs[i].len()).map(|p| y[self.in_idx(i, p, 0)]).collect();
-                    let r = rs.rt.as_ref().ok_or_else(|| "the FMU is not available".to_string()).and_then(|rt| {
-                        let mut rt = rt.borrow_mut();
-                        let inst = rt.fmus.get_mut(&i).ok_or("the FMU is not available")?;
-                        inst.set_point(inst.time, &x[o..o + n], &u)?;
-                        inst.derivatives()
-                    });
-                    match r {
-                        Ok(d) => dx[o..o + n].copy_from_slice(&d),
-                        Err(_) => dx[o..o + n].fill(f64::NAN),
-                    }
-                }
-                BlockKind::TransferFn { .. } | BlockKind::StateSpace { .. } | BlockKind::Heat1d { .. } => {
-                    let s = &self.ss[&i];
-                    for r in 0..s.n() {
-                        dx[o + r] = s.a[r].iter().enumerate().map(|(j, a)| a * x[o + j]).sum::<f64>()
-                            + s.b[r].iter().enumerate().map(|(q, b)| b * y[self.ss_in(i, q)]).sum::<f64>();
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
 
@@ -3022,6 +3033,8 @@ struct Sim<'a> {
     /// `out.signals`), when each name is one signal: a step then records without looking up
     /// names.
     rec_sorted: Option<Vec<usize>>,
+    /// The outputs at the unperturbed point of a grouped Jacobian ([`Rhs::group_base`]).
+    y0: Vec<f64>,
     out: SimResult,
     /// Called after every recorded point; returning false stops the simulation.
     observer: Option<&'a mut dyn FnMut(&SimResult) -> bool>,
@@ -3033,6 +3046,25 @@ impl Rhs for Sim<'_> {
         self.out.stats.rhs_evals += 1;
         self.c.outputs(t, x, &mut self.rs, self.stage, &mut self.y);
         self.c.derivatives(x, &self.y, &self.rs, dx);
+    }
+    fn groups(&self) -> Option<Arc<crate::ode::Groups>> {
+        self.c.jac.as_ref().map(|p| p.groups.clone())
+    }
+    fn group_base(&mut self, t: f64, x: &[f64]) {
+        self.out.stats.rhs_evals += 1;
+        self.c.outputs(t, x, &mut self.rs, self.stage, &mut self.y);
+        self.y0.clone_from(&self.y);
+    }
+    fn f_group(&mut self, t: f64, x: &[f64], g: usize, dx: &mut [f64]) {
+        let Some(p) = self.c.jac.as_deref() else { return self.f(t, x, dx) };
+        self.out.stats.rhs_evals += 1;
+        self.y.copy_from_slice(&self.y0);
+        for &i in &p.blocks[g] {
+            self.c.block_outputs(i, t, x, &mut self.rs, self.stage, &mut self.y);
+        }
+        for &i in &p.derivs[g] {
+            self.c.block_derivatives(i, x, &self.y, &self.rs, dx);
+        }
     }
 }
 
@@ -3060,7 +3092,7 @@ impl<'a> Sim<'a> {
             by_name.sort_by(|a, b| a.0.cmp(&b.0));
             by_name.into_iter().map(|r| r.1).collect()
         });
-        Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.ny], stage, rec, rec_sorted, out, observer, stopped: false }
+        Sim { c, rs: c.initial_run_state(), y: vec![0.0; c.ny], y0: Vec::new(), stage, rec, rec_sorted, out, observer, stopped: false }
     }
 
     fn eval(&mut self, t: f64, x: &[f64], upd: Upd) {

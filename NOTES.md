@@ -642,6 +642,25 @@ constant coefficients) reduced by `pdeReduce` to its lowest modes: inputs on edg
 faces (a source), outputs at points or the mean over edges and faces. It becomes a state-space block when
 the model runs, so it linearizes and generates C. See `examples/heated_plate.nsim`.
 
+**A 3-D model or a system in a `pde2d` block.** The block builds PDE's `Spec` itself and calls
+`reduce_value`, so 3-D models work (points are [x, y, z]; `output_faces` then averages over
+boundary faces and `output_cells` over cells) and so do systems (`input_equations`,
+`output_equations`: one number for all, or one per input or output). The numbers are those of
+`pdeReduce` + `ssdata` bit for bit. The kernel's `pde2d_picture` draws the mesh with the inputs
+and outputs numbered, for the block's icon.
+
+**Faster stiff solvers on large models.** Rosenbrock, Rodas4 and ROS2 take their Jacobian by finite
+differences. They now perturb together the states whose blocks reach different blocks, and
+evaluate only what a state reaches, so a model of many separate loops costs a few evaluations per
+Jacobian instead of one per state. The entries are the same numbers, so the results are too. A
+model with a physical network, or whose states are all in one block (a reduced PDE), is as before.
+
+**Replaying a changed model.** `simulate("new.nsim", "Replay", "run.nrec", "Compare", true)` runs the
+changed model on the recorded inputs and the recorded model next to it: `info.recorded` is that run
+and `info.difference` the largest difference of each signal. The inputs must still fit: every live
+input of the new model (by block name) must be in the recording. Parameter changes made during the
+recorded run apply only to blocks you did not change yourself.
+
 **Units on signals.** A block's `unit` (`"V"`, `"m/s"`, or a list per output port) is carried along the
 connections and checked: units that do not fit stop the model with a message naming the connection, and
 km into m asks for a gain of 1000 instead of converting. Models without units are not checked.
