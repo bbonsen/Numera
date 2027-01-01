@@ -273,6 +273,11 @@ fn text_p(e: &Expr) -> (String, u8) {
             }
             (if f.neg { format!("-{s}") } else { s }, P_MUL)
         }
+        // kroneckerDelta(m − n) as MATLAB's kroneckerDelta(m, n) when both sides have symbols
+        Node::Fun(Func::KroneckerDelta, a) if delta_sides(a).is_some() => {
+            let (l, r) = delta_sides(a).unwrap();
+            (format!("kroneckerDelta({}, {})", text(&l, P_EQ), text(&r, P_EQ)), P_ATOM)
+        }
         Node::Fun(f, a) => (format!("{}({})", f.name(), text(a, P_EQ)), P_ATOM),
     }
 }
@@ -544,6 +549,7 @@ fn tex_p(e: &Expr) -> (String, u8) {
         // kroneckerDelta(n - c) as δ_{n,c}, apart from dirac's δ(x)
         Node::Fun(Func::KroneckerDelta, a) => {
             let (l, r) = match a.node() {
+                _ if delta_sides(a).is_some() => delta_sides(a).unwrap(),
                 Node::Add(v) if v.len() == 2 && v[1].is_constant() => (v[0].clone(), v[1].neg()),
                 Node::Add(v) if v.len() == 2 && v[0].is_constant() => (v[1].clone(), v[0].neg()),
                 _ => (a.clone(), Expr::zero()),
@@ -552,6 +558,27 @@ fn tex_p(e: &Expr) -> (String, u8) {
         }
         Node::Fun(f, a) => (format!("{}{}", latex_fun(*f), paren(&tex(a, P_EQ))), P_ATOM),
     }
+}
+
+/// The two sides `(m, n)` of `kroneckerDelta(m − n)` when the argument has terms with
+/// symbols of both signs: the positive ones on the left, the negative ones and the
+/// constant on the right (`m − n − 1 → (m, n + 1)`). None otherwise.
+fn delta_sides(a: &Expr) -> Option<(Expr, Expr)> {
+    let Node::Add(v) = a.node() else { return None };
+    let (mut pos, mut neg, mut c) = (Vec::new(), Vec::new(), Expr::zero());
+    for t in v {
+        if t.is_constant() {
+            c = c + t.clone();
+        } else if t.is_negative_term() {
+            neg.push(t.neg());
+        } else {
+            pos.push(t.clone());
+        }
+    }
+    if pos.is_empty() || neg.is_empty() {
+        return None;
+    }
+    Some((Expr::add(pos), Expr::add(neg) - c))
 }
 
 fn tex_pow(b: &Expr, x: &Expr) -> (String, u8) {
@@ -620,6 +647,13 @@ mod tests {
         assert_eq!(x().sqrt().latex(), "\\sqrt{x}");
         assert_eq!(Expr::fun(Func::KroneckerDelta, x()).latex(), "\\delta_{x,0}");
         assert_eq!(Expr::fun(Func::KroneckerDelta, x() - Expr::int(2)).latex(), "\\delta_{x,2}");
+        let y = Expr::sym("y");
+        let d = Expr::fun(Func::KroneckerDelta, x() - y.clone());
+        assert_eq!(d.to_string(), "kroneckerDelta(x, y)");
+        assert_eq!(d.latex(), "\\delta_{x,y}");
+        assert_eq!(Expr::fun(Func::KroneckerDelta, y.clone() - x()).to_string(), "kroneckerDelta(y, x)");
+        assert_eq!(Expr::fun(Func::KroneckerDelta, x() - y - Expr::one()).to_string(), "kroneckerDelta(x, y + 1)");
+        assert_eq!(Expr::fun(Func::KroneckerDelta, x() - Expr::int(2)).to_string(), "kroneckerDelta(x - 2)");
         assert_eq!(Expr::fun(Func::Dirac, x()).latex(), "\\delta\\left(x\\right)");
     }
 }

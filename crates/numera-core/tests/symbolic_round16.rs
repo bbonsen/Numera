@@ -152,3 +152,19 @@ fn first_order_types_satisfy_their_equations() {
     assert_eq!(value(&mut it, "lhs(Y + 1 == t)"), "Y + 1");
     assert_eq!(value(&mut it, "rhs(Y + 1 == t)"), "t");
 }
+
+#[test]
+fn kronecker_delta_keeps_both_arguments() {
+    let mut it = Interpreter::new();
+    shown(&mut it, "syms m n");
+    assert_eq!(value(&mut it, "kroneckerDelta(m, n)"), "kroneckerDelta(m, n)");
+    assert_eq!(value(&mut it, "kroneckerDelta(n, m)"), "kroneckerDelta(n, m)");
+    assert_eq!(value(&mut it, "kroneckerDelta(m, n + 1)"), "kroneckerDelta(m, n + 1)");
+    assert_eq!(value(&mut it, "kroneckerDelta(n - 2)"), "kroneckerDelta(n - 2)");
+    assert_eq!(value(&mut it, "latex(kroneckerDelta(m, n))").trim_matches('\''), "\\delta_{m,n}");
+    assert_eq!(value(&mut it, "isequal(str2sym(char(kroneckerDelta(m, n))), kroneckerDelta(m, n))"), "1");
+    assert_eq!(number(&mut it, "subs(kroneckerDelta(m, n), [m n], [2 2])"), 1.0);
+    assert_eq!(number(&mut it, "subs(kroneckerDelta(m, n), [m n], [2 3])"), 0.0);
+    shown(&mut it, "g = matlabFunction(kroneckerDelta(m, n));");
+    assert_eq!(number(&mut it, "g(4, 4) + 10*g(4, 5)"), 1.0);
+}
