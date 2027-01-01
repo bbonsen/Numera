@@ -85,6 +85,12 @@ static real_t nm_pulse(double t, real_t amplitude, double period, double duty, d
 }
 "#;
 
+/// [`C_PULSE`] for the C being generated: in float the value between the pulses is a float too
+/// (GCC counts `amplitude : 0.0` as a calculation in double; Clang does not say so).
+pub(crate) fn c_pulse_code() -> String {
+    C_PULSE.replace("? amplitude : 0.0;", &format!("? amplitude : 0.0{};", crate::codegen::fl()))
+}
+
 /// [`C_PULSE`]'s call for a pulse block.
 pub fn c_pulse(amplitude: &str, period: &str, duty: &str, delay: &str) -> String {
     format!("nm_pulse(t, {amplitude}, {period}, {duty}, {delay})")

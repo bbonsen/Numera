@@ -282,8 +282,6 @@ fn lin(terms: impl Iterator<Item = (f64, String)>) -> String {
 
 const HELPERS_LOOKUP: &str = crate::lookup::C_LOOKUP;
 
-const HELPER_PULSE: &str = crate::sources::C_PULSE;
-
 /// For physical networks: as `lu_solve`, `powi` and `signum` in the simulator.
 const HELPERS_NET: &str = r#"static int nm_lu(int n, real_t *m, real_t *r)
 {
@@ -2198,7 +2196,8 @@ fn insert_helpers(s: String) -> String {
     let mut all: Vec<(String, String)> = Vec::new();
     // the ones that compute only in real_t: in float with float literals and functions
     let (net, script) = (c_float_text(HELPERS_NET), c_float_text(crate::script::C_HELPERS));
-    for part in [crate::firmware::fixed::C_HELPERS, HELPERS_LOOKUP, HELPER_PULSE, HELPER_RATE, HELPER_DELAY, HELPER_VDELAY, HELPER_BUS, HELPER_RANDOM, &net, &script] {
+    let pulse = crate::sources::c_pulse_code();
+    for part in [crate::firmware::fixed::C_HELPERS, HELPERS_LOOKUP, &pulse, HELPER_RATE, HELPER_DELAY, HELPER_VDELAY, HELPER_BUS, HELPER_RANDOM, &net, &script] {
         // one entry per function, named by what precedes its parameter list
         for f in part.split("\nstatic ").map(|f| if f.starts_with("static ") { f.to_string() } else { format!("static {f}") }) {
             let Some(name) = f.split('(').next().and_then(|h| h.split_whitespace().last()) else { continue };
