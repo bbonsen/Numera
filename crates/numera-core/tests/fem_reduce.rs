@@ -267,3 +267,33 @@ fn the_rust_entry_and_the_block_picture() {
     assert!(svg3.contains(r##"fill="#e4572e""##) && svg3.contains(">y1<"));
     assert!(picture(it.get_var("A").unwrap(), &spec3).is_err());
 }
+
+#[test]
+fn an_inline_model_is_the_same_as_the_script() {
+    use numera_core::matrix::Matrix;
+    use numera_core::pde::reduce::{inline_model, reduce_value, Inline, Input, Output, Spec};
+    // a square with a round hole (S1 − S2), held at 0 on the hole's four arcs
+    let mut it = run(
+        r#"
+        gd = [3 4 0 1 1 0 0 0 1 1; 1 0.5 0.5 0.2 0 0 0 0 0 0]';
+        m = createpde(); geometryFromEdges(m, decsg(gd, "S1-S2"));
+        generateMesh(m, "Hmax", 0.15);
+        specifyCoefficients(m, "m", 0, "d", 2, "c", 1.5, "a", 0, "f", 0);
+        applyBoundaryCondition(m, "dirichlet", "Edge", 5:8, "u", 0);
+        ne = m.Geometry.NumEdges;
+    "#,
+    );
+    assert_eq!(scalar(&it, "ne"), 8.0);
+    let gd = it.get_var("gd").unwrap().to_matrix().unwrap();
+    let spec = Inline { geometry: Matrix::new(gd.rows, gd.cols, gd.data.to_vec()), formula: Some("S1-S2".into()), hmax: Some(0.15), m: 0.0, d: 2.0, c: 1.5, a: 0.0, fixed: vec![5, 6, 7, 8] };
+    let inline = inline_model(&mut it, &spec).unwrap();
+    let script = it.get_var("m").unwrap().clone();
+    let red = Spec { inputs: vec![Input::Flux(vec![2], 0)], outputs: vec![Output::Point(vec![0.9, 0.5], 0)], modes: 6, static_correction: true };
+    let (a, b) = (reduce_value(&mut it, &inline, &red).unwrap(), reduce_value(&mut it, &script, &red).unwrap());
+    for (x, y) in [(&a.a, &b.a), (&a.b, &b.b), (&a.c, &b.c), (&a.d, &b.d)] {
+        assert!(x.data.iter().zip(y.data.iter()).all(|(p, q)| (p - q).abs() <= 1e-12 * (1.0 + q.abs())));
+    }
+    // errors name the step
+    let bad = Inline { formula: Some("S1-S9".into()), ..spec };
+    assert!(inline_model(&mut it, &bad).unwrap_err().message.contains("S9"));
+}
