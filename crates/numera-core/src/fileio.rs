@@ -442,23 +442,6 @@ pub fn fileparts(p: &str) -> (String, String, String) {
     (dir, name, ext)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paths() {
-        let s = std::path::MAIN_SEPARATOR;
-        assert_eq!(fullfile(&["a", "b", "c.m"]), format!("a{s}b{s}c.m"));
-        assert_eq!(fullfile(&["a/", "/b", "", "c"]), format!("a{s}b{s}c"));
-        assert_eq!(fileparts("/home/u/run.csv"), ("/home/u".into(), "run".into(), ".csv".into()));
-        assert_eq!(fileparts("run.tar.gz"), ("".into(), "run.tar".into(), ".gz".into()));
-        assert_eq!(fileparts("/x.m"), ("/".into(), "x".into(), ".m".into()));
-        assert_eq!(fileparts(".bashrc"), ("".into(), "".into(), ".bashrc".into()));
-        assert_eq!(fileparts("dir/"), ("dir".into(), "".into(), "".into()));
-    }
-}
-
 // ---------------------------------------------------------------- binary files: fread, fwrite
 
 const FREAD_HELP: &str = "A = fread(fid) — the rest of a file as bytes (uint8 values, returned as doubles in a column)\n  fread(fid, size, precision, skip, machinefmt): size is n, Inf or [m n] (n may be Inf); precision is \"uint8\" (default),\n  \"int8\", \"int16\", \"uint16\", \"int32\", \"uint32\", \"int64\", \"uint64\", \"single\"/\"float32\", \"double\"/\"float64\" or \"char\";\n  \"int16=>int16\" or \"*int16\" keeps the class instead of giving doubles. skip: bytes to skip after each value.\n  machinefmt: \"n\" native (default), \"l\"/\"ieee-le\" little-endian, \"b\"/\"ieee-be\" big-endian. [A, count] = fread(…) gives how many were read";
@@ -714,4 +697,21 @@ fn fscanf(it: &mut Interpreter, a: Vec<Value>, _: usize) -> Result<Vec<Value>> {
     advance(fid, bytes)?;
     out.truncate(3);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths() {
+        let s = std::path::MAIN_SEPARATOR;
+        assert_eq!(fullfile(&["a", "b", "c.m"]), format!("a{s}b{s}c.m"));
+        assert_eq!(fullfile(&["a/", "/b", "", "c"]), format!("a{s}b{s}c"));
+        assert_eq!(fileparts("/home/u/run.csv"), ("/home/u".into(), "run".into(), ".csv".into()));
+        assert_eq!(fileparts("run.tar.gz"), ("".into(), "run.tar".into(), ".gz".into()));
+        assert_eq!(fileparts("/x.m"), ("/".into(), "x".into(), ".m".into()));
+        assert_eq!(fileparts(".bashrc"), ("".into(), "".into(), ".bashrc".into()));
+        assert_eq!(fileparts("dir/"), ("dir".into(), "".into(), "".into()));
+    }
 }

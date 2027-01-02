@@ -407,49 +407,6 @@ fn finish(solutions: Vec<Vec<Expr>>, parameters: Vec<Expr>) -> Conditional {
     Conditional { solutions, parameters: used, conditions }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn x() -> Expr {
-        Expr::sym("x")
-    }
-    fn show(c: &Conditional) -> (Vec<String>, Vec<String>, Vec<String>) {
-        (
-            c.solutions.iter().map(|r| r.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ")).collect(),
-            c.parameters.iter().map(|e| e.to_string()).collect(),
-            c.conditions.iter().map(|e| e.to_string()).collect(),
-        )
-    }
-
-    #[test]
-    fn periodic_equations() {
-        let c = solve_conditions(&[Expr::equation(Expr::fun(crate::expr::Func::Sin, x()), Expr::zero())], &[x()]).unwrap();
-        assert_eq!(show(&c), (vec!["pi*k".into()], vec!["k".into()], vec!["in(k, 'integer')".into()]));
-        let c = solve_conditions(&[Expr::equation(Expr::fun(crate::expr::Func::Cos, x()), Expr::rat(1, 2))], &[x()]).unwrap();
-        assert_eq!(show(&c).0, vec!["2*pi*k + pi/3", "2*pi*k - pi/3"]);
-        let c = solve_conditions(&[Expr::equation(Expr::fun(crate::expr::Func::Sin, Expr::int(2) * x()), Expr::one())], &[x()]).unwrap();
-        assert_eq!(show(&c).0, vec!["pi*k + pi/4"]);
-        let c = solve_conditions(&[Expr::equation(x().exp(), Expr::int(2))], &[x()]).unwrap();
-        assert_eq!(show(&c).0, vec!["2*pi*k*1i + log(2)"]);
-        // a polynomial: no parameters
-        let c = solve_conditions(&[Expr::equation(x().powi(2), Expr::int(4))], &[x()]).unwrap();
-        assert_eq!(show(&c), (vec!["-2".into(), "2".into()], vec![], vec!["symtrue".into(), "symtrue".into()]));
-    }
-
-    #[test]
-    fn curves_and_surfaces() {
-        let (y, z) = (Expr::sym("y"), Expr::sym("zz"));
-        let c = solve_conditions(&[Expr::equation(x() + y.clone(), Expr::one())], &[x(), y.clone()]).unwrap();
-        assert_eq!(show(&c), (vec!["1 - z, z".into()], vec!["z".into()], vec!["symtrue".into()]));
-        let c = solve_conditions(&[Expr::equation(x() + y.clone() + z.clone(), Expr::one()), Expr::equation(x() - y.clone(), Expr::int(2))], &[x(), y.clone(), z]).unwrap();
-        assert_eq!(show(&c).0, vec!["3/2 - z/2, -z/2 - 1/2, z"]);
-        // x·y = 1: y = 1/z with z ≠ 0
-        let c = solve_conditions(&[Expr::equation(x() * y.clone(), Expr::one())], &[x(), y]).unwrap();
-        assert_eq!(show(&c), (vec!["1/z, z".into()], vec!["z".into()], vec!["z ~= 0".into()]));
-    }
-}
-
 // ------------------------------------------------------------------ inequalities
 
 /// Any of `cs` (`symfalse` for none), printed `a | b`.
@@ -675,4 +632,47 @@ pub fn solve_inequality(rel: &Expr, x: &Expr) -> Result<Expr, String> {
         return Ok(symtrue());
     }
     Ok(any_of(cs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn x() -> Expr {
+        Expr::sym("x")
+    }
+    fn show(c: &Conditional) -> (Vec<String>, Vec<String>, Vec<String>) {
+        (
+            c.solutions.iter().map(|r| r.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ")).collect(),
+            c.parameters.iter().map(|e| e.to_string()).collect(),
+            c.conditions.iter().map(|e| e.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn periodic_equations() {
+        let c = solve_conditions(&[Expr::equation(Expr::fun(crate::expr::Func::Sin, x()), Expr::zero())], &[x()]).unwrap();
+        assert_eq!(show(&c), (vec!["pi*k".into()], vec!["k".into()], vec!["in(k, 'integer')".into()]));
+        let c = solve_conditions(&[Expr::equation(Expr::fun(crate::expr::Func::Cos, x()), Expr::rat(1, 2))], &[x()]).unwrap();
+        assert_eq!(show(&c).0, vec!["2*pi*k + pi/3", "2*pi*k - pi/3"]);
+        let c = solve_conditions(&[Expr::equation(Expr::fun(crate::expr::Func::Sin, Expr::int(2) * x()), Expr::one())], &[x()]).unwrap();
+        assert_eq!(show(&c).0, vec!["pi*k + pi/4"]);
+        let c = solve_conditions(&[Expr::equation(x().exp(), Expr::int(2))], &[x()]).unwrap();
+        assert_eq!(show(&c).0, vec!["2*pi*k*1i + log(2)"]);
+        // a polynomial: no parameters
+        let c = solve_conditions(&[Expr::equation(x().powi(2), Expr::int(4))], &[x()]).unwrap();
+        assert_eq!(show(&c), (vec!["-2".into(), "2".into()], vec![], vec!["symtrue".into(), "symtrue".into()]));
+    }
+
+    #[test]
+    fn curves_and_surfaces() {
+        let (y, z) = (Expr::sym("y"), Expr::sym("zz"));
+        let c = solve_conditions(&[Expr::equation(x() + y.clone(), Expr::one())], &[x(), y.clone()]).unwrap();
+        assert_eq!(show(&c), (vec!["1 - z, z".into()], vec!["z".into()], vec!["symtrue".into()]));
+        let c = solve_conditions(&[Expr::equation(x() + y.clone() + z.clone(), Expr::one()), Expr::equation(x() - y.clone(), Expr::int(2))], &[x(), y.clone(), z]).unwrap();
+        assert_eq!(show(&c).0, vec!["3/2 - z/2, -z/2 - 1/2, z"]);
+        // x·y = 1: y = 1/z with z ≠ 0
+        let c = solve_conditions(&[Expr::equation(x() * y.clone(), Expr::one())], &[x(), y]).unwrap();
+        assert_eq!(show(&c), (vec!["1/z, z".into()], vec!["z".into()], vec!["z ~= 0".into()]));
+    }
 }
