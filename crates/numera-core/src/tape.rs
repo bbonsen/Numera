@@ -62,6 +62,7 @@ enum Fun {
     Sqrt,
     Abs,
     Erf,
+    Erfc,
 }
 
 impl Fun {
@@ -81,6 +82,7 @@ impl Fun {
             "sqrt" => Fun::Sqrt,
             "abs" => Fun::Abs,
             "erf" => Fun::Erf,
+            "erfc" => Fun::Erfc,
             _ => return None,
         })
     }
@@ -116,6 +118,7 @@ impl Fun {
             Fun::Sqrt => go(out, x, f64::sqrt),
             Fun::Abs => go(out, x, f64::abs),
             Fun::Erf => go(out, x, numera_sym::eval::erf),
+            Fun::Erfc => go(out, x, numera_sym::eval::erfc),
         }
     }
 }
@@ -525,6 +528,7 @@ mod tests {
         "@(x, y) (-8).^(1./3) + x",
         "@(x, y) sqrt(-4) + x + y",
         "@(x, y) 7",
+        "@(x, y) erfc(x.*3)./2 - erfc(y)",
     ];
 
     #[test]

@@ -244,19 +244,7 @@ pub fn betainc_pq(x: f64, a: f64, b: f64) -> (f64, f64) {
 
 /// The complementary error function, accurate in the far tail too.
 pub fn erfc(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x < 1.25 {
-        if x < -6.0 {
-            return 2.0;
-        }
-        return 1.0 - numera_sym::eval::erf(x);
-    }
-    if x > 27.3 {
-        return 0.0;
-    }
-    gammainc_pq(x * x, 0.5).1
+    numera_sym::eval::erfc(x)
 }
 
 pub fn erf(x: f64) -> f64 {

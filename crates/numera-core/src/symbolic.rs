@@ -597,6 +597,22 @@ fn sum_to_ast(v: &[Expr]) -> Result<ast::Expr> {
     Ok(acc)
 }
 
+/// The first pair `c - c*erf(u)` among the terms of a sum: the other terms, `c` and `u`. It is
+/// written as `c*erfc(u)`, which keeps its digits where `erf(u)` is near 1.
+fn erfc_pair(v: &[Expr]) -> Option<(Vec<Expr>, Expr, Expr)> {
+    let erf_term = |t: &Expr| {
+        let (c, f) = t.split_coeff();
+        match f.node() {
+            Node::Fun(numera_sym::Func::Erf, u) => Some((Expr::num(c), u.clone())),
+            _ => None,
+        }
+    };
+    let k = v.iter().position(|t| t.as_num().is_some_and(|n| !n.is_zero()))?;
+    let j = v.iter().position(|t| erf_term(t).is_some_and(|(c, _)| c.neg() == v[k]))?;
+    let (_, u) = erf_term(&v[j])?;
+    Some((v.iter().enumerate().filter(|(i, _)| *i != j && *i != k).map(|(_, t)| t.clone()).collect(), v[k].clone(), u))
+}
+
 /// Translate an expression to Numera syntax with element-wise operators, so the function
 /// works on arrays.
 fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
@@ -626,7 +642,14 @@ fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
         Node::Const(numera_sym::Const::I) => {
             return Err(Error::msg("the expression contains the imaginary unit i, and complex numbers are not a value type yet"))
         }
-        Node::Add(v) => sum_to_ast(v)?,
+        Node::Add(v) => match erfc_pair(v) {
+            Some((rest, c, u)) => {
+                let tail = call("erfc", sym_to_ast(&u)?);
+                let tail = if c.is_one() { tail } else { bin(BinOp::ElMul, sym_to_ast(&c)?, tail) };
+                if rest.is_empty() { tail } else { bin(BinOp::Add, sum_to_ast(&rest)?, tail) }
+            }
+            None => sum_to_ast(v)?,
+        },
         Node::Mul(v) => {
             let mut num = Vec::new();
             let mut den = Vec::new();
@@ -1925,8 +1948,8 @@ fn register_phase2(it: &mut Interpreter) {
         "cosint(x) — cosine integral Ci(x) = γ + log(x) + ∫₀ˣ (cos(t) − 1)/t dt, for x > 0 (numeric or symbolic)",
         step_like("cosint", Func::CosInt, cas::special::cosint),
     );
-    it.register("erfc", "erfc(x) — complementary error function 1 - erf(x)", |_, a, _| match arg(&a, 0)? {
-        Value::Num(m) | Value::Bool(m) => Ok(vec![Value::Num(m.map(|x| 1.0 - cas::eval::erf(x)))]),
+    it.register("erfc", "erfc(x) — complementary error function 1 - erf(x), accurate also where it is tiny (numeric or symbolic)", |_, a, _| match arg(&a, 0)? {
+        Value::Num(m) | Value::Bool(m) => Ok(vec![Value::Num(m.map(cas::eval::erfc))]),
         v => one(sym_val(to_sym(v)?.map(|e| Expr::one() - Expr::fun(Func::Erf, e.clone())))),
     });
     it.register("kroneckerDelta", "kroneckerDelta(m) or kroneckerDelta(m, n) — 1 when m == n (or m == 0), otherwise 0", |_, a, _| {

@@ -70,7 +70,7 @@ impl Complex {
     }
 }
 
-/// The error function, to within about one unit in the last place.
+/// The coefficients of [`erf`] and [`erfc`]: a numerator and a denominator for each range.
 ///
 /// The ranges and coefficients are those of `s_erf.c` in FDLIBM:
 ///
@@ -79,104 +79,144 @@ impl Complex {
 /// Permission to use, copy, modify, and distribute this software is freely granted, provided
 /// that this notice is preserved.
 #[allow(clippy::excessive_precision)] // the digits as published
-pub fn erf(x: f64) -> f64 {
-    /// c[0] + c[1]·x + c[2]·x² + …
-    fn poly(x: f64, c: &[f64]) -> f64 {
-        c.iter().rev().fold(0.0, |acc, k| acc * x + k)
+mod erf_coefficients {
+    // |x| < 0.84375, in x²
+    pub const P0: [f64; 5] = [
+        1.28379167095512558561e-01,
+        -3.25042107247001499370e-01,
+        -2.84817495755985104766e-02,
+        -5.77027029648944159157e-03,
+        -2.37630166566501626084e-05,
+    ];
+    pub const Q0: [f64; 6] = [
+        1.0,
+        3.97917223959155352819e-01,
+        6.50222499887672944485e-02,
+        5.08130628187576562776e-03,
+        1.32494738004321644526e-04,
+        -3.96022827877536812320e-06,
+    ];
+    // |x| < 1.25, in |x| - 1, around erf(1) ≈ ONE
+    pub const ONE: f64 = 8.45062911510467529297e-01;
+    pub const P1: [f64; 7] = [
+        -2.36211856075265944077e-03,
+        4.14856118683748331666e-01,
+        -3.72207876035701323847e-01,
+        3.18346619901161753674e-01,
+        -1.10894694282396677476e-01,
+        3.54783043256182359371e-02,
+        -2.16637559486879084300e-03,
+    ];
+    pub const Q1: [f64; 7] = [
+        1.0,
+        1.06420880400844228286e-01,
+        5.40397917702171048937e-01,
+        7.18286544141962662868e-02,
+        1.26171219808761642112e-01,
+        1.36370839120290507362e-02,
+        1.19844998467991074170e-02,
+    ];
+    // |x| < 1/0.35, in 1/x²
+    pub const R2: [f64; 8] = [
+        -9.86494403484714822705e-03,
+        -6.93858572707181764372e-01,
+        -1.05586262253232909814e+01,
+        -6.23753324503260060396e+01,
+        -1.62396669462573470355e+02,
+        -1.84605092906711035994e+02,
+        -8.12874355063065934246e+01,
+        -9.81432934416914548592e+00,
+    ];
+    pub const S2: [f64; 9] = [
+        1.0,
+        1.96512716674392571292e+01,
+        1.37657754143519042600e+02,
+        4.34565877475229228821e+02,
+        6.45387271733267880336e+02,
+        4.29008140027567833386e+02,
+        1.08635005541779435134e+02,
+        6.57024977031928170135e+00,
+        -6.04244152148580987438e-02,
+    ];
+    // beyond, in 1/x²
+    pub const R3: [f64; 7] = [
+        -9.86494292470009928597e-03,
+        -7.99283237680523006574e-01,
+        -1.77579549177547519889e+01,
+        -1.60636384855821916062e+02,
+        -6.37566443368389627722e+02,
+        -1.02509513161107724954e+03,
+        -4.83519191608651397019e+02,
+    ];
+    pub const S3: [f64; 8] = [
+        1.0,
+        3.03380607434824582924e+01,
+        3.25792512996573918826e+02,
+        1.53672958608443695994e+03,
+        3.19985821950859553908e+03,
+        2.55305040643316442583e+03,
+        4.74528541206955367215e+02,
+        -2.24409524465858183362e+01,
+    ];
+}
+
+/// c[0] + c[1]·x + c[2]·x² + …
+fn poly(x: f64, c: &[f64]) -> f64 {
+    c.iter().rev().fold(0.0, |acc, k| acc * x + k)
+}
+
+/// `erfc(a)` for a ≥ 1.25.
+fn erfc_tail(a: f64) -> f64 {
+    use erf_coefficients::*;
+    if a >= 28.0 {
+        return 0.0;
     }
+    let s = 1.0 / (a * a);
+    let q = if a < 1.0 / 0.35 { poly(s, &R2) / poly(s, &S2) } else { poly(s, &R3) / poly(s, &S3) };
+    // e^(-a²) in two factors: z is a with the lower half of its digits cleared, so z² is exact
+    let z = f64::from_bits(a.to_bits() & 0xffff_ffff_0000_0000);
+    (-z * z - 0.5625).exp() * ((z - a) * (z + a) + q).exp() / a
+}
+
+/// The error function, to within about one unit in the last place.
+pub fn erf(x: f64) -> f64 {
+    use erf_coefficients::*;
     if x.is_nan() {
         return f64::NAN;
     }
     let a = x.abs();
     if a < 0.84375 {
-        const P: [f64; 5] =
-            [1.28379167095512558561e-01, -3.25042107247001499370e-01, -2.84817495755985104766e-02, -5.77027029648944159157e-03, -2.37630166566501626084e-05];
-        const Q: [f64; 6] = [
-            1.0,
-            3.97917223959155352819e-01,
-            6.50222499887672944485e-02,
-            5.08130628187576562776e-03,
-            1.32494738004321644526e-04,
-            -3.96022827877536812320e-06,
-        ];
         let z = x * x;
-        return x + x * (poly(z, &P) / poly(z, &Q));
+        return x + x * (poly(z, &P0) / poly(z, &Q0));
     }
     let r = if a < 1.25 {
-        const P: [f64; 7] = [
-            -2.36211856075265944077e-03,
-            4.14856118683748331666e-01,
-            -3.72207876035701323847e-01,
-            3.18346619901161753674e-01,
-            -1.10894694282396677476e-01,
-            3.54783043256182359371e-02,
-            -2.16637559486879084300e-03,
-        ];
-        const Q: [f64; 7] = [
-            1.0,
-            1.06420880400844228286e-01,
-            5.40397917702171048937e-01,
-            7.18286544141962662868e-02,
-            1.26171219808761642112e-01,
-            1.36370839120290507362e-02,
-            1.19844998467991074170e-02,
-        ];
-        let s = a - 1.0;
-        8.45062911510467529297e-01 + poly(s, &P) / poly(s, &Q)
+        ONE + poly(a - 1.0, &P1) / poly(a - 1.0, &Q1)
     } else if a >= 6.0 {
         1.0
     } else {
-        let s = 1.0 / (a * a);
-        let q = if a < 1.0 / 0.35 {
-            const R: [f64; 8] = [
-                -9.86494403484714822705e-03,
-                -6.93858572707181764372e-01,
-                -1.05586262253232909814e+01,
-                -6.23753324503260060396e+01,
-                -1.62396669462573470355e+02,
-                -1.84605092906711035994e+02,
-                -8.12874355063065934246e+01,
-                -9.81432934416914548592e+00,
-            ];
-            const S: [f64; 9] = [
-                1.0,
-                1.96512716674392571292e+01,
-                1.37657754143519042600e+02,
-                4.34565877475229228821e+02,
-                6.45387271733267880336e+02,
-                4.29008140027567833386e+02,
-                1.08635005541779435134e+02,
-                6.57024977031928170135e+00,
-                -6.04244152148580987438e-02,
-            ];
-            poly(s, &R) / poly(s, &S)
-        } else {
-            const R: [f64; 7] = [
-                -9.86494292470009928597e-03,
-                -7.99283237680523006574e-01,
-                -1.77579549177547519889e+01,
-                -1.60636384855821916062e+02,
-                -6.37566443368389627722e+02,
-                -1.02509513161107724954e+03,
-                -4.83519191608651397019e+02,
-            ];
-            const S: [f64; 8] = [
-                1.0,
-                3.03380607434824582924e+01,
-                3.25792512996573918826e+02,
-                1.53672958608443695994e+03,
-                3.19985821950859553908e+03,
-                2.55305040643316442583e+03,
-                4.74528541206955367215e+02,
-                -2.24409524465858183362e+01,
-            ];
-            poly(s, &R) / poly(s, &S)
-        };
-        // e^(-a²) in two factors: z is a with the lower half of its digits cleared, so z² is exact
-        let z = f64::from_bits(a.to_bits() & 0xffff_ffff_0000_0000);
-        1.0 - (-z * z - 0.5625).exp() * ((z - a) * (z + a) + q).exp() / a
+        1.0 - erfc_tail(a)
     };
     r.copysign(x)
+}
+
+/// The complementary error function 1 - erf(x), with full relative accuracy also where it is
+/// tiny: `erfc(10)` is 2.09e-45, where 1 - erf(10) is 0.
+pub fn erfc(x: f64) -> f64 {
+    use erf_coefficients::*;
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let a = x.abs();
+    if a < 0.84375 {
+        let z = x * x;
+        let y = poly(z, &P0) / poly(z, &Q0);
+        return if x < 0.25 { 1.0 - (x + x * y) } else { 0.5 - ((x - 0.5) + x * y) };
+    }
+    if a < 1.25 {
+        let y = poly(a - 1.0, &P1) / poly(a - 1.0, &Q1);
+        return if x > 0.0 { (1.0 - ONE) - y } else { 1.0 + (ONE + y) };
+    }
+    if x > 0.0 { erfc_tail(a) } else { 2.0 - erfc_tail(a) }
 }
 
 fn apply(f: Func, z: Complex) -> Complex {
@@ -396,6 +436,7 @@ pub fn vpa(e: &Expr, d: u32) -> Expr {
         Node::Const(crate::expr::Const::E) => Expr::big(BigFloat::from_int(1, d).exp()),
         Node::Pow(b, x) if !b.is_constant() && x.as_num().is_some() => Expr::pow(vpa(b, d), x.clone()),
         Node::Pow(b, x) if matches!(b.node(), Node::Const(crate::expr::Const::E)) => Expr::pow(b.clone(), vpa(x, d)),
+        Node::Add(v) => vpa_sum(v, d),
         _ => {
             let a = e.args();
             if a.is_empty() {
@@ -404,6 +445,41 @@ pub fn vpa(e: &Expr, d: u32) -> Expr {
             e.with_args(a.iter().map(|c| vpa(c, d)).collect())
         }
     }
+}
+
+/// A sum for [`vpa`]. Where its leading digits cancel, as in `1 - erf(10)`, the terms are
+/// computed again with as many digits more. A sum that is 0 to several hundred digits is
+/// taken for 0 and keeps its first value.
+fn vpa_sum(v: &[Expr], d: u32) -> Expr {
+    const MOST: u32 = 800;
+    let at = |p: u32| -> (Expr, Option<i64>) {
+        let terms: Vec<Expr> = v.iter().map(|t| vpa(t, p)).collect();
+        let largest = terms.iter().filter_map(|t| t.as_big()?.exponent10()).max();
+        let sum = Expr::add(terms);
+        // the digits lost; None: all of them
+        let lost = match (largest, sum.as_big()) {
+            (Some(l), Some(s)) => s.exponent10().map(|e| (l - e).max(0)),
+            _ if sum.is_zero() => None,
+            _ => Some(0),
+        };
+        (sum, lost)
+    };
+    let (first, lost) = at(d);
+    // (the numbers carry some digits more than asked for, so a few lost ones do not show)
+    if lost.is_some_and(|l| l <= 2) || !v.iter().all(Expr::is_constant) {
+        return first;
+    }
+    let mut extra = 50;
+    while extra <= MOST {
+        let (sum, lost) = at(d + extra);
+        if let (Some(l), Some(s)) = (lost, sum.as_big()) {
+            if l <= extra as i64 {
+                return Expr::big(s.with_prec(d));
+            }
+        }
+        extra *= 2;
+    }
+    first
 }
 
 /// `H(x) = ψ(x + 1) + γ`, through `H(x) = H(x + 1) − 1/(x + 1)` up to `x ≥ 12` and the
@@ -505,5 +581,43 @@ mod tests {
         }
         assert_eq!((erf(0.0), erf(6.0), erf(f64::INFINITY), erf(f64::NEG_INFINITY)), (0.0, 1.0, 1.0, -1.0));
         assert!(erf(f64::NAN).is_nan() && erf(-0.0).is_sign_negative());
+    }
+
+    #[test]
+    fn erfc_keeps_its_digits_in_the_tail() {
+        // from mpmath with 200 bits
+        let known = [
+            (-7.0, 2.0),
+            (-2.0, 1.9953222650189528),
+            (-1.0, 1.8427007929497148),
+            (-0.3, 1.3286267594591274),
+            (0.2, 0.7772974107895215),
+            (0.5, 0.4795001221869535),
+            (0.9, 0.20309178757716786),
+            (1.2, 0.08968602177036464),
+            (1.3, 0.06599205505934755),
+            (2.0, 0.004677734981047266),
+            (3.0, 2.209049699858544e-05),
+            (5.0, 1.537459794428035e-12),
+            (6.0, 2.1519736712498913e-17),
+            (10.0, 2.088487583762545e-45),
+            (26.0, 5.663192408856143e-296),
+        ];
+        for (x, y) in known {
+            assert!((erfc(x) - y).abs() <= 2.0 * y * f64::EPSILON, "erfc({x}) = {:?}", erfc(x));
+        }
+        assert_eq!((erfc(0.0), erfc(28.0), erfc(f64::INFINITY), erfc(f64::NEG_INFINITY)), (1.0, 0.0, 0.0, 2.0));
+        assert!(erfc(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn vpa_of_a_sum_whose_digits_cancel() {
+        let tail = |x: i128| Expr::one() - Expr::fun(Func::Erf, Expr::int(x));
+        assert_eq!(vpa(&tail(10), 20).to_string(), "2.088487583762544757e-45");
+        assert!(vpa(&tail(30), 20).to_string().starts_with("2.5646562037561116"), "{}", vpa(&tail(30), 20));
+        // exactly 0, and a sum with a symbol, stay as they are
+        let s = Expr::fun(Func::Sin, Expr::int(1)).powi(2) + Expr::fun(Func::Cos, Expr::int(1)).powi(2) - Expr::one();
+        assert!(evalf(&vpa(&s, 20)).as_num().is_none_or(|v| v.to_f64().abs() < 1e-19));
+        assert!(!vpa(&(Expr::sym("x") + tail(10)), 20).is_constant());
     }
 }

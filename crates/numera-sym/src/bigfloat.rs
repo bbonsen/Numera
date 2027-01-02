@@ -148,6 +148,12 @@ impl BigFloat {
         BigFloat { prec, ..self.clone() }.round()
     }
 
+    /// The decimal exponent of the leading digit: 2 for 123, -3 for 0.00456. `None` for 0.
+    pub fn exponent10(&self) -> Option<i64> {
+        let top = self.mant.last()?;
+        Some((self.exp + self.mant.len() as i64 - 1) * 9 + top.ilog10() as i64)
+    }
+
     pub fn is_zero(&self) -> bool {
         self.mant.is_empty()
     }

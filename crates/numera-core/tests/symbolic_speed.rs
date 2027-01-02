@@ -80,3 +80,19 @@ fn a_power_is_the_same_for_one_number_and_for_many() {
     "#);
     assert_eq!(out.split_whitespace().collect::<Vec<_>>(), ["1", "1", "1"], "{out}");
 }
+
+#[test]
+fn erfc_keeps_its_digits_everywhere() {
+    let out = run(r#"
+        syms x y
+        ok = @(a, b) disp(abs(a - b) <= 1e-14*b);
+        ok(erfc(10), 2.088487583762545e-45)
+        f = matlabFunction(erfc(x)); disp(func2str(f)); ok(f(10), 2.088487583762545e-45)
+        g = matlabFunction(y + 1/2 - erf(x)/2, "Vars", [x y]); ok(g(5, 0), 1.537459794428035e-12/2); ok(g([1; 5], 1), 1 + [0.15729920705028513; 1.537459794428035e-12]/2)
+        h = matlabFunction(2 - erf(x)); ok(h(10), 1)
+        disp(vpa(erfc(sym(10)), 20))
+        ok(normcdf(-10), 7.619853024160527e-24)
+    "#);
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines, ["1", "@(x)erfc(x)", "1", "1", "1", "1", "1", "2.088487583762544757e-45", "1"], "{out}");
+}
