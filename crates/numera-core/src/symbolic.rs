@@ -445,10 +445,63 @@ pub fn str2sym(s: &str) -> Result<SymMatrix> {
             i += c.len_utf8();
         }
     }
-    if !bigs.is_empty() {
-        return Ok(str2sym_plain(&text)?.map(|e| numera_sym::subs_many(e, &bigs)));
+    let text = if bigs.is_empty() { s } else { &text };
+    let m = match split_sum(text) {
+        Some(parts) => {
+            let terms = parts.iter().map(|p| str2sym_plain(p)).collect::<Result<Vec<_>>>()?;
+            if terms.iter().any(|t| !t.is_scalar()) {
+                return Err(Error::msg("a formula this long must be a single expression, not a matrix"));
+            }
+            SymMatrix::scalar(Expr::add(terms.into_iter().map(|t| t.data[0].clone()).collect()))
+        }
+        None => str2sym_plain(text)?,
+    };
+    Ok(if bigs.is_empty() { m } else { m.map(|e| numera_sym::subs_many(e, &bigs)) })
+}
+
+/// A very long sum cut at its own `+` and `-` into pieces the parser accepts (it limits the
+/// operations in one statement); `None` for other text, which is parsed as a whole.
+fn split_sum(s: &str) -> Option<Vec<&str>> {
+    /// Operations in one piece: few enough that its tree needs little stack.
+    const PIECE: usize = 300;
+    let b = s.as_bytes();
+    let is_op = |c: &u8| matches!(c, b'+' | b'-' | b'*' | b'/' | b'^');
+    if b.iter().filter(|c| is_op(c)).count() <= 2 * PIECE {
+        return None;
     }
-    str2sym_plain(s)
+    let (mut depth, mut start, mut ops) = (0i32, 0, 0);
+    let mut parts = Vec::new();
+    // the last character that is not a space, and where it is
+    let mut prev: Option<(usize, u8)> = None;
+    for (i, c) in b.iter().enumerate() {
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'+' | b'-' if depth == 0 && ops >= PIECE => {
+                // after a value, and not the sign of an exponent (1e-5)
+                let after_value = prev.is_some_and(|(k, p)| {
+                    let exponent = k + 1 == i && matches!(p, b'e' | b'E') && {
+                        let word = b[..k].iter().rposition(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))).map_or(0, |w| w + 1);
+                        word < k && (b[word].is_ascii_digit() || b[word] == b'.')
+                    };
+                    (p.is_ascii_alphanumeric() || matches!(p, b'_' | b')' | b'.')) && !exponent
+                });
+                if after_value {
+                    parts.push(s[start..i].trim());
+                    (start, ops) = (i, 0);
+                }
+            }
+            b'+' | b'-' | b'*' | b'/' | b'^' | b'.' | b',' | b'_' => {}
+            c if c.is_ascii_alphanumeric() => {}
+            // strings, matrices, comparisons: not a plain sum
+            _ => return None,
+        }
+        ops += is_op(c) as usize;
+        prev = Some((i, *c));
+    }
+    parts.push(s[start..].trim());
+    Some(parts)
 }
 
 fn str2sym_plain(s: &str) -> Result<SymMatrix> {
@@ -526,6 +579,24 @@ fn apply_fun(name: &str, u: &Expr) -> Option<Expr> {
 
 // ------------------------------------------------------------------ to numeric functions
 
+/// Longest sum translated as one chain of additions.
+const LONG_SUM: usize = 200;
+
+/// `v[0] + v[1] - …` in Numera syntax. A longer sum than [`LONG_SUM`] becomes a sum of two
+/// halves, so its tree stays shallow: passes over the tree recurse along a chain.
+fn sum_to_ast(v: &[Expr]) -> Result<ast::Expr> {
+    let bin = |op, a, b| ast::Expr::Binary(op, Box::new(a), Box::new(b));
+    if v.len() > LONG_SUM {
+        let (a, b) = v.split_at(v.len() / 2);
+        return Ok(bin(BinOp::Add, sum_to_ast(a)?, sum_to_ast(b)?));
+    }
+    let mut acc = sym_to_ast(&v[0])?;
+    for t in &v[1..] {
+        acc = if t.is_negative_term() { bin(BinOp::Sub, acc, sym_to_ast(&t.neg())?) } else { bin(BinOp::Add, acc, sym_to_ast(t)?) };
+    }
+    Ok(acc)
+}
+
 /// Translate an expression to Numera syntax with element-wise operators, so the function
 /// works on arrays.
 fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
@@ -555,13 +626,7 @@ fn sym_to_ast(e: &Expr) -> Result<ast::Expr> {
         Node::Const(numera_sym::Const::I) => {
             return Err(Error::msg("the expression contains the imaginary unit i, and complex numbers are not a value type yet"))
         }
-        Node::Add(v) => {
-            let mut acc = sym_to_ast(&v[0])?;
-            for t in &v[1..] {
-                acc = if t.is_negative_term() { bin(BinOp::Sub, acc, sym_to_ast(&t.neg())?) } else { bin(BinOp::Add, acc, sym_to_ast(t)?) };
-            }
-            acc
-        }
+        Node::Add(v) => sum_to_ast(v)?,
         Node::Mul(v) => {
             let mut num = Vec::new();
             let mut den = Vec::new();
@@ -1084,8 +1149,9 @@ fn matlab_function(a: &[Value]) -> Result<Vec<Value>> {
         }
     }
     let body = sym_matrix_to_ast(&f)?;
-    let params = vars.iter().map(|v| v.as_sym().unwrap().to_string()).collect();
-    one(Value::Func(Rc::new(Function::Anon { params, body: Rc::new(body), captured: Default::default() })))
+    let params: Vec<String> = vars.iter().map(|v| v.as_sym().unwrap().to_string()).collect();
+    let tape = crate::tape::Tape::compile(&params, &body).map(Rc::new);
+    one(Value::Func(Rc::new(Function::Anon { params, body: Rc::new(body), captured: Default::default(), tape })))
 }
 
 fn sym_builtin(it: &mut Interpreter, a: &[Value]) -> Result<Vec<Value>> {
@@ -1416,7 +1482,7 @@ pub fn register(it: &mut Interpreter) {
     });
     it.register(
         "matlabFunction",
-        "matlabFunction(f) — a numeric function handle @(x, y, ...) computing f element-wise (variables in alphabetical order);\n  matlabFunction(f, 'Vars', [t x]) — choose the argument order",
+        "matlabFunction(f) — a numeric function handle @(x, y, ...) computing f element-wise (variables in alphabetical order);\n  matlabFunction(f, 'Vars', [t x]) — choose the argument order;\n  matlabFunction([f g]) — both in one function, which computes their shared parts once",
         |_, a, _| matlab_function(&a),
     );
     it.register("sym2poly", "sym2poly(p) — numeric coefficients of a polynomial, highest power first", |_, a, _| {

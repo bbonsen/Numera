@@ -9,7 +9,13 @@ use std::rc::Rc;
 #[derive(Debug, PartialEq)]
 pub enum Function {
     Named(String),
-    Anon { params: Vec<String>, body: Rc<Expr>, captured: Rc<HashMap<String, Value>> },
+    Anon {
+        params: Vec<String>,
+        body: Rc<Expr>,
+        captured: Rc<HashMap<String, Value>>,
+        /// The body in a form that runs faster (functions from `matlabFunction`).
+        tape: Option<Rc<crate::tape::Tape>>,
+    },
 }
 
 /// A runtime value. Numeric and logical data are both `Num` (logical = 0/1),

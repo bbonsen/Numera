@@ -206,7 +206,11 @@ fn intern(node: Node) -> Expr {
             t.inserts = 0;
         }
         let rc = Rc::new(Inner { node, hash });
-        t.buckets.entry(hash).or_default().push(Rc::downgrade(&rc));
+        // entries of expressions that are gone leave the bucket here: a short-lived node that is
+        // made again and again (a small number, say) would otherwise make each lookup longer
+        let b = t.buckets.entry(hash).or_default();
+        b.retain(|w| w.strong_count() > 0);
+        b.push(Rc::downgrade(&rc));
         Expr(rc)
     })
 }
@@ -1275,5 +1279,20 @@ mod tests {
         assert_eq!(Expr::from_f64(0.5), Expr::rat(1, 2));
         assert_eq!(Expr::from_f64(std::f64::consts::PI / 2.0), Expr::rat(1, 2) * Expr::pi());
         assert!(Expr::from_f64(1.234567891234).as_num().is_some());
+    }
+
+    #[test]
+    fn expressions_that_are_gone_leave_the_table() {
+        let count = || {
+            TABLE.with(|t| {
+                let t = t.borrow();
+                t.buckets.values().flatten().filter(|w| w.strong_count() == 0).count()
+            })
+        };
+        let before = count();
+        for _ in 0..1000 {
+            Expr::int(987_654_321);
+        }
+        assert!(count() <= before + 1, "{} entries left behind", count() - before);
     }
 }

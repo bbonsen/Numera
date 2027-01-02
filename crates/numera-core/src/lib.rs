@@ -77,6 +77,7 @@ mod plot_handles;
 pub mod imaging;
 pub mod geo_cmds;
 pub mod symbolic;
+mod tape;
 pub mod tex;
 mod textfmt;
 pub mod types;

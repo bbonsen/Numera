@@ -37,6 +37,8 @@ Numera now updates itself. Real-time runs can be recorded and replayed, signals 
 - Text: sort and compare string arrays. About 40 new functions, among them `erase`, `deblank`, `readlines`, `writelines`, `validateattributes`, `MException`, `getenv` and `dec2base`.
 - System identification: `compare`, `predict`, `resid`, `oe`, `armax`, `bj` and `ar`; `tfest` with input delays; a delay for each input-output pair.
 - Statistics: five more distributions in `fitdist` and `makedist`, and `ksdensity` of two columns.
+- Faster: functions from `matlabFunction` compute shared parts once (up to 9 times faster in our benchmarks, and more with several formulas in one function, `matlabFunction([f g])`), `x.^2` and other small whole powers are up to 20 times faster, and `erf` 4 times.
+- `str2sym` reads sums of any length (a 4.65 MB formula takes about 1.4 s), and large symbolic expressions are built much faster.
 - Symbolic: more integrals solved or proved to have no closed form, Fibonacci-type sums, and `iztrans` of positive powers of *z* fixed.
 - PDEs: `pdeReduce` turns a linear PDE model into a small state-space model, also for systems of equations and 3-D. STL files with parts that touch become separate cells, fine STL surfaces mesh much better, and `decsg` takes shapes that cross or touch.
 

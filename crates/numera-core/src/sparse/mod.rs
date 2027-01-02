@@ -476,7 +476,7 @@ fn binary_impl(op: BinOp, a: &Value, b: &Value, xa: Option<f64>, xb: Option<f64>
             let trip: Vec<_> = s.triplets().into_iter().map(|(i, j, v)| (i, j, v * other.get(if r == 1 { 0 } else { i }, if c == 1 { 0 } else { j }))).collect();
             Ok(value(SparseMatrix::from_triplets(s.rows, s.cols, &trip)))
         }
-        (ElPow, Some(x), None) if xb.is_some_and(|p| p > 0.0) => Ok(value(x.map_nz(|v| v.powf(xb.unwrap())))),
+        (ElPow, Some(x), None) if xb.is_some_and(|p| p > 0.0) => Ok(value(x.map_nz(|v| crate::tape::pow(v, xb.unwrap())))),
         (MatLDiv, Some(x), _) => {
             let rhs = b.to_matrix()?;
             Ok(Value::Num(solve(x, &rhs)?))

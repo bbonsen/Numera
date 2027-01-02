@@ -812,7 +812,7 @@ fn func_text(f: &Function) -> String {
 /// column with a constant that all must hold.
 fn analyse(f: &Function) -> (Option<Vec<String>>, Vec<Pred>) {
     use numera_core::ast::Expr;
-    let Function::Anon { params, body, captured } = f else { return (None, vec![]) };
+    let Function::Anon { params, body, captured, .. } = f else { return (None, vec![]) };
     let [p] = params.as_slice() else { return (None, vec![]) };
 
     fn is_param(e: &Expr, p: &str) -> bool {

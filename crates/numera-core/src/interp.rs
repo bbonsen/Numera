@@ -1684,7 +1684,7 @@ impl Interpreter {
                         }
                     }
                 });
-                Value::Func(Rc::new(Function::Anon { params: params.clone(), body: body.clone(), captured: Rc::new(captured) }))
+                Value::Func(Rc::new(Function::Anon { params: params.clone(), body: body.clone(), captured: Rc::new(captured), tape: None }))
             }
             Expr::FuncHandle(n) => Value::Func(Rc::new(Function::Named(n.clone()))),
             Expr::Field(base, name) => {
@@ -1824,7 +1824,7 @@ impl Interpreter {
                     }
                 }
             });
-            a.push(Value::Func(Rc::new(Function::Anon { params: vec![name.to_string()], body: Rc::new(e.clone()), captured: Rc::new(captured) })));
+            a.push(Value::Func(Rc::new(Function::Anon { params: vec![name.to_string()], body: Rc::new(e.clone()), captured: Rc::new(captured), tape: None })));
         }
         o.0.index(self, a).unwrap_or_else(|| Err(Error::msg(format!("A {} cannot be indexed", o.0.class()))))
     }
@@ -2105,7 +2105,11 @@ impl Interpreter {
         }
         match f {
             Function::Named(n) => self.call_named(n, args, nargout),
-            Function::Anon { params, body, captured } => {
+            Function::Anon { params, body, captured, tape } => {
+                if let Some(v) = tape.as_ref().and_then(|t| t.run(&args)) {
+                    self.check_interrupt()?;
+                    return Ok(vec![v]);
+                }
                 self.push_anon_frame(params, captured, args)?;
                 let r = self.eval_multi(body, nargout);
                 self.pop_frame();
@@ -2117,10 +2121,14 @@ impl Interpreter {
     /// `f(args)` for an anonymous function wanting one value, as an operand: a body that
     /// computes a real scalar gives a plain number, with no value allocated for it.
     fn call_anon_operand(&mut self, f: &Function, args: Vec<Value>) -> Result<Operand> {
-        let Function::Anon { params, body, captured } = f else {
+        let Function::Anon { params, body, captured, tape } = f else {
             let out = self.call_function(f, args, 1)?;
             return Ok(Operand::from(first_value(out)?));
         };
+        if let Some(v) = tape.as_ref().and_then(|t| t.run(&args)) {
+            self.check_interrupt()?;
+            return Ok(Operand::from(v));
+        }
         self.push_anon_frame(params, captured, args)?;
         let r = self.eval_operand(body);
         self.pop_frame();
@@ -3170,7 +3178,7 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
         BinOp::ElMul => Value::Num(x.zip(&y, ".*", |p, q| p * q)?),
         BinOp::ElDiv => Value::Num(x.zip(&y, "./", |p, q| p / q)?),
         BinOp::ElLDiv => Value::Num(x.zip(&y, ".\\", |p, q| q / p)?),
-        BinOp::ElPow => Value::Num(x.zip(&y, ".^", f64::powf)?),
+        BinOp::ElPow => Value::Num(crate::tape::el_pow(&x, &y)?),
         BinOp::MatMul => Value::Num(x.matmul(&y)?),
         BinOp::MatDiv => {
             if y.is_scalar() {
@@ -3189,7 +3197,7 @@ pub fn binary(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
         }
         BinOp::MatPow => {
             if x.is_scalar() && y.is_scalar() {
-                Value::scalar(x.data[0].powf(y.data[0]))
+                Value::scalar(crate::tape::pow(x.data[0], y.data[0]))
             } else if let Some(p) = y.as_scalar().filter(|p| p.fract() == 0.0) {
                 Value::Num(x.powi(p as i64)?)
             } else {
@@ -3326,7 +3334,7 @@ fn scalar_op(op: BinOp, p: f64, q: f64) -> Option<(f64, bool)> {
         BinOp::ElMul | BinOp::MatMul => num(p * q),
         BinOp::ElDiv | BinOp::MatDiv => num(p / q),
         BinOp::ElLDiv | BinOp::MatLDiv => num(q / p),
-        BinOp::ElPow | BinOp::MatPow if p >= 0.0 || q.fract() == 0.0 || !q.is_finite() => num(p.powf(q)),
+        BinOp::ElPow | BinOp::MatPow if p >= 0.0 || q.fract() == 0.0 || !q.is_finite() => num(crate::tape::pow(p, q)),
         BinOp::ElPow | BinOp::MatPow => return None,
         BinOp::Eq => bool(p == q),
         BinOp::Ne => bool(p != q),

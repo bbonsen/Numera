@@ -70,33 +70,111 @@ impl Complex {
     }
 }
 
-/// The error function, accurate to about 1e-15: a series of positive terms for |x| < 3,
-/// the continued fraction of erfc beyond.
+/// The error function, to within about one unit in the last place.
+///
+/// The ranges and coefficients are those of `s_erf.c` in FDLIBM:
+///
+/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+/// Developed at SunPro, a Sun Microsystems, Inc. business.
+/// Permission to use, copy, modify, and distribute this software is freely granted, provided
+/// that this notice is preserved.
+#[allow(clippy::excessive_precision)] // the digits as published
 pub fn erf(x: f64) -> f64 {
+    /// c[0] + c[1]·x + c[2]·x² + …
+    fn poly(x: f64, c: &[f64]) -> f64 {
+        c.iter().rev().fold(0.0, |acc, k| acc * x + k)
+    }
     if x.is_nan() {
         return f64::NAN;
     }
     let a = x.abs();
-    let r = if a < 3.0 {
-        // erf x = 2/√π e^(-x²) Σ 2^n x^(2n+1) / (1·3·…·(2n+1))
-        let mut term = a;
-        let mut sum = a;
-        let mut n = 0.0;
-        while term > sum * 1e-17 {
-            n += 1.0;
-            term *= 2.0 * a * a / (2.0 * n + 1.0);
-            sum += term;
-        }
-        2.0 / std::f64::consts::PI.sqrt() * (-a * a).exp() * sum
-    } else if a > 6.0 {
+    if a < 0.84375 {
+        const P: [f64; 5] =
+            [1.28379167095512558561e-01, -3.25042107247001499370e-01, -2.84817495755985104766e-02, -5.77027029648944159157e-03, -2.37630166566501626084e-05];
+        const Q: [f64; 6] = [
+            1.0,
+            3.97917223959155352819e-01,
+            6.50222499887672944485e-02,
+            5.08130628187576562776e-03,
+            1.32494738004321644526e-04,
+            -3.96022827877536812320e-06,
+        ];
+        let z = x * x;
+        return x + x * (poly(z, &P) / poly(z, &Q));
+    }
+    let r = if a < 1.25 {
+        const P: [f64; 7] = [
+            -2.36211856075265944077e-03,
+            4.14856118683748331666e-01,
+            -3.72207876035701323847e-01,
+            3.18346619901161753674e-01,
+            -1.10894694282396677476e-01,
+            3.54783043256182359371e-02,
+            -2.16637559486879084300e-03,
+        ];
+        const Q: [f64; 7] = [
+            1.0,
+            1.06420880400844228286e-01,
+            5.40397917702171048937e-01,
+            7.18286544141962662868e-02,
+            1.26171219808761642112e-01,
+            1.36370839120290507362e-02,
+            1.19844998467991074170e-02,
+        ];
+        let s = a - 1.0;
+        8.45062911510467529297e-01 + poly(s, &P) / poly(s, &Q)
+    } else if a >= 6.0 {
         1.0
     } else {
-        // erfc x = e^(-x²)/√π · 1/(x + (1/2)/(x + 1/(x + (3/2)/(x + …)))), evaluated backwards
-        let mut f = a;
-        for k in (1..60).rev() {
-            f = a + (k as f64 / 2.0) / f;
-        }
-        1.0 - (-a * a).exp() / std::f64::consts::PI.sqrt() / f
+        let s = 1.0 / (a * a);
+        let q = if a < 1.0 / 0.35 {
+            const R: [f64; 8] = [
+                -9.86494403484714822705e-03,
+                -6.93858572707181764372e-01,
+                -1.05586262253232909814e+01,
+                -6.23753324503260060396e+01,
+                -1.62396669462573470355e+02,
+                -1.84605092906711035994e+02,
+                -8.12874355063065934246e+01,
+                -9.81432934416914548592e+00,
+            ];
+            const S: [f64; 9] = [
+                1.0,
+                1.96512716674392571292e+01,
+                1.37657754143519042600e+02,
+                4.34565877475229228821e+02,
+                6.45387271733267880336e+02,
+                4.29008140027567833386e+02,
+                1.08635005541779435134e+02,
+                6.57024977031928170135e+00,
+                -6.04244152148580987438e-02,
+            ];
+            poly(s, &R) / poly(s, &S)
+        } else {
+            const R: [f64; 7] = [
+                -9.86494292470009928597e-03,
+                -7.99283237680523006574e-01,
+                -1.77579549177547519889e+01,
+                -1.60636384855821916062e+02,
+                -6.37566443368389627722e+02,
+                -1.02509513161107724954e+03,
+                -4.83519191608651397019e+02,
+            ];
+            const S: [f64; 8] = [
+                1.0,
+                3.03380607434824582924e+01,
+                3.25792512996573918826e+02,
+                1.53672958608443695994e+03,
+                3.19985821950859553908e+03,
+                2.55305040643316442583e+03,
+                4.74528541206955367215e+02,
+                -2.24409524465858183362e+01,
+            ];
+            poly(s, &R) / poly(s, &S)
+        };
+        // e^(-a²) in two factors: z is a with the lower half of its digits cleared, so z² is exact
+        let z = f64::from_bits(a.to_bits() & 0xffff_ffff_0000_0000);
+        1.0 - (-z * z - 0.5625).exp() * ((z - a) * (z + a) + q).exp() / a
     };
     r.copysign(x)
 }
@@ -404,5 +482,28 @@ mod tests {
         let z = eval_const(&(Expr::int(-4)).sqrt()).unwrap();
         assert!((z.im - 2.0).abs() < 1e-14);
         assert_eq!(evalf(&Expr::pi()), Expr::float(std::f64::consts::PI));
+    }
+
+    #[test]
+    fn erf_to_the_last_place() {
+        // from mpmath with 120 bits, in each of the ranges erf is computed in
+        let known = [
+            (1e-9, 1.1283791670955127e-09),
+            (0.5, 0.5204998778130465),
+            (0.84375, 0.7672256612323416),
+            (1.0, 0.8427007929497149),
+            (1.25, 0.9229001282564583),
+            (2.0, 0.9953222650189527),
+            (2.857, 0.9999466417399131),
+            (3.0, 0.9999779095030014),
+            (4.5, 0.9999999998033839),
+            (5.9, 0.9999999999999999),
+        ];
+        for (x, y) in known {
+            assert!((erf(x) - y).abs() <= y * f64::EPSILON, "erf({x}) = {:?}", erf(x));
+            assert_eq!(erf(-x), -erf(x));
+        }
+        assert_eq!((erf(0.0), erf(6.0), erf(f64::INFINITY), erf(f64::NEG_INFINITY)), (0.0, 1.0, 1.0, -1.0));
+        assert!(erf(f64::NAN).is_nan() && erf(-0.0).is_sign_negative());
     }
 }
