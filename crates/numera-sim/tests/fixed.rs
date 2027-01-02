@@ -556,3 +556,188 @@ fn the_coefficients_of_a_fixed_point_filter_are_tuned() {
         assert!(worst <= tol, "{}: {worst:e} > {tol:e}", if extra.is_some() { "after" } else { "before" });
     }
 }
+
+/// A subsystem `s` of `blocks`, with constants of `widths` elements on its inputs `x0`, `x1`, …
+/// and the output `y`; every signal in `signals` has its own word and fraction bits.
+fn small(blocks: &str, connections: &str, widths: &[usize], signals: &[(&str, u32, i32)]) -> Result<numera_sim::firmware::fixed::FixedCode, String> {
+    let list = |f: &dyn Fn(usize) -> String| (0..widths.len()).map(f).collect::<Vec<_>>().join(",");
+    let json = format!(
+        r#"{{"name":"m","dt":0.01,"t_end":0.05,"solver":"euler","blocks":[{},
+            {{"id":"s","type":"subsystem","blocks":[{},{blocks},{{"id":"y","type":"outport"}}],"connections":[{connections}]}},{{"id":"v","type":"scope"}}],
+            "connections":[{},["s:1","v"]]}}"#,
+        list(&|k| if widths[k] == 1 { format!(r#"{{"id":"c{k}","type":"constant","value":1}}"#) } else { format!(r#"{{"id":"c{k}","type":"constant","value":{:?}}}"#, vec![1; widths[k]]) }),
+        list(&|k| format!(r#"{{"id":"x{k}","type":"inport"}}"#)),
+        list(&|k| format!(r#"["c{k}","s:{}"]"#, k + 1)),
+    );
+    let mut options = FixedOptions::default();
+    for (name, word, frac) in signals {
+        options.signals.insert(name.to_string(), numera_sim::model::SignalFormat { word: Some(*word), frac: Some(*frac) });
+    }
+    generate_fixed(&parse_model(&json).unwrap(), "s", &options)
+}
+
+/// The raw output `y` of the generated code for each list of raw inputs. The program stops at a
+/// signed overflow or a wrong shift.
+fn raw_outputs(code: &numera_sim::firmware::fixed::FixedCode, widths: &[usize], cases: &[Vec<i64>]) -> Option<Vec<i64>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let cc = host_cc()?;
+    let d = std::env::temp_dir().join(format!("numera_fixed_raw_{}_{}", std::process::id(), RUNS.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, body) in &code.files {
+        std::fs::write(d.join(f), body).unwrap();
+    }
+    let n: usize = widths.iter().sum();
+    let table: Vec<String> = cases.iter().map(|c| format!("{{{}}}", c.iter().map(|x| if *x == i32::MIN as i64 { "INT32_MIN".into() } else { x.to_string() }).collect::<Vec<_>>().join(","))).collect();
+    let mut set = String::new();
+    let mut at = 0;
+    for (k, w) in widths.iter().enumerate() {
+        for j in 0..*w {
+            set += &if *w == 1 { format!("s_fx_U.x{k} = c[i][{at}]; ") } else { format!("s_fx_U.x{k}[{j}] = c[i][{at}]; ") };
+            at += 1;
+        }
+    }
+    let main = format!(
+        "#include <stdio.h>\n#include \"s_fx.h\"\nstatic const int32_t c[{m}][{n}] = {{{}}};\nint main(void) {{ int i; for (i = 0; i < {m}; ++i) {{ s_fx_init(); {set}s_fx_step(); printf(\"%ld\\n\", (long)s_fx_Y.y); }} return 0; }}\n",
+        table.join(",\n"),
+        m = cases.len()
+    );
+    std::fs::write(d.join("main.c"), main).unwrap();
+    let exe = d.join("raw");
+    let out = Command::new(cc)
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-Wconversion", "-O2", "-fsanitize=signed-integer-overflow,shift", "-fsanitize-undefined-trap-on-error"])
+        .args([d.join("s_fx.c"), d.join("main.c")])
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(&exe).output().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+    assert!(run.status.success(), "the generated code stopped at undefined behaviour: {:?}\n{}", run.status, code.files[1].1);
+    Some(String::from_utf8(run.stdout).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect())
+}
+
+/// The exact sum of raw values with their signs and fraction bits, as a raw 32-bit value with
+/// `frac` fraction bits.
+fn exact_sum(raw: &[i64], signs: &[i64], fracs: &[i32], frac: i32) -> f64 {
+    let top = *fracs.iter().max().unwrap();
+    let sum: i128 = raw.iter().zip(signs).zip(fracs).map(|((x, s), f)| (*x as i128 * *s as i128) << (top - f)).sum();
+    (sum as f64 * ((frac - top) as f64).exp2()).clamp(i32::MIN as f64, i32::MAX as f64)
+}
+
+#[test]
+fn a_sum_saturates_and_never_overflows_its_accumulator() {
+    // issue 8: five terms of 2e9 aligned with 30 more bits are more than 64 bits hold
+    let (lo, hi) = (i32::MIN as i64, i32::MAX as i64);
+    let mut seed = 1u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 32) as i64
+    };
+    for (signs, fracs, frac) in [
+        ("+++++", vec![0; 5], 22),
+        ("+-+-+", vec![0; 5], 22),
+        ("-----", vec![0; 5], 31),
+        ("++-", vec![0, 0, 0], 40),
+        ("+-", vec![0, 30], 24),
+        ("+++---+++", vec![3, 0, 7, 0, 12, 0, 20, 31, 5], 18),
+    ] {
+        let n = fracs.len();
+        let sg: Vec<i64> = signs.chars().map(|c| if c == '-' { -1 } else { 1 }).collect();
+        // all at a limit, limits that cancel, one of each, and others
+        let mut cases: Vec<Vec<i64>> = vec![vec![2_000_000_000; n], vec![-2_000_000_000; n], vec![hi; n], vec![lo; n]];
+        cases.push(sg.iter().map(|s| if *s > 0 { hi } else { lo }).collect());
+        cases.push(sg.iter().map(|s| if *s > 0 { lo } else { hi }).collect());
+        cases.push((0..n).map(|k| if k % 2 == 0 { hi } else { lo }).collect());
+        cases.push((0..n).map(|k| if k < 2 { lo + 1 } else { k as i64 * 3 - 7 }).collect());
+        for _ in 0..40 {
+            cases.push((0..n).map(|_| next() as i32 as i64).collect());
+            cases.push((0..n).map(|_| next() % 1000 - 500).collect());
+        }
+        let names: Vec<String> = (0..n).map(|k| format!("x{k}")).collect();
+        let allowed = |f: &[i32]| 1.0 + ((frac - f.iter().min().unwrap() - 24) as f64).exp2();
+
+        // one term per input
+        let mut formats: Vec<(&str, u32, i32)> = names.iter().zip(&fracs).map(|(n, f)| (n.as_str(), 32, *f)).collect();
+        formats.extend([("a", 32, frac), ("y", 32, frac)]);
+        let wires: Vec<String> = (0..n).map(|k| format!(r#"["x{k}","a:{}"]"#, k + 1)).collect();
+        let code = small(&format!(r#"{{"id":"a","type":"sum","signs":"{signs}"}}"#), &(wires.join(",") + r#",["a","y"]"#), &vec![1; n], &formats).unwrap();
+        let Some(got) = raw_outputs(&code, &vec![1; n], &cases) else { return };
+        for (case, y) in cases.iter().zip(&got) {
+            let want = exact_sum(case, &sg, &fracs, frac);
+            assert!((*y as f64 - want).abs() <= allowed(&fracs), "{signs} {fracs:?} -> {frac}: {case:?} gives {y}, not {want}");
+        }
+
+        // the elements of one vector
+        for sign in ["+", "-"] {
+            let code = small(&format!(r#"{{"id":"a","type":"sum","signs":"{sign}"}}"#), r#"["x0","a"],["a","y"]"#, &[n], &[("x0", 32, 0), ("a", 32, frac), ("y", 32, frac)]).unwrap();
+            let got = raw_outputs(&code, &[n], &cases).unwrap();
+            let all = vec![if sign == "-" { -1 } else { 1 }; n];
+            for (case, y) in cases.iter().zip(&got) {
+                let want = exact_sum(case, &all, &vec![0; n], frac);
+                assert!((*y as f64 - want).abs() <= allowed(&[0]), "vector {sign} -> {frac}: {case:?} gives {y}, not {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sign_and_a_comparison_write_their_one_in_their_format() {
+    // issue 9: 1 with 8 fraction bits is raw 256; a raw 1 is below the switch's threshold
+    let pick = r#"{"id":"k","type":"switch","threshold":0.5}"#;
+    let cases: Vec<Vec<i64>> = vec![vec![300, -700], vec![-300, -700], vec![0, -700], vec![0, 5], vec![-700, -700], vec![1, 0]];
+    for frac in [None, Some(0), Some(8), Some(14)] {
+        let formats = |own: &'static str| {
+            let mut f = vec![("x0", 16, 4), ("x1", 16, 4), ("k", 16, 4), ("y", 16, 4)];
+            f.extend(frac.map(|q| (own, 16, q)));
+            f
+        };
+        let one = 1i64 << frac.unwrap_or(0);
+        for op in [">", "<=", "=="] {
+            let truth = |c: &[i64]| match op {
+                ">" => c[0] > c[1],
+                "<=" => c[0] <= c[1],
+                _ => c[0] == c[1],
+            };
+            let rel = format!(r#"{{"id":"g","type":"relational","op":"{op}"}}"#);
+            let code = small(&format!("{rel},{pick}"), r#"["x0","g:1"],["x1","g:2"],["x0","k:1"],["g","k:2"],["x1","k:3"],["k","y"]"#, &[1, 1], &formats("g")).unwrap();
+            let Some(got) = raw_outputs(&code, &[1, 1], &cases) else { return };
+            let want: Vec<i64> = cases.iter().map(|c| if truth(c) { c[0] } else { c[1] }).collect();
+            assert_eq!(got, want, "{op} with {frac:?} fraction bits");
+            // the level itself, at an output of the same format
+            let mut f = formats("g");
+            f.retain(|(n, ..)| *n != "k" && *n != "y");
+            f.push(("y", 16, frac.unwrap_or(0)));
+            let code = small(&rel, r#"["x0","g:1"],["x1","g:2"],["g","y"]"#, &[1, 1], &f).unwrap();
+            assert_eq!(raw_outputs(&code, &[1, 1], &cases).unwrap(), cases.iter().map(|c| if truth(c) { one } else { 0 }).collect::<Vec<_>>());
+        }
+        // sign: positive picks the first input; a negative or zero one the second
+        let sign = r#"{"id":"g","type":"sign"}"#;
+        let code = small(&format!("{sign},{pick}"), r#"["x0","g"],["x0","k:1"],["g","k:2"],["x1","k:3"],["k","y"]"#, &[1, 1], &formats("g")).unwrap();
+        assert_eq!(raw_outputs(&code, &[1, 1], &cases).unwrap(), cases.iter().map(|c| if c[0] > 0 { c[0] } else { c[1] }).collect::<Vec<_>>());
+        // -1 reaches a threshold of -1, as the levels are exact
+        let low = r#"{"id":"k","type":"switch","threshold":-1}"#;
+        let code = small(&format!("{sign},{low}"), r#"["x0","g"],["x0","k:1"],["g","k:2"],["x1","k:3"],["k","y"]"#, &[1, 1], &formats("g")).unwrap();
+        assert_eq!(raw_outputs(&code, &[1, 1], &cases).unwrap(), cases.iter().map(|c| c[0]).collect::<Vec<_>>());
+    }
+    // no exact 1 in the format: refused
+    for (word, frac) in [(16, 15), (16, 20), (16, -1), (8, 7)] {
+        for block in [r#"{"id":"g","type":"sign"}"#, r#"{"id":"g","type":"relational","op":">"}"#] {
+            let wires = if block.contains("sign") { r#"["x0","g"],["g","y"]"# } else { r#"["x0","g:1"],["x1","g:2"],["g","y"]"# };
+            let widths: &[usize] = if block.contains("sign") { &[1] } else { &[1, 1] };
+            let e = small(block, wires, widths, &[("g", word, frac)]).err().unwrap();
+            assert!(e.contains("`g`") && e.contains("has no exact 1") && e.contains(&format!("0 to {} fraction bits", word - 2)), "{e}");
+        }
+    }
+}
+
+#[test]
+fn abs_of_a_value_far_beyond_its_format_saturates_upwards() {
+    for frac in [30, 33, 40] {
+        let code = small(r#"{"id":"a","type":"abs"}"#, r#"["x0","a"],["a","y"]"#, &[1], &[("x0", 32, 0), ("a", 32, frac), ("y", 32, frac)]).unwrap();
+        let Some(got) = raw_outputs(&code, &[1], &[vec![-2_000_000_000], vec![i32::MIN as i64], vec![2_000_000_000], vec![0]]) else { return };
+        let hi = i32::MAX as i64;
+        assert_eq!(got, [hi, hi, hi, 0], "{frac}");
+    }
+}

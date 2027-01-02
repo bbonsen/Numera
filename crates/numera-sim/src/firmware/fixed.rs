@@ -19,7 +19,8 @@
 //!   breakpoints are in its input's format, its values in its output's, and each segment has its
 //!   slope as a coefficient. A discrete transfer function is its difference equation (direct
 //!   form I): past inputs in the input's format, past outputs with 16 more fraction bits.
-//! * A signal may have its own word or fraction bits ([`FixedOptions::signals`]).
+//! * A signal may have its own word or fraction bits ([`FixedOptions::signals`]). `sign` and
+//!   `relational` write their 1 in it, and refuse a format that has no exact 1.
 //! * With live tuning the tunable parameters are variables set from the model's parameter struct
 //!   (see [`FixedCodegen`]).
 //! * Arithmetic right shifts of negative numbers are assumed (as every C compiler for these
@@ -270,6 +271,26 @@ fn coefficient(x: f64) -> (i64, i32) {
 fn coefficient_room(x: f64) -> i32 {
     let m = (x.abs() * 16.0).max(2.0);
     31 - (m.log2().floor() as i32 + 1)
+}
+
+/// Fraction bits of a sum's 64-bit accumulator: 8 guard bits more than the output's `frac`, and
+/// fewer where the terms could overflow. `terms` are the fraction bits of every term. Each raw
+/// value may be any 32-bit number (that is how signals are stored), so the partial sums, in any
+/// order and with any signs, stay within 2^62; the rest is room to round.
+///
+/// Fewer bits cost no accuracy that the inputs have: they are still at least 2^20 times finer
+/// than a step of the coarsest input, for up to 1024 terms.
+fn accumulator_frac(frac: i32, terms: &[i32]) -> i32 {
+    let fits = |fa: i32| {
+        // (a term shifted right is rounded, by one step at most)
+        let size = |f: i32| (31.0 + (fa - f) as f64).exp2() + if fa < f { 1.0 } else { 0.0 };
+        terms.iter().map(|f| size(*f)).sum::<f64>() <= 62f64.exp2()
+    };
+    let mut fa = (frac + 8).min(terms.iter().copied().min().unwrap_or(frac) + 30);
+    while !fits(fa) {
+        fa -= 1;
+    }
+    fa
 }
 
 fn c_ident(s: &str) -> String {
@@ -528,6 +549,16 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             }
             _ => format_for(range, word, options.margin),
         };
+        // the levels of a comparison or a sign must be exact: blocks compare and count with them
+        if matches!(b.kind, BlockKind::Relational { .. } | BlockKind::Sign) && !(0..=word as i32 - 2).contains(&format.frac) {
+            return Err(format!(
+                "signal `{name}`: a `{}` block gives {}, and a {word}-bit word with {} fraction bits has no exact 1; it takes 0 to {} fraction bits",
+                b.kind.type_name(),
+                if matches!(b.kind, BlockKind::Sign) { "-1, 0 or 1" } else { "0 or 1" },
+                format.frac,
+                word - 2
+            ));
+        }
         let mut elements = Vec::new();
         if let Some((_, paths, types)) = bus_of(i)? {
             for (k, (path, dt)) in paths.iter().zip(&types).enumerate() {
@@ -727,19 +758,19 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             }
             BlockKind::Sum { signs } => {
                 let signs: Vec<char> = signs.chars().filter(|ch| matches!(ch, '+' | '-')).collect();
-                // 8 guard bits, as long as no input can overflow 64 bits
-                let fa = (fo.frac + 8).min(ins.iter().flat_map(|a| (0..a.width).map(|j| a.at(j).frac)).min().unwrap_or(fo.frac) + 30);
-                let acc = Format { word: 64, frac: fa };
+                let acc_of = |terms: Vec<i32>| Format { word: 64, frac: accumulator_frac(fo.frac, &terms) };
                 if nin == 1 && ins[0].width > 1 && w == 1 {
                     let a = &ins[0];
+                    let acc = acc_of((0..a.width).map(|j| a.at(j).frac).collect());
                     let terms: Vec<String> = (0..a.width).map(|j| conv(el(a, j), a.at(j), acc)).collect();
                     let neg = if signs.contains(&'-') { "-" } else { "" };
-                    line(format!("{} = {};", s(0), sat(&format!("nm_fx_shift({neg}({}), {})", terms.join(" + "), fo.frac - fa), fo)));
+                    line(format!("{} = {};", s(0), sat(&format!("nm_fx_shift({neg}({}), {})", terms.join(" + "), fo.frac - acc.frac), fo)));
                 } else {
                     for k in 0..w {
+                        let acc = acc_of(ins.iter().map(|a| a.at(k).frac).collect());
                         let terms: Vec<String> =
                             ins.iter().enumerate().map(|(p, a)| format!("{} {}", if signs.get(p) == Some(&'-') { "-" } else { "+" }, conv(el(a, k), a.at(k), acc))).collect();
-                        line(format!("{} = {};", s(k), sat(&format!("nm_fx_shift({}, {})", terms.join(" "), fo.frac - fa), fo)));
+                        line(format!("{} = {};", s(k), sat(&format!("nm_fx_shift({}, {})", terms.join(" "), fo.frac - acc.frac), fo)));
                     }
                 }
             }
@@ -752,13 +783,16 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
             BlockKind::Abs => {
                 let a = &ins[0];
                 for k in 0..w {
-                    line(format!("{{ const int64_t fv = {}; {} = {}; }}", conv(el(a, k), a.at(k), fo), s(k), sat("fv < 0 ? -fv : fv", fo)));
+                    // (a shift of 33 bits or more can saturate at INT64_MIN, which has no negative)
+                    let v = conv(el(a, k), a.at(k), fo);
+                    let v = if fo.frac - a.at(k).frac > 32 { format!("nm_fx_max({v}, -INT64_MAX)") } else { v };
+                    line(format!("{{ const int64_t fv = {v}; {} = {}; }}", s(k), sat("fv < 0 ? -fv : fv", fo)));
                 }
             }
             BlockKind::Sign => {
                 let a = &ins[0];
                 for k in 0..w {
-                    line(format!("{} = {x} > 0 ? 1 : ({x} < 0 ? -1 : 0);", s(k), x = el(a, k)));
+                    line(format!("{} = {x} > 0 ? {one} : ({x} < 0 ? -{one} : 0);", s(k), x = el(a, k), one = fo.raw(1.0)));
                 }
             }
             BlockKind::Saturation { lower, upper } => {
@@ -789,7 +823,7 @@ pub fn plan_fixed(model: &Model, subsystem: &str, options: &FixedOptions) -> Res
                 for k in 0..w {
                     let (fa, fb) = (a.at(k), bb.at(k));
                     let common = Format { word: 64, frac: fa.frac.max(fb.frac).min(fa.frac.min(fb.frac) + 31) };
-                    line(format!("{} = {} {} {} ? 1 : 0;", s(k), conv(el(a, k), fa, common), op.c_op(), conv(el(bb, k), fb, common)));
+                    line(format!("{} = {} {} {} ? {} : 0;", s(k), conv(el(a, k), fa, common), op.c_op(), conv(el(bb, k), fb, common), fo.raw(1.0)));
                 }
             }
             BlockKind::MinMax { function, .. } => {

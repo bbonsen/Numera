@@ -454,7 +454,8 @@ The formats come from the simulation, so a signal that goes further on the board
 (an integrator that winds up, a gain you will tune higher) saturates there. Give such a signal its own
 format in the table: a *word* of 8 to 32 bits, or the *frac*tion bits themselves (`Q1.14` is 14); the
 model keeps them as `"fixed_point": { "word": 16, "signals": { "ki": { "frac": 14 } } }` (names as in
-the table, `inner/block` in a nested subsystem), and `numera codegen --fixed` uses them too.
+the table, `inner/block` in a nested subsystem), and `numera codegen --fixed` uses them too. A sign or comparison
+needs a format with an exact 1 (0 to *word* − 2 fraction bits); any other is refused.
 
 **Live tuning of a fixed-point subsystem** works as for the rest of the model: the board keeps the
 parameters you can change (constants, gains, saturation limits, switch thresholds, the gain of a
